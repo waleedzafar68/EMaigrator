@@ -56,7 +56,12 @@ async fn world(users: &[(&str, &str)]) -> World {
         allowed_ports: vec![imap.port()],
         extra_ca_file: Some(imap.ca_file()),
     };
-    let (graph_settings, limits) = (GraphSettings::default(), LimitSettings::default());
+    // One session for each mailbox: a scan that keeps its own open blocks the next one.
+    let limits = LimitSettings {
+        imap_connections: 1,
+        ..LimitSettings::default()
+    };
+    let graph_settings = GraphSettings::default();
     let connectors = Connectors::new(settings, graph_settings, limits, graph.urls()).unwrap();
     World {
         db,
@@ -508,7 +513,11 @@ async fn a_late_result_of_an_old_scan_is_dropped() {
         .start_preflight(world.db.me, job)
         .await
         .unwrap();
-    let running = start(world.engine());
+    // No look at the job comes before the answer: the end of the scan alone drops the result.
+    let running = start(world.engine_with(Timing {
+        poll: Duration::from_secs(60),
+        ..FAST
+    }));
     until("the listing", async || sent(&world.imap, "LIST") > lists).await;
     world.db.store.cancel(world.db.me, job).await.unwrap();
     until("the end of the item", async || {
@@ -681,4 +690,91 @@ async fn the_result_of_a_lost_lease_is_not_stored() {
         assert!(found.plan.is_none());
         assert_eq!(items(&world.db, job).await, "leased 1");
     }
+}
+
+/// Longer than any test waits: a scan that ends before this was stopped, not answered.
+const NEVER: Duration = Duration::from_secs(30);
+
+/// A queued scan and an engine at it, held at the folder list for this long.
+async fn held(world: &World, job: Uuid, wait: Duration) -> Running {
+    world.imap.fault("LIST", 1, Fault::Delay(wait));
+    let lists = sent(&world.imap, "LIST");
+    world
+        .db
+        .store
+        .start_preflight(world.db.me, job)
+        .await
+        .unwrap();
+    let running = start(world.engine());
+    until("the listing", async || sent(&world.imap, "LIST") > lists).await;
+    running
+}
+
+#[tokio::test]
+async fn a_cancelled_scan_stops_reading() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    let running = held(&world, job, NEVER).await;
+    world.db.store.cancel(world.db.me, job).await.unwrap();
+    let done = until("the end of the item", async || {
+        items(&world.db, job).await == "done 1"
+    });
+    let in_time = timeout(ms(5_000), done).await;
+    assert!(in_time.is_ok(), "the scan reads on");
+    running.stop().await;
+    let found = job_of(&world.db, job).await;
+    assert_eq!(found.status, JobStatus::Cancelled);
+    assert!(found.plan.is_none() && found.error_code.is_none());
+}
+
+/// No action of a user gives a job in pre-flight a new number today, so the test writes it. The job
+/// stays in pre-flight: only the number tells the first scan that it is out of date.
+#[tokio::test]
+async fn a_scan_that_was_started_anew_stops_for_the_next_one() {
+    let world = world(&[A]).await;
+    world.put(OLD, "INBOX", DATE, 1_000);
+    let job = world.job(&[A], |scope| scope).await;
+    let running = held(&world, job, NEVER).await;
+    change(
+        &world.db,
+        job,
+        "with anew as (
+             update jobs set preflight_no = preflight_no + 1 where id = $1 returning preflight_no
+         )
+         insert into work (id, kind, lane, job_id, run_no, priority, max_attempts)
+         select gen_random_uuid(), 'preflight', 'preflight:' || $1::text, $1, preflight_no, -10, 3
+         from anew",
+    )
+    .await;
+    let second = timeout(ms(5_000), ended(&world.db, job)).await;
+    let found = second.expect("the second scan waits for the first one");
+    running.stop().await;
+    assert_eq!(
+        found.status,
+        JobStatus::AwaitingApproval,
+        "{:?}",
+        found.error_code
+    );
+    assert_eq!(found.plan.unwrap().estimate.message_count, 1);
+    assert_eq!(items(&world.db, job).await, "done 1, done 1");
+}
+
+#[tokio::test]
+async fn a_look_at_the_job_that_fails_does_not_end_the_scan() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    let running = held(&world, job, ms(1_000)).await;
+    let rename = async |from: &str, to: &str| {
+        let query = format!("alter table {from} rename to {to}");
+        let query = sqlx::query(AssertSqlSafe(query));
+        query.execute(&world.db.pool).await.unwrap();
+    };
+    rename("jobs", "jobs_away").await;
+    // Some looks, and shorter than the lease lasts without a heartbeat.
+    sleep(ms(200)).await;
+    rename("jobs_away", "jobs").await;
+    let found = ended(&world.db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    assert_eq!(items(&world.db, job).await, "done 1");
 }

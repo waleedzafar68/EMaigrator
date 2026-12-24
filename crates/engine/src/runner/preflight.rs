@@ -9,7 +9,9 @@ use emaigrator_core::{
     ScannedFolder, ScannedMailbox, Side, SourceCaps, Window, analyze, destination_limits, in_scope,
 };
 use futures_util::StreamExt;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::{
     Engine, LeaseGuard, R,
@@ -35,7 +37,8 @@ fn database(error: impl Into<StoreError>) -> MailError {
 }
 
 impl Engine {
-    /// One claimed scan: under its lease until it ends, the lease is lost or `stop` fires.
+    /// One claimed scan: under its lease until it ends, the lease is lost, `stop` fires or the scan
+    /// is out of date.
     pub(super) async fn preflight(&self, lease: &Leased, stop: &CancellationToken) -> R<()> {
         let timing = self.timing;
         let (pool, renewed) = (self.store.pool().clone(), lease.clone());
@@ -51,9 +54,31 @@ impl Engine {
             }
             // A scan only reads, so the next one can begin again.
             () = stop.cancelled() => return self.give_back(lease).await,
+            // The scan and its source are dropped: nobody reads for an order that was taken back.
+            () = self.out_of_date(lease) => {
+                queue::complete(&mut *self.store.pool().acquire().await?, lease).await?;
+                return Ok(());
+            }
             scanned = scan(self, lease) => scanned,
         };
         self.end_scan(lease, scanned).await
+    }
+
+    /// Ends when the job is not in `PreFlight` with the number of this scan any more. Looks every
+    /// `poll`. After a database error the next look asks again.
+    async fn out_of_date(&self, lease: &Leased) {
+        loop {
+            sleep(self.timing.poll).await;
+            let job = sqlx::query_file!("src/sql/job_get.sql", lease.job, None::<Uuid>)
+                .fetch_optional(self.store.pool())
+                .await;
+            if let Ok(job) = job
+                && job
+                    .is_none_or(|job| job.status != "PreFlight" || job.preflight_no != lease.run_no)
+            {
+                return;
+            }
+        }
     }
 
     /// One transaction: the end of the scan in the job, and the end of its work item. Without the
