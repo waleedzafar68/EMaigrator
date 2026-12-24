@@ -1,0 +1,11 @@
+#!/bin/sh
+# facts-check.sh 00.2   fails while a fact of that task is open, or when the file holds a private value
+set -eu
+f=docs/live-facts.md
+awk -v t="$1" -F' *[|] *' '
+  /^## / { split($0, h, " "); on = (h[2] == t) }
+  on && $2 ~ /^[A-Z]+[0-9]+[a-z]?$/ { n++
+    if ($5 == "" || $5 == "open" || $6 !~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) { print "open: " $2; bad = 1 } }
+  END { print n + 0 " facts for " t; exit (bad || !n) }' "$f"
+if grep -nEoi '[a-z0-9._%+-]+@[a-z0-9.-]+|[a-z0-9-]+\.onmicrosoft\.com|m-[0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|A[KS]IA[A-Z0-9]{16}|eyJ[a-z0-9_-]{20,}' "$f" | grep -vi '@example\.com$'
+then echo "private value in $f" >&2; exit 1; fi
