@@ -8,5 +8,6 @@ export default defineConfig(
   js.configs.recommended,
   tseslint.configs.recommended,
   reactHooks.configs.flat.recommended,
-  { rules: { "no-undef": "off" } }, // tsc reports undefined names and knows the types
+  // tsc does not check these files, so no-undef stays on and needs the Node names they use.
+  { files: ["**/*.{js,mjs}"], languageOptions: { globals: { console: "readonly", process: "readonly", URL: "readonly" } } },
 );

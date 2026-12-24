@@ -13,7 +13,10 @@ const filesIn = (dir) =>
 it("ops_new_23_one_node_version_everywhere", () => {
   const nvmrc = readFileSync(path.join(repo, "web/.nvmrc"), "utf8").trim();
   const images = filesIn("deploy").flatMap((text) =>
-    [...text.matchAll(/^FROM\s.*?\bnode:(\d+)/gm)].map((match) => match[1]),
+    // A tag with no leading number (node:alpine, node:lts, bare node) stays as text and fails the compare.
+    [...text.matchAll(/^FROM\s+(?:--\S+\s+)*(?:\S*\/)?node(?::([^\s@]+))?(?=[\s@]|$)/gm)].map(
+      ([, tag = "latest"]) => tag.match(/^\d+/)?.[0] ?? tag,
+    ),
   );
 
   expect(new Set(images)).toEqual(new Set([nvmrc]));
