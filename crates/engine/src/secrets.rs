@@ -290,7 +290,7 @@ pub async fn put_credential(
 }
 
 /// The one place that decides R-36: the method opens many mailboxes, or this mailbox is the
-/// connection's own account in any letter case.
+/// connection's own account, where only the letter case of A to Z may differ.
 fn may_lend((spec, auth): (&ConnectionSpec, AuthMethod), mailbox: &Account) -> bool {
     !auth.one_secret_per_mailbox()
         || spec

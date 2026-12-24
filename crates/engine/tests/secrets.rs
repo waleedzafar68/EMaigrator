@@ -590,6 +590,54 @@ async fn only_a_to_z_is_folded_in_any_database() {
         let mailbox = Some((pairs.a.0, &pairs.a.1));
         let opened = pairs.opens(Side::From, (&spec, AuthMethod::ImapBasic), mailbox);
         assert_eq!(opened.await, None);
+
+        // The unique index, the email checks and the lanes follow the same rule.
+        let Db { pool, tenant, .. } = &pairs.db;
+        let add = async |source: &str| {
+            sqlx::query(
+                "insert into mailboxes (id, job_id, position, source_account, dest_account)
+                 values (gen_random_uuid(), $1, 3, $2, 'İ@new.example.com')",
+            )
+            .bind(pairs.job)
+            .bind(source)
+            .execute(pool)
+            .await
+        };
+        add("İ@old.example.com").await.unwrap();
+        let taken = add("I@old.example.com").await.unwrap_err();
+        let taken = taken.as_database_error().unwrap();
+        assert!(taken.is_unique_violation(), "{taken}");
+        sqlx::query(
+            "insert into users (id, tenant_id, email, password_hash)
+             values (gen_random_uuid(), $1, 'İ@old.example.com', 'x')",
+        )
+        .bind(tenant.get())
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(
+            "update jobs set to_provider = 'graph';
+             update mailboxes set dest_account = 'I@new.example.com' where position = 1;
+             update mailboxes set dest_account = 'i@new.example.com' where position = 2",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(include_str!("../src/sql/enqueue_run.sql"))
+            .bind(pairs.job)
+            .bind(1)
+            .execute(pool)
+            .await
+            .unwrap();
+        let lanes: Vec<String> = sqlx::query_scalar(
+            "select w.lane from work w join mailboxes m on m.id = w.mailbox_id order by m.position",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(lanes[0], lanes[1], "only A to Z differs");
+        assert_ne!(lanes[1], lanes[2], "another letter differs");
     }
 }
 
