@@ -15,6 +15,7 @@ emaigrator-core = { path = "crates/core" }
 emaigrator-engine = { path = "crates/engine" }
 emaigrator-server = { path = "crates/server" }
 emaigrator-testkit = { path = "crates/testkit" }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "macros", "migrate", "uuid", "time", "json"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

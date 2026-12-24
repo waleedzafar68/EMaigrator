@@ -124,7 +124,6 @@ fn setting_names(source: &str) -> Vec<&str> {
 fn g46_every_setting_has_a_reader_or_a_task() {
     // The task that first reads a setting deletes its name here.
     let not_read_yet: Vec<&str> = "
-        url password max_connections
         mode master_key previous_keys
         max_mailboxes copies_per_mailbox memory_budget_mb
         log_days ledger_days

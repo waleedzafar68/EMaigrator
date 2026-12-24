@@ -1,0 +1,7 @@
+# PostgreSQL allows 100 connections, and nextest starts one process for each processor core.
+[test-groups]
+database = { max-threads = 8 }
+
+[[profile.default.overrides]]
+filter = "package(emaigrator-engine) | package(emaigrator-testkit) | package(emaigrator)"
+test-group = "database"

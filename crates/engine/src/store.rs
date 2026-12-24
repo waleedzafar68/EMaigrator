@@ -1,0 +1,126 @@
+//! The pool, the schema, and what every read of rows shares.
+
+use std::{str::FromStr, sync::Arc};
+
+use emaigrator_core::{DatabaseSettings, JobStatus};
+use secrecy::ExposeSecret;
+use serde::{Deserialize, Deserializer};
+use sqlx::{
+    ConnectOptions, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+
+use crate::{KeyWrapper, SecretError};
+
+#[derive(thiserror::Error, Debug)]
+pub enum StoreError {
+    /// Also the answer for another tenant's id.
+    #[error("not found")]
+    NotFound,
+    #[error("not allowed while the job is {0:?}")]
+    InvalidState(JobStatus),
+    /// A stable code from CONTRACTS section 9, for example `CONNECTION_NOT_TESTED`. `VALIDATION_FAILED`: a new secret is needed, or
+    /// input the caller should have checked. Two are for the start only: `DOTNET_DATABASE`, `SCHEMA_OUT_OF_DATE`.
+    #[error("{0}")]
+    NotReady(&'static str),
+    #[error("database")]
+    Database(#[from] sqlx::Error),
+    #[error("secret store")]
+    Secret(#[from] SecretError),
+}
+
+/// Keyset paging: `after` is the last id of the page before. `limit` 1 to 500, default 100.
+#[derive(Clone, Debug, Default)]
+pub struct Page {
+    pub after: Option<String>,
+    pub limit: Option<u16>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+    keys: Arc<dyn KeyWrapper>,
+}
+
+impl Store {
+    pub async fn connect(
+        db: &DatabaseSettings,
+        keys: Arc<dyn KeyWrapper>,
+    ) -> Result<Self, StoreError> {
+        let mut options = PgConnectOptions::from_str(db.url.expose_secret())?;
+        if let Some(password) = &db.password {
+            options = options.password(password.expose_secret());
+        }
+        let options = options
+            // `sqlx` logs a slow statement with its full text (G-50).
+            .disable_statement_logging()
+            // A frozen or cut off worker must not keep its row locks for hours (CONTRACTS section 5).
+            .options([
+                ("idle_in_transaction_session_timeout", "30s"),
+                ("tcp_keepalives_idle", "30"),
+                ("tcp_keepalives_interval", "10"),
+                ("tcp_keepalives_count", "3"),
+            ]);
+        let pool = PgPoolOptions::new()
+            .max_connections(db.max_connections)
+            .connect_with(options)
+            .await?;
+        Ok(Self { pool, keys })
+    }
+
+    #[doc(hidden)]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Holds a PostgreSQL advisory lock, so two starting processes cannot both migrate.
+    pub async fn migrate(&self) -> Result<(), StoreError> {
+        let dotnet: bool =
+            sqlx::query_scalar(r#"select to_regclass('"__EFMigrationsHistory"') is not null"#)
+                .fetch_one(&self.pool)
+                .await?;
+        if dotnet {
+            return Err(StoreError::NotReady("DOTNET_DATABASE"));
+        }
+        // `run` takes the lock itself.
+        sqlx::migrate!()
+            .run(&self.pool)
+            .await
+            .map_err(sqlx::Error::from)?;
+        Ok(())
+    }
+
+    /// Database answers, schema is current, a wrap and unwrap works.
+    pub async fn ready(&self) -> Result<(), StoreError> {
+        let applied: Result<Option<i64>, _> =
+            sqlx::query_scalar("select max(version) from _sqlx_migrations where success")
+                .fetch_one(&self.pool)
+                .await;
+        let applied = match applied {
+            // No such table: nothing was ever migrated.
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => None,
+            other => other?,
+        };
+        if applied != sqlx::migrate!().iter().map(|m| m.version).max() {
+            return Err(StoreError::NotReady("SCHEMA_OUT_OF_DATE"));
+        }
+
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).map_err(|_| SecretError::Unavailable)?;
+        let wrapped = self.keys.wrap(&key).await?;
+        if *self.keys.unwrap(self.keys.key_id(), &wrapped).await? != key {
+            return Err(SecretError::Broken.into());
+        }
+        Ok(())
+    }
+}
+
+/// A text or JSON value of a row. One that the type does not know is an error, never a default.
+pub(crate) fn decode<'de, T, D>(value: D) -> Result<T, sqlx::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+    D::Error: std::error::Error + Send + Sync + 'static,
+{
+    T::deserialize(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}

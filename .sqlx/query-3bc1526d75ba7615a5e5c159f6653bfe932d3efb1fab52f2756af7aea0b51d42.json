@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare job_new(uuid, uuid, uuid)\ninsert into jobs (id, tenant_id, created_by) values ($1, $2, $3)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3bc1526d75ba7615a5e5c159f6653bfe932d3efb1fab52f2756af7aea0b51d42"
+}
