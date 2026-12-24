@@ -179,8 +179,9 @@ impl Engine {
     ) -> R<Option<JobStatus>> {
         let (mut mailboxes, mut small) = (JoinSet::new(), JoinSet::new());
         let mut bell = None;
-        let mut failing = false;
-        let mut worked = Instant::now();
+        // Since when each round fails. Not the time of the last good one: a process that stood still, as after
+        // Ctrl+Z, would end although its database is fine.
+        let mut failing: Option<Instant> = None;
         crate::metrics::register();
         while !stop.is_cancelled() {
             if bell.is_none() {
@@ -188,10 +189,16 @@ impl Engine {
             }
             let round = self.round(only, &mut mailboxes, &mut small, stop);
             match self.in_lease(round).await {
-                Ok(None) => (failing, worked) = (false, Instant::now()),
+                Ok(None) => failing = None,
                 Err(StoreError::NotFound) if only.is_some() => return Err(StoreError::NotFound),
                 Err(error) => {
-                    let away = worked.elapsed();
+                    if failing.is_none() {
+                        tracing::error!(
+                            code = sql_state(&error),
+                            "the queue is out of reach: {error}"
+                        );
+                    }
+                    let away = failing.get_or_insert_with(Instant::now).elapsed();
                     if away >= self.timing.lease * LEASES_WITHOUT_QUEUE {
                         let (code, seconds) = (sql_state(&error), away.as_secs());
                         tracing::error!(
@@ -201,20 +208,13 @@ impl Engine {
                         );
                         return Err(error);
                     }
-                    if !failing {
-                        tracing::error!(
-                            code = sql_state(&error),
-                            "the queue is out of reach: {error}"
-                        );
-                    }
-                    failing = true;
                 }
                 ended => return ended,
             }
             let rings = async {
                 match &mut bell {
                     // Not while the database is away: each error would start a round at once.
-                    Some(bell) if !failing => bell.recv().await.is_ok(),
+                    Some(bell) if failing.is_none() => bell.recv().await.is_ok(),
                     _ => pending().await,
                 }
             };

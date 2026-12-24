@@ -344,7 +344,7 @@ async fn an_engine_without_a_database_ends_after_ten_leases() {
         };
         let silence = async {
             block.reached().await;
-            // The ten leases count from the last good round, not from the start.
+            // The ten leases count from the first failed round, not from the start.
             sleep(short.lease * 5).await;
             relay.away.cancel();
             Instant::now()
@@ -355,7 +355,7 @@ async fn an_engine_without_a_database_ends_after_ten_leases() {
         };
         let (ended, took) = timeout(ms(20_000), both).await.unwrap();
         assert!(matches!(ended, Err(StoreError::Database(_))), "{ended:?}");
-        // The last good round was a `poll` before the silence. The end is seen after a round and a listen.
+        // The first round fails a lease after the silence. The end is seen when a round ends.
         assert!(
             took > short.lease * 9 && took < short.lease * 14,
             "{took:?}"
@@ -367,6 +367,43 @@ async fn an_engine_without_a_database_ends_after_ten_leases() {
     drop(guard);
     let log = log.text();
     assert_eq!(log.matches("the engine ends").count(), 2, "{log}");
+}
+
+/// As after Ctrl+Z and `fg`, or a laptop that slept: the round in progress fails, the database is fine.
+#[tokio::test]
+async fn an_engine_that_stood_still_goes_on() {
+    let short = Timing {
+        lease: ms(200),
+        ..FAST
+    };
+    let (db, fake) = (db().await, Fake::new());
+    let (relay, store) = Relay::store(&db).await;
+    let go = Arc::new(Notify::new());
+    relay.set("bury", 1, Fate::Held(go.clone()));
+    let log = Log::default();
+    let guard = log.catch();
+    let stop = CancellationToken::new();
+    let engine = engine_on(&store, &fake, EngineSettings::default(), short);
+    let run = tokio::spawn(engine.run(stop.clone()));
+    let failed = async || {
+        while !log.text().contains("out of reach") {
+            sleep(ms(10)).await;
+        }
+    };
+    while relay.met() == 0 {
+        sleep(ms(5)).await;
+    }
+    // Nothing else runs on this thread in the meantime.
+    std::thread::sleep(short.lease * 11);
+    timeout(ms(10_000), failed()).await.unwrap();
+    go.notify_one();
+    sleep(short.lease * 2).await;
+    assert!(!run.is_finished(), "{}", log.text());
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    drop(guard);
+    let log = log.text();
+    assert_eq!(log.matches("the queue is out of reach").count(), 1, "{log}");
 }
 
 #[tokio::test]

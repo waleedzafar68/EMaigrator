@@ -174,7 +174,20 @@ fn a_database_address_with_an_unknown_part_is_refused() {
         assert_eq!(
             refused(file, &url(value)),
             [
-                "database.url: has an unknown parameter after the question mark; a password with special signs belongs in database.password"
+                "database.url: has an unknown parameter after the question mark; the usual ones are sslmode, sslrootcert and options, and a password with special signs belongs in database.password"
+            ],
+            "{value}"
+        );
+    }
+    for value in [
+        "postgres://u:hunter2#x@h/d",
+        "postgres://u@h/d?password=a#hunter2",
+        "postgres://u@h/d#hunter2",
+    ] {
+        assert_eq!(
+            refused(file, &url(value)),
+            [
+                "database.url: must not hold a #; a password with special signs belongs in database.password"
             ],
             "{value}"
         );
@@ -187,6 +200,24 @@ fn a_database_address_with_an_unknown_part_is_refused() {
     let all = format!("postgresql://u@h:5432/d?{}", all.join("&"));
     loads(file, &url(&all));
     loads(file, &url("postgres:///d?host=/tmp"));
+}
+
+#[test]
+fn a_private_host_that_is_no_name_is_refused() {
+    for value in [
+        "10.0.0.5",
+        "[::1]",
+        "::1",
+        "10.0.0.0/8",
+        "a.lan,127.1",
+        "a.lan:993",
+    ] {
+        assert_eq!(
+            refused(BASE, &[("EMAIGRATOR_IMAP__ALLOWED_PRIVATE_HOSTS", value)]),
+            ["imap.allowed_private_hosts: must be a host name"],
+            "{value}"
+        );
+    }
 }
 
 #[test]

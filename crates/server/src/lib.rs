@@ -1,4 +1,6 @@
-//! The HTTP API.
+//! The HTTP API, and the reports it shares with the command line.
 
-// Named so Cargo counts it as used while this crate is empty.
-use emaigrator_engine as _;
+pub mod report;
+mod state;
+
+pub use state::AppState;

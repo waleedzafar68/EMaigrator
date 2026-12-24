@@ -179,6 +179,7 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
         limits,
         retention,
         database,
+        imap,
         ..
     } = settings;
     let mut errors: Vec<SettingsError> = [
@@ -214,6 +215,11 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
     if database.max_connections < 5 {
         errors.push(error("database.max_connections", "must be 5 or more"));
     }
+    // The address check looks at names only, so an address here would allow nothing.
+    let name = |host: &String| matches!(url::Host::parse(host), Ok(url::Host::Domain(_)));
+    if !imap.allowed_private_hosts.iter().all(name) {
+        errors.push(error("imap.allowed_private_hosts", "must be a host name"));
+    }
     match origin(&settings.public_url, settings.allow_insecure_http) {
         Ok(origin) => settings.public_url = origin,
         Err(problem) => errors.push(error("public_url", problem)),
@@ -226,6 +232,12 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
 
 /// A wrong address is named here, without its value, before `sqlx` sees it.
 fn database_address(text: &str) -> Result<(), &'static str> {
+    // The parser drops it with all that follows.
+    if text.contains('#') {
+        return Err(
+            "must not hold a #; a password with special signs belongs in database.password",
+        );
+    }
     let url = url::Url::parse(text)
         .ok()
         .filter(|url| matches!(url.scheme(), "postgres" | "postgresql") && url.has_authority())
@@ -237,7 +249,7 @@ fn database_address(text: &str) -> Result<(), &'static str> {
         Ok(())
     } else {
         Err(
-            "has an unknown parameter after the question mark; a password with special signs belongs in database.password",
+            "has an unknown parameter after the question mark; the usual ones are sslmode, sslrootcert and options, and a password with special signs belongs in database.password",
         )
     }
 }

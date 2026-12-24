@@ -181,7 +181,25 @@ pub(crate) async fn read_job(
     Ok(row.try_into()?)
 }
 
+/// The first tenant is made once, also when two processes start at the same time.
+const FIRST_TENANT: i64 = 0x454d_6967_7261_7465;
+
 impl Store {
+    /// The one tenant of a self-hosted copy. Makes it when there is none.
+    pub async fn install_tenant(&self) -> Result<TenantId, StoreError> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("select pg_advisory_xact_lock($1)")
+            .bind(FIRST_TENANT)
+            .execute(&mut *tx)
+            .await?;
+        let id = sqlx::query_file_scalar!("src/sql/install_tenant.sql", Uuid::now_v7())
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let id = id.and_then(TenantId::new);
+        Ok(id.ok_or_else(|| sqlx::Error::Decode("nil tenant id".into()))?)
+    }
+
     pub async fn create_job(&self, tenant: TenantId, by: Option<Uuid>) -> Result<Job, StoreError> {
         let id = Uuid::now_v7();
         sqlx::query_file!("src/sql/job_new.sql", id, tenant.get(), by)
@@ -229,6 +247,17 @@ impl Store {
             .into_iter()
             .map(Job::try_from)
             .collect::<Result<_, _>>()?)
+    }
+
+    /// Whether some worker holds a destination mailbox of this job. This job's own item counts too, so ask only while this
+    /// process holds nothing.
+    pub async fn lane_is_held(&self, access: Access, job: Uuid) -> Result<bool, StoreError> {
+        // `NotFound` for a job of another tenant. The statement below has no tenant of its own.
+        self.job(access, job).await?;
+        let held = sqlx::query_file_scalar!("src/sql/lane_is_held.sql", job)
+            .fetch_one(self.pool())
+            .await?;
+        Ok(held == Some(true))
     }
 
     pub async fn mailboxes(&self, access: Access, job: Uuid) -> Result<Vec<Mailbox>, StoreError> {

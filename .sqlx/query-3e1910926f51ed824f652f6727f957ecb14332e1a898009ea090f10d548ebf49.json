@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare install_tenant(uuid)\n-- $1 the id of a new tenant. Only under an advisory lock: two starts would else make two.\nwith made as (insert into tenants (id, name) select $1, 'default' where not exists (select 1 from tenants) returning id)\nselect id from made union all select id from tenants limit 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3e1910926f51ed824f652f6727f957ecb14332e1a898009ea090f10d548ebf49"
+}

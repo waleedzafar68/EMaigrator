@@ -1,0 +1,141 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare audit(uuid, bigint, int, text, boolean, uuid)\n-- $1 job, $2 after this id, $3 limit, $4 search text (or null), $5 only the failed rows, $6 only this mailbox (or null). `strpos`, not `like`: a `%` is only a `%`.\nselect l.id, l.mailbox_id, l.subject, l.message_id, l.message_date, f.source_path, f.dest_path, l.status, l.error_code, l.size_bytes\nfrom ledger l join mailboxes m on m.id = l.mailbox_id join folders f on f.id = l.folder_id\nwhere m.job_id = $1 and l.id > $2\n  and ($4::text is null or strpos(lower(concat_ws(' ', l.subject, l.message_id, f.source_path::text)), lower($4)) > 0)\n  and (not $5 or l.status = 'Failed') and ($6::uuid is null or l.mailbox_id = $6)\norder by l.id limit $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "mailbox_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "subject"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "message_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "message_date",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "message_date"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "source_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "source_path"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "dest_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "dest_path"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "size_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "862f700f8deec8f078b25a3de2bcc1ecba629f6ab59a2bfa12922db2434b6ecd"
+}

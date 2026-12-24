@@ -20,6 +20,8 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["tra
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "internal-logs", "reqwest-blocking-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["internal-logs", "trace"] }
 secrecy = "0.10.3"
+sqlx.workspace = true
+thiserror = "2.0.24"
 tracing = "0.1.45"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "json", "registry", "std", "tracing-log"] }
@@ -30,7 +32,6 @@ url = "2.5.8"
 async-trait = "0.1.92"
 emaigrator-testkit.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-sqlx.workspace = true
 time = "0.3.55"
 tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7.20"

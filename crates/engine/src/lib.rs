@@ -11,6 +11,7 @@ mod mail;
 mod metrics;
 #[doc(hidden)]
 pub mod queue;
+mod results;
 mod retention;
 mod runner;
 #[doc(hidden)]
@@ -23,6 +24,7 @@ pub use control::{BadAnswers, Resolution, check_answers};
 pub use draft::{NewConnection, Pair, Scope};
 pub use jobs::{Counts, Job, Mailbox};
 pub use mail::{Mail, Mailer};
+pub use results::{AuditFilter, AuditRow};
 #[doc(hidden)]
 pub use retention::sweep;
 pub use runner::Engine;
