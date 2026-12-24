@@ -132,6 +132,7 @@ impl Pacer {
 
     /// Waits. Dropping the permit frees one of the open-request slots. The connector takes one permit for each Graph or Gmail request; an IMAP session holds one while it is open.
     /// More than the burst is granted once the bucket is full, and leaves a debt that the next caller waits for.
+    /// First come, first served: a waiting call that is kept but no longer polled blocks every other request of this mailbox, so drop it before the next request.
     pub async fn acquire(&self, requests: u32, bytes: u64) -> Permit {
         #[expect(
             clippy::cast_precision_loss,

@@ -463,13 +463,17 @@ dependencies = [
  "emaigrator-core",
  "emaigrator-testkit",
  "httpdate",
+ "percent-encoding",
  "reqwest",
  "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "time",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

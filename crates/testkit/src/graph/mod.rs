@@ -312,7 +312,8 @@ impl FakeGraph {
         })
     }
 
-    /// Method and path with query of each request, never a token or a body.
+    /// Method and path with query of each request, never a token or a body. The path is
+    /// percent-decoded, the query is as it was sent.
     pub fn requests(&self) -> Vec<String> {
         let state = self.shared.lock();
         state.log.iter().map(|entry| entry.line.clone()).collect()

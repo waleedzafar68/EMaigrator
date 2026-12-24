@@ -39,7 +39,7 @@ pub use who::{Access, Account, AuthMethod, InvalidAccount, ProviderId, Side, Ten
 
 /// The lower case of every comparison here: one character for one, so `Σ` never becomes `ς` and
 /// `U+0130` stays.
-fn lower(text: &str) -> String {
+pub fn lower(text: &str) -> String {
     text.chars()
         .map(|c| {
             let mut mapped = c.to_lowercase();
