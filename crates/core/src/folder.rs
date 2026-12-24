@@ -106,7 +106,8 @@ pub fn known_role(name: &str) -> FolderRole {
 }
 
 /// The standard folder a path begins with, and how many segments that takes: 1, or 2 after `[Gmail]` or `[Google Mail]`.
-/// `(None, 0)`: an ordinary folder. The collision check and every destination ask it, so they agree on which folders are one.
+/// `(None, 0)`: an ordinary folder, also `Archive` and `Outbox` below `[Gmail]`, which Gmail does not have.
+/// The collision check and every destination ask it, so they agree on which folders are one.
 pub fn standard_folder(path: &FolderPath) -> (FolderRole, usize) {
     let (name, length) = match path.segments() {
         [top, name, ..] if ["[gmail]", "[google mail]"].contains(&lower(top.trim()).as_str()) => {
@@ -117,6 +118,7 @@ pub fn standard_folder(path: &FolderPath) -> (FolderRole, usize) {
     };
     match known_role(name) {
         FolderRole::None => (FolderRole::None, 0),
+        FolderRole::Archive | FolderRole::Outbox if length == 2 => (FolderRole::None, 0),
         role => (role, length),
     }
 }

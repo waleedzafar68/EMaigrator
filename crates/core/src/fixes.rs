@@ -1,6 +1,6 @@
 //! The name of every folder at the destination.
 
-use std::collections::HashMap;
+use std::{cmp::Reverse, collections::HashMap};
 
 use crate::{
     Folder, FolderPath, Issue, IssueType, Limits, ProviderId,
@@ -202,7 +202,7 @@ pub(crate) fn collision(path: &FolderPath, owner: &FolderPath) -> Issue {
 }
 
 /// Everything the destination refuses, for each folder: its source, its present or new path, and whether
-/// a reserved name is wanted. When the parents leave no room, the issue stands at the parent to rename.
+/// a reserved name is wanted. When the parents leave no room, the issue stands at the parents to rename.
 pub(crate) fn folder_issues<'a>(
     folders: impl Iterator<Item = (&'a FolderPath, &'a FolderPath, bool)>,
     limits: &Limits,
@@ -217,10 +217,14 @@ pub(crate) fn folder_issues<'a>(
         let hopeless = |issue: &Issue| {
             issue.issue_type == IssueType::FolderPathTooLong && issue.options == [RenameFolder]
         };
-        if let Some(at) = issues[index].iter().position(hopeless)
-            && let Some(level) = crowded_parent(path, limits)
-        {
+        let Some(at) = issues[index].iter().position(hopeless) else {
+            continue;
+        };
+        let levels = crowded_parents(path, limits);
+        if !levels.is_empty() {
             issues[index].remove(at);
+        }
+        for level in levels {
             crowded.push((index, &source.segments()[..=level]));
         }
     }
@@ -246,7 +250,9 @@ pub(crate) fn folder_issues<'a>(
         let before = |own: &Issue| {
             matches!(
                 own.issue_type,
-                IssueType::FolderTooDeep | IssueType::IllegalFolderName
+                IssueType::FolderTooDeep
+                    | IssueType::IllegalFolderName
+                    | IssueType::FolderPathTooLong
             )
         };
         issues.insert(issues.partition_point(before), issue);
@@ -267,18 +273,30 @@ fn shortest(path: &FolderPath, limits: &Limits) -> FolderPath {
     )
 }
 
-/// The level of the parent to rename when no last name makes `path` fit: the longest name, the nearest on a tie.
-/// shortcut: one parent for each folder, so a path that needs a second shorter name may stay unsolved,
-/// until such a mailbox turns up.
-fn crowded_parent(path: &FolderPath, limits: &Limits) -> Option<usize> {
+/// The levels of the parents to rename when no last name makes `path` fit: the longest name, the nearest on
+/// a tie, then the next longest, until the path fits with these names as one character.
+/// Empty: there is room, or every parent has one character already and no answer can help.
+fn crowded_parents(path: &FolderPath, limits: &Limits) -> Vec<usize> {
     let path = shortest(path, limits);
-    let (_, parents) = path.segments().split_last()?;
-    let length = |(_, name): &(usize, &String)| name.encode_utf16().count();
-    let longest = parents.iter().enumerate().max_by_key(length)?;
-    let crowded = limits
-        .max_path
-        .is_some_and(|max| limits.path_length(&path) > max);
-    crowded.then_some(longest.0)
+    let max = limits.max_path.unwrap_or(usize::MAX);
+    let mut over = limits.path_length(&path).saturating_sub(max);
+    let parents = path.segments().split_last().map_or(&[][..], |(_, up)| up);
+    let mut parents: Vec<_> = parents
+        .iter()
+        .map(|name| name.encode_utf16().count())
+        .enumerate()
+        .filter(|&(_, length)| length > 1)
+        .collect();
+    parents.sort_by_key(|&(level, length)| Reverse((length, level)));
+    let mut levels = Vec::new();
+    for (level, length) in parents {
+        if over == 0 {
+            break;
+        }
+        over = over.saturating_sub(length - 1);
+        levels.push(level);
+    }
+    levels
 }
 
 /// The issues of one folder, without a look at its parents.
@@ -390,6 +408,7 @@ fn flatten(mut path: FolderPath, max: usize) -> FolderPath {
 }
 
 /// `clean`, then a cut of the last name. `None`: it does not fit, or the cut made a reserved name.
+/// Known limit: two long names below a shortened parent can be cut to one name, which ends in `Err`.
 fn sanitize(path: &FolderPath, limits: &Limits, keep_reserved: bool) -> Option<FolderPath> {
     let mut path = clean(path, limits, keep_reserved);
     let wanted = limits.is_reserved(&path);
@@ -884,6 +903,10 @@ mod tests {
             planned(ProviderId::Graph, &["Projects/Sent", "Projects/Sent Items"]),
             []
         );
+        // Gmail has no such folders of its own, so these are ordinary ones.
+        let names = ["[Gmail]/Archive", "[Gmail]/Archivio", "[Gmail]/Outbox"];
+        assert_eq!(planned(ProviderId::Graph, &names), []);
+        assert_eq!(resolved(&graph(), &names, &[]), Ok(paths(&names)));
         assert_eq!(
             planned(ProviderId::Graph, &["Archivio"]),
             [(
@@ -891,6 +914,49 @@ mod tests {
                 "Archivio".to_owned(),
                 vec![SanitizeFolderName, MergeFolder, RenameFolder]
             )]
+        );
+    }
+
+    /// One shorter name is not enough here, two are.
+    fn two_long_parents_get_an_issue_each() {
+        let mut names = vec!["a".repeat(100)];
+        for (letter, length) in [("b", 90), ("d", 80), ("e", 70), ("c", 1)] {
+            names.push(format!(
+                "{}/{}",
+                names[names.len() - 1],
+                letter.repeat(length)
+            ));
+        }
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let issue = |name: &str, options: &[RemediationAction]| {
+            let options = options.to_vec();
+            (IssueType::FolderPathTooLong, name.to_owned(), options)
+        };
+        let both = [
+            issue(names[0], &[RenameFolder]),
+            issue(names[1], &[RenameFolder]),
+        ];
+        assert_eq!(planned(ProviderId::Gmail, &names[4..]), both);
+        // The third one is too long itself, and a cut repairs that.
+        let cut = issue(names[2], &[SanitizeFolderName, RenameFolder]);
+        let [first, second] = both;
+        assert_eq!(planned(ProviderId::Gmail, &names), [first, second, cut]);
+
+        let fixes = [
+            rename(names[0], "A"),
+            rename(names[1], "B"),
+            fix(names[2], SanitizeFolderName),
+        ];
+        let (d, e) = ("d".repeat(80), "e".repeat(70));
+        assert_eq!(
+            resolved(&destination_limits(ProviderId::Gmail), &names, &fixes),
+            Ok(paths(&[
+                "A",
+                "A/B",
+                &format!("A/B/{d}"),
+                &format!("A/B/{d}/{e}"),
+                &format!("A/B/{d}/{e}/c")
+            ]))
         );
     }
 
@@ -942,6 +1008,8 @@ mod tests {
             resolved(&gmail, &names[1..], &[rename(&parent, "P")]),
             Ok(paths(&["P/c", "P/d"]))
         );
+
+        two_long_parents_get_an_issue_each();
 
         // Two children that will share a name are a collision, also while the parent leaves no room.
         let parent = "p".repeat(230);

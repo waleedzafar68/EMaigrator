@@ -374,6 +374,8 @@ fn standard_folder_vectors() {
         (&["[Google Mail]", "Bin"], (Trash, 2)),
         (&["[Gmail]"], (None, 0)),
         (&["[Gmail]", "Projects"], (None, 0)),
+        (&["[Gmail]", "Archive"], (None, 0)),
+        (&["[Google Mail]", "Outbox"], (None, 0)),
         (&["Projects", "Sent"], (None, 0)),
         (&[], (None, 0)),
     ] {
