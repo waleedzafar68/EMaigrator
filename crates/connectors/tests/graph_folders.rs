@@ -895,9 +895,9 @@ async fn a_clash_reads_also_what_is_below() {
     assert_eq!(all, sorted(&client.open()).await);
 }
 
-/// Like the default of `scripted`, but the first answer for the inbox has this status, promises 10
-/// bytes and sends 2.
-async fn cut(status: u16) -> Scripted {
+/// Like the default of `scripted`, with one folder more, `p`. The first answer to a request with
+/// `at` in its line has this status, promises 10 bytes and sends 2.
+async fn cut(status: u16, at: &'static str) -> Scripted {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -924,11 +924,14 @@ async fn cut(status: u16) -> Scripted {
                 let token = format!("t{tokens}");
                 let body = json!({"access_token": token, "expires_in": 3599});
                 (200, body.to_string(), 0)
-            } else if line.contains("/inbox?") && !again {
+            } else if line.contains(at) && !again {
                 (status, "no".to_owned(), 8)
-            } else if line.contains("/inbox?") && text.contains("Bearer t2") {
+            } else if line.contains("/inbox?") && text.contains(&format!("Bearer t{tokens}")) {
                 let inbox = json!({"id": "inbox-id", "displayName": "Inbox"});
                 (200, inbox.to_string(), 0)
+            } else if line.contains("/mailFolders?") {
+                let folder = json!({"id": "p", "displayName": "Projects", "childFolderCount": 1});
+                (200, json!({"value": [folder]}).to_string(), 0)
             } else if line.contains("?includeHiddenFolders=") {
                 (200, json!({"value": []}).to_string(), 0)
             } else {
@@ -947,15 +950,36 @@ async fn cut(status: u16) -> Scripted {
 
 #[tokio::test]
 async fn a_status_counts_when_its_body_breaks_off() {
-    let server = cut(401).await;
+    let server = cut(401, "/inbox?").await;
     let folders = server.client().open().list_folders().await.unwrap();
-    assert_eq!(folders[0].native, "inbox-id");
+    assert_eq!(folders[1].native, "inbox-id");
     assert_eq!(tokens(&server.requests()), 2);
-    for (status, code) in [(403, "graph:403:unknown"), (507, "graph:over-quota")] {
-        let server = cut(status).await;
+    for (status, code) in [
+        (403, "graph:403:unknown"),
+        // Every mailbox has an inbox.
+        (404, "graph:404:unknown"),
+        (507, "graph:over-quota"),
+    ] {
+        let server = cut(status, "/inbox?").await;
         let result = server.client().open().list_folders().await;
         assert_error(result, code, ErrorClass::Fatal);
         assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_cut_404_still_says_that_a_folder_is_not_there() {
+    // No archive is no fault. Without the children of a folder the tree is read once more.
+    for (at, walks) in [("/archive?", 1), ("/p/childFolders?", 2)] {
+        let server = cut(404, at).await;
+        let result = server.client().open().list_folders().await;
+        let folders = result.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        let ids: Vec<_> = folders.iter().map(|f| f.native.as_str()).collect();
+        assert_eq!(ids, ["p", "inbox-id"], "{at}");
+        assert!(folders.iter().all(|f| f.role != FolderRole::Archive));
+        let requests = server.requests();
+        let inbox = requests.iter().filter(|r| r.contains("/inbox?")).count();
+        assert_eq!(inbox, walks, "{at}");
     }
 }
 

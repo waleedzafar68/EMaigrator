@@ -170,9 +170,11 @@ fn children_of(folder: &Folder) -> String {
     }
 }
 
-/// The server does not know a folder id of the tree any more.
+/// The server does not know a folder id of the tree any more. `unknown`: the body with the code
+/// broke off.
 fn is_lost(error: &MailError) -> bool {
-    error.class == ErrorClass::Rejected && error.code.as_str() == "graph:404:ErrorItemNotFound"
+    let codes = ["graph:404:ErrorItemNotFound", "graph:404:unknown"];
+    error.class == ErrorClass::Rejected && codes.contains(&error.code.as_str())
 }
 
 /// A folder of that name is there already (GRAPH-21).
