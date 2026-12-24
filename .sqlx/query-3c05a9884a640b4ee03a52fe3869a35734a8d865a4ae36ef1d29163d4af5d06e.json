@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare bury\n-- run before every claim round: a dead item blocks its lane. Items whose worker died on the last attempt. Then finish_mailbox(…, 'Failed', 'engine:worker-gave-up') for each.\nupdate work set state = 'dead', last_error = coalesce(last_error, 'engine:worker-gave-up'),\n    lease_token = null, lease_owner = null, lease_until = null\nwhere state = 'leased' and lease_until < now() and attempt >= max_attempts\nreturning id, kind, job_id, mailbox_id\n",
+  "query": "-- prepare bury\n-- run before every claim round: a dead item blocks its lane. Items whose worker died on the last attempt. Then finish_mailbox(…, 'Failed', 'engine:worker-gave-up') for each.\n-- skip locked here and in free_lane: two callers never wait for each other, and nobody waits for a frozen worker.\nwith gone as materialized (\n    select id from work where state = 'leased' and lease_until < now() and attempt >= max_attempts\n    for update skip locked)\nupdate work w set state = 'dead', last_error = coalesce(w.last_error, 'engine:worker-gave-up'),\n    lease_token = null, lease_owner = null, lease_until = null\nfrom gone where w.id = gone.id\nreturning w.id, w.kind, w.job_id, w.mailbox_id\n",
   "describe": {
     "columns": [
       {
@@ -58,5 +58,5 @@
       true
     ]
   },
-  "hash": "28e503e4a7c3bda6ffa76863d07268b6a6be5bc1d7fa03bb57724689841ab9ca"
+  "hash": "3c05a9884a640b4ee03a52fe3869a35734a8d865a4ae36ef1d29163d4af5d06e"
 }

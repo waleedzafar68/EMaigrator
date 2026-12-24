@@ -21,7 +21,10 @@ use emaigrator_engine::{
     queue::{self, Given, Kind, Leased, Wish},
 };
 use sqlx::{AssertSqlSafe, Connection, PgPool, postgres::PgPoolOptions};
-use tokio::{task::JoinSet, time::sleep};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 use uuid::Uuid;
 
 fn ms(n: u64) -> Duration {
@@ -208,9 +211,57 @@ async fn g17_expired_lease_is_claimed_by_another_worker() {
     assert!(is(pool, b.id, "attempt = 0").await);
 }
 
+/// What the many workers below meet only by luck.
+async fn lost_race_and_busy_lane() {
+    let db = db().await;
+    let pool = db.store.pool();
+    let (_, mailboxes) = job(&db, &accounts(&["x", "X", "y"])).await;
+    // In the order of the list: two items of one lane in front of a free lane.
+    sqlx::query(
+        "update work w set run_at = now() - make_interval(secs => 10 - m.position)
+         from mailboxes m where m.id = w.mailbox_id",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let mut first = pool.begin().await.unwrap();
+    sqlx::query(include_str!("../src/sql/claim.sql"))
+        .bind(Uuid::now_v7())
+        .bind("a")
+        .bind(60.0)
+        .bind(None::<Uuid>)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    // The claim of "b" does not see the lease of "a" and runs into its index entry.
+    let (lost, ()) = tokio::join!(queue::claim(pool, "b", LEASE, None), async {
+        let blocked = "select exists(select 1 from pg_stat_activity
+             where datname = current_database() and wait_event_type = 'Lock')";
+        timeout(Duration::from_secs(5), async {
+            while !sqlx::query_scalar::<_, bool>(blocked)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+            {
+                sleep(ms(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        first.commit().await.unwrap();
+    });
+    assert!(lost.unwrap().is_none());
+
+    // The second item of the busy lane is passed over, not tried.
+    let next = claim(pool, "b", LEASE).await.unwrap();
+    assert_eq!(next.mailbox, Some(mailboxes[2]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn wrk_new_2_two_workers_never_hold_one_destination_mailbox() {
     const ITEMS: usize = 400;
+    lost_race_and_busy_lane().await;
     let db = db().await;
     let dests: Vec<String> = (0..ITEMS)
         .map(|i| {
@@ -261,7 +312,7 @@ async fn wrk_new_2_two_workers_never_hold_one_destination_mailbox() {
             }
         });
     }
-    tokio::time::timeout(Duration::from_secs(60), async {
+    timeout(Duration::from_secs(60), async {
         while let Some(worker) = workers.join_next().await {
             worker.unwrap();
         }
@@ -352,6 +403,49 @@ async fn free_lane_gives_back_the_expired_item_of_another_job() {
 }
 
 #[tokio::test]
+async fn giving_back_skips_the_row_a_frozen_worker_holds() {
+    let db = db().await;
+    let pool = db.store.pool();
+    let (one, _) = job(&db, &accounts(&["x", "y"])).await;
+    let (two, _) = job(&db, &accounts(&["x", "y"])).await;
+    let (last, _) = job(&db, &accounts(&["z", "w"])).await;
+    sqlx::query("update work set attempt = 299 where job_id = $1")
+        .bind(last)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut items = Vec::new();
+    for job in [one, one, last, last] {
+        let l = queue::claim(pool, "a", ms(100), Some(job)).await;
+        items.push(l.unwrap().unwrap());
+    }
+    // The first of each pair is fenced by a worker that then says nothing more.
+    let mut frozen = pool.begin().await.unwrap();
+    for l in [&items[0], &items[2]] {
+        assert_eq!(queue::fence(&mut frozen, l).await.unwrap(), Some(()));
+    }
+    sleep(ms(200)).await;
+
+    let soon = Duration::from_secs(1);
+    let freed = timeout(soon, queue::free_lane(pool, two)).await;
+    assert_eq!(freed.expect("free_lane waits").unwrap(), 1);
+    let buried = timeout(soon, queue::bury(pool)).await;
+    assert_eq!(buried.expect("bury waits").unwrap(), 1);
+    for (l, state) in items.iter().zip(["leased", "ready", "leased", "dead"]) {
+        assert!(
+            is(pool, l.id, &format!("state = '{state}'")).await,
+            "{state}"
+        );
+    }
+
+    frozen.commit().await.unwrap();
+    assert_eq!(queue::free_lane(pool, two).await.unwrap(), 1);
+    assert_eq!(queue::bury(pool).await.unwrap(), 1);
+    assert!(is(pool, items[0].id, "state = 'ready'").await);
+    assert!(is(pool, items[2].id, "state = 'dead'").await);
+}
+
+#[tokio::test]
 async fn a_silent_session_does_not_keep_the_mailbox() {
     let db = db().await;
     let pool = db.store.pool();
@@ -368,7 +462,7 @@ async fn a_silent_session_does_not_keep_the_mailbox() {
 
     sleep(ms(300)).await;
     assert!(claim(pool, "b", LEASE).await.is_none());
-    let b = tokio::time::timeout(Duration::from_secs(2), async {
+    let b = timeout(Duration::from_secs(2), async {
         loop {
             if let Some(b) = claim(pool, "b", LEASE).await {
                 break b;

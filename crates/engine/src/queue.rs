@@ -159,6 +159,7 @@ pub async fn fenced<'p>(pool: &'p PgPool, l: &Leased) -> sqlx::Result<Option<PgT
     Ok(fence(&mut tx, l).await?.map(|()| tx))
 }
 
+/// Inside a transaction, `lock_job` comes first: this locks the job row.
 pub async fn release(conn: &mut PgConnection, l: &Leased) -> sqlx::Result<Option<Given>> {
     sqlx::query_file_scalar!("src/sql/release.sql", l.id, l.token)
         .fetch_optional(conn)
