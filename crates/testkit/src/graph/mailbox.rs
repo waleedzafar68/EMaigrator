@@ -93,7 +93,7 @@ impl Mailbox {
                 parent: String::new(),
                 name: "Top of Information Store".into(),
                 hidden: false,
-                role: None,
+                role: Some("msgfolderroot"),
                 search: None,
             }],
             messages: Vec::new(),

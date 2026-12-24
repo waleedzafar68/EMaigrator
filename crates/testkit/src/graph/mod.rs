@@ -26,6 +26,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emaigrator_connectors::BaseUrls;
 use http_body::Frame;
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
@@ -93,6 +94,8 @@ struct Upload {
     message: String,
     attachment: Attachment,
     size: u64,
+    /// Said when the session opened, and not moved by a part.
+    expires: String,
 }
 
 /// An error answer of Graph.
@@ -283,10 +286,19 @@ impl FakeGraph {
 
     /// The next `times` requests that match "METHOD path-suffix" get this fault. `*` is one path
     /// segment, `*` alone is every request. Faults of one pattern are used in the order given.
-    /// `Delay` waits, then does the request.
+    /// Of several patterns that match, the one added first is used, one per request. A pattern
+    /// is compared with the path after percent-decoding. `Delay` waits, then does the request.
     pub fn fault(&self, matching: &str, times: usize, fault: Fault) {
-        let known = matching == "*" || matching.contains(' ');
-        sure(known.then_some(()), "a pattern is `*` or `METHOD path`");
+        let capitals = |(method, _): (&str, &str)| method.bytes().all(|b| b.is_ascii_uppercase());
+        let known = matching == "*" || matching.split_once(' ').is_some_and(capitals);
+        sure(
+            known.then_some(()),
+            "a pattern is `*` or `METHOD path`, the method in capitals",
+        );
+        if let Fault::StatusWithRetryAfter(_, after) = &fault {
+            let value = HeaderValue::from_str(after).ok();
+            sure(value, "Retry-After is no header value");
+        }
         self.shared
             .lock()
             .faults
@@ -369,7 +381,8 @@ impl HttpBody for Answer {
 /// Notes the request and takes the next fault that matches it.
 fn note(shared: &Shared, request: &axum::http::request::Parts, body: &[u8]) -> Option<Fault> {
     let method = request.method.as_str();
-    let path = request.uri.path();
+    // Decoded here, once, for the patterns and for the log.
+    let path = percent_decode_str(request.uri.path()).decode_utf8_lossy();
     let line = match request.uri.query() {
         // The query of an upload address is its token.
         Some(_) if path.starts_with("/upload/") => format!("{method} {path}?authtoken=***"),
@@ -384,14 +397,14 @@ fn note(shared: &Shared, request: &axum::http::request::Parts, body: &[u8]) -> O
     let mut state = shared.lock();
     state.log.push(Entry {
         method: method.to_owned(),
-        path: path.to_owned(),
+        path: path.clone().into_owned(),
         line,
         json,
     });
     let (_, times, fault) = state
         .faults
         .iter_mut()
-        .find(|(pattern, times, _)| *times > 0 && matches(pattern, method, path))?;
+        .find(|(pattern, times, _)| *times > 0 && matches(pattern, method, &path))?;
     *times -= 1;
     Some(fault.clone())
 }
@@ -452,7 +465,7 @@ async fn front(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     };
     let fault = note(&shared, &parts, &body);
     let cut = matches!(fault, Some(Fault::DropConnection | Fault::ApplyThenDrop));
-    let response = match fault {
+    let mut response = match fault {
         Some(Fault::DropConnection) => done(200),
         Some(Fault::Status(status)) => fault_reply(status),
         Some(Fault::StatusWithRetryAfter(status, after)) => {
@@ -472,6 +485,10 @@ async fn front(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
             }
         }
     };
+    // A 204 has no body to break off, so the lost answer is always a 200.
+    if cut {
+        *response.status_mut() = StatusCode::OK;
+    }
     response.map(|body| {
         Body::new(Answer {
             body,
@@ -503,6 +520,8 @@ fn router(shared: Arc<Shared>) -> Router {
             get(get_message).patch(patch_message).delete(delete_message),
         )
         .route(&at("/messages/{id}/$value"), get(message_value))
+        // A route is matched before the path is decoded.
+        .route(&at("/messages/{id}/%24value"), get(message_value))
         .route(&at("/messages/{id}/move"), post(move_message))
         .route(
             &at("/messages/{id}/permanentDelete"),
@@ -575,7 +594,7 @@ impl Select {
             .get("$select")
             .map(|names| names.split(',').map(|n| n.trim().to_owned()).collect());
         if names.iter().flatten().any(|n| !known.contains(&n.as_str())) {
-            return Err(bad("$select names a property that is not there"));
+            return Err(bad("this fake does not know a property of $select"));
         }
         Ok(Self(names))
     }
@@ -595,6 +614,10 @@ impl Select {
 }
 
 /// One page: `$top` items, 10 without it, and a link to the next one on this host.
+///
+/// With `$filter` and without `$skip` the page is empty and links to the hits:
+/// learn.microsoft.com/graph/paging says a page may hold no item, so a caller that reads an
+/// empty first page as "not there" must fail its test.
 fn page(shared: &Shared, uri: &Uri, query: &HashMap<String, String>, items: &[Value]) -> Reply {
     let number = |key: &str, default: usize| match query.get(key) {
         Some(value) => value.parse().map_err(|_| bad("a number is wanted")),
@@ -605,10 +628,12 @@ fn page(shared: &Shared, uri: &Uri, query: &HashMap<String, String>, items: &[Va
         return Err(bad("$top is from 1 to 1000"));
     }
     let skip = number("$skip", 0)?;
-    let shown: Vec<&Value> = items.iter().skip(skip).take(top).collect();
+    let empty = query.contains_key("$filter") && !query.contains_key("$skip");
+    let take = if empty { 0 } else { top };
+    let shown: Vec<&Value> = items.iter().skip(skip).take(take).collect();
     let mut body = json!({ "value": shown });
-    let next = skip.saturating_add(top);
-    if next < items.len() {
+    let next = skip.saturating_add(take);
+    if empty || next < items.len() {
         let mut pairs: Vec<&str> = uri
             .query()
             .unwrap_or_default()
@@ -1118,6 +1143,7 @@ async fn create_upload_session(
         Ok(mailbox.messages[at].id.clone())
     })?;
     let (session, token) = (new_id("Session"), new_id("Key"));
+    let expires = stamp(OffsetDateTime::now_utc() + Duration::from_secs(3600));
     // The real address carries its own token in the query, and is to be used as given.
     let url = format!("{}/upload/{session}?authtoken={token}", shared.base);
     shared.lock().uploads.insert(
@@ -1128,16 +1154,13 @@ async fn create_upload_session(
             message,
             attachment,
             size,
+            expires: expires.clone(),
         },
     );
     Ok(reply(
         201,
-        &json!({"uploadUrl": url, "expirationDateTime": expiry(), "nextExpectedRanges": ["0-"]}),
+        &json!({"uploadUrl": url, "expirationDateTime": expires, "nextExpectedRanges": ["0-"]}),
     ))
-}
-
-fn expiry() -> String {
-    stamp(OffsetDateTime::now_utc() + Duration::from_secs(3600))
 }
 
 /// learn.microsoft.com/graph/outlook-large-attachments: no `Authorization`, the ranges in order.
@@ -1168,6 +1191,7 @@ async fn upload(
         .and_then(|r| r.to_str().ok());
     let wanted = format!("bytes {start}-{}/{}", end.saturating_sub(1), upload.size);
     if body.is_empty()
+        || !headers.contains_key(header::CONTENT_LENGTH)
         || body.len() > BODY_LIMIT
         || end > upload.size
         || range != Some(wanted.as_str())
@@ -1177,7 +1201,8 @@ async fn upload(
     }
     upload.attachment.bytes.extend_from_slice(&body);
     if end < upload.size {
-        let body = json!({"expirationDateTime": expiry(), "nextExpectedRanges": [end.to_string()]});
+        let body =
+            json!({"expirationDateTime": upload.expires, "nextExpectedRanges": [end.to_string()]});
         return Ok(reply(200, &body));
     }
     let upload = uploads

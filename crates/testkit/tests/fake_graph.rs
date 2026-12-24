@@ -197,6 +197,9 @@ async fn pages_end_at_top_and_link_to_the_next_on_the_same_host() {
     let (_, default) = graph.get(&path).await;
     assert_eq!(default["value"].as_array().unwrap().len(), 10);
     assert_eq!(graph.all(&path).await.len(), 150);
+    // A count that is a multiple of `$top` ends without a link.
+    let (_, whole) = graph.get(&format!("{path}?$top=150")).await;
+    assert_eq!(whole.get("@odata.nextLink"), None);
     // The SDK writes `$` as `%24`.
     let (_, encoded) = graph.get(&format!("{path}?%24top=3")).await;
     assert_eq!(encoded["value"].as_array().unwrap().len(), 3);
@@ -221,7 +224,11 @@ async fn seven_fixed_names_answer_and_archive_only_once_added() {
     let archive = graph.fake.add_folder(USER, &["Archive"]);
     let (_, body) = graph.get("/mailFolders/archive").await;
     assert_eq!(text(&body, "id"), archive);
-    assert_eq!(graph.get("/mailFolders/msgfolderroot").await.0, 404);
+    // learn.microsoft.com/graph/api/resources/mailfolder lists the root among the fixed names.
+    let (status, root) = graph.get("/mailFolders/msgfolderroot").await;
+    assert_eq!(status, 200, "{root}");
+    let (_, inbox) = graph.get("/mailFolders/inbox").await;
+    assert_eq!(root["id"], inbox["parentFolderId"]);
 }
 
 #[tokio::test]
@@ -423,6 +430,8 @@ async fn an_upload_session_takes_its_ranges_in_order() {
         (400, "ErrorAttachmentSizeShouldNotBeLessThanMinimumSize")
     );
     assert_eq!(read(open(2_900_000)).await.0, 201);
+    assert_eq!(read(open(157_286_400)).await.0, 201);
+    assert_eq!(read(open(157_286_401)).await.0, 400);
 
     let (status, body) = read(open(4_200_000)).await;
     assert_eq!(status, 201, "{body}");
@@ -447,8 +456,23 @@ async fn an_upload_session_takes_its_ranges_in_order() {
     let without_its_query = url.split('?').next().unwrap();
     assert_eq!(read(put(without_its_query, 0, 100)).await.0, 401);
 
+    let typed = graph
+        .http
+        .put(&url)
+        .header("Content-Type", "text/plain")
+        .header("Content-Range", "bytes 0-99/4200000")
+        .body(vec![7; 100]);
+    assert_eq!(read(typed).await.0, 400);
+    // Sent in chunks there is no Content-Length, which the page calls required.
+    let chunked = put(&url, 0, 100).header("Transfer-Encoding", "chunked");
+    assert_eq!(read(chunked).await.0, 400);
+
+    // The session ends when it was said to end, however many parts follow.
+    let expires = body["expirationDateTime"].clone();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let (status, body) = read(put(&url, 0, 4_000_000)).await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(body["expirationDateTime"], expires);
     assert_eq!(body["nextExpectedRanges"], json!(["4000000"]));
     let last = put(&url, 4_000_000, 200_000).send().await.unwrap();
     assert_eq!(last.status(), 201);
@@ -503,6 +527,21 @@ async fn a_patch_is_kept_and_sets_the_received_date() {
     assert_eq!(stored.migration_key.as_deref(), Some("9f2c"));
     assert_eq!(stored.received.as_deref(), Some("2026-05-01T09:30:00Z"));
     assert_eq!(graph.fake.json_bodies("PATCH /messages/*"), [patch]);
+
+    // Extended properties are written on a draft only.
+    let arrived = graph.fake.add_message(
+        USER,
+        &["Inbox"],
+        &message(Some("<m1@x>"), "s", "m", &[]),
+        "2026-05-01T09:30:00Z",
+        1,
+    );
+    let keyed = graph
+        .call(Method::PATCH, &format!("/messages/{arrived}"))
+        .header(IMMUTABLE.0, IMMUTABLE.1)
+        .json(&json!({"singleValueExtendedProperties": [{"id": KEY, "value": "9f2c"}]}));
+    let (status, body) = read(keyed).await;
+    assert_eq!((status, code(&body)), (403, "ErrorAccessDenied"));
 
     // A wrong field changes nothing at all.
     for wrong in [
@@ -631,13 +670,22 @@ async fn a_list_filters_by_key_and_message_id_and_expands_the_key() {
         .json(&keyed);
     assert_eq!(read(patched).await.0, 200);
 
-    let list = |folder: &str, pairs: &[(&str, &str)]| {
+    let list = async |folder: &str, pairs: &[(&str, &str)]| {
+        let get = |url: String| {
+            read(
+                graph
+                    .call(Method::GET, &url)
+                    .header(IMMUTABLE.0, IMMUTABLE.1),
+            )
+        };
         let url = format!("/mailFolders/{folder}/messages{}", query(pairs));
-        read(
-            graph
-                .call(Method::GET, &url)
-                .header(IMMUTABLE.0, IMMUTABLE.1),
-        )
+        let (status, body) = get(url).await;
+        if status != 200 || !pairs.iter().any(|(key, _)| *key == "$filter") {
+            return (status, body);
+        }
+        // With a filter the first page holds nothing: the hits are behind its link.
+        assert_eq!(body["value"], json!([]), "{body}");
+        get(text(&body, "@odata.nextLink")).await
     };
     // A line break and the outer brackets inside the filter.
     let by_key = format!(
@@ -699,6 +747,11 @@ async fn delete_moves_to_deleted_items_and_permanent_delete_removes() {
     assert_eq!(graph.fake.folder(USER, &["Deleted Items"])[0].id, first);
 
     let url = format!("/messages/{second}/permanentDelete");
+    let with_body = graph
+        .call(Method::POST, &url)
+        .header(IMMUTABLE.0, IMMUTABLE.1)
+        .json(&json!({}));
+    assert_eq!(read(with_body).await.0, 400);
     assert_eq!(call(Method::POST, url).await.0, 204);
     assert!(graph.fake.folder(USER, &["Drafts"]).is_empty());
     assert_eq!(graph.fake.folder(USER, &["Deleted Items"]).len(), 1);
@@ -811,6 +864,11 @@ async fn a_search_folder_is_in_the_top_list() {
             .json(&json!({"destinationId": folder}));
         assert_eq!(read(moved).await.0, 400);
     }
+    let moved = graph
+        .call(Method::POST, &format!("/messages/{id}/move"))
+        .header(IMMUTABLE.0, IMMUTABLE.1)
+        .json(&json!({"destinationId": "msgfolderroot"}));
+    assert_eq!(read(moved).await.0, 400);
 }
 
 #[tokio::test]
@@ -831,6 +889,63 @@ async fn apply_then_drop_changes_and_cuts_the_connection() {
     graph.fake.fault("POST /messages", 1, Fault::DropConnection);
     let error = send().await.unwrap_err();
     assert!(error.status().is_none(), "{error}");
+    assert_eq!(graph.fake.folder(USER, &["Drafts"]).len(), 1);
+
+    // Also the answers that are 204 or hold no body.
+    let lost = async |pattern: &str, request: RequestBuilder| {
+        graph.fake.fault(pattern, 1, Fault::ApplyThenDrop);
+        let answer = request.header(IMMUTABLE.0, IMMUTABLE.1).send().await;
+        assert!(
+            answer.as_ref().is_err_and(|e| e.status().is_none()),
+            "{pattern}: {answer:?}"
+        );
+    };
+    let (first, second) = (graph.draft().await, graph.draft().await);
+
+    let patch = graph
+        .call(Method::PATCH, &format!("/messages/{first}"))
+        .json(&json!({"categories": ["Work"]}));
+    lost("PATCH /messages/*", patch).await;
+    let get = graph
+        .call(Method::GET, &format!("/messages/{first}"))
+        .header(IMMUTABLE.0, IMMUTABLE.1);
+    assert_eq!(read(get).await.1["categories"], json!(["Work"]));
+
+    let open = graph
+        .call(
+            Method::POST,
+            &format!("/messages/{first}/attachments/createUploadSession"),
+        )
+        .header(IMMUTABLE.0, IMMUTABLE.1)
+        .json(&json!({"AttachmentItem": {"attachmentType": "file", "name": "big.bin", "size": 2_900_000}}));
+    let url = text(&read(open).await.1, "uploadUrl");
+    let put = graph
+        .http
+        .put(url)
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Range", "bytes 0-2899999/2900000")
+        .body(vec![7; 2_900_000]);
+    lost("PUT /upload/*", put).await;
+
+    let moved = graph
+        .call(Method::POST, &format!("/messages/{first}/move"))
+        .json(&json!({"destinationId": "inbox"}));
+    lost("POST /messages/*/move", moved).await;
+    let inbox = graph.fake.folder(USER, &["Inbox"]);
+    assert_eq!(inbox[0].id, first);
+    assert_eq!(inbox[0].attachments, ["big.bin"]);
+
+    let delete = graph.call(Method::DELETE, &format!("/messages/{first}"));
+    lost("DELETE /messages/*", delete).await;
+    assert_eq!(graph.fake.folder(USER, &["Deleted Items"])[0].id, first);
+
+    let gone = format!("/messages/{second}/permanentDelete");
+    lost(
+        "POST /messages/*/permanentDelete",
+        graph.call(Method::POST, &gone),
+    )
+    .await;
+    // Only the draft of the import is left.
     assert_eq!(graph.fake.folder(USER, &["Drafts"]).len(), 1);
 }
 
@@ -897,4 +1012,63 @@ async fn faults_come_in_order_and_a_client_that_leaves_changes_nothing() {
     assert!(left.unwrap_err().is_timeout());
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(graph.fake.folder(USER, &["Drafts"]).is_empty());
+}
+
+#[tokio::test]
+async fn a_token_is_for_one_tenant_and_one_scope() {
+    let graph = start().await;
+    let scope = "https://graph.microsoft.com/.default";
+    for (tenant, scope, wanted) in [
+        (FakeGraph::CLIENT, scope, (401, "invalid_client")),
+        (FakeGraph::TENANT, "User.Read", (400, "invalid_scope")),
+    ] {
+        let request = graph
+            .http
+            .post(format!("{}/{tenant}/oauth2/v2.0/token", graph.base))
+            .form(&[
+                ("client_id", FakeGraph::CLIENT),
+                ("scope", scope),
+                ("client_secret", FakeGraph::SECRET),
+                ("grant_type", "client_credentials"),
+            ]);
+        let (status, body) = read(request).await;
+        assert_eq!((status, text(&body, "error").as_str()), wanted);
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "the method in capitals")]
+async fn a_fault_with_a_method_in_small_letters_is_refused() {
+    let fake = FakeGraph::start().await;
+    fake.fault("get /mailFolders", 1, Fault::Status(502));
+}
+
+#[tokio::test]
+#[should_panic(expected = "Retry-After is no header value")]
+async fn a_fault_with_a_retry_after_that_is_no_header_value_is_refused() {
+    let fake = FakeGraph::start().await;
+    let fault = Fault::StatusWithRetryAfter(429, "30\n".to_owned());
+    fake.fault("GET /mailFolders", 1, fault);
+}
+
+#[tokio::test]
+async fn an_encoded_path_matches_its_pattern_and_its_route() {
+    let graph = start().await;
+    let id = graph.draft().await;
+    let sent = id.replace('=', "%3D");
+    assert_ne!(sent, id);
+    graph
+        .fake
+        .fault(&format!("GET /messages/{id}"), 1, Fault::Status(502));
+    let get = |path: String| {
+        read(
+            graph
+                .call(Method::GET, &path)
+                .header(IMMUTABLE.0, IMMUTABLE.1),
+        )
+    };
+    assert_eq!(get(format!("/messages/{sent}")).await.0, 502);
+    assert_eq!(get(format!("/messages/{sent}/%24value")).await.0, 200);
+    let line = format!("GET /v1.0/users/{USER}/messages/{id}/$value");
+    assert_eq!(graph.fake.requests().last(), Some(&line));
 }
