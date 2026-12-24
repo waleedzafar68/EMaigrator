@@ -1439,7 +1439,7 @@ fn a_new_name_must_be_free_in_the_whole_mailbox() {
     let answers = [rename("i1", "Free"), rename("i2", "d")];
     let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
     assert_eq!(bad.wrong.into_keys().collect::<Vec<_>>(), ["i2"]);
-    // Both folders below it get the name `c_`. The answer of the second one is to blame.
+    // Both folders below it get the name `c_`. `c*` sorts first and owns it, so the other answer is to blame.
     let (illegal, clean) = (IssueType::IllegalFolderName, [SanitizeFolderName]);
     let third = question(mailbox, "i3", illegal, &["a:b", "c*"], &clean);
     plan.issues[1].options = clean.to_vec();
@@ -1451,7 +1451,7 @@ fn a_new_name_must_be_free_in_the_whole_mailbox() {
     let clean = |id| answer(id, SanitizeFolderName);
     let answers = [rename("i1", "Free"), clean("i2"), clean("i3")];
     let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
-    assert_eq!(bad.wrong.into_keys().collect::<Vec<_>>(), ["i3"]);
+    assert_eq!(bad.wrong.into_keys().collect::<Vec<_>>(), ["i2"]);
     // The fault stands at `a:b/c`. The new name of its parent is to blame.
     let below = [&["a:b", "c"][..], &["Projects", "c"]];
     assert_eq!(blamed("i1", "Projects", &below), ["i1"]);

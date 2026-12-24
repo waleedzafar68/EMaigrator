@@ -32,24 +32,10 @@ pub fn resolve_destinations(
 struct Move<'a> {
     source: &'a FolderPath,
     path: FolderPath,
-    /// Has a fix of its own.
-    fixed: bool,
-    /// The deepest level that a rename changed: its own name or that of a parent.
-    renamed: Option<usize>,
-    /// May share its name. A folder that moves with a renamed parent takes over the parent's answer.
-    merge: bool,
+    /// The answers about this folder itself. None: it came after the plan, or there was no question.
+    own: Vec<RemediationAction>,
     /// Goes into the standard folder when its first name is reserved.
     keeps_reserved: bool,
-}
-impl Move<'_> {
-    /// Moved by a rename, and nobody said that it may share its name.
-    fn needs_own_name(&self) -> bool {
-        self.renamed.is_some() && !self.merge
-    }
-    fn has_new_name(&self) -> bool {
-        self.renamed
-            .is_some_and(|level| level + 1 == self.source.depth())
-    }
 }
 
 fn resolve_with(
@@ -101,95 +87,96 @@ fn move_folder<'a>(
     collides: bool,
     limits: &Limits,
 ) -> (Move<'a>, bool) {
-    let own = fixes.get(source.segments());
-    let merges = |here: &Vec<&FolderFix>| here.iter().any(|fix| fix.action == MergeFolder);
-    let own_merge = own.is_some_and(merges);
-    let mut to = Move {
-        source,
-        path: source.clone(),
-        fixed: own.is_some(),
-        renamed: None,
-        merge: false,
-        keeps_reserved: own_merge,
-    };
-    // Merge beside a new name. On the first level the folder joins the one with that name. Further down
-    // the merge can only be about the reserved name above.
-    let (mut joins, mut stays) = (false, false);
-    for (level, name) in to.path.0.iter_mut().enumerate() {
-        let Some(here) = fixes.get(&source.segments()[..=level]) else {
-            continue;
-        };
-        if let Some(new_name) = here
-            .iter()
-            .find(|fix| fix.action == RenameFolder)
-            .and_then(|fix| fix.new_name.as_ref())
-        {
+    let mut path = source.clone();
+    // Merge beside a new name is about the reserved name, for this folder and for all below it.
+    let mut stays = false;
+    for (level, name) in path.0.iter_mut().enumerate() {
+        let here = fixes.get(&source.segments()[..=level]);
+        let mut here = here.into_iter().flatten();
+        let merge = here.clone().any(|fix| fix.action == MergeFolder);
+        let renamed = here.find(|fix| fix.action == RenameFolder);
+        if let Some(new_name) = renamed.and_then(|fix| fix.new_name.as_ref()) {
             new_name.trim().clone_into(name);
-            to.renamed = Some(level);
-            if merges(here) {
-                joins |= level == 0;
-                stays |= level > 0;
-            }
+            stays |= merge;
         }
     }
-    // Without a collision in the plan, the folder's own merge is about the reserved name too.
-    to.merge = own_merge && collides && !to.has_new_name() || joins;
-    to.keeps_reserved |= joins || stays;
-    let actions = own.map_or_else(
-        || recommended(&to.path, limits, to.keeps_reserved),
-        |own| own.iter().map(|fix| fix.action).collect(),
-    );
+    let own = fixes.get(source.segments()).into_iter().flatten();
+    let own: Vec<_> = own.map(|fix| fix.action).collect();
+    let merge = own.contains(&MergeFolder);
+    let keeps_reserved = merge || stays;
+    let actions = if own.is_empty() {
+        recommended(&path, limits, keeps_reserved)
+    } else {
+        own.clone()
+    };
     // shortcut: a folder with a bad character, a reserved name and a collision goes to the `_` name,
     // until FolderFix says which issue was answered.
-    let keep_reserved = stays || to.keeps_reserved && !collides;
-    let sound = apply(&mut to.path, &actions, limits, keep_reserved);
+    let sound = apply(&mut path, &actions, limits, stays || merge && !collides);
+    let to = Move {
+        source,
+        path,
+        own,
+        keeps_reserved,
+    };
     (to, sound)
 }
 
-/// Each folder that may not share its name, with the owner of the name. `planned`: the owners in the plan.
+/// Each folder that may not share its name, with the folder it meets. `planned`: the owners in the plan.
 fn collisions(moves: &[Move<'_>], planned: &[usize]) -> Vec<(usize, usize)> {
-    let owners = owners(moves.iter().map(|to| (to.source, &to.path)));
-    let strict = |to: &Move<'_>| to.fixed && !to.merge;
-    let mut strict_here = vec![0_usize; moves.len()];
-    for (to, &owner) in moves.iter().zip(&owners) {
-        strict_here[owner] += usize::from(strict(to));
-    }
+    let sources = same_names(moves.iter().map(|to| (to.source, to.source)));
+    let one_source = owners(&sources);
+    let may_share = |one: usize, other: usize| {
+        let answers = [&moves[one].own, &moves[other].own];
+        let has = |action| answers.map(|own| own.contains(&action));
+        let merged = has(MergeFolder);
+        // Without an answer it came after the plan, or nobody had to be asked (R-9).
+        let late = answers.iter().any(|own| own.is_empty());
+        let in_plan = planned[one] == planned[other] && (merged.contains(&true) || late);
+        // Two spellings of one reserved name.
+        let spelled = one_source[one] == one_source[other] && merged == [true, true];
+        has(RenameFolder) == [false, false] && (in_plan || spelled)
+    };
     let mut found = Vec::new();
-    for (index, (to, owner)) in moves.iter().zip(owners).enumerate() {
-        let other = &moves[owner];
-        let exists = other.path == *other.source;
-        // A new name of its own is another pair than the one in the plan.
-        let reported =
-            planned[index] == planned[owner] && !to.has_new_name() && !other.has_new_name();
-        let refused = (strict(to) && strict_here[owner] > 1)
-            || (to.needs_own_name() && (exists || !reported))
-            || (other.needs_own_name() && !to.merge && !reported);
-        if index != owner && refused {
-            found.push((index, owner));
+    for group in same_names(moves.iter().map(|to| (to.source, &to.path))) {
+        // A refused folder does not count for the next ones, or an approved merge gets the blame too.
+        let mut kept: Vec<usize> = Vec::new();
+        for index in group {
+            match kept.iter().find(|&&other| !may_share(index, other)) {
+                Some(&other) => found.push((index, other)),
+                None => kept.push(index),
+            }
         }
     }
     found
 }
 
-/// For each folder the one that owns its new name: the first whose path did not change, else the first.
-fn owners<'a>(moves: impl Iterator<Item = (&'a FolderPath, &'a FolderPath)>) -> Vec<usize> {
-    let moves: Vec<_> = moves
-        .map(|(source, to)| {
-            let (role, named) = standard_folder(to);
-            let rest = to.segments()[named..].iter();
-            let rest: Vec<_> = rest.map(|name| lower(name)).collect();
-            ((role, rest), source == to)
-        })
-        .collect();
-    let mut owner = HashMap::new();
-    for wanted in [true, false] {
-        for (index, (key, unchanged)) in moves.iter().enumerate() {
-            if *unchanged == wanted {
-                owner.entry(key).or_insert(index);
-            }
+/// The folders that get one name, for each name. The owner is the first: a folder whose path did not
+/// change, else the first one by its source path. The place in the list never counts, because the
+/// server may give another order at the run.
+fn same_names<'a>(
+    moves: impl Iterator<Item = (&'a FolderPath, &'a FolderPath)>,
+) -> Vec<Vec<usize>> {
+    let mut moves: Vec<_> = moves.enumerate().collect();
+    moves.sort_by_key(|&(_, (source, to))| (source != to, source.segments()));
+    let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+    for (index, (_, to)) in moves {
+        let (role, named) = standard_folder(to);
+        let rest = to.segments()[named..].iter();
+        let rest: Vec<_> = rest.map(|name| lower(name)).collect();
+        groups.entry((role, rest)).or_default().push(index);
+    }
+    groups.into_values().collect()
+}
+
+/// For each folder the owner of its name.
+fn owners(groups: &[Vec<usize>]) -> Vec<usize> {
+    let mut owners = vec![0; groups.iter().map(Vec::len).sum()];
+    for group in groups {
+        for &index in group {
+            owners[index] = group[0];
         }
     }
-    moves.iter().map(|(key, _)| owner[key]).collect()
+    owners
 }
 
 /// The owners after all recommended actions. A folder that another one owns is a collision in the plan.
@@ -206,7 +193,7 @@ pub(crate) fn planned_owners(limits: &Limits, sources: &[&FolderPath]) -> Vec<us
             path
         })
         .collect();
-    owners(sources.iter().copied().zip(&planned))
+    owners(&same_names(sources.iter().copied().zip(&planned)))
 }
 
 pub(crate) fn collision(path: &FolderPath, owner: &FolderPath) -> Issue {
@@ -470,7 +457,7 @@ fn clean(path: &FolderPath, limits: &Limits, keep_reserved: bool) -> FolderPath 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use uuid::Uuid;
 
@@ -890,7 +877,7 @@ mod tests {
             (
                 &subfolders,
                 vec![rename("X", "Y"), fix("X", MergeFolder)],
-                Ok(paths(&["Y", "Y/Sub", "Y/Sub"])),
+                Err(vec![IssueType::FolderCollision]),
             ),
             (
                 &["X", "X/Sub"],
@@ -929,7 +916,7 @@ mod tests {
         let names = ["Sent", "Sent Items", "Trash", "Deleted Items"];
         assert_eq!(
             planned(ProviderId::Graph, &names),
-            [collision("Sent Items"), collision("Deleted Items")]
+            [collision("Sent Items"), collision("Trash")]
         );
         assert_eq!(resolved(&graph(), &names, &[]), Ok(paths(&names)));
         assert_eq!(
@@ -942,7 +929,7 @@ mod tests {
         );
         assert_eq!(
             planned(ProviderId::Graph, &["[Gmail]/Sent Mail", "Sent"]),
-            [collision("Sent")]
+            [collision("[Gmail]/Sent Mail")]
         );
         assert_eq!(
             planned(ProviderId::Graph, &["Projects/Sent", "Projects/Sent Items"]),
@@ -1387,6 +1374,257 @@ mod tests {
                 "Archive/Old 2",
                 "Archive/Old 2/a_b"
             ]))
+        );
+    }
+
+    /// `resolved` for both orders of the list, in the order of `names`.
+    fn both_orders(
+        limits: &Limits,
+        names: &[&str],
+        fixes: &[FolderFix],
+    ) -> Result<Vec<String>, Vec<IssueType>> {
+        let forward = resolved(limits, names, fixes);
+        let mut backward: Vec<_> = names.to_vec();
+        backward.reverse();
+        let backward = resolved(limits, &backward, fixes).map(|mut moves| {
+            moves.reverse();
+            moves
+        });
+        assert_eq!(forward, backward, "{names:?}");
+        forward
+    }
+
+    #[test]
+    fn the_order_of_the_list_decides_nothing() {
+        let clean = |name| fix(name, SanitizeFolderName);
+        let merge = |name| fix(name, MergeFolder);
+        let pair = ["a:b", "a?b"];
+        let joined = Ok(paths(&["a_b", "a_b"]));
+        let fixes = [clean("a:b"), clean("a?b"), merge("a?b")];
+        assert_eq!(both_orders(&graph(), &pair, &fixes), joined);
+        // One of the two came after the scan, so nobody was asked about the pair.
+        for early in pair {
+            assert_eq!(both_orders(&graph(), &pair, &[clean(early)]), joined);
+        }
+        // A folder that came later and owns the name now takes nothing from that answer.
+        let late = both_orders(&graph(), &["a:b", "a?b", "a_b"], &fixes);
+        assert_eq!(late, Ok(paths(&["a_b"; 3])));
+        // Three folders: the answer of the third one says nothing for the second.
+        let three = ["a*b", "a:b", "a?b"];
+        let fixes = three.map(clean);
+        let refused = both_orders(&graph(), &three, &[&fixes[..], &[merge("a?b")]].concat());
+        assert_eq!(refused, Err(vec![IssueType::FolderCollision]));
+        let late = both_orders(&graph(), &three, &fixes[1..]);
+        assert_eq!(late, Err(vec![IssueType::FolderCollision]));
+        // The new name of `B` is refused, not the merge of `a:b` with `A:b`.
+        let fixes = ["A:b", "a:b"].map(clean);
+        let fixes = [&fixes[..], &[merge("a:b"), rename("B", "a_b")]].concat();
+        let refused = resolve_with(&graph(), &folders(&["A:b", "B", "a:b"]), &fixes);
+        let refused: Vec<_> = refused.unwrap_err().into_iter().map(|i| i.path).collect();
+        assert_eq!(refused, [path("B")]);
+    }
+
+    #[test]
+    fn two_names_of_the_archive_join_when_both_are_merged() {
+        let names = ["Archive", "Archive/2019", "Archivio", "Archivio/2019"];
+        let merged = names.map(|name| fix(name, MergeFolder));
+        assert_eq!(both_orders(&graph(), &names, &merged), Ok(paths(&names)));
+        let one = resolved(&graph(), &["Archive", "Archivio"], &merged[..1]);
+        assert_eq!(one, Ok(paths(&["Archive", "Archivio_"])));
+        // The second one goes there with its parent. It has no answer of its own.
+        let moved = [
+            fix("Archive/2019", MergeFolder),
+            fix("Archivio", MergeFolder),
+            rename("Archivio", "Archive"),
+        ];
+        assert_eq!(
+            both_orders(&graph(), &["Archive/2019", "Archivio/2019"], &moved),
+            Err(vec![IssueType::FolderCollision])
+        );
+
+        // These two get one name only by the clean-up, and nobody was asked about that.
+        let names = ["Archive/a:b", "Archivio/a?b"];
+        let fixes = names.map(|name| [fix(name, SanitizeFolderName), fix(name, MergeFolder)]);
+        assert_eq!(
+            both_orders(&graph(), &names, &fixes.concat()),
+            Err(vec![IssueType::FolderCollision])
+        );
+    }
+
+    #[test]
+    fn a_merge_counts_only_for_the_pair_in_the_plan() {
+        // At Gmail the slash is a character of the name. `a/b` was merged with `A/b`, not with `Old/`.
+        let one = |name: &str| FolderPath(vec![name.to_owned()]);
+        let to = |name: &str, action, new_name: Option<&str>| FolderFix {
+            source: one(name),
+            action,
+            new_name: new_name.map(str::to_owned),
+        };
+        let fixes = [
+            to("A/b", RenameFolder, Some("Sent")),
+            to("a/b", SanitizeFolderName, None),
+            to("a/b", MergeFolder, None),
+            to("Old/", RenameFolder, Some("a_b")),
+        ];
+        for names in [["A/b", "a/b", "Old/"], ["Old/", "A/b", "a/b"]] {
+            let folders = names.map(|name| folder(one(name)));
+            let refused = resolve_destinations(ProviderId::Gmail, &folders, &fixes);
+            assert_eq!(types(&refused.unwrap_err()), [IssueType::FolderCollision]);
+        }
+
+        // The same behind a renamed parent.
+        let names = ["Old", "old", "old/c?d", "old/c*d", "X/c_d"];
+        for (merged, renamed) in [("old/c?d", "old/c*d"), ("old/c*d", "old/c?d")] {
+            let fixes = [
+                rename("old", "X"),
+                rename(renamed, "U"),
+                fix(merged, SanitizeFolderName),
+                fix(merged, MergeFolder),
+            ];
+            assert_eq!(
+                both_orders(&graph(), &names, &fixes),
+                Err(vec![IssueType::FolderCollision])
+            );
+        }
+    }
+
+    /// Random trees and random answers out of the options, always the same ones.
+    /// Counts the folders that share a name, and checks that each two of them may do so.
+    fn joins(
+        issues: &[Issue],
+        fixes: &[FolderFix],
+        moves: &BTreeMap<FolderPath, FolderPath>,
+    ) -> usize {
+        let mut joined = 0;
+        let has = |path: &FolderPath, wanted| {
+            let mut own = fixes.iter().filter(|fix| fix.source == *path);
+            own.any(|fix| fix.action == wanted)
+        };
+        // The folder that owns the name in the plan, by the text of the question about it.
+        let owner = |path: &FolderPath| {
+            let mut asked = issues.iter().filter(|issue| issue.path == *path);
+            let asked = asked.find(|issue| issue.issue_type == IssueType::FolderCollision);
+            asked.map(|issue| issue.description.split('"').nth(1).unwrap().to_owned())
+        };
+        // One folder of the destination: in `TOP` only the archive has two spellings.
+        let place = |path: &FolderPath| {
+            let mut names: Vec<_> = path.0.iter().map(|name| name.to_lowercase()).collect();
+            if names[0] == "archivio" {
+                "archive".clone_into(&mut names[0]);
+            }
+            names
+        };
+        for (one, its_path) in moves {
+            for (other, other_path) in moves.range(one..).skip(1) {
+                if place(its_path) != place(other_path) {
+                    continue;
+                }
+                joined += 1;
+                let case = format!("{one} and {other} with {fixes:?}");
+                assert!(
+                    !has(one, RenameFolder) && !has(other, RenameFolder),
+                    "{case}"
+                );
+                let merged = |path| has(path, MergeFolder);
+                let in_plan = owner(one).unwrap_or(one.to_string())
+                    == owner(other).unwrap_or(other.to_string())
+                    && [one, other]
+                        .iter()
+                        .all(|path| owner(path).is_none() || merged(path));
+                let one_source = place(one) == place(other) && merged(one) && merged(other);
+                assert!(in_plan || one_source, "{case}");
+            }
+        }
+        joined
+    }
+
+    #[test]
+    fn folders_join_only_as_answered_in_any_order() {
+        const TOP: [&str; 9] = [
+            "a:b", "a?b", "a_b", "A*B", "Archive", "archive", "Archivio", "Sent", "x",
+        ];
+        const NEW: [&str; 6] = ["a_b", "x", "Sent", "Archive", "n1", "n2"];
+        let mut state = 7_u64;
+        let mut pick = |count: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from(state >> 33).unwrap() % count
+        };
+        let action = |issue: &Issue, action, new_name: Option<&str>| FolderFix {
+            source: issue.path.clone(),
+            action,
+            new_name: new_name.map(str::to_owned),
+        };
+        // The new path of each folder, or its issues, without the order of the list.
+        let result = |folders: &[Folder], fixes: &[FolderFix]| {
+            let moves = resolve_destinations(ProviderId::Graph, folders, fixes);
+            moves
+                .map(|moves| moves.into_iter().collect::<BTreeMap<_, _>>())
+                .map_err(|issues| {
+                    let text = |issue: Issue| (issue.path, issue.description);
+                    issues.into_iter().map(text).collect::<BTreeSet<_>>()
+                })
+        };
+        let (mut accepted, mut joined, mut refused) = (0, 0, 0);
+        for _ in 0..2_000 {
+            let mut names = BTreeSet::new();
+            for _ in 0..2 + pick(4) {
+                let top = TOP[pick(TOP.len())];
+                names.insert(top.to_owned());
+                if pick(2) == 0 {
+                    names.insert(format!("{top}/{}", TOP[pick(4)]));
+                }
+            }
+            let mut names: Vec<_> = names.iter().map(String::as_str).collect();
+            let plan = analyze(ProviderId::Graph, &[named(&names)]);
+            let sorted = folders(&names);
+            for at in (1..names.len()).rev() {
+                names.swap(at, pick(at + 1));
+            }
+            let mixed = folders(&names);
+
+            // Every offered merge is accepted. Only the archive has two names that the plan does not
+            // report as a pair, see `two_names_of_the_archive_join_when_both_are_merged`.
+            let merges: Vec<_> = plan
+                .issues
+                .iter()
+                .map(|issue| {
+                    let offered = issue.options.contains(&MergeFolder);
+                    let answer = [issue.recommended_action, MergeFolder][usize::from(offered)];
+                    action(issue, answer, None)
+                })
+                .collect();
+            let all_merged = result(&sorted, &merges);
+            assert_eq!(all_merged, result(&mixed, &merges), "{names:?}");
+            let two_archives =
+                ["Archivio", "rchive"].map(|top| names.iter().any(|name| name.contains(top)));
+            assert!(
+                all_merged.is_ok() || two_archives == [true, true],
+                "{names:?}"
+            );
+
+            let fixes: Vec<_> = plan
+                .issues
+                .iter()
+                .map(|issue| match issue.options[pick(issue.options.len())] {
+                    RenameFolder => action(issue, RenameFolder, Some(NEW[pick(NEW.len())])),
+                    other => action(issue, other, None),
+                })
+                .collect();
+            let moves = result(&sorted, &fixes);
+            assert_eq!(moves, result(&mixed, &fixes), "{names:?} {fixes:?}");
+            let Ok(moves) = moves else {
+                refused += 1;
+                continue;
+            };
+            accepted += 1;
+
+            joined += joins(&plan.issues, &fixes, &moves);
+        }
+        assert!(
+            accepted > 500 && joined > 100 && refused > 100,
+            "{accepted} {joined} {refused}"
         );
     }
 
