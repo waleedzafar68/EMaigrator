@@ -401,51 +401,425 @@ async fn a_message_id_with_a_quote_is_found() {
     setup.assert_clean(1);
 }
 
+/// The user drags a message to another folder.
+async fn user_moves(setup: &Setup, id: &str, folder: &str) {
+    let base = setup.fake.urls().graph;
+    let post = |url: String, kind: &str, body: String| {
+        let request = reqwest::Client::new().post(url).body(body);
+        request.header("content-type", kind)
+    };
+    let form = format!(
+        "grant_type=client_credentials&scope=https%3A%2F%2Fgraph.microsoft.com%2F.default\
+         &client_id={}&client_secret=fake~client%2Bsecret%261%3D",
+        FakeGraph::CLIENT
+    );
+    let url = format!("{base}/{}/oauth2/v2.0/token", FakeGraph::TENANT);
+    let answer = post(url, "application/x-www-form-urlencoded", form).send();
+    let answer = answer.await.unwrap().bytes().await.unwrap();
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    let url = format!("{base}/v1.0/users/{USER}/messages/{id}/move");
+    let to = json!({ "destinationId": folder }).to_string();
+    let answer = post(url, "application/json", to)
+        .bearer_auth(answer["access_token"].as_str().unwrap())
+        .header("prefer", "IdType=\"ImmutableId\"")
+        .send();
+    assert_eq!(answer.await.unwrap().status(), 201);
+}
+
 #[tokio::test]
-async fn a_repeat_looks_where_the_saved_message_is() {
-    // The user moved it, and it has lost nothing: it is complete.
-    let setup = Setup::new().await;
-    let raw = Mail::small().raw;
-    let moved = setup
+async fn a_half_draft_that_the_user_moved_is_not_done() {
+    let mail = Mail::with_file(Some(BIG));
+    for place in [&["Deleted Items"][..], &TARGET] {
+        let (setup, notes) = (Setup::new().await, Notes::default());
+        setup.fake.fault(PUT, 1, Fault::Status(502));
+        let done = setup.write(&mail, Attempt::First, &notes).await;
+        assert_error(done, "graph:502:BadGateway", TRANSIENT);
+        let half = notes.last().unwrap().0;
+        let folder = setup.fake.add_folder(USER, place);
+        user_moves(&setup, &half, &folder).await;
+
+        let id = created(setup.write(&mail, notes.repeat(), &notes).await).0;
+        let there = setup.target();
+        let ours = there.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(ours.attachments, ["big.bin"], "{place:?}");
+        assert_eq!(ours.migration_key, Some(mail.key.to_hex()), "{place:?}");
+        // What a user has put somewhere stays there.
+        let kept = setup.fake.folder(USER, place);
+        assert!(kept.iter().any(|m| m.id == half), "{place:?}");
+        assert_eq!(setup.drafts().len(), 0, "{place:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_finished_message_that_the_user_moved_is_done() {
+    let (setup, notes) = (Setup::new().await, Notes::default());
+    let mail = Mail::small();
+    let id = created(setup.write(&mail, Attempt::First, &notes).await);
+    // The folder is newer than the tree.
+    let folder = setup.fake.add_folder(USER, &["Elsewhere", "New"]);
+    user_moves(&setup, &id.0, &folder).await;
+
+    // Without the folders nobody can say where it is.
+    setup
         .fake
-        .add_message(USER, &["Elsewhere"], &raw, RECEIVED, 9);
+        .fault("GET /mailFolders/inbox", 1, Fault::Status(502));
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_error(done, "graph:502:BadGateway", TRANSIENT);
+
     let before = setup.mark();
-    let saved = Some(DestId(moved.clone()));
-    let repeat = Attempt::Repeat { draft: saved };
-    let done = setup.write(&Mail::small(), repeat, &Notes::default()).await;
-    assert_eq!(done, Ok(Written::AlreadyThere(DestId(moved))));
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_eq!(done, Ok(Written::AlreadyThere(id.clone())));
+    let again = setup.mark();
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_eq!(done, Ok(Written::AlreadyThere(id)));
     assert_eq!(count(&setup.requests(before), "POST "), 0);
+    let calls = calls(&setup.requests(again));
+    let expected = ["GET messages", "GET messages", "GET messages"];
+    // Each filtered list has two pages. Then the message and Drafts, and no folder list.
+    assert_eq!(calls[..3], expected);
+    assert_eq!(calls.len(), 6);
+    setup.assert_clean(0);
+}
 
-    // It is gone: written again.
-    let gone = Some(DestId("AAMkGone=".into()));
-    let repeat = Attempt::Repeat { draft: gone };
-    created(setup.write(&Mail::small(), repeat, &Notes::default()).await);
-    setup.assert_clean(1);
+#[tokio::test]
+async fn a_removed_draft_is_not_done() {
+    let mail = Mail::with_file(Some(BIG));
+    for (call, code) in [
+        (SESSION, "graph:attachment-upload-failed"),
+        (PATCH, "graph:400:ErrorInvalidRequest"),
+        (MOVE, "graph:400:ErrorInvalidRequest"),
+    ] {
+        let (setup, notes) = (Setup::new().await, Notes::default());
+        setup.fake.fault(call, 1, Fault::Status(400));
+        let done = setup.write(&mail, Attempt::First, &notes).await;
+        assert_error(done, code, ErrorClass::Rejected);
+        setup.assert_clean(0);
+        created(setup.write(&mail, notes.repeat(), &notes).await);
+        assert_eq!(setup.target()[0].attachments, ["big.bin"], "{call}");
+        setup.assert_clean(1);
+    }
+}
 
-    // Without a saved id our key finds what an earlier run left in Drafts.
-    let setup = Setup::new().await;
-    let left = Notes::default();
-    setup.fake.fault(MOVE, 1, Fault::DropConnection);
-    let done = setup.write(&Mail::small(), Attempt::First, &left).await;
+#[tokio::test]
+async fn a_finished_draft_is_only_moved() {
+    let mail = Mail::with_file(Some(BIG));
+    for with_id in [true, false] {
+        let (setup, notes) = (Setup::new().await, Notes::default());
+        setup.fake.fault(MOVE, 1, Fault::Status(502));
+        let done = setup.write(&mail, Attempt::First, &notes).await;
+        assert_error(done, "graph:502:BadGateway", TRANSIENT);
+        let id = notes.last().unwrap();
+        let repeat = || Attempt::Repeat {
+            draft: with_id.then(|| id.clone()),
+        };
+        let before = setup.mark();
+        // Whatever the move says, a finished message is not removed here.
+        setup.fake.fault(MOVE, 1, Fault::Status(400));
+        let done = setup.write(&mail, repeat(), &notes).await;
+        assert_error(done, "graph:400:ErrorInvalidRequest", ErrorClass::Rejected);
+        assert_eq!(setup.drafts().len(), 1);
+
+        let done = setup.write(&mail, repeat(), &notes).await;
+        assert_eq!(done, Ok(Written::AlreadyThere(id.clone())));
+        let calls = calls(&setup.requests(before));
+        let posts: Vec<_> = calls.iter().filter(|c| !c.starts_with("GET ")).collect();
+        assert_eq!(posts, ["POST move", "POST move"]);
+        assert_eq!(setup.target()[0].attachments, ["big.bin"]);
+        setup.assert_clean(1);
+    }
+
+    // The target folder is gone: the next `ensure_folder` reads the folders again.
+    let (setup, notes) = (Setup::new().await, Notes::default());
+    setup.fake.fault(MOVE, 1, Fault::Status(502));
+    _ = setup.write(&mail, Attempt::First, &notes).await;
+    setup.fake.fault(MOVE, 1, Fault::Status(404));
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_error(done, "graph:404:ErrorItemNotFound", ErrorClass::Rejected);
+    let before = setup.mark();
+    setup.mailbox.ensure_folder(&path(&TARGET)).await.unwrap();
+    assert!(setup.mark() > before);
+}
+
+#[tokio::test]
+async fn a_half_draft_is_removed_before_a_second_one_is_made() {
+    let (setup, notes) = (Setup::new().await, Notes::default());
+    let mail = Mail::small();
+    setup.fake.fault(PATCH, 1, Fault::DropConnection);
+    let done = setup.write(&mail, Attempt::First, &notes).await;
     assert_error(done, "graph:connection-lost", TRANSIENT);
-    assert_eq!(setup.drafts().len(), 1);
-    let repeat = Attempt::Repeat { draft: None };
-    created(setup.write(&Mail::small(), repeat, &left).await);
-    setup.assert_clean(1);
-
-    // A draft that cannot be removed is not left behind for a second one.
-    let setup = Setup::new().await;
-    let left = Notes::default();
-    setup.fake.fault(MOVE, 1, Fault::DropConnection);
-    _ = setup.write(&Mail::small(), Attempt::First, &left).await;
     setup
         .fake
         .fault("POST /permanentDelete", 1, Fault::Status(502));
-    let done = setup.write(&Mail::small(), left.repeat(), &left).await;
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
     assert_error(done, "graph:502:BadGateway", TRANSIENT);
     assert_eq!((setup.target().len(), setup.drafts().len()), (0, 1));
-    created(setup.write(&Mail::small(), left.repeat(), &left).await);
+    created(setup.write(&mail, notes.repeat(), &notes).await);
     setup.assert_clean(1);
+}
+
+/// A mailbox with the folders Drafts and Mine, where both searches for our key find nothing. The
+/// GET of the saved message answers with `saved`, its removal with `removed`.
+async fn with_saved(saved: (u16, Value), removed: (u16, Value)) -> (Done, Vec<String>) {
+    let (urls, seen) = scripted(move |method, path| match method.as_str() {
+        "GET" if path.ends_with("/messages") => (200, json!({"value": []})),
+        "GET" if path.ends_with("/mailFolders") => (200, json!({"value": [{"id": "Mine"}]})),
+        "GET" if path.ends_with("/drafts") => (200, json!({"id": "Drafts"})),
+        "GET" if path.ends_with("/childFolders") => (200, json!({"value": []})),
+        "GET" if path.contains("/mailFolders/") => (200, json!({"id": "Inbox"})),
+        "GET" => saved.clone(),
+        "POST" if path.ends_with("/permanentDelete") => removed.clone(),
+        _ => (201, json!({"id": "new"})),
+    })
+    .await;
+    let mailbox = open(&urls, Duration::from_secs(30));
+    let to = folder("AAMkFolder=", FolderRole::None);
+    let notes = Notes::default();
+    let repeat = Attempt::Repeat {
+        draft: Some(DestId("saved".into())),
+    };
+    let done = write(&mailbox, &to, &Mail::small(), repeat, &notes).await;
+    let changes = calls(&seen.lock().unwrap());
+    let changes = changes.into_iter().filter(|call| !call.starts_with("GET "));
+    (done, changes.collect())
+}
+
+fn refusal(code: &str) -> Value {
+    json!({"error": {"code": code, "message": ""}})
+}
+
+#[tokio::test]
+async fn our_key_and_not_the_folder_says_what_a_saved_message_is() {
+    let ours = Mail::small().key.to_hex();
+    let other = Mail::small().elsewhere().key.to_hex();
+    let saved = |folder: &str, key: Option<&String>| {
+        let mut shown = json!({"id": "saved", "parentFolderId": folder});
+        if let Some(key) = key {
+            shown["singleValueExtendedProperties"] = json!([{"id": KEY, "value": key}]);
+        }
+        (200, shown)
+    };
+    let there = |id: &str| Ok(Written::AlreadyThere(DestId(id.into())));
+    let new = || Ok(Written::Created(DestId("new".into())));
+    let write = ["POST messages", "PATCH new", "POST move"];
+    let again = ["POST permanentDelete", write[0], write[1], write[2]];
+    for (case, answer, expected, changes) in [
+        // The search can be behind the message itself.
+        (
+            "finished in Drafts",
+            saved("Drafts", Some(&ours)),
+            there("new"),
+            &["POST move"][..],
+        ),
+        ("half", saved("Drafts", None), new(), &again),
+        ("moved", saved("Mine", Some(&ours)), there("saved"), &[]),
+        ("half and moved", saved("Mine", None), new(), &write),
+        ("removed", saved("Purges", Some(&ours)), new(), &write),
+        ("half and removed", saved("Purges", None), new(), &write),
+        ("other row", saved("Drafts", Some(&other)), new(), &write),
+        ("other, moved", saved("Mine", Some(&other)), new(), &write),
+        (
+            "unknown",
+            (404, refusal("ErrorItemNotFound")),
+            new(),
+            &write,
+        ),
+        ("unknown, cut", (404, json!({})), new(), &write),
+        (
+            "no id",
+            (400, refusal("ErrorInvalidIdMalformed")),
+            new(),
+            &write,
+        ),
+    ] {
+        let (done, seen) = with_saved(answer, (204, json!({}))).await;
+        assert_eq!(done, expected, "{case}");
+        assert_eq!(seen, changes, "{case}");
+    }
+
+    let refused = "graph:400:ErrorInvalidRequest";
+    let answer = (400, refusal("ErrorInvalidRequest"));
+    let (done, changes) = with_saved(answer, (204, json!({}))).await;
+    assert_error(done, refused, ErrorClass::Rejected);
+    assert_eq!(changes.len(), 0);
+    // It does not say where the message is.
+    let answer = (200, json!({"id": "saved"}));
+    let (done, changes) = with_saved(answer, (204, json!({}))).await;
+    assert_error(done, "graph:connection-lost", TRANSIENT);
+    assert_eq!(changes.len(), 0);
+
+    // The removal of a half draft. The user was faster, or a 404 with a cut body: the draft was
+    // there a moment ago, so that one proves nothing, and the next try asks again.
+    let gone = (404, refusal("ErrorItemNotFound"));
+    let (done, changes) = with_saved(saved("Drafts", None), gone).await;
+    assert_eq!(done, new());
+    assert_eq!(changes, again);
+    let (done, changes) = with_saved(saved("Drafts", None), (404, json!({}))).await;
+    assert_error(done, "graph:connection-lost", TRANSIENT);
+    assert_eq!(changes, ["POST permanentDelete"]);
+}
+
+#[tokio::test]
+async fn a_row_never_takes_the_draft_of_another_row() {
+    let setup = Setup::new().await;
+    let file = |name, size| {
+        let raw = message(Some(MID), "s", "hello", &[(name, size)]);
+        Mail::new(raw, Some(MID))
+    };
+    let (a, b) = (file("a.bin", BIG), file("b.bin", BIG).elsewhere());
+    let (notes_a, notes_b) = (Notes::default(), Notes::default());
+    setup.fake.fault(PATCH, 1, Fault::Status(502));
+    let done = setup.write(&a, Attempt::First, &notes_a).await;
+    assert_error(done, "graph:502:BadGateway", TRANSIENT);
+    setup.fake.fault(IMPORT, 1, Fault::Status(502));
+    let done = setup.write(&b, Attempt::First, &notes_b).await;
+    assert_error(done, "graph:502:BadGateway", TRANSIENT);
+    assert_eq!(notes_b.last(), None);
+    for (mail, notes) in [(&a, &notes_a), (&b, &notes_b)] {
+        setup.write(mail, notes.repeat(), notes).await.unwrap();
+    }
+    let there = setup.target();
+    let found: Vec<_> = there
+        .iter()
+        .map(|m| (m.migration_key.clone().unwrap(), m.attachments.clone()))
+        .collect();
+    let expected = [(&a, "a.bin"), (&b, "b.bin")];
+    let expected = expected.map(|(mail, name)| (mail.key.to_hex(), vec![name.to_owned()]));
+    assert_eq!(found, expected);
+    setup.assert_clean(2);
+}
+
+#[tokio::test]
+async fn a_row_never_takes_a_draft_that_another_row_made_late() {
+    let file = |name| {
+        let raw = message(Some(MID), "s", name, &[(name, 100)]);
+        Mail::new(raw, Some(MID))
+    };
+    let (a, b) = (file("a.bin"), file("b.bin").elsewhere());
+    // The rows whose import got no answer, in order. The draft of the last one comes only after
+    // that row has looked for it. Then the import of `next` gets no answer.
+    for (before, next, may_take_it) in [
+        (&[&a][..], &a, true),
+        (&[&a], &b, false),
+        // Now the late draft could be of either.
+        (&[&a, &b], &a, false),
+        (&[&a, &b], &b, false),
+    ] {
+        let setup = Setup::with_timeout(SHORT).await;
+        let notes = Notes::default();
+        let (late, others) = before.split_last().unwrap();
+        for other in others {
+            setup.fake.fault(IMPORT, 1, Fault::Status(504));
+            let done = setup.write(other, Attempt::First, &notes).await;
+            assert_error(done, "graph:504:GatewayTimeout", TRANSIENT);
+        }
+        let delay = Fault::Delay(Duration::from_secs(1));
+        setup.fake.fault(IMPORT, 1, delay);
+        let done = setup.write(late, Attempt::First, &notes).await;
+        assert_error(done, "graph:timeout", TRANSIENT);
+        while setup.drafts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        setup.fake.fault(IMPORT, 1, Fault::Status(504));
+        let done = setup.write(next, notes.repeat(), &notes).await;
+        if may_take_it {
+            created(done);
+            assert_eq!(setup.target()[0].attachments, ["a.bin"]);
+            setup.assert_clean(1);
+        } else {
+            assert_error(done, "graph:504:GatewayTimeout", TRANSIENT);
+            assert_eq!(notes.last(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_draft_whose_removal_can_still_come_is_not_done() {
+    const REMOVE: &str = "POST /permanentDelete";
+    let late = |millis| Fault::Delay(Duration::from_millis(millis));
+    let mail = Mail::small();
+    let key = Some(mail.key.to_hex());
+
+    // The move is refused, and the removal after it gets no answer.
+    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+    setup.fake.fault(MOVE, 1, Fault::Status(400));
+    setup.fake.fault(REMOVE, 1, late(1500));
+    let done = setup.write(&mail, Attempt::First, &notes).await;
+    assert_error(done, "graph:400:ErrorInvalidRequest", ErrorClass::Rejected);
+    assert_eq!(setup.drafts()[0].migration_key, key);
+    created(setup.write(&mail, notes.repeat(), &notes).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    setup.assert_clean(1);
+
+    // A second removal is refused, and the first one can still come.
+    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+    setup.fake.fault(PATCH, 1, late(1200));
+    setup.fake.fault(REMOVE, 1, late(2000));
+    setup.fake.fault(REMOVE, 1, Fault::Status(403));
+    let done = setup.write(&mail, Attempt::First, &notes).await;
+    assert_error(done, "graph:timeout", TRANSIENT);
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_error(done, "graph:timeout", TRANSIENT);
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_error(done, "graph:403:ErrorAccessDenied", ErrorClass::Fatal);
+    while setup.drafts()[0].migration_key.is_none() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    created(setup.write(&mail, notes.repeat(), &notes).await);
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    setup.assert_clean(1);
+
+    // The PATCH comes late, too, so that the draft gets our key while it waits for its removal.
+    for in_drafts in [false, true] {
+        let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+        let drafts = drafts_of(&setup).await;
+        let to = if in_drafts { &drafts } else { &setup.to };
+        setup.fake.fault(PATCH, 1, late(1200));
+        setup.fake.fault(REMOVE, 1, late(2000));
+        let done = write(&setup.mailbox, to, &mail, Attempt::First, &notes).await;
+        assert_error(done, "graph:timeout", TRANSIENT);
+        let done = write(&setup.mailbox, to, &mail, notes.repeat(), &notes).await;
+        assert_error(done, "graph:timeout", TRANSIENT);
+        while setup.drafts()[0].migration_key.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        created(write(&setup.mailbox, to, &mail, notes.repeat(), &notes).await);
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let there = if in_drafts {
+            setup.drafts()
+        } else {
+            setup.target()
+        };
+        assert_eq!(there.len(), 1);
+        assert_eq!(there[0].migration_key, key);
+    }
+
+    // A removal that was refused does not come later: the finished draft is only moved.
+    let (setup, notes) = (Setup::new().await, Notes::default());
+    setup.fake.fault(MOVE, 1, Fault::Status(400));
+    setup.fake.fault(REMOVE, 1, Fault::Status(403));
+    _ = setup.write(&mail, Attempt::First, &notes).await;
+    let id = notes.last().unwrap();
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_eq!(done, Ok(Written::AlreadyThere(id)));
+    setup.assert_clean(1);
+}
+
+#[tokio::test]
+async fn an_empty_id_cannot_be_read() {
+    for at in ["/messages", "/move"] {
+        let (urls, seen) = scripted(move |method, path| match method.as_str() {
+            "GET" => (200, json!({"value": []})),
+            _ if path.ends_with(at) => (201, json!({"id": ""})),
+            _ => (201, json!({"id": "new"})),
+        })
+        .await;
+        let mailbox = open(&urls, Duration::from_secs(30));
+        let to = folder("AAMkFolder=", FolderRole::None);
+        let notes = Notes::default();
+        let done = write(&mailbox, &to, &Mail::small(), Attempt::First, &notes).await;
+        assert_error(done, "graph:connection-lost", TRANSIENT);
+        assert!(!calls(&seen.lock().unwrap()).contains(&"PATCH ".to_owned()));
+    }
 }
 
 #[tokio::test]
@@ -517,8 +891,7 @@ async fn only_a_new_draft_without_our_key_is_taken_for_ours() {
 #[tokio::test]
 async fn g31_a_failed_attachment_fails_the_message_and_removes_the_draft() {
     let mail = Mail::with_file(Some(BIG));
-    // 401 for a part is about the upload address, which expires. The sign-in is fine.
-    for (call, status) in [(SESSION, 400), (PUT, 400), (PUT, 401), (PUT, 403)] {
+    for (call, status) in [(SESSION, 400), (PUT, 400)] {
         let setup = Setup::new().await;
         setup.fake.fault(call, 1, Fault::Status(status));
         let done = setup.first(&mail).await;
@@ -526,12 +899,21 @@ async fn g31_a_failed_attachment_fails_the_message_and_removes_the_draft() {
         assert!(!setup.requests(0).iter().any(|r| r.ends_with("/move")));
         setup.assert_clean(0);
     }
-    // Any other fault keeps its code, and the draft waits for the repeat.
-    let setup = Setup::new().await;
-    setup.fake.fault(PUT, 1, Fault::Status(502));
-    let done = setup.first(&mail).await;
-    assert_error(done, "graph:502:BadGateway", TRANSIENT);
-    assert_eq!(setup.drafts().len(), 1);
+    // Any other fault passes, and the draft waits for the repeat. 401 and 403 for a part are about
+    // the upload address, which expires. The sign-in is fine.
+    for (status, code) in [
+        (502, "graph:502:BadGateway"),
+        (401, "graph:upload-expired"),
+        (403, "graph:upload-expired"),
+    ] {
+        let (setup, notes) = (Setup::new().await, Notes::default());
+        setup.fake.fault(PUT, 1, Fault::Status(status));
+        let done = setup.write(&mail, Attempt::First, &notes).await;
+        assert_error(done, code, TRANSIENT);
+        assert_eq!(setup.drafts().len(), 1);
+        created(setup.write(&mail, notes.repeat(), &notes).await);
+        setup.assert_clean(1);
+    }
 }
 
 #[tokio::test]
@@ -902,41 +1284,24 @@ async fn the_clock_of_the_server_tells_which_draft_is_new() {
 }
 
 #[tokio::test]
-async fn a_repeat_asks_by_encoded_ids_and_trusts_no_half_answer() {
-    // The second one does not say where the message is.
-    for saved in [
-        json!({"id": "a/b+c=", "parentFolderId": "D"}),
-        json!({"id": "a/b+c="}),
-    ] {
-        let known = saved.get("parentFolderId").is_some();
-        let (urls, seen) = scripted(move |method, path| match method.as_str() {
-            "GET" if path.ends_with("/drafts") => (200, json!({"id": "D"})),
-            "GET" if path.contains("/mailFolders/") => (200, json!({"value": []})),
-            "GET" => (200, saved.clone()),
-            // The user was faster.
-            "POST" if path.ends_with("/permanentDelete") => (
-                404,
-                json!({"error": {"code": "ErrorItemNotFound", "message": ""}}),
-            ),
-            _ => (201, json!({"id": "new"})),
-        })
-        .await;
-        let mailbox = open(&urls, Duration::from_secs(30));
-        let to = folder("F/1=", FolderRole::None);
-        let notes = Notes::default();
-        *notes.last.lock().unwrap() = Some(DestId("a/b+c=".into()));
-        let done = write(&mailbox, &to, &Mail::small(), notes.repeat(), &notes).await;
-        let seen = seen.lock().unwrap();
-        assert!(seen[0].contains("/mailFolders/F%2F1%3D/messages?"));
-        assert!(seen[1].contains("/messages/a%2Fb%2Bc%3D?"));
-        if known {
-            assert!(seen[3].ends_with("/messages/a%2Fb%2Bc%3D/permanentDelete"));
-            assert_eq!(created(done).0, "new");
-        } else {
-            assert_error(done, "graph:connection-lost", TRANSIENT);
-            assert_eq!(count(&seen, "POST "), 0);
-        }
-    }
+async fn a_repeat_asks_by_encoded_ids() {
+    let (urls, seen) = scripted(|method, path| match method.as_str() {
+        "GET" if path.ends_with("/drafts") => (200, json!({"id": "D"})),
+        "GET" if path.contains("/mailFolders/") => (200, json!({"value": []})),
+        "GET" => (200, json!({"id": "a/b+c=", "parentFolderId": "D"})),
+        _ => (201, json!({"id": "new"})),
+    })
+    .await;
+    let mailbox = open(&urls, Duration::from_secs(30));
+    let to = folder("F/1=", FolderRole::None);
+    let notes = Notes::default();
+    *notes.last.lock().unwrap() = Some(DestId("a/b+c=".into()));
+    created(write(&mailbox, &to, &Mail::small(), notes.repeat(), &notes).await);
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].contains("/mailFolders/F%2F1%3D/messages?"));
+    assert!(seen[1].contains("/mailFolders/drafts/messages?"));
+    assert!(seen[2].contains("/messages/a%2Fb%2Bc%3D?"));
+    assert!(seen[4].ends_with("/messages/a%2Fb%2Bc%3D/permanentDelete"));
 }
 
 #[tokio::test]
@@ -1125,6 +1490,27 @@ async fn a_lost_target_folder_is_looked_up_again() {
     let before = setup.mark();
     setup.mailbox.ensure_folder(&path(&TARGET)).await.unwrap();
     assert!(setup.mark() > before, "the folders are read again");
+
+    // The same with a 404 whose body broke off, which holds no code.
+    let (urls, seen) = scripted(|method, path| match method.as_str() {
+        "GET" if path.ends_with("olders") || path.ends_with("/messages") => {
+            (200, json!({"value": []}))
+        }
+        "GET" => (200, json!({"id": "Inbox", "displayName": "Inbox"})),
+        "POST" if path.ends_with("/move") => (404, json!({})),
+        _ => (201, json!({"id": "new"})),
+    })
+    .await;
+    let mailbox = open(&urls, Duration::from_secs(30));
+    let inbox = mailbox.ensure_folder(&path(&["Inbox"])).await.unwrap();
+    let notes = Notes::default();
+    let done = write(&mailbox, &inbox, &Mail::small(), Attempt::First, &notes).await;
+    assert_error(done, "graph:404:unknown", ErrorClass::Rejected);
+    let last = calls(&seen.lock().unwrap()).pop();
+    assert_eq!(last.as_deref(), Some("POST permanentDelete"));
+    let before = seen.lock().unwrap().len();
+    mailbox.ensure_folder(&path(&["Inbox"])).await.unwrap();
+    assert!(seen.lock().unwrap().len() > before);
 
     // A repeat meets the lost folder in its first look.
     let gone = folder("AAMkGone=", FolderRole::None);

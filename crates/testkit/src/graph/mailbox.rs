@@ -24,6 +24,9 @@ const FIXED: [(&str, &str); 6] = [
     ("outbox", "Outbox"),
 ];
 
+/// Where a removed message goes. It is no folder of the mailbox, so no list shows it.
+pub(super) const PURGES: &str = "AAMkPurges=";
+
 pub(super) const FOLDER_FIELDS: [&str; 8] = [
     "id",
     "displayName",
@@ -227,7 +230,14 @@ impl Mailbox {
     pub fn position(&self, id: &str, immutable: bool) -> Result<usize, Oops> {
         self.messages
             .iter()
-            .position(|m| m.shown_id(immutable) == id)
+            .position(|m| m.shown_id(immutable) == id && m.folder != PURGES)
+            .ok_or_else(|| missing("the message"))
+    }
+
+    /// Finds a removed message too.
+    pub fn known(&self, id: &str, immutable: bool) -> Result<&Message, Oops> {
+        let mut all = self.messages.iter();
+        all.find(|m| m.shown_id(immutable) == id)
             .ok_or_else(|| missing("the message"))
     }
 

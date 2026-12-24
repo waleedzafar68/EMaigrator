@@ -33,7 +33,7 @@ use tokio::net::TcpListener;
 
 use self::mailbox::{
     ATTACHMENT_FIELDS, Attachment, FOLDER_FIELDS, Filter, Folder, MESSAGE_FIELDS, Mailbox, Message,
-    expanded, new_id, parse_date, stamp,
+    PURGES, expanded, new_id, parse_date, stamp,
 };
 use crate::Fault;
 
@@ -287,7 +287,8 @@ impl FakeGraph {
     /// The next `times` requests that match "METHOD path-suffix" get this fault. `*` is one path
     /// segment, `*` alone is every request. Faults of one pattern are used in the order given.
     /// Of several patterns that match, the one added first is used, one per request. A pattern
-    /// is compared with the path after percent-decoding. `Delay` waits, then does the request.
+    /// is compared with the path after percent-decoding. `Delay` waits, then does the request,
+    /// also when the client has left.
     pub fn fault(&self, matching: &str, times: usize, fault: Fault) {
         let capitals = |(method, _): (&str, &str)| method.bytes().all(|b| b.is_ascii_uppercase());
         let known = matching == "*" || matching.split_once(' ').is_some_and(capitals);
@@ -466,7 +467,30 @@ async fn front(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     };
     let fault = note(&shared, &parts, &body);
     let cut = matches!(fault, Some(Fault::DropConnection | Fault::ApplyThenDrop));
-    let mut response = match fault {
+    // A task of its own: a server goes on with a request whose client has left.
+    let work = tokio::spawn(answer(shared, parts, body, fault, next));
+    let mut response = work.await.unwrap_or_else(|_| done(500));
+    // A 204 has no body to break off, so the lost answer is always a 200.
+    if cut {
+        *response.status_mut() = StatusCode::OK;
+    }
+    response.map(|body| {
+        Body::new(Answer {
+            body,
+            cut,
+            _open: open,
+        })
+    })
+}
+
+async fn answer(
+    shared: Arc<Shared>,
+    parts: axum::http::request::Parts,
+    body: Bytes,
+    fault: Option<Fault>,
+    next: Next,
+) -> Response {
+    match fault {
         Some(Fault::DropConnection) => done(200),
         Some(Fault::Status(status)) => fault_reply(status),
         Some(Fault::StatusWithRetryAfter(status, after)) => {
@@ -485,18 +509,7 @@ async fn front(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
                 Err(refused) => refused.into_response(),
             }
         }
-    };
-    // A 204 has no body to break off, so the lost answer is always a 200.
-    if cut {
-        *response.status_mut() = StatusCode::OK;
     }
-    response.map(|body| {
-        Body::new(Answer {
-            body,
-            cut,
-            _open: open,
-        })
-    })
 }
 
 /// Each path is one route, so that later tasks can add theirs.
@@ -882,8 +895,8 @@ async fn get_message(
     let expand = expanded(&query)?;
     let immutable = immutable(&headers);
     shared.with(&user, |mailbox| {
-        let at = mailbox.position(&id, immutable)?;
-        let shown = mailbox.messages[at].json(immutable, expand.as_deref());
+        let shown = mailbox.known(&id, immutable)?;
+        let shown = shown.json(immutable, expand.as_deref());
         Ok(reply(200, &select.keep(shown)))
     })
 }
@@ -1002,7 +1015,8 @@ async fn permanent_delete(
     }
     shared.with(&user, |mailbox| {
         let at = mailbox.position(&id, immutable(&headers))?;
-        mailbox.messages.remove(at);
+        // The page: "places it in the purges folder". No page says that its id is unknown then.
+        PURGES.clone_into(&mut mailbox.messages[at].folder);
         Ok(done(204))
     })
 }
@@ -1209,10 +1223,11 @@ async fn upload(
     let upload = uploads
         .remove(&session)
         .ok_or_else(|| missing("the upload session"))?;
-    let message = mailboxes
+    let mailbox = mailboxes
         .get_mut(&upload.address)
-        .and_then(|m| m.messages.iter_mut().find(|m| m.id == upload.message))
-        .ok_or_else(|| missing("the message"))?;
+        .ok_or_else(|| missing("the mailbox"))?;
+    let at = mailbox.position(&upload.message, true)?;
+    let message = &mut mailbox.messages[at];
     let location = format!(
         "{}/api/v2.0/Messages('{}')/Attachments('{}')",
         shared.base, upload.message, upload.attachment.id

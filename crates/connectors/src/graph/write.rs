@@ -1,7 +1,9 @@
-//! Writing one message, and reading what is there. The move comes last, so a message in its folder
-//! is complete.
+//! Writing one message, and reading what is there. Our key comes after the last attachment, so a
+//! message that has it is complete, in whatever folder it is.
 
 use std::{
+    collections::{HashMap, HashSet},
+    sync::{MutexGuard, PoisonError},
     time::{Duration, SystemTime},
     vec,
 };
@@ -16,7 +18,10 @@ use emaigrator_core::{
 use futures_core::stream::BoxStream;
 use futures_util::stream;
 use reqwest::{Method, header::DATE};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, Error as _},
+};
 use serde_json::json;
 use tokio::time::Instant;
 
@@ -44,16 +49,40 @@ const TOO_MANY: usize = 10_000;
 
 const EML: &str = ".eml";
 
+/// What `write` has begun in this mailbox. Two rows can have one Message-ID, and no row may take the
+/// draft of the other.
+#[derive(Default)]
+pub(super) struct Drafts {
+    /// The ids of drafts that are not finished.
+    unfinished: HashSet<String>,
+    /// Those of them whose removal got no clear answer. The server can still do it, so such a
+    /// draft never counts as finished, also with our key.
+    leaving: HashSet<String>,
+    /// By Message-ID the key of the row whose import got no answer and no draft: that draft can
+    /// still come. Empty for several rows.
+    awaited: HashMap<String, String>,
+}
+
 /// A message, with the properties that the call asked for.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Item {
+    #[serde(deserialize_with = "filled")]
     id: String,
     parent_folder_id: Option<String>,
     created_date_time: Option<String>,
     internet_message_id: Option<String>,
     has_attachments: Option<bool>,
     single_value_extended_properties: Option<Vec<Property>>,
+}
+
+/// With an empty id the next address would be the one of another call.
+fn filled<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let id = String::deserialize(from)?;
+    if id.is_empty() {
+        return Err(D::Error::custom("an empty id"));
+    }
+    Ok(id)
 }
 
 #[derive(Deserialize)]
@@ -121,7 +150,8 @@ impl GraphMailbox {
         if let Attempt::Repeat { draft } = &request.attempt
             && let Some(there) = self.look_first(to, &key, draft.as_ref()).await?
         {
-            return Ok(Written::AlreadyThere(DestId(there)));
+            self.drafts().unfinished.remove(&there.0);
+            return Ok(Written::AlreadyThere(there));
         }
         let rejected = |code| Err(mail_error(ErrorClass::Rejected, code));
         let (rest, files) = match mime::split(&request.raw, LARGEST_IMPORT) {
@@ -130,7 +160,8 @@ impl GraphMailbox {
             Err(mime::SplitError::Sealed) => return rejected("graph:too-large-signed"),
             Err(mime::SplitError::StillTooLarge) => return rejected("graph:too-large"),
         };
-        let draft = self.import(request.meta, &rest).await?;
+        let draft = self.import(request.meta, &key, &rest).await?;
+        self.drafts().unfinished.insert(draft.0.clone());
         let noted = journal.draft_created(&draft).await;
         if let Err(error) = noted {
             // Nobody else knows this id. The error of the journal counts, not the one of the removal.
@@ -147,46 +178,66 @@ impl GraphMailbox {
         done.map(Written::Created)
     }
 
-    /// The id of the message when an earlier try has finished it. Else removes what that try left.
+    fn drafts(&self) -> MutexGuard<'_, Drafts> {
+        self.drafts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The id of the message when an earlier try has finished it. Our key says so, and the folder
+    /// does not: the user may have moved half a message. Only a draft without a key is removed.
     async fn look_first(
         &self,
         to: &Folder,
         key: &str,
         draft: Option<&DestId>,
-    ) -> Result<Option<String>, MailError> {
+    ) -> Result<Option<DestId>, MailError> {
         let there = match self.with_our_key(&to.native, key).await {
             Ok(there) => there,
             Err(error) => return Err(self.forget_lost_folder(error).await),
         };
-        if let Some(item) = there.into_iter().next() {
-            return Ok(Some(item.id));
+        let is_leaving = |id: &str| self.drafts().leaving.contains(id);
+        if let Some(item) = there.into_iter().find(|item| !is_leaving(&item.id)) {
+            return Ok(Some(DestId(item.id)));
+        }
+        let finished = self.with_our_key("drafts", key).await?;
+        if let Some(item) = finished.into_iter().find(|item| !is_leaving(&item.id)) {
+            return self.move_to(to, &item.id).await.map(Some);
         }
         let Some(DestId(saved)) = draft else {
-            for item in self.with_our_key("drafts", key).await? {
-                self.remove(&item.id).await?;
-            }
             return Ok(None);
         };
-        let path = format!("{}?$select=id,parentFolderId", message(saved));
+        let path = format!(
+            "{}?$select=id,parentFolderId&$expand={}",
+            message(saved),
+            with_key()
+        );
         let item: Item = match self.call(Method::GET, &path, Body::Empty).await {
             Ok(reply) => read(&reply)?,
             Err(error)
-                if error.class == ErrorClass::Rejected
-                    && error.code.as_str().starts_with("graph:404:") =>
+                if is_lost(&error)
+                    || error.code.as_str() == "graph:400:ErrorInvalidIdMalformed" =>
             {
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
+        if item.key().is_some_and(|has| has != key) {
+            // Of another row.
+            return Ok(None);
+        }
+        let Some(folder) = &item.parent_folder_id else {
+            return Err(no_answer(NoAnswer::Lost));
+        };
         let path = "/mailFolders/drafts?$select=id";
         let drafts: Item = read(&self.call(Method::GET, path, Body::Empty).await?)?;
-        let folder = item.parent_folder_id;
-        // Without its folder nobody can say whether it is complete.
-        if folder.ok_or_else(|| no_answer(NoAnswer::Lost))? != drafts.id {
-            return Ok(Some(item.id));
+        let complete = item.key().is_some() && !is_leaving(saved);
+        match (*folder == drafts.id, complete) {
+            // The searches above can be behind the message itself.
+            (true, true) => self.move_to(to, saved).await.map(Some),
+            (true, false) => self.remove(saved).await.map(|()| None),
+            // Graph keeps a removed message in a folder that no list shows.
+            (false, true) if self.has_folder(folder).await? => Ok(Some(DestId(item.id))),
+            (false, _) => Ok(None),
         }
-        self.remove(saved).await?;
-        Ok(None)
     }
 
     async fn with_our_key(&self, folder: &str, key: &str) -> Result<Vec<Item>, MailError> {
@@ -201,7 +252,14 @@ impl GraphMailbox {
         Ok(self.all(path).await?.0)
     }
 
-    async fn import(&self, meta: &MessageMeta, mime: &Bytes) -> Result<DestId, MailError> {
+    async fn import(
+        &self,
+        meta: &MessageMeta,
+        key: &str,
+        mime: &Bytes,
+    ) -> Result<DestId, MailError> {
+        // The wait for the pacer counts too. After a long throttle the lookup goes back that far,
+        // and can meet a draft that the user made with the same Message-ID in that time.
         let start = Instant::now();
         let body = Body::Text(STANDARD.encode(mime));
         let sent = self.call(Method::POST, "/messages", body).await;
@@ -212,15 +270,21 @@ impl GraphMailbox {
         // Also after a 504 and the like, where a gateway lost the answer.
         if matches!(error.class, ErrorClass::Transient { .. })
             && let Some(id) = meta.message_id.as_deref().and_then(bracketed_message_id)
-            && let Ok(Some(draft)) = self.lost_draft(&id, start).await
         {
-            return Ok(DestId(draft));
+            let known = self.drafts().awaited.get(&id).cloned();
+            let alone = known.is_none_or(|row| row == key);
+            if alone && let Ok(Some(draft)) = self.lost_draft(&id, start).await {
+                return Ok(DestId(draft));
+            }
+            let row = if alone { key } else { "" };
+            self.drafts().awaited.insert(id, row.to_owned());
         }
         Err(error)
     }
 
     /// The draft of an import whose answer was lost. Only one that was made since `start` can be
-    /// ours: an older one may belong to the user, or to another message with this Message-ID.
+    /// ours: an older one may belong to the user, or to another message with this Message-ID. The
+    /// draft of a row that has just failed is new too, so those are left out by their ids.
     async fn lost_draft(
         &self,
         message_id: &str,
@@ -239,9 +303,10 @@ impl GraphMailbox {
         let Some(since) = since.map(|since| utc_seconds(since.into())) else {
             return Ok(None);
         };
+        let taken = &self.drafts().unfinished;
         Ok(drafts
             .into_iter()
-            .filter(|draft| draft.key().is_none())
+            .filter(|draft| draft.key().is_none() && !taken.contains(&draft.id))
             .filter_map(|draft| Some((draft.created_date_time?, draft.id)))
             // Both are `2026-01-02T03:04:05Z`, so the order of the texts is the order of the times.
             .filter(|(created, _)| *created >= since)
@@ -277,17 +342,23 @@ impl GraphMailbox {
             "categories": meta.labels,
             "singleValueExtendedProperties": properties,
         }));
-        let path = message(&draft.0);
-        self.call(Method::PATCH, &path, body).await?;
-        if to.role == FolderRole::Drafts {
-            // It is there already, and the key says that it is complete.
-            return Ok(draft.clone());
+        self.call(Method::PATCH, &message(&draft.0), body).await?;
+        self.move_to(to, &draft.0).await
+    }
+
+    /// The last step of a complete draft. One for the Drafts folder is there already.
+    async fn move_to(&self, to: &Folder, id: &str) -> Result<DestId, MailError> {
+        let mut there = id.to_owned();
+        if to.role != FolderRole::Drafts {
+            let path = format!("{}/move", message(id));
+            let body = Body::Json(json!({ "destinationId": to.native }));
+            there = match self.call(Method::POST, &path, body).await {
+                Ok(reply) => read::<Item>(&reply)?.id,
+                Err(error) => return Err(self.forget_lost_folder(error).await),
+            };
         }
-        let body = Body::Json(json!({ "destinationId": to.native }));
-        match self.call(Method::POST, &format!("{path}/move"), body).await {
-            Ok(reply) => Ok(DestId(read::<Item>(&reply)?.id)),
-            Err(error) => Err(self.forget_lost_folder(error).await),
-        }
+        self.drafts().unfinished.remove(id);
+        Ok(DestId(there))
     }
 
     /// Lets the next `ensure_folder` read the folders again when this one is gone.
@@ -301,9 +372,24 @@ impl GraphMailbox {
     /// Not DELETE: that would put half a message into Deleted Items.
     async fn remove(&self, id: &str) -> Result<(), MailError> {
         let path = format!("{}/permanentDelete", message(id));
+        let first = self.drafts().leaving.insert(id.to_owned());
         match self.call(Method::POST, &path, Body::Empty).await {
-            Err(error) if !is_lost(&error) => Err(error),
-            _ => Ok(()),
+            Ok(_) => {
+                let mut drafts = self.drafts();
+                drafts.unfinished.remove(id);
+                drafts.leaving.remove(id);
+                Ok(())
+            }
+            Err(error) if error.code.as_str() == "graph:404:ErrorItemNotFound" => Ok(()),
+            // The draft was there a moment ago, so a 404 without a code proves nothing.
+            Err(error) if is_lost(&error) => Err(no_answer(NoAnswer::Lost)),
+            Err(error) => {
+                // A refusal is about its own request. An earlier one can still come.
+                if first && !matches!(error.class, ErrorClass::Transient { .. }) {
+                    self.drafts().leaving.remove(id);
+                }
+                Err(error)
+            }
         }
     }
 
@@ -385,8 +471,13 @@ impl GraphMailbox {
             if !good {
                 tracing::debug!(status, "an upload part was refused");
                 return Err(match status {
-                    // 401 and 403 speak of the upload address, which expires, and not of the sign-in.
-                    200..300 | 401 | 403 => upload_failed(),
+                    200..300 => upload_failed(),
+                    // They speak of the upload address, which expires, and not of the sign-in. A
+                    // new try gets a new one.
+                    401 | 403 => mail_error(
+                        ErrorClass::Transient { retry_after: None },
+                        "graph:upload-expired",
+                    ),
                     _ => failure(status, error_code(&reply).as_deref(), reply.retry_after),
                 });
             }

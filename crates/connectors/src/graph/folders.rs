@@ -227,6 +227,14 @@ impl GraphMailbox {
         Ok(kept.insert(tree))
     }
 
+    /// Whether the mailbox shows a folder of that id. The folders are read again before a "no",
+    /// because the user may have made one.
+    pub(super) async fn has_folder(&self, id: &str) -> Result<bool, MailError> {
+        let mut kept = self.tree.lock().await;
+        kept.take_if(|tree| !tree.by_id.contains_key(id));
+        Ok(self.loaded(&mut kept).await?.by_id.contains_key(id))
+    }
+
     async fn walk(&self) -> Result<Tree, MailError> {
         let mut standard = Vec::new();
         for (name, role) in STANDARD {

@@ -736,7 +736,7 @@ async fn a_list_filters_by_key_and_message_id_and_expands_the_key() {
 }
 
 #[tokio::test]
-async fn delete_moves_to_deleted_items_and_permanent_delete_removes() {
+async fn delete_moves_to_deleted_items_and_permanent_delete_hides() {
     let graph = start().await;
     let (first, second) = (graph.draft().await, graph.draft().await);
     let call =
@@ -755,8 +755,26 @@ async fn delete_moves_to_deleted_items_and_permanent_delete_removes() {
     assert_eq!(call(Method::POST, url).await.0, 204);
     assert!(graph.fake.folder(USER, &["Drafts"]).is_empty());
     assert_eq!(graph.fake.folder(USER, &["Deleted Items"]).len(), 1);
-    let (status, _) = call(Method::GET, format!("/messages/{second}")).await;
-    assert_eq!(status, 404);
+    // Its id still answers, with a folder that nobody can see, and nothing can be done with it.
+    let (status, removed) = call(Method::GET, format!("/messages/{second}")).await;
+    assert_eq!((status, text(&removed, "id")), (200, second.clone()));
+    let folder = text(&removed, "parentFolderId");
+    assert_eq!(graph.get(&format!("/mailFolders/{folder}")).await.0, 404);
+    let shown = graph.all("/mailFolders?includeHiddenFolders=true").await;
+    assert!(shown.iter().all(|f| text(f, "id") != folder));
+    for (method, path, body) in [
+        (Method::PATCH, "", json!({"isRead": true})),
+        (Method::POST, "/move", json!({"destinationId": "inbox"})),
+        (Method::POST, "/permanentDelete", Value::Null),
+    ] {
+        let request = graph.call(method, &format!("/messages/{second}{path}"));
+        let mut request = request.header(IMMUTABLE.0, IMMUTABLE.1);
+        if !body.is_null() {
+            request = request.json(&body);
+        }
+        let (status, body) = read(request).await;
+        assert_eq!((status, code(&body)), (404, "ErrorItemNotFound"), "{path}");
+    }
 
     // `remove` is for the test: gone, with no trace in Deleted Items.
     graph.fake.remove(USER, &["Deleted Items"], &first);
@@ -972,7 +990,7 @@ async fn an_unknown_path_is_404_and_recorded_without_secrets() {
 }
 
 #[tokio::test]
-async fn faults_come_in_order_and_a_client_that_leaves_changes_nothing() {
+async fn faults_come_in_order_and_a_request_goes_on_when_the_client_leaves() {
     let graph = start().await;
     graph
         .fake
@@ -1010,8 +1028,9 @@ async fn faults_come_in_order_and_a_client_that_leaves_changes_nothing() {
         .send()
         .await;
     assert!(left.unwrap_err().is_timeout());
-    tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(graph.fake.folder(USER, &["Drafts"]).is_empty());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(graph.fake.folder(USER, &["Drafts"]).len(), 1);
 }
 
 #[tokio::test]

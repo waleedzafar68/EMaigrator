@@ -4,7 +4,10 @@ mod auth;
 mod folders;
 mod write;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -25,7 +28,7 @@ use tokio::sync::Mutex;
 
 pub use auth::Tokens;
 
-use self::{auth::SignIn, folders::Tree};
+use self::{auth::SignIn, folders::Tree, write::Drafts};
 use crate::{
     BaseUrls, ConnectionSpec, Endpoint, Pacer,
     http::{Http, NoAnswer, Reply},
@@ -42,6 +45,7 @@ pub struct GraphMailbox {
     mailbox: String,
     /// The folders, once they are read.
     tree: Mutex<Option<Tree>>,
+    drafts: StdMutex<Drafts>,
 }
 
 enum Body {
@@ -82,6 +86,7 @@ impl GraphMailbox {
             graph: Url::parse(&urls.graph).map_err(|_| config())?,
             mailbox: format!("{}/v1.0/users/{}", urls.graph, encode(at.mailbox.as_str())),
             tree: Mutex::default(),
+            drafts: StdMutex::default(),
         })
     }
 
