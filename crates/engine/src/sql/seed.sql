@@ -1,4 +1,6 @@
 -- prepare seed(uuid, bigint, int, text[], int[], text[], text[], bigint[], timestamptz[], text[])
+-- $1 mailbox, $2 folder, $3 run, then arrays: identity, occurrence, source_ref, message_id, size, date, subject.
+-- The numbers follow CONTRACTS section 3: a wrong one gives a done row to another message, and that message is lost without a sign.
 insert into ledger (mailbox_id, folder_id, run_no, identity_key, occurrence, source_ref, message_id, size_bytes, message_date, subject)
 select $1, $2, $3, u.* from unnest($4::text[], $5::int[], $6::text[], $7::text[], $8::bigint[], $9::timestamptz[], $10::text[]) as u
 on conflict (folder_id, identity_key, occurrence) do update
