@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare put_credential(uuid, uuid, text, uuid, bytea)\n-- clock_timestamp: now() is the start of the transaction, which can lie before the end of the job\ninsert into credentials (id, job_id, side, mailbox_id, sealed, created_at) values ($1, $2, $3, $4, $5, clock_timestamp())\non conflict (job_id, side, mailbox_id) do update set id = excluded.id, sealed = excluded.sealed, created_at = excluded.created_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d1cd74d2568f5a9955ea253dd5f199d9f524dd1ced255a52e884c050def6ce41"
+}

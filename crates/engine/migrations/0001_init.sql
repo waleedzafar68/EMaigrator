@@ -11,7 +11,7 @@ create table tenants (
 create table users (
     id            uuid primary key,
     tenant_id     uuid not null references tenants on delete cascade,
-    email         text not null check (email = lower(email)),
+    email         text not null check (email = lower(email collate "C")),
     password_hash text not null,                       -- argon2id PHC string
     is_admin      boolean not null default false,
     created_at    timestamptz not null default now(),
@@ -32,7 +32,7 @@ create table one_time_codes (                          -- first-run setup, invit
     kind       text not null check (kind in ('setup','invite','reset')),
     tenant_id  uuid references tenants on delete cascade,
     user_id    uuid references users on delete cascade,
-    email      text check (email = lower(email)),
+    email      text check (email = lower(email collate "C")),
     expires_at timestamptz not null,
     used_at    timestamptz,
     created_at timestamptz not null default now(),
@@ -102,7 +102,7 @@ create table mailboxes (
     finished_at    timestamptz,
     unique (job_id, position)
 );
-create unique index mailboxes_one_source on mailboxes (job_id, lower(source_account));
+create unique index mailboxes_one_source on mailboxes (job_id, lower(source_account collate "C"));
 
 create table connections (
     job_id    uuid not null references jobs on delete cascade,

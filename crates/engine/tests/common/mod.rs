@@ -1,7 +1,10 @@
 #![allow(dead_code, clippy::unwrap_used)]
 //! What the database tests of this crate share.
 
-use std::sync::Arc;
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 
 use async_trait::async_trait;
 use emaigrator_core::{Access, DatabaseSettings, SecretMode, SecretSettings, TenantId};
@@ -82,7 +85,11 @@ pub async fn tenant(pool: &PgPool) -> TenantId {
 
 /// Own database, migrated, one tenant. `me` is `Access::Tenant(tenant)`.
 pub async fn db() -> Db {
-    let pool = database().await;
+    db_on(database().await).await
+}
+
+/// `db()` on a database that the test made itself.
+pub async fn db_on(pool: PgPool) -> Db {
     let store = store(&pool).await;
     store.migrate().await.unwrap();
     let tenant = tenant(&pool).await;
@@ -91,5 +98,36 @@ pub async fn db() -> Db {
         pool,
         tenant,
         me: Access::Tenant(tenant),
+    }
+}
+
+/// Keeps what a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// Catches every level on this thread, for as long as the guard lives.
+    pub fn catch(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

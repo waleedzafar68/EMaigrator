@@ -6,6 +6,6 @@ union all
 select c.side, c.provider, c.auth, a.account
 from connections c join mailboxes m on m.job_id = c.job_id
 cross join lateral (select case c.side when 'from' then m.source_account else m.dest_account end as account) a
-where c.job_id = $1 and c.auth = any($2) and lower(a.account) <> lower(coalesce(c.settings->>'account', ''))
+where c.job_id = $1 and c.auth = any($2) and lower(a.account collate "C") <> lower(coalesce(c.settings->>'account', '') collate "C")
   and not exists (select 1 from credentials k where k.mailbox_id = m.id and k.side = c.side)
 order by 1, 4 nulls first

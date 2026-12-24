@@ -6,7 +6,10 @@
 
 mod common;
 
-use common::{Db, TEST_KEY, db, keys, secret_settings, tenant};
+use std::time::Duration;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use common::{Db, Log, TEST_KEY, db, db_on, keys, secret_settings, tenant};
 use emaigrator_connectors::{ConnectionSpec, ImapTls};
 use emaigrator_core::{
     Access, Account, AuthMethod, JobStatus, ProviderId, SecretMode, SecretSettings, Side, TenantId,
@@ -16,6 +19,7 @@ use emaigrator_engine::{
     secrets::{credential_for, keeps_secret, put_credential},
 };
 use secrecy::{ExposeSecret, SecretString};
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 /// The base64 of 32 bytes `42`.
@@ -36,9 +40,16 @@ fn vector() -> Vec<u8> {
         .collect()
 }
 
-/// The text of the `Config` error that stops the start.
+/// The error that stops the start.
+async fn refused_as_error(settings: SecretSettings) -> SecretError {
+    let Err(error) = key_wrapper(&settings).await else {
+        panic!("the start is not stopped");
+    };
+    error
+}
+
 async fn refused(settings: SecretSettings) -> String {
-    let Err(SecretError::Config(text)) = key_wrapper(&settings).await else {
+    let SecretError::Config(text) = refused_as_error(settings).await else {
         panic!("no Config error");
     };
     text
@@ -178,10 +189,14 @@ struct Pairs {
 }
 
 async fn pairs() -> Pairs {
-    let db = db().await;
+    pairs_on(db().await, ["a", "b"]).await
+}
+
+/// `pairs()` with other local parts at the source, in another database.
+async fn pairs_on(db: Db, sources: [&str; 2]) -> Pairs {
     let job = db.store.create_job(db.tenant, None).await.unwrap().id;
     let mut made = Vec::new();
-    for (position, source, dest) in [(1, "a", "x"), (2, "b", "y")] {
+    for (position, source, dest) in [(1, sources[0], "x"), (2, sources[1], "y")] {
         let id = Uuid::now_v7();
         let source = account(&format!("{source}@old.example.com"));
         sqlx::query(
@@ -326,6 +341,11 @@ fn a_blank_secret_is_kept_only_for_the_same_account() {
         ImapTls::Implicit,
         "b@old.example.com"
     )));
+    // Only A to Z is folded.
+    assert!(!keeps_secret(
+        (&imap("Ä@old.example.com"), AuthMethod::ImapBasic),
+        (&imap("ä@old.example.com"), AuthMethod::ImapBasic),
+    ));
     assert!(!kept(&old, AuthMethod::WorkMailImpersonation));
     assert!(!same(&graph()));
 
@@ -531,4 +551,245 @@ async fn renew_secret_gives_a_finished_job_its_secrets_back() {
         Err(StoreError::NotReady("DATA_DELETED"))
     ));
     assert_eq!(pairs.rows().await, 3);
+}
+
+/// A database whose own `lower()` turns `İ` into `i`.
+async fn turkish() -> PgPool {
+    let pool = db().await.pool;
+    // The name keeps the time, so `database()` drops it later like any other.
+    let name: String = sqlx::query_scalar("select current_database()::text || '_icu'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let create = format!(
+        "create database {name} template template0 locale_provider icu icu_locale 'tr' locale 'C'"
+    );
+    sqlx::query(AssertSqlSafe(create))
+        .execute(&pool)
+        .await
+        .unwrap();
+    PgPool::connect_with(pool.connect_options().as_ref().clone().database(&name))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_a_to_z_is_folded_in_any_database() {
+    for db in [db().await, db_on(turkish().await).await] {
+        let pairs = pairs_on(db, ["i", "b"]).await;
+        let settings = SOURCE.replace("A@OLD", "İ@old");
+        pairs
+            .connection("from", "imap", "ImapBasic", &settings)
+            .await;
+        pairs.put(Side::From, None, "pw-dotted").await;
+
+        let missing_now = pairs.db.store.missing_secrets(pairs.db.me, pairs.job);
+        let named = missing(Side::From, AuthMethod::ImapBasic, Some("i@old.example.com"));
+        assert!(missing_now.await.unwrap().contains(&named));
+        let spec = imap("İ@old.example.com");
+        let mailbox = Some((pairs.a.0, &pairs.a.1));
+        let opened = pairs.opens(Side::From, (&spec, AuthMethod::ImapBasic), mailbox);
+        assert_eq!(opened.await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_lands_on_the_pair_with_that_address() {
+    let pairs = pairs_on(db().await, ["Ä", "ä"]).await;
+    let (store, me, job) = (&pairs.db.store, pairs.db.me, pairs.job);
+    let settings = SOURCE.replace("A@OLD", "Ä@old");
+    pairs
+        .connection("from", "imap", "ImapBasic", &settings)
+        .await;
+    pairs.put(Side::From, None, "pw-upper").await;
+    assert_eq!(
+        store.missing_secrets(me, job).await.unwrap(),
+        [missing(
+            Side::From,
+            AuthMethod::ImapBasic,
+            Some("ä@old.example.com")
+        )]
+    );
+    let spec = imap("Ä@old.example.com");
+    let connection = (&spec, AuthMethod::ImapBasic);
+    let second = Some((pairs.b.0, &pairs.b.1));
+    assert_eq!(pairs.opens(Side::From, connection, second).await, None);
+
+    sqlx::query("update jobs set status = 'Completed', run_no = 1 where id = $1")
+        .bind(job)
+        .execute(&pairs.db.pool)
+        .await
+        .unwrap();
+    let secret = SecretString::from("pw-lower");
+    store
+        .renew_secret(me, job, Side::From, Some(&pairs.b.1), secret)
+        .await
+        .unwrap();
+    let written: Vec<Uuid> =
+        sqlx::query_scalar("select mailbox_id from credentials where mailbox_id is not null")
+            .fetch_all(&pairs.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(written, [pairs.b.0]);
+    assert_eq!(store.missing_secrets(me, job).await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn a_secret_is_dated_when_it_is_written() {
+    let pairs = pairs().await;
+    let keys = keys(TEST_KEY, &[]).await;
+    let mut tx = pairs.db.pool.begin().await.unwrap();
+    // The second write replaces the row of the first.
+    for secret in ["first", "second"] {
+        put_credential(
+            &mut tx,
+            &*keys,
+            pairs.db.tenant,
+            pairs.job,
+            Side::From,
+            None,
+            &SecretString::from(secret),
+        )
+        .await
+        .unwrap();
+        // `now()` is the start of the transaction, which may lie before the end of the job.
+        let later: bool = sqlx::query_scalar("select created_at > now() from credentials")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(later, "{secret}");
+    }
+}
+
+#[tokio::test]
+async fn one_secret_for_all_is_never_taken_from_a_mailbox() {
+    let pairs = pairs().await;
+    pairs.put(Side::From, Some(pairs.a.0), "old-own").await;
+    pairs.put(Side::From, None, "new-app").await;
+    let app = graph();
+    let connection = (&app, AuthMethod::GraphAppOAuth);
+    let mailbox = Some((pairs.a.0, &pairs.a.1));
+    let opened = pairs.opens(Side::From, connection, mailbox).await;
+    assert_eq!(opened.as_deref(), Some("new-app"));
+}
+
+#[tokio::test]
+async fn another_tenant_never_waits_for_a_job() {
+    let pairs = pairs().await;
+    let other = Access::Tenant(tenant(&pairs.db.pool).await);
+    let mut holder = pairs.db.pool.begin().await.unwrap();
+    sqlx::query("select id from jobs where id = $1 for update")
+        .bind(pairs.job)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let renewed =
+        pairs
+            .db
+            .store
+            .renew_secret(other, pairs.job, Side::From, None, SecretString::from("no"));
+    let renewed = tokio::time::timeout(Duration::from_secs(5), renewed).await;
+    assert!(
+        matches!(renewed, Ok(Err(StoreError::NotFound))),
+        "{renewed:?}"
+    );
+}
+
+/// The ways a text could show up: as it is, in base64, in hex and as a list of bytes.
+fn forms(text: &str, bytes: &[u8]) -> [String; 4] {
+    [
+        text.to_owned(),
+        STANDARD.encode(bytes),
+        bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .concat(),
+        format!("{bytes:?}"),
+    ]
+}
+
+#[tokio::test]
+async fn no_key_or_secret_in_debug_display_or_log() {
+    let pairs = pairs().await;
+    pairs.connection("from", "imap", "ImapBasic", SOURCE).await;
+    let log = Log::default();
+    let guard = log.catch();
+
+    // The key wrapper itself has no `Debug`.
+    let settings = secret_settings(Some(TEST_KEY), &[OTHER_KEY]);
+    let mut texts = vec![format!("{settings:?}")];
+    let keys = key_wrapper(&settings).await.unwrap();
+    let secret = SecretString::from("canary-secret");
+    let tenant = pairs.db.tenant;
+    let sealed = seal(&*keys, tenant, CREDENTIAL, &secret).await.unwrap();
+    let opened = open(&*keys, tenant, CREDENTIAL, &sealed).await.unwrap();
+    texts.push(format!("{secret:?} {opened:?}"));
+
+    let (store, me, job) = (&pairs.db.store, pairs.db.me, pairs.job);
+    let renew = || store.renew_secret(me, job, Side::From, None, secret.clone());
+    let refused = renew().await.unwrap_err();
+    texts.push(format!("{refused} {refused:?}"));
+    sqlx::query("update jobs set status = 'Completed', run_no = 1 where id = $1")
+        .bind(job)
+        .execute(&pairs.db.pool)
+        .await
+        .unwrap();
+    renew().await.unwrap();
+    let spec = imap("A@OLD.example.com");
+    let connection = (&spec, AuthMethod::ImapBasic);
+    let opened = pairs.opens(Side::From, connection, None).await;
+    assert_eq!(opened.as_deref(), Some("canary-secret"));
+
+    let broken = open(&*keys, tenant, Uuid::now_v7(), &sealed)
+        .await
+        .unwrap_err();
+    let bad_key = format!("{TEST_KEY}{OTHER_KEY}");
+    let config = refused_as_error(secret_settings(Some(&bad_key), &[])).await;
+    for error in [broken, config] {
+        texts.push(format!("{error} {error:?}"));
+    }
+    texts.push(format!(
+        "{:?}",
+        store.missing_secrets(me, job).await.unwrap()
+    ));
+
+    tracing::trace!("the log works");
+    drop(guard);
+    assert!(log.text().contains("the log works"));
+    texts.push(log.text());
+
+    let test_key: Vec<u8> = (0..32).collect();
+    let hidden = [
+        forms("canary-secret", b"canary-secret"),
+        forms(TEST_KEY, &test_key),
+        forms(OTHER_KEY, &[0x42; 32]),
+    ];
+    for hidden in hidden.iter().flatten() {
+        for text in &texts {
+            assert!(!text.contains(hidden.as_str()), "{hidden} in {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_retention_loop_leaves_a_locked_row_alone() {
+    let pairs = pairs().await;
+    pairs.put(Side::From, None, "locked").await;
+    pairs.put(Side::To, None, "free").await;
+    sqlx::query("update jobs set status = 'Completed', finished_at = now() where id = $1")
+        .bind(pairs.job)
+        .execute(&pairs.db.pool)
+        .await
+        .unwrap();
+    let mut holder = pairs.db.pool.begin().await.unwrap();
+    sqlx::query("select id from credentials where side = 'from' for update")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let round = sqlx::query(include_str!("../src/sql/old_secrets.sql")).execute(&pairs.db.pool);
+    let round = tokio::time::timeout(Duration::from_secs(5), round).await;
+    let deleted = round.expect("waited for a locked row").unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    assert_eq!(pairs.rows().await, 1);
 }

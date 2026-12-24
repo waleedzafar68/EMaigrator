@@ -5,14 +5,10 @@
 
 mod common;
 
-use std::{
-    io,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use common::{Db, PlainKey, db, settings, store, tenant};
+use common::{Db, Log, PlainKey, db, settings, store, tenant};
 use emaigrator_core::{Access, FolderPath, JobStatus, MailboxStatus, Mode, TenantId};
 use emaigrator_engine::{Counts, Job, KeyWrapper, Page, SecretError, Store, StoreError};
 use emaigrator_testkit::database;
@@ -411,31 +407,11 @@ async fn a_schema_newer_than_the_program_is_named() {
     }
 }
 
-/// What the test writes to its log.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn connect_writes_nothing_of_the_address_to_the_log() {
     let pool = database().await;
     let log = Log::default();
-    let writer = log.clone();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
+    let _guard = log.catch();
     // A mistyped name, and an `&` in a password that was not escaped.
     let mut settings = settings(&pool);
     let url = pool.connect_options().to_url_lossy();
@@ -443,7 +419,7 @@ async fn connect_writes_nothing_of_the_address_to_the_log() {
     Store::connect(&settings, Arc::new(PlainKey)).await.unwrap();
 
     tracing::warn!("the log works");
-    let written = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let written = log.text();
     assert!(written.contains("the log works"), "{written}");
     assert!(!written.contains("canary"), "{written}");
 }

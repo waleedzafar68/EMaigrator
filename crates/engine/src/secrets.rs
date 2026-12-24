@@ -12,7 +12,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
     Access, Account, Action, AuthMethod, SecretMode, SecretSettings, Side, TenantId, allowed_from,
-    lower,
 };
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest as _, Sha256};
@@ -259,8 +258,9 @@ fn column(side: Side) -> &'static str {
     }
 }
 
+/// CONTRACTS section 3, "Same address": only A to Z is folded, as `lower(x collate "C")` does in SQL.
 fn same_account(one: &str, other: &str) -> bool {
-    lower(one) == lower(other)
+    one.eq_ignore_ascii_case(other)
 }
 
 /// Makes a new credential id for every call, because the id is part of the sealed data.
@@ -298,8 +298,9 @@ fn may_lend((spec, auth): (&ConnectionSpec, AuthMethod), mailbox: &Account) -> b
             .is_some_and(|own| same_account(own.as_str(), mailbox.as_str()))
 }
 
-/// `None`: the secret of the connection. `Some`: the mailbox's own secret, else the one of the
-/// connection if `may_lend` allows it. Nothing found: `SecretError::Broken`.
+/// `None`, or a method with one secret for all: the secret of the connection. `Some`: the mailbox's
+/// own secret, else the one of the connection if `may_lend` allows it. Nothing found:
+/// `SecretError::Broken`.
 #[doc(hidden)]
 pub async fn credential_for(
     store: &Store,
@@ -310,11 +311,12 @@ pub async fn credential_for(
     mailbox: Option<(Uuid, &Account)>,
 ) -> Result<(Uuid, SecretString), StoreError> {
     let lend = mailbox.is_none_or(|(_, account)| may_lend(connection, account));
+    let own = mailbox.filter(|_| connection.1.one_secret_per_mailbox());
     let row = sqlx::query_file!(
         "src/sql/credential_for.sql",
         job,
         column(side),
-        mailbox.map(|(id, _)| id),
+        own.map(|(id, _)| id),
         lend
     )
     .fetch_optional(store.pool())
@@ -328,17 +330,18 @@ pub async fn credential_for(
 #[doc(hidden)]
 pub async fn missing(conn: &mut PgConnection, job: Uuid) -> Result<Vec<MissingSecret>, StoreError> {
     use AuthMethod as A;
-    let per_mailbox: Vec<String> = [
-        A::ImapBasic,
-        A::GraphAppOAuth,
-        A::GmailServiceAccountDwd,
-        A::WorkMailImpersonation,
-    ]
-    .into_iter()
-    .filter(|auth| auth.one_secret_per_mailbox())
-    // The stored word of a method is the name of its variant.
-    .map(|auth| format!("{auth:?}"))
-    .collect();
+    // No wildcard: a new method does not compile until it has its place here.
+    let after = |auth: &A| match auth {
+        A::ImapBasic => Some(A::GraphAppOAuth),
+        A::GraphAppOAuth => Some(A::GmailServiceAccountDwd),
+        A::GmailServiceAccountDwd => Some(A::WorkMailImpersonation),
+        A::WorkMailImpersonation => None,
+    };
+    let per_mailbox: Vec<String> = std::iter::successors(Some(A::ImapBasic), after)
+        .filter(|auth| auth.one_secret_per_mailbox())
+        // The stored word of a method is the name of its variant.
+        .map(|auth| format!("{auth:?}"))
+        .collect();
     let rows = sqlx::query_file!("src/sql/missing_secrets.sql", job, &per_mailbox)
         .fetch_all(conn)
         .await?;
@@ -359,9 +362,9 @@ pub async fn missing(conn: &mut PgConnection, job: Uuid) -> Result<Vec<MissingSe
 
 /// CONTRACTS section 7: same provider, method, host and account. Port and TLS mode do not count.
 #[doc(hidden)]
-pub fn keeps_secret(
-    old: (&ConnectionSpec, AuthMethod),
-    new: (&ConnectionSpec, AuthMethod),
+pub fn keeps_secret<'a>(
+    old: (&'a ConnectionSpec, AuthMethod),
+    new: (&'a ConnectionSpec, AuthMethod),
 ) -> bool {
     use ConnectionSpec as C;
     let same_host = match (old.0, new.0) {
@@ -382,8 +385,9 @@ pub fn keeps_secret(
         (C::Gmail { .. }, C::Gmail { .. }) => true,
         _ => false,
     };
-    let account = |spec: &ConnectionSpec| spec.default_account().map(|a| lower(a.as_str()));
-    old.1 == new.1 && same_host && account(old.0) == account(new.0)
+    // No account is the empty text, which no `Account` is.
+    let account = |spec: &'a ConnectionSpec| spec.default_account().map_or("", Account::as_str);
+    old.1 == new.1 && same_host && same_account(account(old.0), account(new.0))
 }
 
 impl Store {
@@ -408,6 +412,8 @@ impl Store {
         mailbox: Option<&Account>,
         secret: SecretString,
     ) -> Result<(), StoreError> {
+        // Before the lock: another tenant neither waits for the job nor holds it.
+        self.job(access, job).await?;
         let mut tx = self.pool().begin().await?;
         sqlx::query_file!("src/sql/lock_job.sql", job)
             .fetch_optional(&mut *tx)
