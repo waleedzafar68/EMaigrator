@@ -64,16 +64,20 @@ impl Engine {
         // An error that outlasts a lease costs an attempt: the lease runs out, as after a crash.
         let mut failing_since = None;
         while let Err(error) = self.in_lease(self.end_scan(lease, &scanned)).await {
-            let code = sql_state(&error);
-            tracing::warn!(job = %lease.job, code, "the end of a scan is not stored: {error}");
-            if failing_since.get_or_insert_with(Instant::now).elapsed() >= self.timing.lease {
-                break;
+            let (job, code) = (lease.job, sql_state(&error));
+            let since = *failing_since.get_or_insert_with(|| {
+                tracing::warn!(%job, code, "the end of a scan is not stored: {error}");
+                Instant::now()
+            });
+            if since.elapsed() < self.timing.lease {
+                tokio::select! {
+                    biased;
+                    () = guard.lost() => {}
+                    () = sleep(self.timing.poll) => continue,
+                }
             }
-            tokio::select! {
-                biased;
-                () = guard.lost() => break,
-                () = sleep(self.timing.poll) => {}
-            }
+            tracing::error!(%job, code, "the end of a scan is given up: {error}");
+            break;
         }
         Ok(())
     }

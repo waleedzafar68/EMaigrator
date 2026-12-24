@@ -8,6 +8,7 @@ mod jobs;
 #[doc(hidden)]
 pub mod ledger;
 mod mail;
+mod metrics;
 #[doc(hidden)]
 pub mod queue;
 mod retention;

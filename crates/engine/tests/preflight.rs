@@ -1044,6 +1044,30 @@ async fn an_end_that_never_passes_uses_the_attempts_up() {
     assert_eq!(called(&fake, "list_messages Inbox"), 3);
 }
 
+/// The end of a scan that the database refuses is tried every `poll`, and says so twice.
+#[tokio::test]
+async fn a_refused_end_of_a_scan_logs_one_warning_and_one_error() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, &["Inbox"], vec![msg(1)]);
+    let job = ready(&db, &[A]).await;
+    refuse_writes(&db, "jobs", "new.status = 'AwaitingApproval'").await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let log = Log::default();
+    let guard = log.catch();
+    let running = start(engine(&db, &fake));
+    assert_eq!(ended(&db, job).await.status, JobStatus::Draft);
+    running.stop().await;
+    drop(guard);
+    let of_the_end = |level| {
+        let lines = lines(&log, level).into_iter();
+        lines
+            .filter(|line| line.contains("the end of a scan"))
+            .count()
+    };
+    // Three claims used the attempts up, and each gave its end up once.
+    assert_eq!((of_the_end("WARN"), of_the_end("ERROR")), (3, 3));
+}
+
 /// The heartbeat fails too, so the lease is given up and the end is not tried again.
 #[tokio::test]
 async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
@@ -1062,19 +1086,27 @@ async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
     let settings = EngineSettings::default();
     let running = start(engine_on(&db.store, &fake, settings, timing));
     block.reached().await;
-    refuse_writes(&db, "work", "true").await;
+    // A sequence keeps its number when the refused write is rolled back. It counts the tries at the
+    // end of the scan, and not those of the heartbeat.
+    let count = "create sequence ends;
+        create function count_end() returns trigger language plpgsql
+            as $$ begin perform nextval('ends'); raise exception 'away'; end $$;
+        create trigger counted before update on work for each row when (new.state = 'done')
+            execute function count_end()";
+    sqlx::raw_sql(count).execute(&db.pool).await.unwrap();
+    refuse_writes(&db, "work", "new.state <> 'done'").await;
     drop(block);
-    let tries = || {
-        log.text()
-            .matches("the end of a scan is not stored")
-            .count()
+    let tries = async || {
+        let text = "select case when is_called then last_value else 0 end from ends";
+        let counted: i64 = sqlx::query_scalar(text).fetch_one(&db.pool).await.unwrap();
+        counted
     };
     // Longer than `give_up`.
     sleep(ms(1_500)).await;
-    let before = tries();
+    let before = tries().await;
     sleep(ms(500)).await;
     assert!(before > 0, "the end was never tried");
-    assert_eq!(tries(), before, "tried without the lease");
+    assert_eq!(tries().await, before, "tried without the lease");
     running.stop().await;
     drop(guard);
     assert_eq!(job_of(&db, job).await.status, JobStatus::PreFlight);

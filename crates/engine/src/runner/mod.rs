@@ -387,6 +387,7 @@ pub(super) fn retry_wait(
 ) -> Result<Duration, MailError> {
     match error.class {
         ErrorClass::Throttled { retry_after } => {
+            crate::metrics::throttled();
             let named = retry_after.filter(|wait| !wait.is_zero());
             Ok(named.unwrap_or(timing.throttle).min(LONGEST_WAIT))
         }

@@ -15,10 +15,10 @@ use std::{
 use async_trait::async_trait;
 use emaigrator_connectors::{Credential, Endpoint};
 use emaigrator_core::{
-    Account, Attachments, DestId, ErrorClass, ErrorCode, Folder, FolderFix, FolderPath, FolderRole,
-    IssueType, ItemKind, ListItem, ListQuery, MailDestination, MailError, MailSource, MessageMeta,
-    MigrationKey, Mode, Opened, ProviderId, Side, SourceRef, TenantId, Window, WriteJournal,
-    WriteRequest, Written, destination_limits, in_scope, resolve_destinations,
+    Account, Attachments, Attempt, DestId, ErrorClass, ErrorCode, Folder, FolderFix, FolderPath,
+    FolderRole, IssueType, ItemKind, ListItem, ListQuery, MailDestination, MailError, MailSource,
+    MessageMeta, MigrationKey, Mode, Opened, ProviderId, Side, SourceRef, TenantId, Window,
+    WriteJournal, WriteRequest, Written, destination_limits, in_scope, resolve_destinations,
 };
 use futures_util::{FutureExt, StreamExt, future::join, stream};
 use sqlx::{PgPool, PgTransaction, types::JsonValue};
@@ -71,9 +71,16 @@ fn database(error: impl Into<StoreError>) -> MailError {
     failure(ErrorClass::Unavailable, "engine:unreachable")
 }
 
-/// Works on one claimed mailbox until it ends, the lease is lost or `stop` fires.
+/// Works on one claimed mailbox until it ends, the lease is lost or `stop` fires. Its span holds
+/// ids and numbers only, because a collector gets it: no address, folder name or subject.
+#[tracing::instrument(
+    name = "mailbox",
+    skip_all,
+    fields(job = %lease.job, mailbox = lease.mailbox.map(tracing::field::display), run = lease.run_no)
+)]
 pub(super) async fn run(engine: Arc<Engine>, lease: Leased, stop: CancellationToken) {
     let Some(mailbox) = lease.mailbox else { return };
+    tracing::debug!("mailbox claimed");
     let timing = engine.timing;
     let (pool, renewed) = (engine.store.pool().clone(), lease.clone());
     let guard = LeaseGuard::start(lease.since, timing, move || {
@@ -121,6 +128,9 @@ pub(super) async fn run(engine: Arc<Engine>, lease: Leased, stop: CancellationTo
     let stored = control::end_mailbox(&hold.engine.store, &hold.lease, end);
     match hold.engine.in_lease(stored).await {
         Ok(Ended::Lost) => tracing::warn!(%mailbox, "the lease was lost at the end"),
+        Ok(ended @ Ended::Closed { .. }) => {
+            tracing::info!(%mailbox, ?end, ?ended, "mailbox finished");
+        }
         Ok(ended) => tracing::info!(%mailbox, ?end, ?ended, "work on a mailbox ended"),
         Err(error) => {
             let code = sql_state(&error);
@@ -395,6 +405,12 @@ impl Hold {
         let changed = self.db(changed).await?;
         self.db(tx.commit()).await?;
         if changed {
+            if added.migrated > 0 {
+                crate::metrics::migrated();
+            }
+            if added.failed > 0 {
+                crate::metrics::parked();
+            }
             let mut progress = lock(&self.progress);
             progress.counts.migrated += added.migrated;
             progress.counts.skipped += added.skipped;
@@ -947,6 +963,9 @@ async fn try_row(
     let Some(attempt) = attempt else {
         return Ok(None);
     };
+    if matches!(attempt, Attempt::Repeat { draft: None }) && row.message_id.is_none() {
+        crate::metrics::possible_duplicate();
+    }
     let write = async {
         let meta = MessageMeta {
             at: row.at.clone(),

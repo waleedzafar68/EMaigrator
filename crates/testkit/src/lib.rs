@@ -5,9 +5,11 @@ mod fault;
 mod graph;
 mod imap;
 mod message;
+mod scan;
 
 pub use db::database;
 pub use fault::Fault;
 pub use graph::{FakeGraph, StoredMessage};
 pub use imap::FakeImap;
 pub use message::message;
+pub use scan::columns_holding;

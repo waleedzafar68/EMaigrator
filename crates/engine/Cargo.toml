@@ -17,6 +17,7 @@ async-trait = "0.1.92"
 base64 = "0.23.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
+metrics = "0.25.1"
 secrecy = "0.10.3"
 serde = "1"
 sha2 = "0.11.3"
@@ -32,6 +33,7 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 emaigrator-testkit.workspace = true
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 tokio = { version = "1.55.0", features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 toml = "1.2.3"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
