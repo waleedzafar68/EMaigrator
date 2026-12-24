@@ -890,6 +890,21 @@ async fn a_search_folder_is_in_the_top_list() {
 }
 
 #[tokio::test]
+async fn apply_then_status_changes_and_answers_with_the_status() {
+    let graph = start().await;
+    let fault = Fault::ApplyThenStatus(503, "1".to_owned());
+    graph.fake.fault("POST /messages", 1, fault);
+    let import = graph
+        .call(Method::POST, "/messages")
+        .header("Content-Type", "text/plain")
+        .body(STANDARD.encode("Subject: s\r\n\r\nb"));
+    let answer = import.send().await.unwrap();
+    assert_eq!(answer.status(), 503);
+    assert_eq!(answer.headers()["Retry-After"], "1");
+    assert_eq!(graph.fake.folder(USER, &["Drafts"]).len(), 1);
+}
+
+#[tokio::test]
 async fn apply_then_drop_changes_and_cuts_the_connection() {
     let graph = start().await;
     let send = || {

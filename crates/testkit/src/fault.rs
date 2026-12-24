@@ -7,5 +7,7 @@ pub enum Fault {
     DropConnection,
     /// The change happens, the answer is lost.
     ApplyThenDrop,
+    /// The change happens, the answer is this status with this `Retry-After`.
+    ApplyThenStatus(u16, String),
     Delay(std::time::Duration),
 }

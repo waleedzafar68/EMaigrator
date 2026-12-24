@@ -296,7 +296,7 @@ impl FakeGraph {
             known.then_some(()),
             "a pattern is `*` or `METHOD path`, the method in capitals",
         );
-        if let Fault::StatusWithRetryAfter(_, after) = &fault {
+        if let Fault::StatusWithRetryAfter(_, after) | Fault::ApplyThenStatus(_, after) = &fault {
             let value = HeaderValue::from_str(after).ok();
             sure(value, "Retry-After is no header value");
         }
@@ -429,6 +429,14 @@ fn fault_reply(status: u16) -> Response {
     oops(status, code, "a scripted fault").into_response()
 }
 
+fn put_off(status: u16, after: &str) -> Response {
+    let mut response = fault_reply(status);
+    if let Ok(after) = HeaderValue::from_str(after) {
+        response.headers_mut().insert(header::RETRY_AFTER, after);
+    }
+    response
+}
+
 /// What Graph checks before it looks at the path.
 fn refuse(shared: &Shared, request: &axum::http::request::Parts, size: usize) -> Result<(), Oops> {
     let path = request.uri.path();
@@ -493,20 +501,18 @@ async fn answer(
     match fault {
         Some(Fault::DropConnection) => done(200),
         Some(Fault::Status(status)) => fault_reply(status),
-        Some(Fault::StatusWithRetryAfter(status, after)) => {
-            let mut response = fault_reply(status);
-            if let Ok(after) = HeaderValue::from_str(&after) {
-                response.headers_mut().insert(header::RETRY_AFTER, after);
-            }
-            response
-        }
+        Some(Fault::StatusWithRetryAfter(status, after)) => put_off(status, &after),
         other => {
             if let Some(Fault::Delay(wait)) = other {
                 tokio::time::sleep(wait).await;
             }
-            match refuse(&shared, &parts, body.len()) {
+            let response = match refuse(&shared, &parts, body.len()) {
                 Ok(()) => next.run(Request::from_parts(parts, Body::from(body))).await,
                 Err(refused) => refused.into_response(),
+            };
+            match other {
+                Some(Fault::ApplyThenStatus(status, after)) => put_off(status, &after),
+                _ => response,
             }
         }
     }

@@ -825,6 +825,61 @@ async fn a_row_never_takes_a_draft_that_another_row_made_late() {
     }
 }
 
+/// The import of A is done, and the answer only says "later".
+async fn put_off(setup: &Setup, a: &Mail, notes: &Notes) {
+    let fault = Fault::ApplyThenStatus(503, "1".into());
+    setup.fake.fault(IMPORT, 1, fault);
+    let before = setup.mark();
+    let done = setup.write(a, Attempt::First, notes).await;
+    let retry_after = Some(Duration::from_secs(1));
+    let class = ErrorClass::Throttled { retry_after };
+    assert_error(done, "graph:503:ServiceUnavailable", class);
+    // The server asked for a wait, so nothing looks for the draft.
+    assert_eq!(calls(&setup.requests(before)), ["POST messages"]);
+    assert_eq!(setup.drafts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_row_never_takes_a_draft_whose_import_was_put_off() {
+    let mail = |text| Mail::new(message(Some(MID), "s", text, &[]), Some(MID));
+    let (a, b) = (mail("text of A"), mail("text of B").elsewhere());
+    let (setup, notes_a, notes_b) = (Setup::new().await, Notes::default(), Notes::default());
+    put_off(&setup, &a, &notes_a).await;
+    created(setup.write(&a, notes_a.repeat(), &notes_a).await);
+
+    setup.fake.fault(IMPORT, 1, Fault::DropConnection);
+    let done = setup.write(&b, Attempt::First, &notes_b).await;
+    assert_error(done, "graph:connection-lost", TRANSIENT);
+    created(setup.write(&b, notes_b.repeat(), &notes_b).await);
+
+    let there = setup.target();
+    let found: Vec<_> = there
+        .iter()
+        .map(|m| (m.migration_key.clone().unwrap(), m.mime.clone()))
+        .collect();
+    let expected = [&a, &b].map(|mail| (mail.key.to_hex(), mail.raw.to_vec()));
+    assert_eq!(found, expected);
+    setup.assert_nothing_deleted();
+}
+
+#[tokio::test]
+async fn the_letter_case_of_a_message_id_makes_no_other_row() {
+    let mail = |id| Mail::new(message(Some(id), "s", "hello", &[]), Some(id));
+    let (a, b) = (mail("<ABC@x>"), mail("<abc@x>").elsewhere());
+    assert_eq!(a.meta.identity, b.meta.identity);
+    // Graph still gets the id as it is.
+    let setup = Setup::new().await;
+    setup.fake.fault(IMPORT, 1, Fault::ApplyThenDrop);
+    created(setup.first(&a).await);
+
+    let (setup, notes) = (Setup::new().await, Notes::default());
+    put_off(&setup, &a, &notes).await;
+    // B cannot know whose draft it finds.
+    setup.fake.fault(IMPORT, 1, Fault::ApplyThenDrop);
+    let done = setup.write(&b, Attempt::First, &notes).await;
+    assert_error(done, "graph:connection-lost", TRANSIENT);
+}
+
 #[tokio::test]
 async fn a_draft_whose_removal_can_still_come_is_not_done() {
     const REMOVE: &str = "POST /permanentDelete";

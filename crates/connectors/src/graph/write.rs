@@ -13,7 +13,7 @@ use bytes::Bytes;
 use emaigrator_core::{
     AttachmentMeta, Attachments, Attempt, DestEntry, DestId, ErrorClass, Folder, FolderRole,
     MailError, MessageMeta, MigrationKey, Part, WriteJournal, WriteRequest, Written,
-    bracketed_message_id, mime, utc_seconds,
+    bracketed_message_id, lower, mime, utc_seconds,
 };
 use futures_core::stream::BoxStream;
 use futures_util::stream;
@@ -58,8 +58,8 @@ pub(super) struct Drafts {
     /// Those of them whose removal got no clear answer. The server can still do it, so such a
     /// draft never counts as finished, also with our key.
     leaving: HashSet<String>,
-    /// By Message-ID the key of the row whose import got no answer and no draft: that draft can
-    /// still come. Empty for several rows.
+    /// By Message-ID in small letters the key of the row whose import got no clear answer and no
+    /// draft: that draft can still come. Empty for several rows.
     awaited: HashMap<String, String>,
 }
 
@@ -272,17 +272,24 @@ impl GraphMailbox {
             Ok(item) => return Ok(DestId(item.id)),
             Err(error) => error,
         };
-        // Also after a 504 and the like, where a gateway lost the answer.
-        if matches!(error.class, ErrorClass::Transient { .. })
+        // A gateway that answers 504, or 503 with a wait, may have passed the import on. So both
+        // classes can leave a draft that another row must not take. During a wait nobody looks.
+        let lost = matches!(error.class, ErrorClass::Transient { .. });
+        if (lost || matches!(error.class, ErrorClass::Throttled { .. }))
             && let Some(id) = meta.message_id.as_deref().and_then(bracketed_message_id)
         {
-            let known = self.drafts().awaited.get(&id).cloned();
+            // As in `IdentityKey`, the letter case does not count.
+            let same = lower(&id);
+            let known = self.drafts().awaited.get(&same).cloned();
             let alone = known.is_none_or(|row| row == key);
-            if alone && let Ok(Some(draft)) = self.lost_draft(&id, start).await {
+            if lost
+                && alone
+                && let Ok(Some(draft)) = self.lost_draft(&id, start).await
+            {
                 return Ok(DestId(draft));
             }
             let row = if alone { key } else { "" };
-            self.drafts().awaited.insert(id, row.to_owned());
+            self.drafts().awaited.insert(same, row.to_owned());
         }
         Err(error)
     }

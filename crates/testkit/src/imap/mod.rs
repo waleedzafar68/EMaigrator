@@ -308,7 +308,10 @@ impl FakeImap {
 
     /// Like [`Self::answer`]. `Delay` waits, then does the command.
     pub fn fault(&self, command: &str, times: usize, fault: Fault) {
-        let status = matches!(fault, Fault::Status(_) | Fault::StatusWithRetryAfter(..));
+        let status = matches!(
+            fault,
+            Fault::Status(_) | Fault::StatusWithRetryAfter(..) | Fault::ApplyThenStatus(..)
+        );
         sure((!status).then_some(()), "IMAP has no status, use `answer`");
         self.plan(command, times, Act::Fault(fault));
     }
