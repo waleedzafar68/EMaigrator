@@ -256,6 +256,49 @@ async fn no_answer_says_what_happened() {
     assert_eq!(answer.err(), Some(NoAnswer::Connect));
 }
 
+/// A throttle costs a message none of its tries, so it must not look like a lost connection.
+#[tokio::test]
+async fn a_throttle_with_a_cut_body_is_still_a_throttle() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    // Answers with the status line and headers in the path, promises 10 bytes and sends 2.
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut text = [0; 4096];
+            let length = socket.read(&mut text).await.unwrap();
+            let text = String::from_utf8_lossy(&text[..length]).into_owned();
+            let path = text.split(' ').nth(1).unwrap();
+            let (status, wait) = path[1..].split_once('/').unwrap();
+            let wait = if wait.is_empty() {
+                String::new()
+            } else {
+                format!("retry-after: {wait}\r\n")
+            };
+            let answer = format!("HTTP/1.1 {status} X\r\n{wait}content-length: 10\r\n\r\nno");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let http = client(&base, SHORT);
+    for (path, status) in [("429/", 429), ("429/7", 429), ("509/", 509), ("503/7", 503)] {
+        let pacer = graph_pacer();
+        let get = request(Method::GET, &format!("{base}/{path}"));
+        let reply = http
+            .send(&pacer, get)
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let wait = path.ends_with('7').then_some(Duration::from_secs(7));
+        assert_eq!((reply.status, reply.retry_after), (status, wait), "{path}");
+        assert_eq!(reply.body, Bytes::new(), "{path}");
+        assert!(pacer.blocked_until().is_some(), "{path}");
+    }
+    for path in ["200/", "500/7", "503/"] {
+        let get = request(Method::GET, &format!("{base}/{path}"));
+        let answer = http.send(&graph_pacer(), get).await;
+        assert_eq!(answer.err(), Some(NoAnswer::Lost), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn an_upload_part_carries_no_sign_in() {
     let (base, seen) = server().await;

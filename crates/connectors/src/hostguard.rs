@@ -32,9 +32,14 @@ fn is_public_v4(address: Ipv4Addr) -> bool {
             | [100, 64..=127, ..]
             | [169, 254, ..]
             | [172, 16..=31, ..]
-            | [192, 0, 0, _]
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
             | [192, 168, ..]
             | [198, 18..=19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            // Azure answers its own virtual machines here.
+            | [168, 63, 129, 16]
     )
 }
 
@@ -58,32 +63,31 @@ async fn resolve_with(
     settings: &ImapSettings,
     lookup: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
 ) -> Result<Vec<SocketAddr>, MailError> {
-    let malformed = || error(ErrorClass::Fatal, "imap:config");
-    let not_in_a_host = |c: char| c.is_control() || "/@\\ ?#%".contains(c);
-    if host.trim().is_empty() || host.contains(not_in_a_host) {
-        return Err(malformed());
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    let literal = bare.parse::<IpAddr>().ok();
+    let name = host.strip_suffix('.').unwrap_or(host);
+    // A name that no server can have. DNS would only say "no answer", and the runner would try again.
+    if literal.is_none()
+        && (name.len() > 253 || name.contains(not_in_a_name) || name.split('.').any(str::is_empty))
+    {
+        return Err(error(ErrorClass::Fatal, "imap:config"));
     }
     let blocked = || error(ErrorClass::Fatal, "imap:host-blocked");
     if ![993, 143].contains(&port) && !settings.allowed_ports.contains(&port) {
         return Err(blocked());
     }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(address) = bare.parse::<IpAddr>() {
+    if let Some(address) = literal {
         return if is_public(address) {
             Ok(vec![SocketAddr::new(address, port)])
         } else {
             Err(blocked())
         };
     }
-    // Not an address, so this is `host:port` or a typing error.
-    if host.contains(':') {
-        return Err(malformed());
-    }
     // System resolvers read `127.1` and `0x7f000001` as addresses.
-    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+    let last = name.rsplit('.').next().unwrap_or(name);
     if last.bytes().all(|b| b.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x") {
         return Err(blocked());
     }
@@ -99,6 +103,19 @@ async fn resolve_with(
         return Err(blocked());
     }
     Ok(addresses)
+}
+
+fn not_in_a_name(c: char) -> bool {
+    // Characters without a width come along when a name is copied from a page.
+    let no_width = matches!(
+        c,
+        '\u{ad}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+    );
+    no_width || c.is_whitespace() || c.is_control() || "/@\\?#%:[]".contains(c)
 }
 
 fn error(class: ErrorClass, code: &str) -> MailError {
@@ -170,34 +187,17 @@ mod tests {
                 "{host}"
             );
         }
-        for host in [
-            "imap.zoho.com/evil",
-            "user@imap.zoho.com",
-            "imap.zoho.com ",
-            "",
-            " ",
-            "a\\b",
-            "a\tb",
-            "a\rb",
-            "a\nb",
-            "a?b",
-            "a#b",
-            "imap.zoho.com\0",
-            "imap.zoho.com:993",
-            "127.0.0.1:993",
-            "fe80::1%en0",
-            "2606:4700:4700::1111%en0",
-        ] {
-            assert_eq!(
-                dns(host, 993, &none, &[PUBLIC]).await,
-                (Err("Fatal imap:config".to_owned()), 0),
-                "{host:?}"
-            );
-        }
 
         // A name: every answer must be public.
         let name = "imap.example.com";
-        assert_eq!(dns(name, 993, &none, &[PUBLIC]).await, (public.clone(), 1));
+        let longest = "a.".repeat(127);
+        for name in [name, "imap.example.com.", &longest] {
+            assert_eq!(
+                dns(name, 993, &none, &[PUBLIC]).await,
+                (public.clone(), 1),
+                "{name}"
+            );
+        }
         for answers in [
             &["127.0.0.1"][..],
             &["169.254.169.254"],
@@ -243,6 +243,47 @@ mod tests {
         ] {
             let expected = Ok(vec![address.parse().unwrap()]);
             assert_eq!(dns(host, 993, &none, &[]).await, (expected, 0), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn g84_a_malformed_host_is_never_looked_up() {
+        let none = settings(&[]);
+        for host in [
+            "imap.zoho.com/evil",
+            "user@imap.zoho.com",
+            "imap.zoho.com ",
+            "",
+            " ",
+            "a\\b",
+            "a\tb",
+            "a\rb",
+            "a\nb",
+            "a?b",
+            "a#b",
+            "[imap.zoho.com]",
+            "[]",
+            "[",
+            "a..b",
+            ".a",
+            ".",
+            "imap.zoho.com..",
+            "imap.zoho.com\u{200b}",
+            "imap\u{ad}.zoho.com",
+            "\u{feff}imap.zoho.com",
+            "imap.zoho.com\u{a0}",
+            &format!("{}aa", "a.".repeat(126)),
+            "imap.zoho.com\0",
+            "imap.zoho.com:993",
+            "127.0.0.1:993",
+            "fe80::1%en0",
+            "2606:4700:4700::1111%en0",
+        ] {
+            assert_eq!(
+                dns(host, 993, &none, &[PUBLIC]).await,
+                (Err("Fatal imap:config".to_owned()), 0),
+                "{host:?}"
+            );
         }
     }
 
@@ -302,6 +343,11 @@ mod tests {
             "169.253.255.255 169.254.0.0 169.254.255.255 169.255.0.0",
             "172.15.255.255 172.16.0.0 172.31.255.255 172.32.0.0",
             "191.255.255.255 192.0.0.0 192.0.0.255 192.0.1.0",
+            "192.0.1.255 192.0.2.0 192.0.2.255 192.0.3.0",
+            "192.88.98.255 192.88.99.0 192.88.99.255 192.88.100.0",
+            "198.51.99.255 198.51.100.0 198.51.100.255 198.51.101.0",
+            "203.0.112.255 203.0.113.0 203.0.113.255 203.0.114.0",
+            "168.63.129.15 168.63.129.16 168.63.129.16 168.63.129.17",
             "192.167.255.255 192.168.0.0 192.168.255.255 192.169.0.0",
             "198.17.255.255 198.18.0.0 198.19.255.255 198.20.0.0",
             "223.255.255.255 224.0.0.0 255.255.255.255",

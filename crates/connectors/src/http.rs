@@ -56,8 +56,10 @@ impl Http {
                 .ok_or_else(|| StartError("a base address is not valid".to_owned()))
         };
         let graph = parse(&urls.graph)?;
+        // The proxy variables of the environment, such as `HTTPS_PROXY`, are obeyed on purpose.
         let client = Client::builder()
             .redirect(Policy::none())
+            // Over HTTP/2 the library would send a refused POST again by itself.
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(30))
             .timeout(timeout)
@@ -124,15 +126,21 @@ impl Http {
         let retry_after = headers
             .get(RETRY_AFTER)
             .and_then(|value| retry_after(value.to_str().ok()?, SystemTime::now()));
-        // Before the body, which can still fail.
-        if matches!(status, 429 | 509) || status == 503 && retry_after.is_some() {
+        let throttled = matches!(status, 429 | 509) || status == 503 && retry_after.is_some();
+        if throttled {
             pacer.throttled(retry_after);
         }
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            // The status says enough, and a throttle must not count as a lost connection.
+            Err(_) if throttled => Bytes::new(),
+            Err(error) => return Err(no_answer(error)),
+        };
         Ok(Reply {
             status,
             retry_after,
             headers,
-            body: response.bytes().await.map_err(no_answer)?,
+            body,
         })
     }
 }

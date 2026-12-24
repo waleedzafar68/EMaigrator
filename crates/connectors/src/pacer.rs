@@ -60,6 +60,9 @@ impl Rates {
 pub struct Pacer {
     rates: Rates,
     slots: Arc<Semaphore>,
+    /// Held while a caller waits for its tokens: first come, first served. Without it smaller
+    /// requests take the tokens that a large one waits for, for ever.
+    turn: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -116,6 +119,7 @@ impl Pacer {
         Arc::new(Self {
             rates,
             slots: Arc::new(Semaphore::new(rates.open)),
+            turn: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 requests: rates.burst,
                 bytes: rates.byte_burst,
@@ -136,6 +140,7 @@ impl Pacer {
         let bytes = bytes as f64;
         // `ok`: it fails only for a closed semaphore, and nothing closes this one.
         let slot = Arc::clone(&self.slots).acquire_owned().await.ok();
+        let _turn = self.turn.lock().await;
         loop {
             let taken = self.lock().take(&self.rates, f64::from(requests), bytes);
             match taken {
@@ -336,6 +341,44 @@ mod tests {
             "{took:?}"
         );
         assert_eq!(pacer.slots.available_permits(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_place_in_the_queue_takes_nothing() {
+        let pacer = Pacer::new(TEN_A_SECOND);
+        drop(pacer.acquire(20, 0).await);
+        let other = Arc::clone(&pacer);
+        let first = tokio::spawn(async move { timed(&other, 20, 0).await });
+        tokio::task::yield_now().await;
+        // Behind `first`, which needs 2 s.
+        let short = Duration::from_millis(100);
+        let second = tokio::time::timeout(short, pacer.acquire(1, 0));
+        assert!(second.await.is_err());
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        // 0.1 s have passed, and 1.4 s more for the other 14.
+        let took = timed(&pacer, 15, 0).await;
+        assert!(
+            (Duration::from_millis(1390)..Duration::from_millis(1410)).contains(&took),
+            "{took:?}"
+        );
+        assert_eq!(pacer.slots.available_permits(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn core_new_12_a_large_request_is_not_overtaken_for_ever() {
+        let pacer = Pacer::new(Rates::graph(&LimitSettings::default()));
+        let other = Arc::clone(&pacer);
+        let small = tokio::spawn(async move {
+            loop {
+                drop(other.acquire(1, 1_000_000).await);
+            }
+        });
+        // Until the small ones have used up the burst.
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        let large = tokio::time::timeout(Duration::from_mins(1), pacer.acquire(1, 3_932_160));
+        assert!(large.await.is_ok());
+        small.abort();
     }
 
     #[tokio::test(start_paused = true)]
