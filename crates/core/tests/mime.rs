@@ -1,0 +1,261 @@
+#![allow(clippy::unwrap_used)]
+
+use bytes::Bytes;
+use emaigrator_core::mime::{SplitError, attachments, body_text, parts, split};
+use emaigrator_core::{AttachmentMeta, Part, RawMessage};
+
+const TEXT: &str = "Content-Type: text/plain; charset=utf-8\r\n\r\nHello";
+const EMPTY_TEXT: &str = "Content-Type: text/plain; charset=utf-8\r\n\r\n";
+
+/// A `multipart/mixed` message with a folded subject, a preamble and an epilogue.
+fn mixed(children: &[&str]) -> String {
+    let mut out = String::from(
+        "From: a@example.com\r\nSubject: Quarterly\r\n numbers\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\nThe preamble.\r\n",
+    );
+    for child in children {
+        out.push_str("--b1\r\n");
+        out.push_str(child);
+        out.push_str("\r\n");
+    }
+    out.push_str("--b1--\r\nThe epilogue.\r\n");
+    out
+}
+
+/// An attachment of `n` bytes.
+fn pdf(name: &str, n: usize) -> String {
+    format!(
+        "Content-Type: application/pdf; name=\"{name}\"\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{}",
+        "x".repeat(n)
+    )
+}
+
+fn raw(text: &str) -> RawMessage {
+    RawMessage(Bytes::copy_from_slice(text.as_bytes()))
+}
+
+fn cut(message: &str, max: usize) -> (String, Vec<Part>) {
+    let (rest, cut) = split(&raw(message), max).ok().unwrap();
+    assert!(rest.len() <= max);
+    (String::from_utf8(rest.to_vec()).unwrap(), cut)
+}
+
+fn failure(message: &str, max: usize) -> Option<SplitError> {
+    split(&raw(message), max).err()
+}
+
+fn names(list: &[AttachmentMeta]) -> Vec<&str> {
+    list.iter()
+        .filter_map(|meta| meta.name.as_deref())
+        .collect()
+}
+
+fn offer() -> String {
+    format!(
+        "Subject: Offer 2024\r\nContent-Type: multipart/mixed; boundary=\"in\"\r\n\r\n\
+         --in\r\nContent-Type: text/plain\r\n\r\n{}\r\n--in\r\n{}\r\n--in--\r\n",
+        "y".repeat(4000),
+        pdf("inside.pdf", 100)
+    )
+}
+
+#[test]
+fn largest_first_and_the_rest_keeps_its_bytes() {
+    let (small, big) = (pdf("small.pdf", 500), pdf("big.pdf", 5000));
+    let message = mixed(&[TEXT, &small, &big]);
+
+    let (rest, cut_parts) = cut(&message, 2000);
+    assert_eq!(rest, mixed(&[TEXT, &small]));
+    assert_eq!(cut_parts.len(), 1);
+    assert_eq!(cut_parts[0].name, "big.pdf");
+    assert_eq!(cut_parts[0].content_type, "application/pdf");
+    assert_eq!(cut_parts[0].bytes.len(), 5000);
+    assert!(!cut_parts[0].inline);
+
+    let (same, nothing) = cut(&message, message.len());
+    assert_eq!(same, message);
+    assert!(nothing.is_empty());
+
+    let bare = message.replace("\r\n", "\n");
+    let (rest, _) = cut(&bare, 2000);
+    assert_eq!(rest, mixed(&[TEXT, &small]).replace("\r\n", "\n"));
+}
+
+#[test]
+fn graph_new_6_an_attached_mail_can_be_cut() {
+    let attached = format!("Content-Type: message/rfc822\r\n\r\n{}", offer());
+    let (rest, cut_parts) = cut(&mixed(&[TEXT, &attached]), 1000);
+    assert_eq!(rest, mixed(&[TEXT]));
+    assert_eq!(cut_parts.len(), 1);
+    assert_eq!(cut_parts[0].name, "Offer 2024");
+    assert_eq!(cut_parts[0].content_type, "message/rfc822");
+    assert_eq!(cut_parts[0].bytes, offer().as_bytes());
+}
+
+#[test]
+fn graph_new_6_a_body_that_is_one_file_can_be_cut() {
+    let message = format!(
+        "From: a@example.com\r\nSubject: scan\r\n folded\r\n\
+         Content-Type: application/pdf;\r\n name=\"scan.pdf\"\r\n\
+         content-transfer-encoding: base64\r\nX-Last: yes\r\n\r\n{}\r\n",
+        "JVBERi0x".repeat(200)
+    );
+    let (rest, cut_parts) = cut(&message, 1000);
+    assert_eq!(
+        rest,
+        format!("From: a@example.com\r\nSubject: scan\r\n folded\r\nX-Last: yes\r\n{EMPTY_TEXT}")
+    );
+    assert_eq!(cut_parts.len(), 1);
+    assert_eq!(cut_parts[0].name, "scan.pdf");
+    assert_eq!(cut_parts[0].bytes, "%PDF-1".repeat(200).as_bytes());
+}
+
+#[test]
+fn a_multipart_never_stays_empty() {
+    let message = mixed(&[&pdf("a.pdf", 3000), &pdf("b.pdf", 3000)]);
+    let (rest, cut_parts) = cut(&message, 400);
+    assert_eq!(rest, mixed(&[EMPTY_TEXT]));
+    assert_eq!(cut_parts.len(), 2);
+}
+
+#[test]
+fn graph_new_8_sealed_mail_is_found_at_any_depth() {
+    let file = pdf("a.pdf", 3000);
+    let multipart = |kind: &str| {
+        format!(
+            "Content-Type: multipart/{kind}; boundary=\"s\"\r\n\r\n\
+             --s\r\n{TEXT}\r\n--s\r\n{file}\r\n--s--\r\n"
+        )
+    };
+    let mut sealed = Vec::new();
+    for kind in ["signed", "encrypted"] {
+        sealed.push(multipart(kind));
+        sealed.push(mixed(&[&multipart(kind), &file]));
+    }
+    for kind in ["application/pkcs7-mime", "Application/X-PKCS7-MIME"] {
+        sealed.push(format!("Content-Type: {kind}\r\n\r\n{}", "x".repeat(3000)));
+    }
+    for message in &sealed {
+        assert_eq!(
+            failure(message, 1000),
+            Some(SplitError::Sealed),
+            "{message}"
+        );
+        assert_eq!(cut(message, message.len()).0, *message);
+    }
+
+    let attached = format!(
+        "Content-Type: message/rfc822\r\n\r\nSubject: inner\r\n{}",
+        multipart("signed")
+    );
+    let (rest, cut_parts) = cut(&mixed(&[TEXT, &attached]), 1000);
+    assert_eq!(rest, mixed(&[TEXT]));
+    assert_eq!(cut_parts[0].name, "inner");
+}
+
+#[test]
+fn mail_new_13_an_attached_mail_is_an_attachment() {
+    let listed = |head: &str, mail: &str| {
+        let attached = format!("Content-Type: message/rfc822{head}\r\n\r\n{mail}");
+        attachments(&raw(&mixed(&[TEXT, &attached])))
+    };
+    assert_eq!(
+        listed("", &offer()),
+        [AttachmentMeta {
+            name: Some("Offer 2024".into()),
+            content_type: Some("message/rfc822".into()),
+            size: Some(offer().len() as u64),
+        }]
+    );
+    assert_eq!(
+        names(&listed("; name=\"kept.eml\"", &offer())),
+        ["kept.eml"]
+    );
+    assert_eq!(names(&listed("", "From: a@b.c\r\n\r\nhi")), ["attachment"]);
+}
+
+#[test]
+fn other_vectors() {
+    // split
+    let long = format!("{TEXT}{}", "z".repeat(5000));
+    assert_eq!(
+        failure(&mixed(&[&long]), 1000),
+        Some(SplitError::StillTooLarge)
+    );
+    assert_eq!(failure(&long, 1000), Some(SplitError::StillTooLarge));
+    assert_eq!(
+        failure("no header and no blank line", 3),
+        Some(SplitError::NotMime)
+    );
+    assert_eq!(
+        cut("no header and no blank line", 100).0,
+        "no header and no blank line"
+    );
+
+    let photo = format!(
+        "Content-Type: image/jpeg; name=\"IMG_1.jpg\"\r\nContent-Disposition: inline\r\n\
+         Content-ID: <p1@x>\r\n\r\n{}",
+        "j".repeat(3000)
+    );
+    let (_, cut_parts) = cut(&mixed(&[TEXT, &photo]), 1000);
+    assert!(cut_parts[0].inline);
+    assert_eq!(cut_parts[0].content_id.as_deref(), Some("p1@x"));
+
+    // A message that ends without its closing line: the last file can still be cut.
+    let whole = mixed(&[TEXT, &pdf("a.pdf", 3000)]);
+    let truncated = whole.split("\r\n--b1--").next().unwrap();
+    let (rest, cut_parts) = cut(truncated, 1000);
+    assert!(truncated.starts_with(&rest));
+    assert_eq!(cut_parts[0].bytes.len(), 3000);
+
+    // What cannot be cut or decoded safely stays.
+    let uuencoded = pdf("u.pdf", 3000).replace(
+        "\r\n\r\n",
+        "\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n",
+    );
+    assert_eq!(
+        failure(&mixed(&[TEXT, &uuencoded]), 1000),
+        Some(SplitError::StillTooLarge)
+    );
+    let glued = mixed(&[TEXT, &pdf("a.pdf", 3000)]).replace("x\r\n--b1--", "x--b1--");
+    assert_eq!(failure(&glued, 1000), Some(SplitError::StillTooLarge));
+    // Past the parser's part limit the last part holds everything that follows.
+    let mut many = vec![TEXT.to_owned(); 9_998];
+    many.push(pdf("a.pdf", 3000));
+    many.extend([TEXT.to_owned(), TEXT.to_owned()]);
+    let many = mixed(&many.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(
+        failure(&many, many.len() - 1000),
+        Some(SplitError::StillTooLarge)
+    );
+
+    // attachments
+    let calendar = "Content-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR";
+    let csv =
+        "Content-Type: text/csv\r\nContent-Disposition: attachment; filename=\"t.csv\"\r\n\r\na,b";
+    let logo = "Content-Type: image/png\r\nContent-ID: <c1>\r\n\r\npng";
+    let list = attachments(&raw(&mixed(&[TEXT, calendar, csv, logo])));
+    assert_eq!(names(&list), ["t.csv", "c1"]);
+
+    // body_text
+    let html = "Content-Type: text/html\r\n\r\n<p>Hi</p>";
+    assert_eq!(body_text(&raw(html)), "<p>Hi</p>");
+    assert_eq!(body_text(&raw(&mixed(&[html, TEXT]))), "Hello");
+    let latin = "Content-Type: text/plain; charset=iso-8859-1\r\n\
+                 Content-Transfer-Encoding: quoted-printable\r\n\r\nGr=FC=DFe";
+    assert_eq!(body_text(&raw(latin)), "Grüße");
+    assert_eq!(body_text(&raw(&pdf("a.pdf", 3))), "");
+    assert_eq!(body_text(&raw("Subject: x\r\n\r\nplain")), "plain");
+
+    // parts
+    let message = mixed(&[&pdf("a.pdf", 3), &pdf("a.pdf", 4), &pdf("b.pdf", 5)]);
+    let wanted = ["A.pdf", "gone.pdf"].map(|name| AttachmentMeta {
+        name: Some(name.into()),
+        content_type: Some("application/pdf".into()),
+        size: None,
+    });
+    let found = parts(&raw(&message), &wanted);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].name.as_str(), found[0].bytes.len()), ("a.pdf", 3));
+}

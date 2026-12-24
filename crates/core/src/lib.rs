@@ -7,6 +7,7 @@ mod folder;
 mod identity;
 mod limits;
 mod message;
+pub mod mime;
 mod preflight;
 mod who;
 
