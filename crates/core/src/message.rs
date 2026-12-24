@@ -45,7 +45,8 @@ pub enum Attachments {
 }
 
 /// Has no body field, on purpose (CORE-17).
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// `Debug` leaves out identity, message id, subject, labels and attachments: people write them, and `WriteRequest` prints this type.
+#[derive(Clone, PartialEq, Eq)]
 pub struct MessageMeta {
     pub at: SourceRef,
     pub identity: IdentityKey,
@@ -57,6 +58,17 @@ pub struct MessageMeta {
     pub size: Option<u64>,
     pub attachments: Attachments,
     pub kind: ItemKind,
+}
+impl fmt::Debug for MessageMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageMeta")
+            .field("at", &self.at)
+            .field("received_at", &self.received_at)
+            .field("flags", &self.flags)
+            .field("size", &self.size)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// RFC 822 bytes as the server sent them. Lives in memory only. `Debug` prints the length.

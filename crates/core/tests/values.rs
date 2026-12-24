@@ -1,11 +1,10 @@
 //! The vectors of the value types. A key is stored for good: a vector here does not change.
-#![allow(clippy::unwrap_used)]
 
 use bytes::Bytes;
 use emaigrator_core::{
-    Account, AttachmentMeta, AuthMethod, Flags, FolderPath, FolderRole, IdentityFields,
-    IdentityKey, MigrationKey, Opened, RawMessage, SourceRef, TenantId, bracketed_message_id,
-    in_scope, known_role, missing_attachments,
+    Account, AttachmentMeta, Attachments, AuthMethod, Flags, FolderPath, FolderRole,
+    IdentityFields, IdentityKey, ItemKind, MessageMeta, MigrationKey, Opened, RawMessage,
+    SourceRef, TenantId, bracketed_message_id, in_scope, known_role, missing_attachments,
 };
 use time::{OffsetDateTime, macros::datetime};
 use uuid::Uuid;
@@ -82,6 +81,8 @@ fn message_id_vectors() {
 fn field_vectors() {
     let full = "h2:b6f97df9d2b759ed6f12a95fe8414c74bab584d89831d7ed922aaa57120e9dca";
     assert_eq!(h2(&F), full);
+    let to = " Bob@Example.COM ";
+    assert_eq!(h2(&IdentityFields { to, ..F }), full);
     let elsewhere = Some(datetime!(2026-01-02 05:04:05.000 +2));
     assert_eq!(
         h2(&IdentityFields {
@@ -90,10 +91,8 @@ fn field_vectors() {
         }),
         full
     );
-    assert_eq!(
-        h2(&IdentityFields { date: None, ..F }),
-        "h2:b4386d4f1ba8786864b0de9a7b9ea57a5153be09668760e69b472b7c8812845a"
-    );
+    let undated = "h2:b4386d4f1ba8786864b0de9a7b9ea57a5153be09668760e69b472b7c8812845a";
+    assert_eq!(h2(&IdentityFields { date: None, ..F }), undated);
     assert_eq!(
         h2(&pair("", "")),
         "h2:2c34ce1df23b838c5abf2a7f6437cca3d3067ed509ff25f11df6b11b582b51eb"
@@ -106,12 +105,10 @@ fn field_vectors() {
         h2(&pair("a", "b|c")),
         "h2:b779fe994363bc4ea1af39f491aca45b9d482d4a9b7e966f257cf18d78544189"
     );
-    // A date that has no UTC form must not panic.
+    // A date that has no UTC form must not panic, and counts as no date.
     let beyond: OffsetDateTime = datetime!(9999-12-31 23:00 -2);
-    h2(&IdentityFields {
-        date: Some(beyond),
-        ..F
-    });
+    let date = Some(beyond);
+    assert_eq!(h2(&IdentityFields { date, ..F }), undated);
 }
 
 #[test]
@@ -214,6 +211,7 @@ fn g21_scope_filter_matches_the_exact_path_in_any_case() {
     assert!(in_scope(&path(&["projects"]), &projects, &[]));
     assert!(!in_scope(&path(&["Projects", "Sub"]), &projects, &[]));
     assert!(!in_scope(&path(&["Projects"]), &projects, &projects));
+    assert!(in_scope(&path(&["Projects", "Sub"]), &[], &projects));
     assert!(in_scope(&path(&["Anything"]), &[], &[]));
     assert!(!in_scope(&path(&["PROJECTS"]), &[], &projects));
     assert!(!in_scope(&path(&["A", "B"]), &[path(&["A/B"])], &[]));
@@ -262,7 +260,25 @@ fn g88_debug_never_prints_an_address() {
         flags: Flags::default(),
         labels: Vec::new(),
     };
-    for shown in [format!("{opened:?}"), format!("{F:?}")] {
+    let meta = MessageMeta {
+        at: SourceRef("7:42".into()),
+        identity: IdentityKey::stored("mid:x@host".into()),
+        message_id: Some("<x@host>".into()),
+        received_at: None,
+        subject: Some("Numbers for x@host".into()),
+        flags: Flags::default(),
+        labels: vec!["x@host".into()],
+        size: Some(11),
+        attachments: Attachments::Known(vec![AttachmentMeta {
+            name: Some("x@host.pdf".into()),
+            content_type: None,
+            size: None,
+        }]),
+        kind: ItemKind::Mail,
+    };
+    let shown_meta = format!("{meta:?}");
+    assert!(shown_meta.contains("7:42"), "{shown_meta}");
+    for shown in [format!("{opened:?}"), format!("{F:?}"), shown_meta] {
         assert!(!shown.contains('@'), "{shown}");
         assert!(!shown.contains("Numbers"), "{shown}");
     }
@@ -335,5 +351,10 @@ fn missing_attachments_vector() {
     let png = file("b.png", "image/png");
     let source = [pdf.clone(), png.clone(), pdf.clone()];
     let dest = [file(" A.PDF", "Application/PDF")];
-    assert_eq!(missing_attachments(&source, &dest), [png, pdf]);
+    assert_eq!(missing_attachments(&source, &dest), [png, pdf.clone()]);
+    let other_type = [file("a.pdf", "text/plain")];
+    assert_eq!(
+        missing_attachments(std::slice::from_ref(&pdf), &other_type),
+        [pdf]
+    );
 }
