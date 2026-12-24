@@ -83,10 +83,14 @@ async fn mailbox(db: &Db) -> TestBox {
 
 impl TestBox {
     async fn save(&mut self, source: &str, dest: &str) -> FolderRow {
+        self.save_as(source, dest, FolderRole::Inbox).await
+    }
+
+    async fn save_as(&mut self, source: &str, dest: &str, role: FolderRole) -> FolderRow {
         let folder = Folder {
             path: path(source),
             native: source.to_owned(),
-            role: FolderRole::Inbox,
+            role,
             selectable: true,
             hidden: false,
             count: None,
@@ -97,7 +101,13 @@ impl TestBox {
     }
 
     /// What the runner does with one listing that gives the entries of `bad` as unreadable. The answer is that of `close_gone`.
-    async fn list_with(&mut self, run: i32, chunk: usize, bad: &[&str], all: &[Mail<'_>]) -> u64 {
+    async fn list_rows(
+        &mut self,
+        run: i32,
+        chunk: usize,
+        bad: &[&str],
+        mut all: Vec<NewRow>,
+    ) -> u64 {
         let (c, folder) = (&mut *self.c, self.folder);
         let mut numbers = Numbers::default();
         for reference in bad {
@@ -106,8 +116,9 @@ impl TestBox {
                 .await
                 .unwrap();
         }
-        for chunk in all.chunks(chunk) {
-            let chunk = chunk.iter().copied().map(mail).collect();
+        while !all.is_empty() {
+            let later = all.split_off(chunk.min(all.len()));
+            let chunk = std::mem::replace(&mut all, later);
             ledger::seed_chunk(c, self.mailbox, folder, run, &mut numbers, chunk)
                 .await
                 .unwrap();
@@ -117,6 +128,11 @@ impl TestBox {
             .unwrap()
         {}
         ledger::close_gone(c, folder, run).await.unwrap()
+    }
+
+    async fn list_with(&mut self, run: i32, chunk: usize, bad: &[&str], all: &[Mail<'_>]) -> u64 {
+        let all = all.iter().copied().map(mail).collect();
+        self.list_rows(run, chunk, bad, all).await
     }
 
     async fn list(&mut self, run: i32, chunk: usize, all: &[Mail<'_>]) -> u64 {
@@ -271,6 +287,32 @@ async fn g25_same_message_in_two_folders_gets_two_rows() {
         .await
         .unwrap();
     assert_eq!(run, Some(2));
+
+    // Every role comes back as it was.
+    m = mailbox(&db).await;
+    let roles = [
+        (FolderRole::Inbox, "inbox"),
+        (FolderRole::Sent, "sent"),
+        (FolderRole::Drafts, "drafts"),
+        (FolderRole::Trash, "trash"),
+        (FolderRole::Junk, "junk"),
+        (FolderRole::Archive, "archive"),
+        (FolderRole::Outbox, "outbox"),
+        (FolderRole::All, "all"),
+        (FolderRole::Flagged, "flagged"),
+        (FolderRole::Important, "important"),
+        (FolderRole::None, "none"),
+    ];
+    for (role, word) in roles {
+        let saved = m.save_as("Inbox", "Inbox", role).await;
+        assert_eq!((saved.id, saved.role), (m.folder, role));
+        let stored: String = sqlx::query_scalar("select role from folders where id = $1")
+            .bind(m.folder)
+            .fetch_one(&mut *m.c)
+            .await
+            .unwrap();
+        assert_eq!(stored, word);
+    }
 }
 
 #[tokio::test]
@@ -506,8 +548,12 @@ async fn a_message_that_comes_back_gets_its_old_row() {
     );
     assert_eq!(m.open().await, []);
 
-    // A size that is unknown on either side counts as the same.
-    for (stored, listed) in [(None, Some(10)), (Some(10), None)] {
+    // An unknown size is the same only as another unknown size.
+    let sized = |reference, size| NewRow {
+        size,
+        ..mail((ID, reference, 0))
+    };
+    for (stored, listed, number) in [(None, Some(10), 8), (Some(10), None, 8), (None, None, 7)] {
         let known = [KnownRow {
             identity: IdentityKey::from_message_id(ID).unwrap(),
             occurrence: 7,
@@ -515,15 +561,41 @@ async fn a_message_that_comes_back_gets_its_old_row() {
             size: stored,
             gone: false,
         }];
-        let message = NewRow {
-            size: listed,
-            ..mail((ID, "9:9", 10))
-        };
         let mut numbers = Numbers::default();
-        assert!(numbers.take(vec![message], &known).is_empty());
+        let chunk = vec![sized("9:9", listed)];
+        assert!(numbers.take(chunk, &known).is_empty());
         let numbered = numbers.rest(&known);
         assert_eq!(numbered.len(), 1);
-        assert_eq!(numbered[0].0, 7);
+        assert_eq!(numbered[0].0, number, "{stored:?} {listed:?}");
+    }
+
+    // Else the new message would take the row of the copied one, and never be copied.
+    for chunk in [1000, 1] {
+        m = mailbox(&db).await;
+        m.list(1, chunk, &[(ID, "9:1", 10)]).await;
+        m.copy(1).await;
+        let later = vec![sized("9:3", None), sized("9:2", Some(10))];
+        m.list_rows(2, chunk, &[], later).await;
+        assert_eq!(
+            m.rows().await,
+            [row(1, "9:2", "Migrated"), row(2, "9:3", "Pending")]
+        );
+    }
+
+    // A later listing fills in an unknown size, and none takes a known one away.
+    m = mailbox(&db).await;
+    for (run, listed, stored) in [
+        (1, None, None),
+        (2, Some(10), Some(10)),
+        (3, None, Some(10)),
+    ] {
+        m.list_rows(run, 1000, &[], vec![sized("9:1", listed)])
+            .await;
+        let open = ledger::open_rows(&mut m.c, m.mailbox, m.folder, 0)
+            .await
+            .unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].size, stored, "run {run}");
     }
 }
 
@@ -733,6 +805,24 @@ async fn an_unreadable_entry_is_a_failure_only_while_it_is_one() {
     m.list(1, 1000, &one).await;
     m.list_with(1, 1000, &["9:1"], &[]).await;
     assert_eq!(m.rows().await, [row(1, "9:1", "Pending")]);
+
+    // Another listing of the run already ended the row as gone. The entry is there after all.
+    m = mailbox(&db).await;
+    m.list(1, 1000, &one).await;
+    assert_eq!(m.list(2, 1000, &[]).await, 1);
+    m.list_with(2, 1000, &["9:1"], &[]).await;
+    assert_eq!(
+        m.rows().await,
+        [row(1, "9:1", "Skipped"), row(1, "9:1", "Failed")]
+    );
+    let code: Option<String> = sqlx::query_scalar(
+        "select error_code from ledger where folder_id = $1 and status = 'Failed'",
+    )
+    .bind(m.folder)
+    .fetch_one(&mut *m.c)
+    .await
+    .unwrap();
+    assert_eq!(code.as_deref(), Some("imap:unreadable"));
 
     // One listing gives the entry both ways, because its pages moved. The message counts.
     m = mailbox(&db).await;

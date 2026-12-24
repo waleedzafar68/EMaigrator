@@ -2,11 +2,15 @@
 //!
 //! Every function takes a connection, so the caller chooses the transaction. No database error is caught here.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+};
 
 use emaigrator_core::{
     Attempt, DestId, ErrorCode, Folder, FolderPath, FolderRole, IdentityKey, SourceRef,
 };
+use serde::Serialize;
 use sqlx::{PgConnection, types::JsonValue};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -137,9 +141,9 @@ impl Numbers {
             .drain(..count)
             .map(|message| {
                 let (highest, free) = known.entry(message.identity.clone()).or_default();
-                let fits = |row: &&KnownRow| {
-                    row.size.is_none() || message.size.is_none() || row.size == message.size
-                };
+                // An unknown size never fits a known one: a new message could take the row of a
+                // copied one, and never be copied.
+                let fits = |row: &&KnownRow| row.size == message.size;
                 let number = if let Some(index) = free.iter().position(fits) {
                     free.remove(index).occurrence
                 } else {
@@ -210,8 +214,7 @@ pub async fn save_folder(
         mailbox,
         JsonValue::from(folder.path.segments()),
         folder.native,
-        // The stored word of a role is its name in lower case.
-        format!("{:?}", folder.role).to_lowercase(),
+        fmt::from_fn(|f| folder.role.serialize(f)).to_string(),
         JsonValue::from(dest.segments())
     )
     .fetch_one(c)
@@ -331,7 +334,7 @@ pub async fn seed(
     Ok(())
 }
 
-/// Stores nothing when this run already has a row for the reference, or when its message is Migrated.
+/// Stores nothing when this run already has a row for the reference that did not end as gone, or when its message is Migrated.
 pub async fn seed_failed(
     c: &mut PgConnection,
     mailbox: Uuid,

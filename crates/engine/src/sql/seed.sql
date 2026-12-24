@@ -5,6 +5,7 @@ insert into ledger (mailbox_id, folder_id, run_no, identity_key, occurrence, sou
 select $1, $2, $3, u.* from unnest($4::text[], $5::int[], $6::text[], $7::text[], $8::bigint[], $9::timestamptz[], $10::text[]) as u
 on conflict (folder_id, identity_key, occurrence) do update
 set source_ref = excluded.source_ref,
+    size_bytes = coalesce(ledger.size_bytes, excluded.size_bytes),
     status     = case when ledger.status = 'Failed' or ledger.error_code = 'engine:source-gone' then 'Pending' else ledger.status end,
     error_code = case when ledger.status = 'Failed' or ledger.error_code = 'engine:source-gone' then null else ledger.error_code end,
     run_no     = case when ledger.status in ('Migrated','Skipped') and ledger.error_code is distinct from 'engine:source-gone'
