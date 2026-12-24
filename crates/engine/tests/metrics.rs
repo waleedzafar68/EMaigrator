@@ -7,9 +7,15 @@
 
 mod common;
 
-use common::{Fake, approved, db, msg, ready, run_to_end};
+use std::{sync::Arc, time::Duration};
+
+use common::{Db, Fake, Msg, approved, db, engine, finished, msg, ready, run_to_end};
 use emaigrator_core::{ErrorClass, ErrorCode, JobStatus, MailError};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use sqlx::AssertSqlSafe;
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const A: (&str, &str) = ("a@old.example.com", "x@new.example.com");
 
@@ -70,4 +76,125 @@ async fn g47_counters_move_with_the_ledger() {
     second.store.approve(second.me, job, vec![]).await.unwrap();
     assert_eq!(run_to_end(&second, &fake, job).await, JobStatus::Completed);
     assert_eq!(counts(), [4, 2, 1, 1]);
+}
+
+/// An approved job of one message.
+async fn one(message: Msg) -> (Db, Arc<Fake>, Uuid) {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(A.0, &["Inbox"], vec![message]);
+    let job = approved(&db, &[A]).await;
+    (db, fake, job)
+}
+
+fn bare() -> Msg {
+    let mut message = msg(1);
+    message.message_id = None;
+    message
+}
+
+fn passing() -> MailError {
+    error(ErrorClass::Transient { retry_after: None })
+}
+
+/// The commit of a transaction that leaves a row like this is refused. A sequence keeps its number
+/// when the transaction is rolled back, so it says that this happened.
+async fn refuse_commit(db: &Db, when: &str) {
+    let text = format!(
+        "create sequence refusals;
+         create function refuse() returns trigger language plpgsql
+             as $$ begin perform nextval('refusals'); raise exception 'away'; end $$;
+         create constraint trigger refused after update on ledger deferrable initially deferred
+             for each row when ({when}) execute function refuse()"
+    );
+    sqlx::raw_sql(AssertSqlSafe(text))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+/// Runs the job until the database has refused a commit, then stops.
+async fn until_refused(db: &Db, fake: &Arc<Fake>) {
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(engine(db, fake).run(stop.clone()));
+    let refused = async {
+        let text = "select is_called from refusals";
+        while !sqlx::query_scalar::<_, bool>(text)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let came = timeout(Duration::from_secs(20), refused).await;
+    assert!(came.is_ok(), "no commit was refused");
+    stop.cancel();
+    running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_row_that_is_done_before_the_write_ends_is_not_counted() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let page = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (db, fake, job) = one(msg(1)).await;
+    let block = fake.block("write 1");
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(engine(&db, &fake).run(stop.clone()));
+    block.reached().await;
+    let done = "update ledger set status = 'Migrated', dest_id = 'x'";
+    sqlx::query(done).execute(&db.pool).await.unwrap();
+    drop(block);
+    assert_eq!(finished(&db, job).await, JobStatus::Completed);
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    // All four are there from the start of the engine, so that an `increase()` sees the first one.
+    let page = page.render();
+    for name in [
+        "emaigrator_messages_migrated",
+        "emaigrator_ratelimit_429",
+        "emaigrator_dlq_parked",
+        "emaigrator_messages_possible_duplicate",
+    ] {
+        assert!(
+            page.lines().any(|line| line == format!("{name} 0")),
+            "{page}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_row_whose_commit_is_refused_is_not_counted_as_migrated() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let page = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (db, fake, _) = one(msg(1)).await;
+    refuse_commit(&db, "new.status = 'Migrated'").await;
+    until_refused(&db, &fake).await;
+    assert_eq!(fake.mail_in(A.1, &["Inbox"]).len(), 1, "it was written");
+    assert_eq!(count(&page, "emaigrator_messages_migrated"), 0);
+}
+
+#[tokio::test]
+async fn a_repeat_whose_start_is_refused_is_not_counted_as_possible_duplicate() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let page = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (db, fake, _) = one(bare()).await;
+    fake.fail("write 1", 1, passing());
+    refuse_commit(&db, "new.status = 'Writing' and new.attempts > 1").await;
+    until_refused(&db, &fake).await;
+    assert_eq!(count(&page, "emaigrator_messages_possible_duplicate"), 0);
+}
+
+#[tokio::test]
+async fn a_repeat_that_knows_its_draft_is_not_counted_as_possible_duplicate() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let page = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (db, fake, job) = one(bare()).await;
+    fake.fail("answer to write 1", 1, passing());
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+    assert_eq!(count(&page, "emaigrator_messages_migrated"), 1);
+    assert_eq!(count(&page, "emaigrator_messages_possible_duplicate"), 0);
 }

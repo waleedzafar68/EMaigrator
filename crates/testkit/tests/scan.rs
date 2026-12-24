@@ -8,12 +8,14 @@ async fn core_new_18_scan_finds_a_marker_in_bytea_text_and_json() {
     sqlx::raw_sql(
         "create table t (a text, b jsonb, c bytea, d bytea);
          insert into t values ('x body-canary-7319 x', '{\"k\": \"body-canary-7319\"}',
-             convert_to('x body-canary-7319 x', 'UTF8'), 'nothing')",
+             convert_to('x body-canary-7319 x', 'UTF8'), 'nothing');
+         create table \"T 2\" (\"A b\" text[], e character varying);
+         insert into \"T 2\" values (array['body-canary-7319'], 'body-canary-7319')",
     )
     .execute(&pool)
     .await
     .unwrap();
     let (found, read) = columns_holding(&pool, "body-canary-7319").await;
-    assert_eq!(found, ["t.a", "t.b", "t.c"]);
-    assert_eq!(read, 4);
+    assert_eq!(found, ["T 2.A b", "T 2.e", "t.a", "t.b", "t.c"]);
+    assert_eq!(read, 6);
 }

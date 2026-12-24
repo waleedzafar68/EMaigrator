@@ -37,6 +37,7 @@ fn database(error: impl Into<StoreError>) -> MailError {
 impl Engine {
     /// One claimed scan: under its lease until it ends, the lease is lost, `stop` fires or the scan
     /// is out of date.
+    #[tracing::instrument(name = "scan", skip_all, fields(job = %lease.job))]
     pub(super) async fn preflight(&self, lease: &Leased, stop: &CancellationToken) -> R<()> {
         let timing = self.timing;
         let (pool, renewed) = (self.store.pool().clone(), lease.clone());

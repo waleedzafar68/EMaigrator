@@ -181,6 +181,7 @@ impl Engine {
         let mut bell = None;
         let mut failing = false;
         let mut worked = Instant::now();
+        crate::metrics::register();
         while !stop.is_cancelled() {
             if bell.is_none() {
                 bell = self.in_lease(self.bell()).await.ok();

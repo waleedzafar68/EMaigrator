@@ -7,7 +7,10 @@ use emaigrator_core::TelemetrySettings;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
-use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
+use opentelemetry_sdk::{
+    Resource,
+    trace::{Sampler, SdkTracerProvider},
+};
 use tracing::{Subscriber, level_filters::LevelFilter};
 use tracing_subscriber::{
     Layer, Registry,
@@ -17,6 +20,7 @@ use tracing_subscriber::{
     registry::LookupSpan,
     util::SubscriberInitExt,
 };
+use url::Url;
 
 /// Dropping it sends the last spans.
 pub struct Telemetry(Option<SdkTracerProvider>);
@@ -59,6 +63,7 @@ pub fn init(settings: &TelemetrySettings, verbose: bool) -> Result<Telemetry, St
     all.try_init()
         .map_err(|_| "telemetry: a log subscriber is set already".to_owned())?;
     // The hook of Rust prints the text of a panic, and that may hold a piece of a message.
+    // A panic inside a library names only the file of the library.
     std::panic::set_hook(Box::new(|panic| {
         let at = panic.location();
         let (file, line) = (at.map(Location::file), at.map(Location::line));
@@ -107,16 +112,26 @@ where
 
 fn traces(endpoint: &str) -> Result<SdkTracerProvider, String> {
     let bad = || "telemetry.otlp_endpoint: is not an address such as http://host:4318".to_owned();
-    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+    let address = Url::parse(endpoint).map_err(|_| bad())?;
+    let refused = !matches!(address.scheme(), "http" | "https")
+        // The library sends no `Authorization` header for them.
+        || !address.username().is_empty()
+        || address.password().is_some()
+        || address.query().is_some()
+        || address.fragment().is_some()
+        || address.path().trim_end_matches('/').ends_with("/v1/traces");
+    if refused {
         return Err(bad());
     }
     // The library adds this path only to an address that it read from the environment itself.
-    let url = format!("{}/v1/traces", endpoint.trim_end_matches('/'));
+    let url = format!("{}/v1/traces", address.as_str().trim_end_matches('/'));
     let exporter = SpanExporter::builder().with_http().with_endpoint(url);
     let exporter = exporter.build().map_err(|_| bad())?;
     // Empty, not the default one: that one reads `OTEL_` variables (R-40).
     let resource = Resource::builder_empty().with_service_name("emaigrator");
     Ok(SdkTracerProvider::builder()
+        // Said here, or `OTEL_TRACES_SAMPLER` could switch the export off without a sign.
+        .with_sampler(Sampler::AlwaysOn)
         .with_batch_exporter(exporter)
         .with_resource(resource.build())
         .build())

@@ -21,6 +21,7 @@ use emaigrator::telemetry::{init, subscriber};
 use emaigrator_connectors::Credential;
 use emaigrator_core::{AuthMethod, ErrorClass, ErrorCode, JobStatus, MailError, TelemetrySettings};
 use emaigrator_engine::{NewConnection, Scope};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
@@ -29,6 +30,8 @@ const NEW: &str = "x@new.example.com";
 const PASSWORD: &str = "pw-canary-7319";
 /// Says that this process is the child that `child_logs_one_event` describes.
 const CHILD: &str = "TELEMETRY_CHILD";
+/// The `otlp_endpoint` of the child, when it has one.
+const ENDPOINT: &str = "TELEMETRY_ENDPOINT";
 
 async fn collector() -> MockServer {
     let server = MockServer::start().await;
@@ -59,7 +62,11 @@ fn child_logs_one_event() {
     if std::env::var_os(CHILD).is_none() {
         return;
     }
-    let telemetry = init(&TelemetrySettings::default(), false).unwrap();
+    let settings = TelemetrySettings {
+        otlp_endpoint: std::env::var(ENDPOINT).ok(),
+        ..TelemetrySettings::default()
+    };
+    let telemetry = init(&settings, false).unwrap();
     // A span, so that a trace export that should not be there would have something to send.
     tracing::info_span!(target: "emaigrator", "child")
         .in_scope(|| tracing::info!(target: "emaigrator", "one event"));
@@ -100,16 +107,29 @@ async fn core_new_2_a_secret_value_reaches_no_output() {
     assert!(log.text().starts_with('{'), "{}", log.text());
 
     // Refused before anything is set, and without the value.
-    let bad = TelemetrySettings {
-        otlp_endpoint: Some("grpc://collector-7319:4317".into()),
-        ..TelemetrySettings::default()
-    };
-    let refused = init(&bad, false).err().unwrap();
-    assert!(
-        refused.starts_with("telemetry.otlp_endpoint: "),
-        "{refused}"
-    );
-    assert!(!refused.contains("7319"), "{refused}");
+    for address in [
+        "collector-7319:4318",
+        "grpc://collector-7319:4317",
+        "http://user@collector-7319:4318",
+        "http://:pw@collector-7319:4318",
+        "http://collector-7319:4318?key=x",
+        "http://collector-7319:4318#x",
+        "http://collector-7319:4318/v1/traces",
+        "http://collector-7319:4318/otlp/v1/traces/",
+    ] {
+        let bad = TelemetrySettings {
+            otlp_endpoint: Some(address.into()),
+            ..TelemetrySettings::default()
+        };
+        let refused = init(&bad, false).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some("telemetry.otlp_endpoint: is not an address such as http://host:4318"),
+            "{address}"
+        );
+    }
+    // An empty one means off.
+    child(&[(ENDPOINT, "")]);
 
     let (out, errors) = child(&[]);
     assert!(!out.contains("one event"), "{out}");
@@ -146,7 +166,11 @@ async fn g47_a_run_sends_the_mailbox_span_to_the_trace_endpoint() {
     drop(std::panic::take_hook());
     let (db, fake) = (db().await, Fake::new());
     fake.put(OLD, &["Inbox"], vec![msg(1)]);
-    let job = approved(&db, &[(OLD, NEW)]).await;
+    let job = ready(&db, &[(OLD, NEW)]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let scanned = common::engine(&db, &fake).run_job(job, CancellationToken::new());
+    assert_eq!(scanned.await.unwrap(), JobStatus::AwaitingApproval);
+    db.store.approve(db.me, job, vec![]).await.unwrap();
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     // The counters are on the page of `metrics_listen`.
     let address = settings.metrics_listen.take().unwrap();
@@ -175,11 +199,27 @@ async fn g47_a_run_sends_the_mailbox_span_to_the_trace_endpoint() {
         // Traces only: the lines of the log stay on standard error (R-40).
         assert!(!holds(&request.body, "mailbox finished"));
     }
+    let sent = |text: &str| requests.iter().any(|r| holds(&r.body, text));
+    assert!(sent("emaigrator"));
+    // The name of a span, as protobuf writes it: field 5, its length, the text.
+    assert!(sent("*\u{7}mailbox") && sent("*\u{4}scan"));
+    assert!(sent(&job.to_string()));
+
+    // No `OTEL_` variable stops the export or adds to it.
+    let third = collector().await;
+    child(&[
+        (ENDPOINT, &third.uri()),
+        ("OTEL_TRACES_SAMPLER", "always_off"),
+        ("OTEL_RESOURCE_ATTRIBUTES", "owner=attribute-7319"),
+    ]);
+    let requests = third.received_requests().await.unwrap();
     assert!(
-        requests
-            .iter()
-            .any(|r| holds(&r.body, "emaigrator") && holds(&r.body, "mailbox"))
+        !requests.is_empty(),
+        "the sampler of the environment was used"
     );
+    for request in &requests {
+        assert!(!holds(&request.body, "attribute-7319"));
+    }
 
     child(&[
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &other.uri()),
@@ -193,6 +233,9 @@ async fn g50_default_logs_hold_no_sql_and_no_double_line() {
     let (db, fake) = (db().await, Fake::new());
     fake.put(OLD, &["Inbox"], (1..=10).map(msg).collect());
     let job = approved(&db, &[(OLD, NEW)]).await;
+    // The first claim gives the mailbox back: that is no end of it.
+    let away = failure(ErrorClass::Transient { retry_after: None }, "imap:timeout");
+    fake.fail(&format!("source {OLD}"), 4, away);
     let log = Log::default();
     let writer = log.clone();
     let settings = TelemetrySettings::default();
@@ -210,6 +253,10 @@ async fn g50_default_logs_hold_no_sql_and_no_double_line() {
         assert!(!text.contains(sql), "{sql}: {text}");
     }
     assert_eq!(text.matches("mailbox finished").count(), 1, "{text}");
+    assert_eq!(text.matches("work on a mailbox ended").count(), 1, "{text}");
+    let mailbox = db.store.mailboxes(db.me, job).await.unwrap()[0].id;
+    let span = format!("mailbox{{job={job} mailbox={mailbox} run=1}}");
+    assert!(text.contains(&span), "{span}: {text}");
     // A debug line of ours is for `verbose` only.
     assert!(!text.contains("mailbox claimed"), "{text}");
 
@@ -264,7 +311,7 @@ async fn canary_job(db: &Db, fake: &Arc<Fake>) -> Uuid {
     db.store.set_scope(db.me, job, stored).await.unwrap();
     db.store.start_preflight(db.me, job).await.unwrap();
     let engine = common::engine(db, fake);
-    let scanned = engine.run_job(job, tokio_util::sync::CancellationToken::new());
+    let scanned = engine.run_job(job, CancellationToken::new());
     assert_eq!(scanned.await.unwrap(), JobStatus::AwaitingApproval);
     db.store.approve(db.me, job, vec![]).await.unwrap();
     job
