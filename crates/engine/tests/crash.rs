@@ -13,6 +13,7 @@ use std::{
     env,
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader},
+    panic::AssertUnwindSafe,
     process::{Child, Command, Stdio, exit},
     sync::{
         Arc,
@@ -24,13 +25,14 @@ use std::{
 
 use async_trait::async_trait;
 use common::{Db, FAST, approved, db, finished, settings, store};
-use durable::{Durable, create, totals};
+use durable::{Durable, create, go, totals};
 use emaigrator_connectors::{ConnectorFactory, Endpoint};
 use emaigrator_core::{
-    EngineSettings, JobStatus, MailDestination, MailError, MailSource, Probe, RetentionSettings,
-    Side,
+    EngineSettings, FolderPath, IdentityKey, JobStatus, MailDestination, MailError, MailSource,
+    MigrationKey, Probe, RetentionSettings, Side,
 };
 use emaigrator_engine::{Engine, Store, StoreError, Timing, queue};
+use futures_util::FutureExt;
 use secrecy::ExposeSecret;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
@@ -47,6 +49,21 @@ const DATABASE: &str = "CRASH_DATABASE";
 const STOP_AT: &str = "CRASH_STOP_AT";
 const DELAY: &str = "CRASH_DELAY_MS";
 const MESSAGES: &str = "CRASH_MESSAGES";
+/// `copies_per_mailbox`.
+const COPIES: &str = "CRASH_COPIES";
+/// `Timing::lease`, else that of `FAST`.
+const LEASE: &str = "CRASH_LEASE_MS";
+/// `Timing::heartbeat` and `Timing::give_up`, else those of `FAST`.
+const GUARD: &str = "CRASH_GUARD_MS";
+
+/// For every engine of the test process: on a busy machine it could else lose its lease, and the next
+/// claim may then leave a draft behind (CONTRACTS section 6). The child processes keep `FAST`, so the
+/// lease of a dead one ends after 1 s.
+const PATIENT: Timing = Timing {
+    lease: Duration::from_secs(60),
+    give_up: Duration::from_secs(45),
+    ..FAST
+};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -63,18 +80,29 @@ async fn child_worker() {
         _ = io::copy(&mut io::stdin(), &mut io::sink());
         exit(1)
     });
-    let number = |name| env::var(name).unwrap().parse::<usize>().unwrap();
+    let number = |name| Some(env::var(name).ok()?.parse::<usize>().unwrap());
+    let time = |name| number(name).map(|n| ms(n as u64));
     let pool = PgPoolOptions::new().max_connections(2);
     let pool = pool.connect(&url).await.unwrap();
     let ends = Durable {
         writer: "child".into(),
         stop_at: env::var(STOP_AT).ok(),
-        delay: ms(number(DELAY) as u64),
-        ..durable(&pool, number(MESSAGES))
+        delay: time(DELAY).unwrap(),
+        ..durable(&pool, number(MESSAGES).unwrap())
     };
+    let timing = Timing {
+        lease: time(LEASE).unwrap_or(FAST.lease),
+        heartbeat: time(GUARD).unwrap_or(FAST.heartbeat),
+        give_up: time(GUARD).unwrap_or(FAST.give_up),
+        ..FAST
+    };
+    let mut settings = EngineSettings::default();
+    if let Some(copies) = number(COPIES) {
+        settings.copies_per_mailbox = copies;
+    }
     let job = "select id from jobs";
     let job = sqlx::query_scalar(job).fetch_one(&pool).await.unwrap();
-    let engine = engine(store(&pool).await, ends.clone(), FAST);
+    let engine = engine_with(store(&pool).await, ends.clone(), settings, timing);
     println!("up");
     let ended = engine.run_job(job, CancellationToken::new()).await;
     // The job may be over before this process begins. Every other error is a fault.
@@ -90,18 +118,17 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(db: &Db, stop_at: Option<&str>, delay: u64, messages: usize) -> Self {
+    /// `more`: further variables, such as `STOP_AT`.
+    fn start(db: &Db, delay: u64, messages: usize, more: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env::current_exe().unwrap());
         command
             .args(["--exact", "child_worker", "--nocapture"])
             .env(DATABASE, settings(&db.pool).url.expose_secret())
             .env(DELAY, delay.to_string())
             .env(MESSAGES, messages.to_string())
+            .envs(more.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        if let Some(point) = stop_at {
-            command.env(STOP_AT, point);
-        }
         let mut process = command.spawn().unwrap();
         let output = BufReader::new(process.stdout.take().unwrap());
         let (send, lines) = unbounded_channel();
@@ -165,12 +192,21 @@ fn durable(pool: &PgPool, messages: usize) -> Durable {
     }
 }
 
-fn engine(store: Store, ends: impl ConnectorFactory + 'static, timing: Timing) -> Arc<Engine> {
+fn engine(db: &Db, ends: impl ConnectorFactory + 'static) -> Arc<Engine> {
+    engine_with(db.store.clone(), ends, EngineSettings::default(), PATIENT)
+}
+
+fn engine_with(
+    store: Store,
+    ends: impl ConnectorFactory + 'static,
+    settings: EngineSettings,
+    timing: Timing,
+) -> Arc<Engine> {
     Engine::with_timing(
         store,
         Arc::new(ends),
         None,
-        EngineSettings::default(),
+        settings,
         RetentionSettings::default(),
         "http://localhost:8080".into(),
         timing,
@@ -206,21 +242,23 @@ impl Running {
 
 /// The next worker: an engine in this process, to the end of the job.
 async fn finish(db: &Db, job: Uuid, ends: Durable) -> JobStatus {
-    start(engine(db.store.clone(), ends, FAST))
-        .end(db, job)
-        .await
+    start(engine(db, ends)).end(db, job).await
 }
 
 // ---------- what the tests ask ----------
 
 /// Asks every 10 ms. Fails after 40 s.
 async fn until(what: &str, check: impl AsyncFn() -> bool) {
+    until_in(ms(40_000), what, check).await;
+}
+
+async fn until_in(limit: Duration, what: &str, check: impl AsyncFn() -> bool) {
     let wait = async {
         while !check().await {
             sleep(ms(10)).await;
         }
     };
-    let came = timeout(ms(40_000), wait).await;
+    let came = timeout(limit, wait).await;
     assert!(came.is_ok(), "never came: {what}");
 }
 
@@ -242,8 +280,32 @@ async fn one_job() -> (Db, Uuid) {
 }
 
 const MIGRATED: &str = "select count(*) from ledger where status = 'Migrated'";
-/// Drafts too.
-const BY_CHILD: &str = "select count(*) from outside.mail where writer = 'child'";
+
+/// What the child wrote: everything, and only what is filed.
+async fn by_child(db: &Db) -> (i64, i64) {
+    let rows = "select count(*), count(folder) from outside.mail where writer = 'child'";
+    sqlx::query_as(rows).fetch_one(&db.pool).await.unwrap()
+}
+
+/// Ledger rows whose stored id is that of their own message in the right folder, for folder 1 and 2.
+async fn at_home(db: &Db) -> [usize; 2] {
+    let rows = "select identity_key, occurrence, source_path ->> 0, key
+                from ledger join folders on folders.id = folder_id
+                join outside.mail on mail.id = dest_id and mail.folder = source_path ->> 0";
+    let rows: Vec<(String, i32, String, String)> =
+        sqlx::query_as(rows).fetch_all(&db.pool).await.unwrap();
+    ["1", "2"].map(|name| {
+        let is_own = |(identity, occurrence, folder, key): &&(String, i32, String, String)| {
+            let (identity, path) = (
+                IdentityKey::stored(identity.clone()),
+                FolderPath(vec![name.into()]),
+            );
+            let own = MigrationKey::new(&identity, &path, occurrence.unsigned_abs());
+            folder == name && *key == own.to_hex()
+        };
+        rows.iter().filter(is_own).count()
+    })
+}
 
 /// What the ledger, the queue and the job hold.
 const STATE: &str = "select concat_ws('; ',
@@ -359,79 +421,84 @@ fn crashes() -> [Crash; 10] {
 
 #[tokio::test]
 async fn g17_every_crash_point_ends_with_each_message_once() {
-    // Every point runs, also after a wrong one.
     let mut wrong = Vec::new();
     for (index, crash) in crashes().into_iter().enumerate() {
         let point = format!("point {}, {}", index + 1, crash.at);
-        let (db, job) = one_job().await;
-        if crash.at == "commit" {
-            let trigger = sqlx::raw_sql(WAITS_FOR_PARENT).execute(&db.pool);
-            trigger.await.unwrap();
-        }
-        let mut worker;
-        let mut held = None;
-        if let Some(lock) = crash.lock {
-            let mut session = db.pool.acquire().await.unwrap();
-            sqlx::raw_sql(lock).execute(&mut *session).await.unwrap();
-            held = Some(session);
-            worker = Worker::start(&db, None, 0, 20);
-            // Of this database only: the other tests use the same server.
-            let waits = "select (select count(*) from ledger where status = 'Migrated') = 20
-                and exists (select 1 from pg_locks join pg_stat_activity using (pid)
-                            where not granted and pg_stat_activity.datname = current_database())";
-            until(&point, async || ask(&db, waits).await).await;
-        } else {
-            worker = Worker::start(&db, Some(crash.at), 0, 20);
-            worker.says(&format!("at {}", crash.at)).await;
-        }
-        assert!(worker.is_alive(), "{point}");
-        worker.kill();
-        let state: String = ask(&db, STATE).await;
-        let left = totals(&db.pool).await;
-        println!("{point}: {state}; at the destination {left:?}");
-        assert_eq!((state, left), (crash.state, crash.left), "{point}");
-        if let Some(session) = held {
-            // Closed, not given back: the lock ends with its session.
-            session.close().await.unwrap();
-        }
-
-        if crash.at == "end" {
-            // Ten looks at the queue: the next worker finds nothing to do.
-            let rows = "select to_jsonb(j)::text || to_jsonb(m)::text from jobs j, mailboxes m";
-            let before: String = ask(&db, rows).await;
-            let idle = start(engine(db.store.clone(), durable(&db.pool, 20), FAST));
-            sleep(10 * FAST.poll).await;
-            idle.stop().await;
-            assert_eq!(ask::<String>(&db, rows).await, before);
-        }
-        // Folder 1 was listed before the kill: a worker that lists it again stops there for ever.
-        let trap = (crash.at == "list:2").then(|| "list:1".to_owned());
-        let next = Durable {
-            stop_at: trap,
-            ..durable(&db.pool, 20)
-        };
-        let status = finish(&db, job, next).await;
-        let end = totals(&db.pool).await;
-        let rows: i64 = ask(&db, "select count(*) from ledger").await;
-        let migrated: i64 = ask(&db, MIGRATED).await;
-        let by_child: i64 = ask(&db, BY_CHILD).await;
-        let writes = "select attempts from ledger where source_ref = '5'";
-        let writes: i32 = ask(&db, writes).await;
-        println!("{point}: {status:?} with {end:?}, {by_child} by the dead worker");
-        let seen = (status, end, rows, migrated, by_child, writes);
-        let right = (
-            JobStatus::Completed,
-            crash.end,
-            20,
-            20,
-            crash.by_child,
-            crash.writes,
-        );
-        if seen != right {
-            wrong.push(format!("{point}: {seen:?}, not {right:?}"));
+        // Every point runs, also after a wrong one. The panic has printed what was wrong.
+        let done = AssertUnwindSafe(crash_and_finish(&point, crash));
+        if done.catch_unwind().await.is_err() {
+            wrong.push(point);
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+async fn crash_and_finish(point: &str, crash: Crash) {
+    let (db, job) = one_job().await;
+    if crash.at == "commit" {
+        let trigger = sqlx::raw_sql(WAITS_FOR_PARENT).execute(&db.pool);
+        trigger.await.unwrap();
+    }
+    let mut worker;
+    let mut held = None;
+    if let Some(lock) = crash.lock {
+        let mut session = db.pool.acquire().await.unwrap();
+        sqlx::raw_sql(lock).execute(&mut *session).await.unwrap();
+        held = Some(session);
+        worker = Worker::start(&db, 0, 20, &[]);
+        // Of this database only: the other tests use the same server.
+        let waits = "select (select count(*) from ledger where status = 'Migrated') = 20
+            and exists (select 1 from pg_locks join pg_stat_activity using (pid)
+                        where not granted and pg_stat_activity.datname = current_database())";
+        until(point, async || ask(&db, waits).await).await;
+        if crash.at == "lock_job" {
+            // The job comes before the item (CONTRACTS section 5, lock order). A heartbeat holds the item
+            // for a moment, so this asks again.
+            let free = "select exists (select 1 from work where kind = 'mailbox'
+                                       for update skip locked)";
+            until("a free item", async || ask(&db, free).await).await;
+        }
+    } else {
+        worker = Worker::start(&db, 0, 20, &[(STOP_AT, crash.at)]);
+        worker.says(&format!("at {}", crash.at)).await;
+    }
+    assert!(worker.is_alive(), "{point}");
+    worker.kill();
+    let state: String = ask(&db, STATE).await;
+    let left = totals(&db.pool).await;
+    println!("{point}: {state}; at the destination {left:?}");
+    assert_eq!((state, left), (crash.state, crash.left), "{point}");
+    if let Some(session) = held {
+        // Closed, not given back: the lock ends with its session.
+        session.close().await.unwrap();
+    }
+
+    if crash.at == "end" {
+        // Ten looks at the queue: the next worker finds nothing to do.
+        let rows = "select to_jsonb(j)::text || to_jsonb(m)::text from jobs j, mailboxes m";
+        let before: String = ask(&db, rows).await;
+        let idle = start(engine(&db, durable(&db.pool, 20)));
+        sleep(10 * PATIENT.poll).await;
+        idle.stop().await;
+        assert_eq!(ask::<String>(&db, rows).await, before);
+    }
+    // Folder 1 was listed before the kill: a worker that lists it again stops there for ever.
+    let trap = (crash.at == "list:2").then(|| "list:1".to_owned());
+    let next = Durable {
+        stop_at: trap,
+        ..durable(&db.pool, 20)
+    };
+    let status = finish(&db, job, next).await;
+    let end = totals(&db.pool).await;
+    let (by_child, _) = by_child(&db).await;
+    println!("{point}: {status:?} with {end:?}, {by_child} by the dead worker");
+    assert_eq!((status, end), (JobStatus::Completed, crash.end), "{point}");
+    assert_eq!(by_child, crash.by_child, "{point}");
+    let rows: i64 = ask(&db, "select count(*) from ledger").await;
+    assert_eq!((rows, ask::<i64>(&db, MIGRATED).await), (20, 20), "{point}");
+    assert_eq!(at_home(&db).await, [12, 8], "{point}");
+    let writes = "select attempts from ledger where source_ref = '5'";
+    assert_eq!(ask::<i32>(&db, writes).await, crash.writes, "{point}");
 }
 
 #[tokio::test]
@@ -445,13 +512,15 @@ async fn killed_at_random_moments_every_message_arrives_once() {
     // The first child waits for an old lease too, as all the others do.
     let old = queue::claim(db.store.pool(), "old", FAST.lease, Some(job)).await;
     assert!(old.unwrap().is_some());
-    // A child copies for 1.1 s at most: 1.8 s less what is left of the old lease. So five of them cannot
-    // finish 400 messages at 15 ms each, and there are always five kills or more.
+    // Five kills are certain, unless a kill itself comes late. A child copies four messages at once and
+    // each takes 96 ms, so it files 76 at most in the 1.8 s after `up`, and five of them 380 of the 400.
+    // That holds also when a child starts so slowly that the old lease has ended before `up`. Else it
+    // waits up to 1 s for that lease.
     let mut kills = 0;
     for turn in 0..10 {
         let mut random = DefaultHasher::new();
         (seed, turn).hash(&mut random);
-        let mut worker = Worker::start(&db, None, 15, 400);
+        let mut worker = Worker::start(&db, 96, 400, &[(COPIES, "4")]);
         worker.says("up").await;
         sleep(ms(1100 + random.finish() % 701)).await;
         if !worker.is_alive() {
@@ -473,34 +542,41 @@ async fn killed_at_random_moments_every_message_arrives_once() {
     assert_eq!(status, JobStatus::Completed);
 }
 
+/// Stops a worker that has message 6 in its hands and wakes it when the next worker has claimed the
+/// mailbox. What the sleeper had written then, what it has written at the end, and `totals`.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_frozen_worker_writes_nothing_after_waking() {
+async fn freeze(more: &[(&str, &str)]) -> ((i64, i64), (i64, i64), (i64, i64, i64)) {
     let (db, job) = one_job().await;
-    let mut worker = Worker::start(&db, None, 500, 20);
-    // From here on it waits for 500 ms with message 6 in its hands.
-    let sixth =
-        "select exists (select 1 from ledger where source_ref = '6' and status = 'Writing')";
-    until("message 6", async || ask(&db, sixth).await).await;
-    worker.signal("-STOP");
+    let more = [&[(STOP_AT, "entry:6")], more].concat();
+    let mut worker = Worker::start(&db, 0, 20, &more);
+    worker.says("at entry:6").await;
+    // A worker that sleeps inside a transaction keeps its row locked until the database ends the
+    // transaction after 30 s. That is a test of its own in `queue.rs`, so here it sleeps outside of one.
+    let open = "select query from pg_stat_activity where datname = current_database()
+                and backend_type = 'client backend' and xact_start is not null and pid <> pg_backend_pid()";
+    loop {
+        worker.signal("-STOP");
+        sleep(ms(20)).await;
+        let open = sqlx::query_scalar::<_, String>(open).fetch_optional(&db.pool);
+        let Some(query) = open.await.unwrap() else {
+            break;
+        };
+        println!("stopped inside a transaction, once more: {query}");
+        worker.signal("-CONT");
+        sleep(ms(10)).await;
+    }
+    go(&db.pool).await;
 
-    // A long lease: on a slow machine the sleeper could else claim the mailbox again, and rightly so.
-    let timing = Timing {
-        lease: ms(60_000),
-        give_up: ms(45_000),
-        ..FAST
-    };
     let ends = Durable {
         delay: ms(50),
         ..durable(&db.pool, 20)
     };
-    let next = start(engine(db.store.clone(), ends, timing));
+    let next = start(engine(&db, ends));
     let mine = format!(":{}", std::process::id());
     let owner = "select coalesce(lease_owner, '') from work where kind = 'mailbox'";
     let is_mine = async || ask::<String>(&db, owner).await.ends_with(&mine);
     until("a claim by the next worker", is_mine).await;
-    let before: i64 = ask(&db, BY_CHILD).await;
-    assert!((5..20).contains(&before), "{before}");
+    let before = by_child(&db).await;
     worker.signal("-CONT");
 
     assert_eq!(next.end(&db, job).await, JobStatus::Completed);
@@ -512,9 +588,25 @@ async fn a_frozen_worker_writes_nothing_after_waking() {
     };
     timeout(ms(30_000), wait).await.unwrap();
     assert!(worker.process.wait().unwrap().success());
-    assert_eq!(ask::<i64>(&db, BY_CHILD).await, before);
-    let (filed, distinct, _) = totals(&db.pool).await;
-    assert_eq!((filed, distinct), (20, 20));
+    (before, by_child(&db).await, totals(&db.pool).await)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_frozen_worker_writes_nothing_after_waking() {
+    let (before, after, totals) = freeze(&[]).await;
+    assert_eq!((before, after), ((5, 5), (5, 5)));
+    assert_eq!(totals, (20, 20, 0));
+}
+
+/// The guard of this worker never fires, so only the fence of its transactions can stop it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worker_that_missed_the_end_of_its_lease_files_nothing() {
+    let (before, after, totals) = freeze(&[(LEASE, "5000"), (GUARD, "3600000")]).await;
+    // It was awake and made a draft. The ledger did not take its id, so nothing was filed.
+    assert_eq!((before, after), ((5, 5), (6, 5)));
+    assert_eq!(totals, (20, 20, 1));
 }
 
 #[tokio::test]
@@ -556,7 +648,8 @@ async fn g96_two_engines_finish_one_batch_with_only_the_connectors_replaced() {
             "http://localhost:8080".into(),
         )));
     }
-    until("50 messages", async || totals(&db.pool).await.0 >= 50).await;
+    // 5 of each mailbox at work, so two looks at the wish are left before one of them ends.
+    until("20 messages", async || totals(&db.pool).await.0 >= 20).await;
     db.store.pause(db.me, job).await.unwrap();
     let leased = "select count(*) = 0 from work where state = 'leased'";
     until("no leased item", async || ask(&db, leased).await).await;
@@ -570,6 +663,9 @@ async fn g96_two_engines_finish_one_batch_with_only_the_connectors_replaced() {
     );
     db.store.resume(db.me, job).await.unwrap();
 
+    // What is left takes about 12 s, and more on a busy machine.
+    let ended = "select finished_at is not null from jobs";
+    until_in(ms(60_000), "the end", async || ask(&db, ended).await).await;
     for engine in engines {
         assert_eq!(engine.end(&db, job).await, JobStatus::Completed);
     }
@@ -590,7 +686,7 @@ async fn a_paused_run_stops_and_goes_on_with_each_message_once() {
         delay: ms(5),
         ..durable(&db.pool, 200)
     };
-    let run = start(engine(db.store.clone(), ends, FAST));
+    let run = start(engine(&db, ends));
     until("50 messages", async || totals(&db.pool).await.0 >= 50).await;
     db.store.pause(db.me, job).await.unwrap();
     let held = "select state = 'held' from work where kind = 'mailbox'";
@@ -642,7 +738,7 @@ async fn g136_database_errors_right_after_the_claim_do_not_strand_the_mailbox() 
         ends: durable(&db.pool, 20),
         calls: calls.clone(),
     };
-    let run = start(engine(db.store.clone(), ends, FAST));
+    let run = start(engine(&db, ends));
     assert_eq!(run.end(&db, job).await, JobStatus::Completed);
     assert_eq!(totals(&db.pool).await, (20, 20, 0));
     assert_eq!(calls.load(Ordering::Relaxed), 4);
@@ -650,10 +746,29 @@ async fn g136_database_errors_right_after_the_claim_do_not_strand_the_mailbox() 
     assert_eq!(ask::<i64>(&db, MIGRATED).await, 20);
 }
 
+/// Here the very first look at the ledger fails, and so does the last one that would give the item back:
+/// only the end of the lease brings the next claim.
+#[tokio::test]
+async fn g136_a_mailbox_claimed_without_the_ledger_is_copied_when_it_is_back() {
+    let (db, job) = one_job().await;
+    let rename = async |sql| sqlx::query(sql).execute(&db.pool).await.unwrap();
+    rename("alter table ledger rename to away").await;
+    let (store, ends) = (db.store.clone(), durable(&db.pool, 20));
+    // `FAST`: with a lease of 60 s this would take minutes.
+    let run = start(engine_with(store, ends, EngineSettings::default(), FAST));
+    let third = "select attempt >= 3 from work where kind = 'mailbox'";
+    until("a third claim", async || ask(&db, third).await).await;
+    rename("alter table away rename to ledger").await;
+    assert_eq!(run.end(&db, job).await, JobStatus::Completed);
+    // A lease lost on a busy machine may leave a draft.
+    let (filed, distinct, _) = totals(&db.pool).await;
+    assert_eq!((filed, distinct), (20, 20));
+}
+
 #[tokio::test]
 async fn wrk_new_16_raw_count_sees_a_duplicate() {
     let (db, job) = one_job().await;
-    let mut worker = Worker::start(&db, Some("filed:5"), 0, 20);
+    let mut worker = Worker::start(&db, 0, 20, &[(STOP_AT, "filed:5")]);
     worker.says("at filed:5").await;
     worker.kill();
     let blind = Durable {

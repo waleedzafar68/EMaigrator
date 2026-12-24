@@ -2,7 +2,7 @@
 //! A destination that outlives the process that writes to it: a table in schema `outside` of the test
 //! database. It does what CONTRACTS section 6 asks of a destination.
 
-use std::{future::pending, ops::RangeInclusive, time::Duration};
+use std::{ops::RangeInclusive, time::Duration};
 
 use async_trait::async_trait;
 use emaigrator_connectors::{ConnectorFactory, Endpoint};
@@ -32,9 +32,10 @@ pub struct Durable {
     pub pool: PgPool,
     /// Stored with each message that this process writes.
     pub writer: String,
-    /// The process prints `at <point>` here and goes no further.
+    /// The process prints `at <point>` here and goes no further before `go`.
     pub stop_at: Option<String>,
-    /// Before the first request for each message.
+    /// What each message takes: one third before the draft, one before the ledger has its id, one before
+    /// it is filed.
     pub delay: Duration,
     /// Ignores `Attempt::Repeat` and lists nothing.
     pub blind: bool,
@@ -49,6 +50,12 @@ pub async fn create(pool: &PgPool) {
         create table outside.mail
             (id text primary key, mailbox text, folder text, key text, writer text)";
     sqlx::raw_sql(table).execute(pool).await.unwrap();
+}
+
+/// Whoever waits at its stop point goes on.
+pub async fn go(pool: &PgPool) {
+    let go = sqlx::query("create table outside.go ()").execute(pool);
+    go.await.unwrap();
 }
 
 /// (filed, distinct pairs of mailbox and migration key, drafts)
@@ -69,7 +76,14 @@ impl Durable {
     pub async fn stop(&self, point: &str) {
         if self.stop_at.as_deref() == Some(point) {
             println!("at {point}");
-            pending::<()>().await;
+            let go = "select to_regclass('outside.go') is not null";
+            while !sqlx::query_scalar::<_, bool>(go)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
         }
     }
 
@@ -211,7 +225,7 @@ impl MailDestination for Mailbox {
         let (ends, n) = (&self.ends, &request.meta.at.0);
         let key = request.key.to_hex();
         ends.stop(&format!("entry:{n}")).await;
-        sleep(ends.delay).await;
+        sleep(ends.delay / 3).await;
         if let Attempt::Repeat { draft } = &request.attempt
             && !ends.blind
         {
@@ -243,8 +257,10 @@ impl MailDestination for Mailbox {
             .bind(&ends.writer);
         draft.execute(&ends.pool).await.unwrap();
         ends.stop(&format!("drafted:{n}")).await;
+        sleep(ends.delay / 3).await;
         journal.draft_created(&id).await?;
         ends.stop(&format!("noted:{n}")).await;
+        sleep(ends.delay / 3).await;
         let file = "update outside.mail set folder = $2, key = $3 where id = $1";
         let file = sqlx::query(file).bind(&id.0).bind(&to.native).bind(&key);
         let filed = file.execute(&ends.pool).await.unwrap().rows_affected();
