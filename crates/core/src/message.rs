@@ -98,22 +98,24 @@ pub struct Part {
     pub bytes: Bytes,
 }
 
+/// What makes two attachments the same one: trimmed lowercase name + NUL + content type.
+pub(crate) fn attachment_key(meta: &AttachmentMeta) -> String {
+    let part = |text: &Option<String>| lower(text.as_deref().unwrap_or_default().trim());
+    format!("{}\0{}", part(&meta.name), part(&meta.content_type))
+}
+
 /// Multiset difference by trimmed lowercase name + NUL + content type. Source order kept (CORE-18).
 pub fn missing_attachments(
     source: &[AttachmentMeta],
     dest: &[AttachmentMeta],
 ) -> Vec<AttachmentMeta> {
-    let key = |meta: &AttachmentMeta| {
-        let part = |text: &Option<String>| lower(text.as_deref().unwrap_or_default().trim());
-        format!("{}\0{}", part(&meta.name), part(&meta.content_type))
-    };
     let mut there: HashMap<String, usize> = HashMap::new();
     for meta in dest {
-        *there.entry(key(meta)).or_default() += 1;
+        *there.entry(attachment_key(meta)).or_default() += 1;
     }
     source
         .iter()
-        .filter(|meta| match there.get_mut(&key(meta)) {
+        .filter(|meta| match there.get_mut(&attachment_key(meta)) {
             Some(left) if *left > 0 => {
                 *left -= 1;
                 false

@@ -51,6 +51,14 @@ fn names(list: &[AttachmentMeta]) -> Vec<&str> {
         .collect()
 }
 
+/// A body that is one base64 or quoted-printable file.
+fn encoded(encoding: &str, body: &str) -> String {
+    format!(
+        "Content-Type: application/pdf; name=\"e.pdf\"\r\n\
+         Content-Transfer-Encoding: {encoding}\r\n\r\n{body}"
+    )
+}
+
 fn offer() -> String {
     format!(
         "Subject: Offer 2024\r\nContent-Type: multipart/mixed; boundary=\"in\"\r\n\r\n\
@@ -258,4 +266,174 @@ fn other_vectors() {
     let found = parts(&raw(&message), &wanted);
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].name.as_str(), found[0].bytes.len()), ("a.pdf", 3));
+}
+
+#[test]
+fn a_header_line_of_blanks_continues_the_field_before_it() {
+    let kept = "From: a@example.com\r\nSubject: long\r\n \r\nTo: b@example.com\r\n\
+                Date: Thu, 24 Dec 2026 10:00:00 +0000\r\nMessage-ID: <1@x>\r\n";
+    let message = format!(
+        "{kept}Content-Type: application/pdf\r\n \t\r\n name=a.pdf\r\n\r\n{}",
+        "x".repeat(3000)
+    );
+    let (rest, _) = cut(&message, 1000);
+    assert_eq!(rest, format!("{kept}{EMPTY_TEXT}"));
+}
+
+#[test]
+fn a_line_that_only_starts_like_a_boundary_is_never_a_cut() {
+    let with_line = |line: &str| {
+        let body = format!("{}\r\n{line}\r\n{}", "x".repeat(2000), "x".repeat(2000));
+        pdf("a.pdf", 0) + &body
+    };
+    let closed = mixed(&[TEXT, &with_line("--b1 any words")]);
+    let glued = mixed(&[TEXT, &with_line("--b1--anything")]);
+    let open = mixed(&[TEXT, &with_line("--b10")]);
+    let open = open.split("\r\n--b1--\r\n").next().unwrap();
+    // A loose line in a text part shifts the parts that a later cut relies on.
+    let text = format!("{TEXT}\r\n--b1 any words\r\nmore");
+    let loose = mixed(&[&text, &pdf("a.pdf", 3000)]);
+    for message in [&closed, &glued, open, &loose] {
+        assert_eq!(
+            failure(message, 1500),
+            Some(SplitError::StillTooLarge),
+            "{message}"
+        );
+    }
+
+    // Blanks after a boundary line are part of the standard.
+    let padded = mixed(&[TEXT, &pdf("a.pdf", 3000)])
+        .replace("--b1\r\n", "--b1 \t\r\n")
+        .replace("--b1--\r\n", "--b1-- \r\n");
+    let (rest, cut_parts) = cut(&padded, 1000);
+    assert_eq!(cut_parts[0].bytes.len(), 3000);
+    assert_eq!(
+        rest,
+        mixed(&[TEXT])
+            .replace("--b1\r\n", "--b1 \t\r\n")
+            .replace("--b1--\r\n", "--b1-- \r\n")
+    );
+}
+
+#[test]
+fn a_damaged_file_is_not_decoded() {
+    let good = "JVBERi0x".repeat(100);
+    let lost = format!("{}{}", &good[..401], &good[402..]);
+    let damaged = [
+        (
+            "base64",
+            format!("{good}\r\n_______________\r\nTo leave the list"),
+        ),
+        ("base64", lost),
+        ("base64", format!("{good}R")),
+        ("base64", format!("{good}R==")),
+        ("quoted-printable", format!("{}=ZZ", "q".repeat(600))),
+    ];
+    for (encoding, body) in &damaged {
+        let message = mixed(&[TEXT, &encoded(encoding, body)]);
+        assert_eq!(
+            failure(&message, 300),
+            Some(SplitError::StillTooLarge),
+            "{body}"
+        );
+        let wanted = attachments(&raw(&message));
+        assert!(parts(&raw(&message), &wanted).is_empty(), "{body}");
+    }
+
+    let whole = [
+        ("base64", good.replace("Ri0x", " Ri\t0x\r\n"), 600),
+        ("base64", format!("{good}QUJDRA"), 604),
+        ("base64", format!("{good}QUJDRA="), 604),
+        ("base64", format!("{good}QQ==QUJD"), 604),
+        (
+            "quoted-printable",
+            format!("{}=\r\n=4a=", "q".repeat(600)),
+            601,
+        ),
+    ];
+    for (encoding, body, length) in &whole {
+        let (_, cut_parts) = cut(&mixed(&[TEXT, &encoded(encoding, body)]), 300);
+        assert_eq!(cut_parts[0].bytes.len(), *length, "{body}");
+    }
+}
+
+#[test]
+fn graph_new_8_sealed_mail_sent_as_a_plain_file_is_found_at_the_top() {
+    for name in ["smime.p7m", "smime.P7S", "certs.p7c", "smime.p7z"] {
+        let file = format!(
+            "Content-Type: application/octet-stream; name=\"{name}\"\r\n\r\n{}",
+            "x".repeat(3000)
+        );
+        assert_eq!(failure(&file, 1000), Some(SplitError::Sealed), "{name}");
+        let (_, cut_parts) = cut(&mixed(&[TEXT, &file]), 1000);
+        assert_eq!(cut_parts[0].name, name);
+    }
+}
+
+#[test]
+fn a_wanted_file_is_used_up_only_by_a_part_that_can_be_read() {
+    let broken = pdf("a.pdf", 3).replace(
+        "\r\n\r\n",
+        "\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n",
+    );
+    let message = mixed(&[&broken, &pdf("a.pdf", 4)]);
+    let wanted = attachments(&raw(&message));
+    let found = parts(&raw(&message), &wanted[..1]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].bytes.len(), 4);
+}
+
+#[test]
+fn a_type_without_a_subtype_is_text() {
+    let broken = "Content-Type: garbage\r\n\r\nhello";
+    assert_eq!(attachments(&raw(broken)), []);
+    assert_eq!(body_text(&raw(broken)), "hello");
+    assert_eq!(body_text(&raw(&mixed(&[broken]))), "hello");
+    let long = format!("{broken}{}", "o".repeat(3000));
+    assert_eq!(failure(&long, 1000), Some(SplitError::StillTooLarge));
+
+    let marked = "Content-Type: garbage\r\nContent-Disposition: attachment\r\n\r\nx";
+    let list = attachments(&raw(&mixed(&[TEXT, marked])));
+    assert_eq!(list[0].content_type.as_deref(), Some("text/plain"));
+}
+
+#[test]
+fn a_part_with_a_doubled_mime_field_is_not_cut() {
+    let file = pdf("a.pdf", 3000);
+    let types = format!(
+        "Content-Type: multipart/signed; boundary=\"s\"\r\n\
+         Content-Type: multipart/mixed; boundary=\"s\"\r\n\r\n\
+         --s\r\n{TEXT}\r\n--s\r\n{file}\r\n--s--\r\n"
+    );
+    let encodings = file.replace(
+        "\r\n\r\n",
+        "\r\nContent-Transfer-Encoding: base64\r\ncontent-transfer-encoding: 7bit\r\n\r\n",
+    );
+    for message in [types, mixed(&[TEXT, &encodings])] {
+        assert_eq!(
+            failure(&message, 1000),
+            Some(SplitError::StillTooLarge),
+            "{message}"
+        );
+    }
+    assert_eq!(
+        SplitError::StillTooLarge.to_string(),
+        "cannot be cut small enough"
+    );
+}
+
+/// These results are part of stored identity keys. A change here, also by an update of a
+/// library, gives a message that is already migrated a new key, so it would be copied again.
+#[test]
+fn body_text_has_fixed_results_for_stored_identity_keys() {
+    let body = |charset: &str, bytes: &[u8]| {
+        let mut message =
+            format!("Content-Type: text/plain; charset={charset}\r\n\r\n").into_bytes();
+        message.extend_from_slice(bytes);
+        body_text(&RawMessage(Bytes::from(message)))
+    };
+    assert_eq!(body("utf-8", b"a\xff\xfeb"), "a\u{fffd}\u{fffd}b");
+    assert_eq!(body("x-unknown", b"a\xe9b"), "a\u{fffd}b");
+    assert_eq!(body("shift_jis", b"\x93\xfa\x96\x7b"), "日本");
+    assert_eq!(body("iso-2022-jp", b"\x1b$BF|K\\\x1b(B"), "日本");
 }

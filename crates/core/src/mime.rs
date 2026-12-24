@@ -1,11 +1,16 @@
 //! Reading, splitting and listing of MIME messages. Kept bytes are never written anew.
 
-use std::{collections::BTreeMap, ops::Range, slice};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    iter,
+    ops::Range,
+};
 
 use bytes::Bytes;
-use mail_parser::{MessageParser, MessagePart, PartFlags};
+use mail_parser::{ContentType, Encoding, MessageParser, MessagePart, PartFlags, PartId};
 
-use crate::{AttachmentMeta, Part, RawMessage, missing_attachments};
+use crate::{AttachmentMeta, Part, RawMessage, message::attachment_key};
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitError {
@@ -13,7 +18,7 @@ pub enum SplitError {
     NotMime,
     #[error("signed or encrypted")]
     Sealed,
-    #[error("still too large after every attachment is removed")]
+    #[error("cannot be cut small enough")]
     StillTooLarge,
 }
 
@@ -24,7 +29,13 @@ const SEALED: [(&str, &str); 4] = [
     ("application", "x-pkcs7-mime"),
 ];
 
+/// The boundary of each multipart of the outer message.
+type Boundaries<'m> = HashMap<PartId, &'m str>;
+
 /// Cuts whole attachments, largest first, until the rest fits. Kept bytes are the original bytes.
+///
+/// `StillTooLarge` also stands for a message whose structure or encoding is damaged, because a
+/// wrong cut would lose data.
 pub fn split(raw: &RawMessage, max: usize) -> Result<(Bytes, Vec<Part>), SplitError> {
     let bytes = &raw.0[..];
     if bytes.len() <= max {
@@ -33,8 +44,9 @@ pub fn split(raw: &RawMessage, max: usize) -> Result<(Bytes, Vec<Part>), SplitEr
     let msg = MessageParser::new()
         .parse(bytes)
         .ok_or(SplitError::NotMime)?;
+    let root = msg.root().root_part();
     let sealed = |p: MessagePart<'_>| SEALED.iter().any(|(t, s)| p.is_content_type(t, s));
-    if msg.root().parts().any(sealed) {
+    if msg.root().parts().any(sealed) || is_sealed_file(&root) {
         return Err(SplitError::Sealed);
     }
     // Past a limit of the parser one part can swallow all that follows it.
@@ -44,6 +56,23 @@ pub fn split(raw: &RawMessage, max: usize) -> Result<(Bytes, Vec<Part>), SplitEr
     {
         return Err(SplitError::StillTooLarge);
     }
+    // Before any cut: a part that does not start after its own boundary line, or that has a MIME
+    // field twice, is read in another way by other readers, so no offset can be trusted.
+    let boundaries: Boundaries<'_> = msg
+        .root()
+        .parts()
+        .filter_map(|p| Some((p.id(), p.boundary()?)))
+        .collect();
+    let trusted = |p: MessagePart<'_>| {
+        !has_doubled_mime_field(&p)
+            && p.parent().is_none_or(|parent| {
+                let boundary = boundaries.get(&parent.id());
+                boundary.is_some_and(|b| boundary_line_start(bytes, &p, b).is_some())
+            })
+    };
+    if !msg.root().parts().all(trusted) {
+        return Err(SplitError::StillTooLarge);
+    }
     let newline = match bytes.iter().position(|&b| b == b'\n') {
         Some(at) if bytes[..at].ends_with(b"\r") => "\r\n",
         Some(_) => "\n",
@@ -51,9 +80,8 @@ pub fn split(raw: &RawMessage, max: usize) -> Result<(Bytes, Vec<Part>), SplitEr
     };
     let empty_text = format!("Content-Type: text/plain; charset=utf-8{newline}{newline}");
 
-    let root = msg.root().root_part();
     let (rest, cut) = if root.is_multipart() {
-        cut_children(bytes, msg.root().parts(), max, &empty_text)
+        cut_children(bytes, msg.root().parts(), &boundaries, max, &empty_text)
     } else if let Some(file) = is_file(&root).then(|| part(&root)).flatten() {
         let rest = without_content_fields(root.raw_headers(), newline, &empty_text);
         (rest, vec![file])
@@ -78,21 +106,27 @@ pub fn attachments(raw: &RawMessage) -> Vec<AttachmentMeta> {
 }
 
 /// The named attachments with their decoded bytes, for a reconcile repair.
+///
+/// It can return fewer parts than wanted, and the caller must count that as a failed repair.
 pub fn parts(raw: &RawMessage, wanted: &[AttachmentMeta]) -> Vec<Part> {
     let Some(msg) = MessageParser::new().parse(&raw.0[..]) else {
         return Vec::new();
     };
-    let mut wanted = wanted.to_vec();
+    let mut left: HashMap<String, usize> = HashMap::new();
+    for meta in wanted {
+        *left.entry(attachment_key(meta)).or_default() += 1;
+    }
     msg.root()
         .parts()
         .filter(is_file)
         .filter_map(|p| {
-            let found = [meta(&p)];
-            let at = wanted
-                .iter()
-                .position(|w| missing_attachments(&found, slice::from_ref(w)).is_empty())?;
-            wanted.swap_remove(at);
-            part(&p)
+            let count = left.get_mut(&attachment_key(&meta(&p)))?;
+            if *count == 0 {
+                return None;
+            }
+            let file = part(&p)?;
+            *count -= 1;
+            Some(file)
         })
         .collect()
 }
@@ -105,17 +139,44 @@ pub fn body_text(raw: &RawMessage) -> String {
     let first = |subtype: &str| {
         msg.root().parts().find(|p| {
             !is_file(p)
-                && match p.content_type() {
+                && match declared_type(p) {
                     Some(_) => p.is_content_type("text", subtype),
-                    None => subtype == "plain",
+                    None => subtype == "plain" && !p.is_multipart(),
                 }
         })
     };
     first("plain")
         .or_else(|| first("html"))
-        .and_then(|p| p.text())
-        .unwrap_or_default()
-        .into_owned()
+        .map_or_else(String::new, |p| {
+            // The library gives no text for a type without a subtype.
+            p.text().map_or_else(
+                || String::from_utf8_lossy(&p.decoded()).into_owned(),
+                Cow::into_owned,
+            )
+        })
+}
+
+/// A type without a subtype says nothing, so it counts as no type: `text/plain`.
+fn declared_type<'m>(p: &MessagePart<'m>) -> Option<ContentType<'m>> {
+    p.content_type().filter(|c| c.subtype().is_some())
+}
+
+/// Encrypted or signed mail sent as a plain file, when it is the whole message (RFC 8551, 3.10).
+fn is_sealed_file(root: &MessagePart<'_>) -> bool {
+    root.is_content_type("application", "octet-stream")
+        && root.attachment_name().is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            ["p7m", "p7s", "p7c", "p7z"]
+                .iter()
+                .any(|end| name.ends_with(end))
+        })
+}
+
+/// Readers disagree on which of two such fields counts.
+fn has_doubled_mime_field(p: &MessagePart<'_>) -> bool {
+    ["Content-Type", "Content-Transfer-Encoding"]
+        .into_iter()
+        .any(|field| p.headers().all(field).nth(1).is_some())
 }
 
 fn marked_attachment(p: &MessagePart<'_>) -> bool {
@@ -125,7 +186,7 @@ fn marked_attachment(p: &MessagePart<'_>) -> bool {
 
 /// The one rule for what a file is (GRAPH-31).
 fn is_file(p: &MessagePart<'_>) -> bool {
-    let kind = p.content_type().map(|c| c.ctype());
+    let kind = declared_type(p).map(|c| c.ctype());
     // A multipart whose boundary is nowhere is read as text, and is still no file.
     let multipart = p.is_multipart() || kind.is_some_and(|k| k.eq_ignore_ascii_case("multipart"));
     !multipart
@@ -148,8 +209,8 @@ fn name(p: &MessagePart<'_>) -> String {
 }
 
 fn content_type(p: &MessagePart<'_>) -> String {
-    match p.content_type() {
-        Some(c) => format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")),
+    match declared_type(p) {
+        Some(c) => format!("{}/{}", c.ctype(), c.subtype().unwrap_or_default()),
         None if p.is_message() => "message/rfc822".to_owned(),
         None => "text/plain".to_owned(),
     }
@@ -163,36 +224,90 @@ fn meta(p: &MessagePart<'_>) -> AttachmentMeta {
     }
 }
 
-/// `None` for a transfer encoding that we cannot decode: the file would arrive as its encoded text.
+/// `None` when the file cannot be decoded without loss: it would arrive broken.
 fn part(p: &MessagePart<'_>) -> Option<Part> {
-    p.has_known_transfer_encoding().then(|| Part {
+    // The library reports an unknown encoding, a byte that is no base64 and a bad escape.
+    let (bytes, problems) = p.decoded_checked();
+    let lost = p.encoding() == Encoding::Base64 && !has_whole_base64(p.raw_body());
+    (problems.is_empty() && !lost).then(|| Part {
         name: name(p),
         content_type: content_type(p),
         content_id: p.content_id().map(str::to_owned),
         inline: !marked_attachment(p) && p.content_id().is_some(),
-        bytes: p.decoded().into_owned().into(),
+        bytes: bytes.into_owned().into(),
     })
+}
+
+/// The library drops a lost character without a word. It shows before `=` or at the end, as one
+/// symbol left over (no whole byte) or as unused bits that no encoder sets.
+fn has_whole_base64(body: &[u8]) -> bool {
+    let (mut symbols, mut last) = (0, 0);
+    for &byte in body.iter().filter(|b| !b.is_ascii_whitespace()).chain(b"=") {
+        let value = match byte {
+            b'=' => {
+                let unused = match symbols {
+                    0 => 0,
+                    2 => 0b1111,
+                    3 => 0b11,
+                    _ => return false,
+                };
+                if last & unused != 0 {
+                    return false;
+                }
+                symbols = 0;
+                continue;
+            }
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        (symbols, last) = ((symbols + 1) % 4, value);
+    }
+    true
+}
+
+/// Where the line before the part starts, when that line is exactly `--` and `boundary`.
+fn boundary_line_start(raw: &[u8], p: &MessagePart<'_>, boundary: &str) -> Option<usize> {
+    let before = raw.get(..p.offset_header() as usize)?.strip_suffix(b"\n")?;
+    let start = before
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |at| at + 1);
+    let mark = before[start..].trim_ascii_end().strip_prefix(b"--")?;
+    (mark == boundary.as_bytes()).then_some(start)
+}
+
+/// True at the end of the message, and before a line that is exactly a boundary line of a
+/// multipart around the part.
+fn ends_before_boundary(after: &[u8], p: &MessagePart<'_>, boundaries: &Boundaries<'_>) -> bool {
+    if after.is_empty() {
+        return true;
+    }
+    let after = after.strip_prefix(b"\r").unwrap_or(after);
+    let Some(next) = after.strip_prefix(b"\n") else {
+        return false;
+    };
+    let line = next.split(|&b| b == b'\n').next().unwrap_or_default();
+    let Some(mark) = line.trim_ascii_end().strip_prefix(b"--") else {
+        return false;
+    };
+    iter::successors(p.parent(), MessagePart::parent)
+        .filter_map(|around| boundaries.get(&around.id()))
+        .any(|boundary| {
+            let tail = mark.strip_prefix(boundary.as_bytes());
+            tail.is_some_and(|tail| tail.is_empty() || tail == b"--")
+        })
 }
 
 /// From the line break before the boundary line to the end of the part. `None` when the bytes
 /// around the part are not exactly that, because any other cut could damage the message.
-fn cut_range(raw: &[u8], p: &MessagePart<'_>) -> Option<Range<usize>> {
-    let (head, end) = (p.offset_header() as usize, p.offset_end() as usize);
-    let before = raw.get(..head)?.strip_suffix(b"\n")?;
-    let mut start = before
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |at| at + 1);
-    let boundary_line = before[start..].trim_ascii_end().strip_prefix(b"--")?;
-    if boundary_line != p.delimiter()?.as_bytes() {
-        return None;
-    }
-    let after = raw.get(end..)?;
-    let next_line = after
-        .strip_prefix(b"\r")
-        .unwrap_or(after)
-        .strip_prefix(b"\n");
-    if !after.is_empty() && !next_line.is_some_and(|line| line.starts_with(b"--")) {
+fn cut_range(raw: &[u8], p: &MessagePart<'_>, boundaries: &Boundaries<'_>) -> Option<Range<usize>> {
+    let boundary = boundaries.get(&p.parent()?.id())?;
+    let mut start = boundary_line_start(raw, p, boundary)?;
+    let end = p.offset_end() as usize;
+    if !ends_before_boundary(raw.get(end..)?, p, boundaries) {
         return None;
     }
     if raw[..start].ends_with(b"\n") {
@@ -207,12 +322,13 @@ fn cut_range(raw: &[u8], p: &MessagePart<'_>) -> Option<Range<usize>> {
 fn cut_children<'m>(
     raw: &[u8],
     parts: impl Iterator<Item = MessagePart<'m>>,
+    boundaries: &Boundaries<'_>,
     max: usize,
     empty_text: &str,
 ) -> (Vec<u8>, Vec<Part>) {
     let mut files: Vec<_> = parts
-        .filter(|p| is_file(p) && p.parent().is_some())
-        .filter_map(|p| Some((cut_range(raw, &p)?, p)))
+        .filter(is_file)
+        .filter_map(|p| Some((cut_range(raw, &p, boundaries)?, p)))
         .collect();
     files.sort_by_key(|(range, _)| std::cmp::Reverse(range.len()));
 
@@ -220,6 +336,8 @@ fn cut_children<'m>(
     let mut cut = Vec::new();
     // Part id to the bytes that leave and the bytes that take their place.
     let mut edits = BTreeMap::new();
+    // Multipart id to the number of its parts that stay.
+    let mut staying = HashMap::new();
     for (range, p) in files {
         if size <= max {
             break;
@@ -228,9 +346,13 @@ fn cut_children<'m>(
         size -= range.len();
         edits.insert(p.id(), (range, ""));
         cut.push(file);
-        // A multipart without parts is not valid: the first one stays, as an empty text part.
         let Some(parent) = p.parent() else { continue };
-        if parent.children().all(|c| edits.contains_key(&c.id()))
+        let left = staying
+            .entry(parent.id())
+            .or_insert_with(|| parent.children().len());
+        *left -= 1;
+        // A multipart without parts is not valid: the first one stays, as an empty text part.
+        if *left == 0
             && let Some(first) = parent.children().next()
             && let Some((range, text)) = edits.get_mut(&first.id())
         {
@@ -257,10 +379,12 @@ fn without_content_fields(headers: &[u8], newline: &str, empty_text: &str) -> Ve
     let mut rest = Vec::new();
     let mut keep = true;
     for line in headers.split_inclusive(|&b| b == b'\n') {
-        if line.trim_ascii().is_empty() {
+        if line == b"\n" || line == b"\r\n" {
             break;
         }
-        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+        // A line of blanks or one that starts with a blank continues the field before it.
+        let continues = line.starts_with(b" ") || line.starts_with(b"\t");
+        if !continues && !line.trim_ascii().is_empty() {
             keep = !line
                 .get(..8)
                 .is_some_and(|start| start.eq_ignore_ascii_case(b"content-"));
