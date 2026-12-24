@@ -17,13 +17,21 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny
       - run: cargo deny --all-features --locked check advisories
+      # From here on each step also runs after a finding, so that one list does not hide another.
+      # scripts/live is a workspace of its own.
+      - run: cargo deny --manifest-path scripts/live/Cargo.toml --all-features --locked check advisories
+        if: ${{ !cancelled() }}
       - uses: actions/setup-node@v7
+        if: ${{ !cancelled() }}
         with:
           node-version-file: web/.nvmrc
       - run: npm audit --package-lock-only
+        if: ${{ !cancelled() }}
         working-directory: web
