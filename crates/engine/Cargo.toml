@@ -20,8 +20,10 @@ sqlx.workspace = true
 thiserror = "2.0.24"
 time = "0.3.55"
 uuid = { version = "1.30.0", features = ["v7"] }
+tracing = "0.1.45"
 zeroize = "1.9.2"
 
 [dev-dependencies]
 emaigrator-testkit.workspace = true
-tokio = { version = "1.55.0", features = ["macros", "rt"] }
+tokio = { version = "1.55.0", features = ["macros", "rt", "time"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }

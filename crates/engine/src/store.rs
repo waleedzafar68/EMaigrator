@@ -7,8 +7,10 @@ use secrecy::ExposeSecret;
 use serde::{Deserialize, Deserializer};
 use sqlx::{
     ConnectOptions, PgPool,
+    migrate::MigrateError,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
+use tracing::subscriber::{NoSubscriber, with_default};
 
 use crate::{KeyWrapper, SecretError};
 
@@ -47,7 +49,10 @@ impl Store {
         db: &DatabaseSettings,
         keys: Arc<dyn KeyWrapper>,
     ) -> Result<Self, StoreError> {
-        let mut options = PgConnectOptions::from_str(db.url.expose_secret())?;
+        // The parser logs unknown parameters and broken lines of a password file with their text.
+        let mut options = with_default(NoSubscriber::default(), || {
+            PgConnectOptions::from_str(db.url.expose_secret())
+        })?;
         if let Some(password) = &db.password {
             options = options.password(password.expose_secret());
         }
@@ -82,24 +87,30 @@ impl Store {
         if dotnet {
             return Err(StoreError::NotReady("DOTNET_DATABASE"));
         }
-        // `run` takes the lock itself.
+        // `run` takes the lock itself, and gives it back only on success: the connection ends with it.
+        let mut connection = self.pool.acquire().await?;
+        connection.close_on_drop();
         sqlx::migrate!()
-            .run(&self.pool)
+            .run(&mut *connection)
             .await
-            .map_err(sqlx::Error::from)?;
-        Ok(())
+            .map_err(|error| match error {
+                MigrateError::VersionMissing(_) => StoreError::NotReady("SCHEMA_OUT_OF_DATE"),
+                other => StoreError::Database(other.into()),
+            })
     }
 
     /// Database answers, schema is current, a wrap and unwrap works.
     pub async fn ready(&self) -> Result<(), StoreError> {
-        let applied: Result<Option<i64>, _> =
-            sqlx::query_scalar("select max(version) from _sqlx_migrations where success")
-                .fetch_one(&self.pool)
-                .await;
+        // No row when any migration failed, or none ran.
+        let applied: Result<Option<Option<i64>>, _> = sqlx::query_scalar(
+            "select max(version) from _sqlx_migrations having bool_and(success)",
+        )
+        .fetch_optional(&self.pool)
+        .await;
         let applied = match applied {
             // No such table: nothing was ever migrated.
             Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => None,
-            other => other?,
+            other => other?.flatten(),
         };
         if applied != sqlx::migrate!().iter().map(|m| m.version).max() {
             return Err(StoreError::NotReady("SCHEMA_OUT_OF_DATE"));

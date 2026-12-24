@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Keeps a data key as it is. 03.3 brings the real one.
-struct PlainKey;
+pub struct PlainKey;
 
 #[async_trait]
 impl KeyWrapper for PlainKey {
@@ -36,14 +36,20 @@ pub struct Db {
     pub me: Access,
 }
 
-/// A `Store` of its own, with 4 connections, on the database of `pool`.
-pub async fn store(pool: &PgPool) -> Store {
-    let settings = DatabaseSettings {
+/// The settings of a `Store` with 4 connections on the database of `pool`.
+pub fn settings(pool: &PgPool) -> DatabaseSettings {
+    DatabaseSettings {
         url: pool.connect_options().to_url_lossy().to_string().into(),
         password: None,
         max_connections: 4,
-    };
-    Store::connect(&settings, Arc::new(PlainKey)).await.unwrap()
+    }
+}
+
+/// A `Store` of its own on the database of `pool`.
+pub async fn store(pool: &PgPool) -> Store {
+    Store::connect(&settings(pool), Arc::new(PlainKey))
+        .await
+        .unwrap()
 }
 
 pub async fn tenant(pool: &PgPool) -> TenantId {

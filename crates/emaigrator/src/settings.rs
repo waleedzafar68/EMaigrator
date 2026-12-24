@@ -7,6 +7,7 @@ use std::{
 
 use config::{Config, ConfigError, File, FileFormat, Source, Value};
 use emaigrator_core::{Settings, SettingsError};
+use secrecy::ExposeSecret;
 
 const PREFIX: &str = "EMAIGRATOR_";
 /// Variables with the prefix that are not settings (CONTRACTS section 8).
@@ -16,6 +17,28 @@ const LISTS: [&str; 4] = [
     "secrets.previous_keys",
     "imap.allowed_private_hosts",
     "imap.allowed_ports",
+];
+/// The names `sqlx-postgres` 0.9.1 reads from `database.url` (`options/parse.rs`), besides
+/// `options[...]`. It logs any other with its value.
+const DATABASE_PARAMETERS: [&str; 18] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
 ];
 
 /// Reads `file`, if one is given, and the environment. Names the key in every error, never the value.
@@ -192,7 +215,28 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
         Ok(origin) => settings.public_url = origin,
         Err(problem) => errors.push(error("public_url", problem)),
     }
+    if let Err(problem) = database_address(settings.database.url.expose_secret()) {
+        errors.push(error("database.url", problem));
+    }
     errors
+}
+
+/// A wrong address is named here, without its value, before `sqlx` sees it.
+fn database_address(text: &str) -> Result<(), &'static str> {
+    let url = url::Url::parse(text)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "postgres" | "postgresql") && url.has_authority())
+        .ok_or("must be an address such as postgres://user@host:5432/name")?;
+    let known = |name: &str| {
+        DATABASE_PARAMETERS.contains(&name) || name.starts_with("options[") && name.ends_with(']')
+    };
+    if url.query_pairs().all(|(name, _)| known(&name)) {
+        Ok(())
+    } else {
+        Err(
+            "has an unknown parameter after the question mark; a password with special signs belongs in database.password",
+        )
+    }
 }
 
 /// The origin of the address. The parser repairs its input, and later code builds links and cookie

@@ -197,6 +197,11 @@ impl Store {
             .map(|id| Uuid::parse_str(&id))
             .transpose()
             .map_err(|_| StoreError::NotReady("VALIDATION_FAILED"))?;
+        // An empty text would hide every job without a mailbox. PostgreSQL takes no NUL.
+        let search = search.filter(|text| !text.is_empty());
+        if search.is_some_and(|text| text.contains('\0')) {
+            return Err(StoreError::NotReady("VALIDATION_FAILED"));
+        }
         // The stored word of a status is the name of its variant.
         let status = status.map(|status| format!("{status:?}"));
         let limit = i64::from(page.limit.unwrap_or(100).clamp(1, 500));

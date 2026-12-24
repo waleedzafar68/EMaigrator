@@ -5,12 +5,20 @@
 
 mod common;
 
-use common::{Db, db, store, tenant};
-use emaigrator_core::{Access, FolderPath, JobStatus, MailboxStatus, Mode};
-use emaigrator_engine::{Counts, Job, Page, StoreError};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use common::{Db, PlainKey, db, settings, store, tenant};
+use emaigrator_core::{Access, FolderPath, JobStatus, MailboxStatus, Mode, TenantId};
+use emaigrator_engine::{Counts, Job, KeyWrapper, Page, SecretError, Store, StoreError};
 use emaigrator_testkit::database;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// `contracts/schema.sql`.
 const TABLES: [&str; 14] = [
@@ -193,6 +201,64 @@ async fn jobs_are_newest_first_and_page_by_the_last_id() {
     assert_eq!(ids(&scans.await.unwrap()), [made[0]]);
     let found = list(None, Some("aNN@"), Page::default()).await.unwrap();
     assert_eq!(ids(&found), [made[1]]);
+    // An empty text is no search: drafts without a mailbox stay in the list.
+    let all = list(None, Some(""), Page::default()).await.unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(matches!(
+        list(None, Some("a\0"), Page::default()).await,
+        Err(StoreError::NotReady("VALIDATION_FAILED"))
+    ));
+
+    // 501 jobs: the limit is 100 when none is given, and never over 500.
+    sqlx::query(
+        "insert into jobs (id, tenant_id) select gen_random_uuid(), $1 from generate_series(1, 498)",
+    )
+    .bind(tenant.get())
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (limit, rows) in [(None, 100), (Some(500), 500), (Some(501), 500)] {
+        let read = list(None, None, page(None, limit)).await.unwrap();
+        assert_eq!(read.len(), rows, "{limit:?}");
+    }
+}
+
+/// The ids of the page after `after`.
+async fn older(store: &Store, tenant: TenantId, after: Uuid, limit: u16) -> Vec<Uuid> {
+    let page = Page {
+        after: Some(after.to_string()),
+        limit: Some(limit),
+    };
+    let jobs = store.jobs(Access::Tenant(tenant), None, None, page).await;
+    ids(&jobs.unwrap())
+}
+
+#[tokio::test]
+async fn the_job_list_pages_by_the_id_alone() {
+    let Db {
+        store,
+        pool,
+        tenant: mine,
+        ..
+    } = db().await;
+    let theirs = tenant(&pool).await;
+    let old = store.create_job(mine, None).await.unwrap().id;
+    let foreign = store.create_job(theirs, None).await.unwrap().id;
+    // An id of the same age that no row has.
+    let unknown = Uuid::now_v7();
+    let new = store.create_job(mine, None).await.unwrap().id;
+
+    // Another tenant's id says no more than any id of its age.
+    assert_eq!(older(&store, mine, foreign, 10).await, [old]);
+    assert_eq!(older(&store, mine, unknown, 10).await, [old]);
+
+    // The last job of page 1 is deleted before page 2 is read.
+    sqlx::query("delete from jobs where id = $1")
+        .bind(new)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(older(&store, mine, new, 1).await, [old]);
 }
 
 #[tokio::test]
@@ -235,4 +301,182 @@ async fn a_new_job_is_an_empty_draft() {
     assert_eq!((job.from, job.to), (None, None));
     assert!(job.plan.is_none() && job.error_code.is_none());
     assert!(job.include.is_empty() && job.exclude.is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_status_is_an_error() {
+    let Db {
+        store,
+        pool,
+        tenant,
+        me,
+    } = db().await;
+    let job = store.create_job(tenant, None).await.unwrap().id;
+    sqlx::raw_sql(
+        "alter table jobs drop constraint jobs_status_check; update jobs set status = 'Nope'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.job(me, job).await,
+        Err(StoreError::Database(sqlx::Error::Decode(_)))
+    ));
+    assert!(matches!(
+        store.jobs(me, None, None, Page::default()).await,
+        Err(StoreError::Database(sqlx::Error::Decode(_)))
+    ));
+}
+
+/// A key service that gives back another key.
+struct OtherKey;
+
+#[async_trait]
+impl KeyWrapper for OtherKey {
+    fn key_id(&self) -> &'static str {
+        "other"
+    }
+    async fn wrap(&self, data_key: &[u8; 32]) -> Result<Vec<u8>, SecretError> {
+        PlainKey.wrap(data_key).await
+    }
+    async fn unwrap(&self, _: &str, _: &[u8]) -> Result<Zeroizing<[u8; 32]>, SecretError> {
+        Ok(Zeroizing::new([0; 32]))
+    }
+}
+
+#[tokio::test]
+async fn ready_needs_the_same_key_back() {
+    let Db { pool, .. } = db().await;
+    let other = Store::connect(&settings(&pool), Arc::new(OtherKey))
+        .await
+        .unwrap();
+    assert!(matches!(
+        other.ready().await,
+        Err(StoreError::Secret(SecretError::Broken))
+    ));
+}
+
+/// `migrate()` of a second process, which must not wait for the first one.
+#[expect(clippy::expect_used, reason = "a test helper")]
+async fn migrate_again(pool: &PgPool) -> Result<(), StoreError> {
+    let second = store(pool).await;
+    tokio::time::timeout(Duration::from_secs(5), second.migrate())
+        .await
+        .expect("the lock of the first migrate() was not given back")
+}
+
+#[tokio::test]
+async fn a_failed_migration_is_reported_and_keeps_no_lock() {
+    let Db { store, pool, .. } = db().await;
+    sqlx::query(
+        "insert into _sqlx_migrations (version, description, success, checksum, execution_time)
+         values (0, 'x', false, '\\x00', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.ready().await,
+        Err(StoreError::NotReady("SCHEMA_OUT_OF_DATE"))
+    ));
+    assert!(matches!(
+        store.migrate().await,
+        Err(StoreError::Database(_))
+    ));
+    assert!(matches!(
+        migrate_again(&pool).await,
+        Err(StoreError::Database(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_schema_newer_than_the_program_is_named() {
+    let Db { store, pool, .. } = db().await;
+    sqlx::query(
+        "insert into _sqlx_migrations (version, description, success, checksum, execution_time)
+         values (999, 'x', true, '\\x00', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for result in [
+        store.ready().await,
+        store.migrate().await,
+        migrate_again(&pool).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(StoreError::NotReady("SCHEMA_OUT_OF_DATE"))
+        ));
+    }
+}
+
+/// What the test writes to its log.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn connect_writes_nothing_of_the_address_to_the_log() {
+    let pool = database().await;
+    let log = Log::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    // A mistyped name, and an `&` in a password that was not escaped.
+    let mut settings = settings(&pool);
+    let url = pool.connect_options().to_url_lossy();
+    settings.url = format!("{url}&pass=canary-one&canary-two").into();
+    Store::connect(&settings, Arc::new(PlainKey)).await.unwrap();
+
+    tracing::warn!("the log works");
+    let written = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(written.contains("the log works"), "{written}");
+    assert!(!written.contains("canary"), "{written}");
+}
+
+/// A server that trusts everybody proves little here; the one in CI asks for the password.
+#[tokio::test]
+async fn database_password_wins_over_the_address() {
+    let pool = database().await;
+    let role = format!("em_pw_{}", Uuid::now_v7().simple());
+    let create = format!("create role {role} login password 'p@ss/w:rd#1'");
+    sqlx::query(AssertSqlSafe(create))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut settings = settings(&pool);
+    let options = pool.connect_options().as_ref().clone().username(&role);
+    settings.url = options.to_url_lossy().to_string().into();
+    settings.password = Some("p@ss/w:rd#1".to_owned().into());
+    let user: Result<String, StoreError> = async {
+        let store = Store::connect(&settings, Arc::new(PlainKey)).await?;
+        let user = sqlx::query_scalar("select current_user::text")
+            .fetch_one(store.pool())
+            .await?;
+        store.pool().close().await;
+        Ok(user)
+    }
+    .await;
+
+    let drop = format!("drop role {role}");
+    sqlx::query(AssertSqlSafe(drop))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(user.unwrap(), role);
 }

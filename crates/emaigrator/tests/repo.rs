@@ -77,6 +77,12 @@ fn every_job_of_the_contract_exists() {
             assert!(runs(&text, command), "job {name} does not run {command}");
         }
     }
+    // The script does not see a `.sqlx` that no longer fits its statement.
+    let check = "cargo sqlx prepare --workspace --check";
+    assert!(
+        runs(&job("ci.yml", "contract-sql"), check),
+        "job contract-sql does not run {check}"
+    );
     // GitHub reports a skipped job as a success, and a skipped step leaves its job green.
     assert!(
         !workflow("ci.yml")

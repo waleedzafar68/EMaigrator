@@ -163,6 +163,40 @@ fn g46_every_setting_has_a_reader_or_a_task() {
 }
 
 #[test]
+fn a_database_address_with_an_unknown_part_is_refused() {
+    let file = "[secrets]\nmaster_key = \"QUJD\"\n";
+    let url = |value| [("EMAIGRATOR_DATABASE__URL", value)];
+    for value in ["mysql://u@h/d", "nothing", "postgres:u@h/d"] {
+        assert_eq!(
+            refused(file, &url(value)),
+            ["database.url: must be an address such as postgres://user@host:5432/name"],
+            "{value}"
+        );
+    }
+    for value in [
+        "postgres://u@h/d?sslmod=require",
+        "postgres://u@h/d?password=a&hunter2",
+        "postgres://u@h/d?options[geqo=off",
+    ] {
+        assert_eq!(
+            refused(file, &url(value)),
+            [
+                "database.url: has an unknown parameter after the question mark; a password with special signs belongs in database.password"
+            ],
+            "{value}"
+        );
+    }
+    // Every name that `sqlx` knows.
+    let known = "sslmode ssl-mode sslrootcert ssl-root-cert ssl-ca sslcert ssl-cert sslkey ssl-key \
+                 statement-cache-capacity host hostaddr port dbname user password application_name \
+                 options options[geqo]";
+    let all: Vec<String> = known.split_whitespace().map(|n| format!("{n}=1")).collect();
+    let all = format!("postgresql://u@h:5432/d?{}", all.join("&"));
+    loads(file, &url(&all));
+    loads(file, &url("postgres:///d?host=/tmp"));
+}
+
+#[test]
 fn core_new_15_days_below_one_stop_the_start() {
     assert_eq!(
         refused(BASE, &[("EMAIGRATOR_RETENTION__LOG_DAYS", "-1")]),

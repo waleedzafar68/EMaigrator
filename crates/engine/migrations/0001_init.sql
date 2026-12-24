@@ -79,7 +79,7 @@ create table jobs (
     data_deleted_at timestamptz,                       -- ledger is gone: this job can never run again
     check (since is null or before is null or since < before)
 );
-create index jobs_tenant on jobs (tenant_id, created_at desc, id);
+create index jobs_tenant on jobs (tenant_id, id);
 
 create table mailboxes (
     id             uuid primary key,
