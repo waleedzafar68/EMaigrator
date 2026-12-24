@@ -1,0 +1,98 @@
+//! IMAP: a mailbox that is read and never changed.
+
+mod client;
+mod parse;
+mod source;
+
+use std::{pin::Pin, sync::Arc, time::Duration};
+
+use emaigrator_core::{AuthMethod, ErrorClass, ImapSettings, MailError, MailSource};
+use secrecy::SecretString;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use self::{
+    client::{Server, dialer, error},
+    source::ImapSource,
+};
+use crate::{ConnectionSpec, Endpoint, ImapTls, Pacer};
+
+/// Signs in once, and waits for a permit of the pacer first. The source holds one session and one
+/// permit for as long as it is open.
+pub async fn open(
+    at: &Endpoint,
+    settings: &ImapSettings,
+    pacer: Arc<Pacer>,
+) -> Result<Box<dyn MailSource>, MailError> {
+    let config = || error(ErrorClass::Fatal, "imap:config");
+    if at.credential.auth != AuthMethod::ImapBasic {
+        return Err(config());
+    }
+    let server = match &at.spec {
+        ConnectionSpec::WorkMail { region, .. } => Server {
+            host: format!("imap.mail.{region}.awsapps.com"),
+            port: 993,
+            tls: ImapTls::Implicit,
+        },
+        ConnectionSpec::Imap {
+            host, port, tls, ..
+        } => Server {
+            host: host.clone(),
+            port: *port,
+            tls: *tls,
+        },
+        ConnectionSpec::Graph { .. } | ConnectionSpec::Gmail { .. } => return Err(config()),
+    };
+    let limits = Limits::default();
+    let label = server.to_string();
+    let dial = dialer(server, settings, limits.idle)?;
+    let account = at.mailbox.as_str().to_owned();
+    let secret = at.credential.secret.clone();
+    let source = ImapSource::new(label, dial, account, secret, pacer, limits);
+    source.sign_in().await?;
+    Ok(Box::new(source))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Longest time without a byte in either direction.
+    pub idle: Duration,
+    /// Largest answer in bytes. `open` reads a body as one answer.
+    pub response: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(120),
+            response: 200 * 1024 * 1024,
+        }
+    }
+}
+
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// A connection with its TLS done.
+pub struct Dialed {
+    pub io: Box<dyn Stream>,
+    /// `false` after STARTTLS: the server has greeted before.
+    pub greets: bool,
+}
+
+pub type Dialer =
+    Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Dialed, MailError>> + Send>> + Send + Sync>;
+
+/// [`open`] over any stream, for tests with a scripted server.
+#[doc(hidden)]
+pub async fn open_over(
+    dial: Dialer,
+    account: &str,
+    secret: SecretString,
+    pacer: Arc<Pacer>,
+    limits: Limits,
+) -> Result<Box<dyn MailSource>, MailError> {
+    let label = "scripted".to_owned();
+    let source = ImapSource::new(label, dial, account.to_owned(), secret, pacer, limits);
+    source.sign_in().await?;
+    Ok(Box::new(source))
+}

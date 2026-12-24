@@ -4,6 +4,7 @@ mod factory;
 pub mod graph;
 mod hostguard;
 pub mod http;
+pub mod imap;
 mod pacer;
 mod spec;
 

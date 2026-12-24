@@ -45,7 +45,6 @@ fn is_public_v4(address: Ipv4Addr) -> bool {
 
 /// The checked addresses of a mail server. Connect to these and never to the name, because a second
 /// lookup can give another answer. TLS still needs the name.
-#[expect(dead_code, reason = "the IMAP source is its first user")]
 pub async fn resolve(
     host: &str,
     port: u16,

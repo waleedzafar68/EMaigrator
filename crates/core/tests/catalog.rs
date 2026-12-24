@@ -14,7 +14,7 @@ IMAP_MAILBOX_FULL: imap:over-quota
 IMAP_MESSAGE_TOO_LARGE: imap:too-big
 IMAP_FOLDER_NOT_FOUND: imap:folder-not-found
 IMAP_FOLDER_RENUMBERED: imap:uidvalidity-changed
-IMAP_UNAVAILABLE: imap:unavailable imap:connection-lost imap:connect-failed imap:not-connected imap:timeout imap:protocol-error
+IMAP_UNAVAILABLE: imap:unavailable imap:connection-lost imap:connect-failed imap:not-connected imap:timeout imap:protocol-error imap:short-listing
 IMAP_COMMAND_REFUSED: imap:command-no imap:command-bad imap:command-ok
 GRAPH_THROTTLED: graph:429:throttled graph:509
 GRAPH_MAILBOX_FULL: graph:over-quota graph:507
@@ -36,7 +36,7 @@ GMAIL_ACCESS_DENIED: gmail:401:authError gmail:403:domainPolicy gmail:403:insuff
 GMAIL_NOT_FOUND: gmail:404:notFound gmail:label-not-found
 GMAIL_MESSAGE_TOO_LARGE: gmail:413 gmail:too-large
 GMAIL_REQUEST_REFUSED: gmail:400:invalidArgument
-SOURCE_MESSAGE_GONE: engine:source-gone
+SOURCE_MESSAGE_GONE: engine:source-gone imap:message-gone
 MISSING_AT_DESTINATION: engine:missing-at-destination
 MAILBOX_GAVE_UP: engine:worker-gave-up
 SERVER_UNREACHABLE: engine:unreachable

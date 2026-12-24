@@ -1,0 +1,607 @@
+//! One signed-in IMAP connection: the driver of io-imap, TLS, the sign-in, time limits and the
+//! one table that turns an answer of the server into a code and a class.
+
+use std::{
+    fmt, io,
+    net::SocketAddr,
+    num::NonZeroU32,
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use emaigrator_core::{ErrorClass, ErrorCode, ImapSettings, MailError};
+use io_imap::{
+    client::{ImapClientAsync, ImapClientError},
+    codec::{CommandCodec, fragmentizer::Fragmentizer},
+    coroutine::{ImapCoroutine, ImapCoroutineState as St, ImapYield},
+    has_imap_capability, imap_try,
+    rfc3501::{
+        append::{ImapMessageAppendOptions, ImapMessageAppendOutput},
+        append_stream::{ImapMessageAppendStream, ImapMessageAppendStreamYield as Ay},
+        fetch::ImapMessageFetchError,
+        fetch_stream::{
+            ImapMessageFetchStream, ImapMessageFetchStreamOptions,
+            ImapMessageFetchStreamYield as Fy,
+        },
+        greeting::ImapGreetingGetError,
+        login::{ImapLoginError, ImapLoginOptions},
+        starttls::ImapStartTlsError,
+    },
+    sasl::auth_plain::{ImapAuthPlainError, ImapAuthPlainOptions},
+    send::{ImapSend, ImapSendBudget, ImapSendError, ImapSendOutput},
+    types::{
+        auth::AuthMechanism, command::CommandBody, core::TagGenerator, mailbox::Mailbox,
+        response::StatusKind,
+    },
+};
+use rustls_platform_verifier::Verifier;
+use secrecy::{ExposeSecret as _, SecretString};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
+    net::TcpStream,
+    time::{Sleep, timeout},
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        self, ClientConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, ServerName, pem::PemObject as _},
+    },
+};
+
+use super::{Dialed, Dialer, Limits, Stream};
+use crate::{ImapTls, Pacer, Permit, hostguard};
+
+const CONNECT: Duration = Duration::from_secs(30);
+/// For a server that sends one byte a minute. Long enough for the largest body on a slow line.
+const LONGEST_CALL: Duration = Duration::from_hours(1);
+/// What an answer may hold besides one body.
+const LINES: ImapSendBudget = ImapSendBudget {
+    responses: 100_000,
+    octets: 32 * 1024 * 1024,
+};
+/// Longest line before the sign-in.
+const PLAIN_LINE: u32 = 64 * 1024;
+
+pub fn error(class: ErrorClass, code: &str) -> MailError {
+    MailError {
+        class,
+        code: ErrorCode::new(code),
+    }
+}
+
+pub const TRANSIENT: ErrorClass = ErrorClass::Transient { retry_after: None };
+
+fn untrusted() -> MailError {
+    error(ErrorClass::Fatal, "imap:tls-handshake-failed")
+}
+
+/// What was asked. The same answer means different things.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    SignIn,
+    Examine,
+    Other,
+}
+
+/// The error, and whether the session can go on.
+fn explain(stage: Stage, failed: &ImapClientError) -> (MailError, bool) {
+    use ErrorClass::{Fatal, Gone, Rejected, Unavailable};
+
+    let signing_in = stage == Stage::SignIn;
+    if let Some(status) = failed.status() {
+        if status.kind == StatusKind::Bad {
+            return (error(Rejected, "imap:command-bad"), true);
+        }
+        let code = status.code_bytes().unwrap_or_default().to_ascii_uppercase();
+        let word = code.split(|&b| b == b' ').next().unwrap_or_default();
+        return match word {
+            b"THROTTLED" | b"INUSE" => {
+                let class = ErrorClass::Throttled { retry_after: None };
+                (error(class, "imap:throttled"), false)
+            }
+            b"UNAVAILABLE" => (error(Unavailable, "imap:unavailable"), true),
+            b"LIMIT" if signing_in => (error(Unavailable, "imap:limit"), true),
+            b"LIMIT" => (error(Rejected, "imap:limit"), true),
+            b"NONEXISTENT" if stage == Stage::Examine => {
+                (error(Gone, "imap:folder-not-found"), true)
+            }
+            _ if signing_in => (error(Fatal, "imap:auth-failed"), true),
+            _ => (error(Rejected, "imap:command-no"), true),
+        };
+    }
+    // While nobody is signed in, no message is at fault: the whole mailbox waits.
+    let passing = if signing_in { Unavailable } else { TRANSIENT };
+    let code = match failed {
+        // A password that no command can carry.
+        ImapClientError::InvalidLoginCredentials(_) => {
+            return (error(Fatal, "imap:auth-failed"), false);
+        }
+        ImapClientError::Io(io) if io.kind() == io::ErrorKind::TimedOut => "imap:timeout",
+        ImapClientError::Greeting(ImapGreetingGetError::Bye(_))
+        | ImapClientError::Login(ImapLoginError::Bye(_))
+        | ImapClientError::AuthPlain(ImapAuthPlainError::Bye(_))
+        | ImapClientError::StartTls(ImapStartTlsError::Bye(_)) => "imap:unavailable",
+        _ if failed.is_connection_lost() => "imap:connection-lost",
+        _ if is_too_long(failed) => return (error(Rejected, "imap:too-big"), true),
+        _ => "imap:protocol-error",
+    };
+    (error(passing, code), false)
+}
+
+/// One line of the server is over the limit. The library skips the rest of it.
+fn is_too_long(failed: &ImapClientError) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(failed);
+    while let Some(cause) = source {
+        if let Some(ImapSendError::MessageTooLong(_)) = cause.downcast_ref() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Ends a read or a write that makes no progress for the idle limit. A slow answer may take long
+/// as a whole.
+pub struct Idle<S> {
+    io: S,
+    limit: Duration,
+    alarm: Option<Pin<Box<Sleep>>>,
+    /// Bytes may still wait in the TLS layer. They go out before the next read waits.
+    unflushed: bool,
+}
+
+impl<S: Unpin> Idle<S> {
+    fn new(io: S, limit: Duration) -> Self {
+        Self {
+            io,
+            limit,
+            alarm: None,
+            unflushed: false,
+        }
+    }
+
+    fn watch<T>(
+        &mut self,
+        context: &mut Context<'_>,
+        poll: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if let Poll::Ready(result) = poll(Pin::new(&mut self.io), context) {
+            self.alarm = None;
+            return Poll::Ready(result);
+        }
+        let limit = self.limit;
+        let alarm = self
+            .alarm
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        ready!(alarm.as_mut().poll(context));
+        self.alarm = None;
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Idle<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.unflushed {
+            ready!(this.watch(context, AsyncWrite::poll_flush))?;
+            this.unflushed = false;
+        }
+        this.watch(context, |io, context| io.poll_read(context, buffer))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Idle<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.unflushed = true;
+        this.watch(context, |io, context| io.poll_write(context, bytes))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().watch(context, AsyncWrite::poll_flush)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().watch(context, AsyncWrite::poll_shutdown)
+    }
+}
+
+/// Where the connection goes.
+pub struct Server {
+    pub host: String,
+    pub port: u16,
+    pub tls: ImapTls,
+}
+
+impl fmt::Display for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{} ({:?})", self.host, self.port, self.tls)
+    }
+}
+
+fn trust(extra_ca_file: Option<&Path>) -> Result<ClientConfig, MailError> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let verifier = match extra_ca_file {
+        None => Verifier::new(provider.clone()),
+        Some(file) => {
+            let config = |_| error(ErrorClass::Fatal, "imap:config");
+            let roots: Vec<_> = CertificateDer::pem_file_iter(file)
+                .and_then(Iterator::collect)
+                .map_err(config)?;
+            if roots.is_empty() {
+                return Err(error(ErrorClass::Fatal, "imap:config"));
+            }
+            Verifier::new_with_extra_roots(roots, provider.clone())
+        }
+    };
+    let config = |verifier| -> Result<_, rustls::Error> {
+        Ok(ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth())
+    };
+    verifier.and_then(config).map_err(|_| untrusted())
+}
+
+/// Connects to the checked addresses only, and hands out a stream with TLS.
+pub fn dialer(
+    server: Server,
+    settings: &ImapSettings,
+    idle: Duration,
+) -> Result<Dialer, MailError> {
+    let tls = TlsConnector::from(Arc::new(trust(settings.extra_ca_file.as_deref())?));
+    let bare = server.host.trim_end_matches('.');
+    let bare = bare.trim_start_matches('[').trim_end_matches(']');
+    let name = ServerName::try_from(bare.to_owned())
+        .map_err(|_| error(ErrorClass::Fatal, "imap:config"))?;
+    let shared = Arc::new((server, settings.clone(), tls, name));
+    Ok(Box::new(move || {
+        let shared = shared.clone();
+        Box::pin(async move {
+            let (server, settings, tls, name) = &*shared;
+            let addresses = hostguard::resolve(&server.host, server.port, settings).await?;
+            let mut tcp = connect(&addresses).await?;
+            let implicit = server.tls == ImapTls::Implicit;
+            if !implicit {
+                tcp = start_tls(tcp, idle).await?;
+            }
+            let unavailable = |code| error(ErrorClass::Unavailable, code);
+            let io = match timeout(idle, tls.connect(name.clone(), tcp)).await {
+                Ok(Ok(io)) => io,
+                // The TLS layer itself says no. Anything else is the network.
+                Ok(Err(e))
+                    if e.get_ref().is_some_and(
+                        <dyn std::error::Error + Send + Sync>::is::<rustls::Error>,
+                    ) =>
+                {
+                    return Err(untrusted());
+                }
+                Ok(Err(_)) => return Err(unavailable("imap:connection-lost")),
+                Err(_) => return Err(unavailable("imap:timeout")),
+            };
+            Ok(Dialed {
+                io: Box::new(io),
+                greets: implicit,
+            })
+        })
+    }))
+}
+
+async fn connect(addresses: &[SocketAddr]) -> Result<TcpStream, MailError> {
+    let tcp = timeout(CONNECT, TcpStream::connect(addresses)).await;
+    let tcp = tcp.ok().and_then(Result::ok);
+    let tcp = tcp.ok_or_else(|| error(ErrorClass::Unavailable, "imap:connect-failed"))?;
+    // Only slower without it.
+    tcp.set_nodelay(true).ok();
+    Ok(tcp)
+}
+
+/// Never goes on without TLS. Bytes that came before the handshake could be anybody's.
+async fn start_tls(tcp: TcpStream, idle: Duration) -> Result<TcpStream, MailError> {
+    let mut imap = Imap::new(Idle::new(tcp, idle), PLAIN_LINE);
+    match timeout(LONGEST_CALL, imap.starttls()).await {
+        Ok(Ok(early)) if early.is_empty() => Ok(imap.io.io),
+        Ok(
+            Ok(_)
+            | Err(ImapClientError::StartTls(ImapStartTlsError::No(_) | ImapStartTlsError::Bad(_))),
+        ) => Err(untrusted()),
+        Ok(Err(failed)) => Err(explain(Stage::SignIn, &failed).0),
+        Err(_) => Err(error(ErrorClass::Unavailable, "imap:timeout")),
+    }
+}
+
+/// One command with all lines of its answer. The commands of the library would keep only the last
+/// `SEARCH` line, decode folder names for good, and hold up to 1 GiB of lines.
+struct Exchange(ImapSend<CommandCodec>);
+
+impl ImapCoroutine for Exchange {
+    type Yield = ImapYield;
+    type Return = Result<ImapSendOutput, ImapMessageFetchError>;
+
+    fn resume(
+        &mut self,
+        fragmentizer: &mut Fragmentizer,
+        arg: Option<&[u8]>,
+    ) -> St<Self::Yield, Self::Return> {
+        let mut out = imap_try!(&mut self.0, fragmentizer, arg);
+        St::Complete(match (out.bye.take(), out.tagged.take()) {
+            (Some(bye), _) => Err(ImapMessageFetchError::Bye(bye.text.to_string())),
+            (None, None) => Err(ImapMessageFetchError::MissingTagged),
+            (None, Some(tagged)) => match tagged.body.kind {
+                StatusKind::Ok => Ok(out),
+                StatusKind::No => Err(ImapMessageFetchError::No(tagged.body.into())),
+                StatusKind::Bad => Err(ImapMessageFetchError::Bad(tagged.body.into())),
+            },
+        })
+    }
+}
+
+/// The folder that is open for reading.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Selected {
+    pub native: String,
+    pub uidvalidity: u32,
+    pub exists: u32,
+}
+
+/// Holds one permit of the pacer for as long as it lives.
+pub struct Session {
+    imap: Imap<Idle<Box<dyn Stream>>>,
+    response: u32,
+    pacer: Arc<Pacer>,
+    /// A call began and did not end well. The socket may hold the rest of an old answer, so the
+    /// session must not be used again.
+    pub broken: bool,
+    pub selected: Option<Selected>,
+    _permit: Permit,
+}
+
+impl Session {
+    /// Waits for a permit, connects and signs in, once.
+    pub async fn open(
+        dial: &Dialer,
+        account: &str,
+        password: &SecretString,
+        pacer: &Arc<Pacer>,
+        limits: Limits,
+    ) -> Result<Self, MailError> {
+        let permit = pacer.acquire(1, 0).await;
+        let Dialed { io, greets } = dial().await?;
+        let mut session = Self {
+            imap: Imap::new(Idle::new(io, limits.idle), limits.response),
+            response: limits.response,
+            pacer: pacer.clone(),
+            broken: false,
+            selected: None,
+            _permit: permit,
+        };
+        let Self { imap, broken, .. } = &mut session;
+        let capabilities = if greets {
+            let greeting = call(broken, pacer, Stage::SignIn, imap.greeting()).await?;
+            greeting.capability
+        } else {
+            call(broken, pacer, Stage::SignIn, imap.capability()).await?
+        };
+        let password = password.expose_secret();
+        if has_imap_capability!(capabilities, Auth(AuthMechanism::Plain)) {
+            let options = ImapAuthPlainOptions {
+                initial_request: has_imap_capability!(capabilities, SaslIr),
+                ..ImapAuthPlainOptions::default()
+            };
+            let sign_in = imap.auth_plain(None, account, password, options);
+            call(broken, pacer, Stage::SignIn, sign_in).await?;
+        } else {
+            let sign_in = imap.login(account, password, ImapLoginOptions::default());
+            call(broken, pacer, Stage::SignIn, sign_in).await?;
+        }
+        Ok(session)
+    }
+
+    pub async fn exchange(
+        &mut self,
+        stage: Stage,
+        command: CommandBody<'static>,
+    ) -> Result<ImapSendOutput, MailError> {
+        let mut send = ImapSend::command(command);
+        send.budget = LINES;
+        send.budget.octets += self.response as usize;
+        let run = self.imap.run(Exchange(send));
+        call(&mut self.broken, &self.pacer, stage, run).await
+    }
+
+    /// The bytes of a body that no line can hold, because it has a NUL byte.
+    pub async fn stream_body(&mut self, uid: NonZeroU32) -> Result<Vec<u8>, MailError> {
+        let mut body = Vec::new();
+        let run = self.imap.fetch_body(uid, self.response, &mut body);
+        call(&mut self.broken, &self.pacer, Stage::Other, run).await?;
+        Ok(body)
+    }
+
+    /// For an answer that makes no sense. The next command gets a new session.
+    pub fn nonsense(&mut self) -> MailError {
+        self.broken = true;
+        error(TRANSIENT, "imap:protocol-error")
+    }
+}
+
+async fn call<T>(
+    broken: &mut bool,
+    pacer: &Pacer,
+    stage: Stage,
+    run: impl Future<Output = Result<T, ImapClientError>>,
+) -> Result<T, MailError> {
+    // Stays so when this future is dropped.
+    *broken = true;
+    let result = timeout(LONGEST_CALL, run).await;
+    let failed = match result {
+        Ok(Ok(value)) => {
+            *broken = false;
+            return Ok(value);
+        }
+        Ok(Err(failed)) => failed,
+        Err(_) => io::Error::from(io::ErrorKind::TimedOut).into(),
+    };
+    let (error, usable) = explain(stage, &failed);
+    *broken = !usable;
+    if matches!(error.class, ErrorClass::Throttled { .. }) {
+        pacer.throttled(None);
+    }
+    Err(error)
+}
+
+// The driver of the trial, as it was tested there: one struct, three pumps (command, streamed
+// FETCH, streamed APPEND).
+
+pub struct Imap<S> {
+    io: S,
+    frag: Fragmentizer,
+    tags: TagGenerator,
+    buf: Vec<u8>,
+}
+
+fn eof() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "IMAP server closed the connection",
+    )
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Imap<S> {
+    /// `io` is an open socket (TLS already done). Call `greeting()` next.
+    pub fn new(io: S, max_response: u32) -> Self {
+        Self {
+            io,
+            frag: Fragmentizer::new(max_response),
+            tags: TagGenerator::new(),
+            buf: vec![0; 64 * 1024],
+        }
+    }
+
+    async fn fill(&mut self) -> io::Result<usize> {
+        match self.io.read(&mut self.buf).await? {
+            0 => Err(eof()),
+            n => Ok(n),
+        }
+    }
+
+    /// UID FETCH BODY.PEEK[] straight into `sink`. Returns the octets written.
+    /// 0 means the server has no such UID: treat as "message gone", never as "copied".
+    pub async fn fetch_body(
+        &mut self,
+        uid: NonZeroU32,
+        max: u32,
+        sink: &mut (impl AsyncWrite + Unpin + Send),
+    ) -> Result<u64, ImapClientError> {
+        let opts = ImapMessageFetchStreamOptions {
+            uid: true,
+            max_literal_len: max,
+            size: None,
+        };
+        let mut co = ImapMessageFetchStream::new(uid, opts);
+        let (mut written, mut got, mut tag) = (0u64, None::<usize>, None);
+        let mut short = false;
+        loop {
+            let arg: Option<&[u8]> = match (tag.as_ref(), got.take()) {
+                (_, Some(n)) => Some(&self.buf[..n]),
+                (Some(t), None) => Some(AsRef::<str>::as_ref(t).as_bytes()),
+                _ if short => Some(&[]),
+                _ => None,
+            };
+            let step = co.resume(&mut self.frag, arg);
+            tag = None;
+            match step {
+                St::Complete(r) => return Ok(r.map(|()| written)?),
+                St::Yielded(Fy::WantsTag) => tag = Some(self.tags.generate()),
+                St::Yielded(Fy::WantsRead) => got = Some(self.fill().await?),
+                St::Yielded(Fy::WantsWrite(b)) => self.io.write_all(&b).await?,
+                St::Yielded(Fy::BodyChunk(b)) => {
+                    written += b.len() as u64;
+                    sink.write_all(&b).await?;
+                }
+                St::Yielded(Fy::WantsStream { len }) => {
+                    let n = tokio::io::copy(&mut (&mut self.io).take(len.into()), sink).await?;
+                    written += n;
+                    short = n < len.into();
+                }
+            }
+        }
+    }
+
+    #[expect(dead_code, reason = "the source only reads")]
+    /// APPEND from a reader of known length. Returns (EXISTS, (UIDVALIDITY, UID)).
+    pub async fn append_from(
+        &mut self,
+        mailbox: Mailbox<'static>,
+        len: u32,
+        opts: ImapMessageAppendOptions,
+        src: &mut (impl AsyncRead + Unpin + Send),
+    ) -> Result<ImapMessageAppendOutput, ImapClientError> {
+        let mut co = ImapMessageAppendStream::new(mailbox, len, opts);
+        let (mut got, mut tag, mut short) = (None::<usize>, None, false);
+        loop {
+            let arg: Option<&[u8]> = match (tag.as_ref(), got.take()) {
+                (_, Some(n)) => Some(&self.buf[..n]),
+                (Some(t), None) => Some(AsRef::<str>::as_ref(t).as_bytes()),
+                _ if short => Some(&[]),
+                _ => None,
+            };
+            let step = co.resume(&mut self.frag, arg);
+            tag = None;
+            match step {
+                St::Complete(r) => return Ok(r?),
+                St::Yielded(Ay::WantsTag) => tag = Some(self.tags.generate()),
+                St::Yielded(Ay::WantsRead) => got = Some(self.fill().await?),
+                St::Yielded(Ay::WantsWrite(b)) => self.io.write_all(&b).await?,
+                St::Yielded(Ay::WantsStream) => {
+                    short = tokio::io::copy(&mut (&mut *src).take(len.into()), &mut self.io)
+                        .await?
+                        < len.into();
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapClientAsync for Imap<S> {
+    #[allow(clippy::manual_async_fn)]
+    fn run<C, T, E>(&mut self, mut co: C) -> impl Future<Output = Result<T, ImapClientError>> + Send
+    where
+        C: ImapCoroutine<Yield = ImapYield, Return = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
+        ImapClientError: From<E>,
+    {
+        async move {
+            let (mut got, mut tag) = (None::<usize>, None);
+            loop {
+                let arg: Option<&[u8]> = match (tag.as_ref(), got.take()) {
+                    (_, Some(n)) => Some(&self.buf[..n]),
+                    (Some(t), None) => Some(AsRef::<str>::as_ref(t).as_bytes()),
+                    _ => None,
+                };
+                let step = co.resume(&mut self.frag, arg);
+                tag = None;
+                match step {
+                    St::Complete(r) => return Ok(r?),
+                    St::Yielded(ImapYield::WantsTag) => tag = Some(self.tags.generate()),
+                    St::Yielded(ImapYield::WantsRead) => got = Some(self.fill().await?),
+                    St::Yielded(ImapYield::WantsWrite(b)) => self.io.write_all(&b).await?,
+                }
+            }
+        }
+    }
+}
