@@ -7,6 +7,7 @@ use crate::{
     RemediationAction::{self, FlattenFolder, MergeFolder, RenameFolder, SanitizeFolderName},
     destination_limits, lower,
     preflight::number,
+    standard_folder,
 };
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -33,10 +34,20 @@ struct Move<'a> {
     path: FolderPath,
     /// Has a fix of its own.
     fixed: bool,
-    /// By its own fix or by one of a parent.
-    renamed: bool,
+    /// The deepest level that a rename changed: its own name or that of a parent.
+    renamed: Option<usize>,
     /// May share its name. A folder that moves with a renamed parent takes over the parent's answer.
     merge: bool,
+}
+impl Move<'_> {
+    /// Moved by a rename, and nobody said that it may share its name.
+    fn needs_own_name(&self) -> bool {
+        self.renamed.is_some() && !self.merge
+    }
+    fn has_new_name(&self) -> bool {
+        self.renamed
+            .is_some_and(|level| level + 1 == self.source.depth())
+    }
 }
 
 fn resolve_with(
@@ -55,14 +66,17 @@ fn resolve_with(
     let sources: Vec<_> = folders.iter().map(|folder| &folder.path).collect();
     let planned = planned_owners(limits, &sources);
 
-    let mut issues = Vec::new();
-    let mut moves = Vec::with_capacity(sources.len());
-    for (index, &source) in sources.iter().enumerate() {
-        let (to, sound) = move_folder(source, &by_source, planned[index] != index, limits);
-        issues.push(folder_issues(source, &to.path, limits, to.merge && sound));
-        moves.push(to);
-    }
-    for (index, owner) in collisions(&moves) {
+    let (moves, sound): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| move_folder(source, &by_source, planned[index] != index, limits))
+        .unzip();
+    let results = moves
+        .iter()
+        .zip(sound)
+        .map(|(to, sound)| (to.source, &to.path, to.merge && sound));
+    let mut issues = folder_issues(results, limits);
+    for (index, owner) in collisions(&moves, &planned) {
         issues[index].push(collision(moves[index].source, moves[owner].source));
     }
 
@@ -90,7 +104,7 @@ fn move_folder<'a>(
         source,
         path: source.clone(),
         fixed: own.is_some(),
-        renamed: false,
+        renamed: None,
         merge: own.is_some_and(|own| own.iter().any(|fix| fix.action == MergeFolder)),
     };
     for (level, name) in to.path.0.iter_mut().enumerate() {
@@ -102,8 +116,8 @@ fn move_folder<'a>(
             .find(|fix| fix.action == RenameFolder)
             .and_then(|fix| fix.new_name.as_ref())
         {
-            name.clone_from(new_name);
-            to.renamed = true;
+            new_name.trim().clone_into(name);
+            to.renamed = Some(level);
             to.merge |= here.iter().any(|fix| fix.action == MergeFolder);
         }
     }
@@ -118,8 +132,8 @@ fn move_folder<'a>(
     (to, sound)
 }
 
-/// Each folder that may not share its name, with the owner of the name.
-fn collisions(moves: &[Move<'_>]) -> Vec<(usize, usize)> {
+/// Each folder that may not share its name, with the owner of the name. `planned`: the owners in the plan.
+fn collisions(moves: &[Move<'_>], planned: &[usize]) -> Vec<(usize, usize)> {
     let owners = owners(moves.iter().map(|to| (to.source, &to.path)));
     let strict = |to: &Move<'_>| to.fixed && !to.merge;
     let mut strict_here = vec![0_usize; moves.len()];
@@ -128,8 +142,14 @@ fn collisions(moves: &[Move<'_>]) -> Vec<(usize, usize)> {
     }
     let mut found = Vec::new();
     for (index, (to, owner)) in moves.iter().zip(owners).enumerate() {
-        let exists = moves[owner].path == *moves[owner].source;
-        let refused = (strict(to) && strict_here[owner] > 1) || (to.renamed && !to.merge && exists);
+        let other = &moves[owner];
+        let exists = other.path == *other.source;
+        // A new name of its own is another pair than the one in the plan.
+        let reported =
+            planned[index] == planned[owner] && !to.has_new_name() && !other.has_new_name();
+        let refused = (strict(to) && strict_here[owner] > 1)
+            || (to.needs_own_name() && (exists || !reported))
+            || (other.needs_own_name() && !to.merge && !reported);
         if index != owner && refused {
             found.push((index, owner));
         }
@@ -141,8 +161,10 @@ fn collisions(moves: &[Move<'_>]) -> Vec<(usize, usize)> {
 fn owners<'a>(moves: impl Iterator<Item = (&'a FolderPath, &'a FolderPath)>) -> Vec<usize> {
     let moves: Vec<_> = moves
         .map(|(source, to)| {
-            let key: Vec<_> = to.segments().iter().map(|name| lower(name)).collect();
-            (key, source == to)
+            let (role, named) = standard_folder(to);
+            let rest = to.segments()[named..].iter();
+            let rest: Vec<_> = rest.map(|name| lower(name)).collect();
+            ((role, rest), source == to)
         })
         .collect();
     let mut owner = HashMap::new();
@@ -162,12 +184,11 @@ pub(crate) fn planned_owners(limits: &Limits, sources: &[&FolderPath]) -> Vec<us
         .iter()
         .map(|&source| {
             let mut path = source.clone();
-            apply(
-                &mut path,
-                &recommended(source, limits, false),
-                limits,
-                false,
-            );
+            let actions = recommended(source, limits, false);
+            if !apply(&mut path, &actions, limits, false) {
+                // No room below a parent. The parent gets a shorter name, so these names stay whole.
+                path = clean(&path, limits, false);
+            }
             path
         })
         .collect();
@@ -180,14 +201,93 @@ pub(crate) fn collision(path: &FolderPath, owner: &FolderPath) -> Issue {
     Issue::new(IssueType::FolderCollision, path, options, text)
 }
 
-/// Everything the destination refuses in `path`, the present or new path of the folder `source`.
-/// `merge`: a reserved name is wanted.
-pub(crate) fn folder_issues(
-    source: &FolderPath,
-    path: &FolderPath,
+/// Everything the destination refuses, for each folder: its source, its present or new path, and whether
+/// a reserved name is wanted. When the parents leave no room, the issue stands at the parent to rename.
+pub(crate) fn folder_issues<'a>(
+    folders: impl Iterator<Item = (&'a FolderPath, &'a FolderPath, bool)>,
     limits: &Limits,
-    merge: bool,
-) -> Vec<Issue> {
+) -> Vec<Vec<Issue>> {
+    let folders: Vec<_> = folders.collect();
+    let mut issues: Vec<_> = folders
+        .iter()
+        .map(|&(source, path, merge)| own_issues(source, path, limits, merge))
+        .collect();
+    let mut crowded = Vec::new();
+    for (index, &(source, path, _)) in folders.iter().enumerate() {
+        let hopeless = |issue: &Issue| {
+            issue.issue_type == IssueType::FolderPathTooLong && issue.options == [RenameFolder]
+        };
+        if let Some(at) = issues[index].iter().position(hopeless)
+            && let Some(level) = crowded_parent(path, limits)
+        {
+            crowded.push((index, at, &source.segments()[..=level]));
+        }
+    }
+    if crowded.is_empty() {
+        return issues;
+    }
+    let listed: HashMap<_, _> = folders
+        .iter()
+        .enumerate()
+        .map(|(index, (source, ..))| (source.segments(), index))
+        .collect();
+    crowded.retain(|(index, at, parent)| {
+        let known = listed.contains_key(parent);
+        if known {
+            issues[*index].remove(*at);
+        }
+        known
+    });
+    for (_, _, parent) in crowded {
+        let issues = &mut issues[listed[parent]];
+        let text = format!(
+            "The folders below have no room: the destination allows {} characters for a path. \
+             Give this folder a shorter name.",
+            limits.max_path.unwrap_or_default()
+        );
+        let parent = FolderPath(parent.to_vec());
+        let issue = Issue::new(IssueType::FolderPathTooLong, &parent, &[RenameFolder], text);
+        issues.retain(|own| own.issue_type != IssueType::FolderPathTooLong);
+        let before = |own: &Issue| {
+            matches!(
+                own.issue_type,
+                IssueType::FolderTooDeep | IssueType::IllegalFolderName
+            )
+        };
+        issues.insert(issues.partition_point(before), issue);
+    }
+    issues
+}
+
+/// `path` with the shortest last name. A reserved name counts without `_`, because merge is an answer too.
+fn shortest(path: &FolderPath, limits: &Limits) -> FolderPath {
+    let mut path = path.clone();
+    if let Some(name) = path.0.last_mut() {
+        "q".clone_into(name);
+    }
+    clean(
+        &flatten(path, limits.max_depth.unwrap_or(usize::MAX)),
+        limits,
+        true,
+    )
+}
+
+/// The level of the parent to rename when no last name makes `path` fit: the longest name, the nearest on a tie.
+/// shortcut: one parent for each folder, so a path that needs a second shorter name may stay unsolved,
+/// until such a mailbox turns up.
+fn crowded_parent(path: &FolderPath, limits: &Limits) -> Option<usize> {
+    let path = shortest(path, limits);
+    let (_, parents) = path.segments().split_last()?;
+    let length = |(_, name): &(usize, &String)| name.encode_utf16().count();
+    let longest = parents.iter().enumerate().max_by_key(length)?;
+    let crowded = limits
+        .max_path
+        .is_some_and(|max| limits.path_length(&path) > max);
+    crowded.then_some(longest.0)
+}
+
+/// The issues of one folder, without a look at its parents.
+fn own_issues(source: &FolderPath, path: &FolderPath, limits: &Limits, merge: bool) -> Vec<Issue> {
     let mut issues = Vec::new();
     let mut add = |issue_type, options: &[RemediationAction], text| {
         issues.push(Issue::new(issue_type, source, options, text));
@@ -201,12 +301,23 @@ pub(crate) fn folder_issues(
         add(IssueType::FolderTooDeep, &[FlattenFolder], text);
     }
 
-    let mut names = path.segments().iter();
-    let illegal = names.any(|name| name.trim().is_empty() || name.contains(limits.illegal));
+    let faulty = |name: &String| is_faulty(name, limits);
+    let illegal = path.segments().iter().any(faulty);
     if illegal {
-        let text = "Folder name contains characters the destination does not allow.".to_owned();
-        let options = &[SanitizeFolderName, RenameFolder];
-        add(IssueType::IllegalFolderName, options, text);
+        let mut names = path.segments().iter();
+        let text = if names.any(|name| name.contains(limits.illegal)) {
+            "Folder name contains characters the destination does not allow."
+        } else {
+            "Folder name is empty."
+        };
+        // A rename changes the last name only.
+        let parents = &path.segments()[..depth - 1];
+        let options: &[_] = if parents.iter().any(faulty) {
+            &[SanitizeFolderName]
+        } else {
+            &[SanitizeFolderName, RenameFolder]
+        };
+        add(IssueType::IllegalFolderName, options, text.to_owned());
     }
 
     let reserved = !merge && limits.is_reserved(path);
@@ -220,10 +331,11 @@ pub(crate) fn folder_issues(
                 length = limits.path_length(&clean(&flat, limits, merge));
             }
             let text = format!("Folder path length {length} exceeds destination maximum of {max}.");
-            let options: &[_] = if cut_helps {
-                &[SanitizeFolderName, RenameFolder]
-            } else {
-                &[RenameFolder]
+            let rename_helps = limits.path_length(&shortest(path, limits)) <= max;
+            let options: &[_] = match (cut_helps, rename_helps) {
+                (true, true) => &[SanitizeFolderName, RenameFolder],
+                (true, false) => &[SanitizeFolderName],
+                (false, _) => &[RenameFolder],
             };
             add(IssueType::FolderPathTooLong, options, text);
         }
@@ -232,14 +344,18 @@ pub(crate) fn folder_issues(
     if reserved {
         let name = path.segments().first().map_or("", |first| first.trim());
         let text = format!("The destination uses the name \"{name}\" for itself.");
-        let options = &[SanitizeFolderName, MergeFolder, RenameFolder];
+        let options: &[_] = if source.depth() == 1 {
+            &[SanitizeFolderName, MergeFolder, RenameFolder]
+        } else {
+            &[SanitizeFolderName, MergeFolder]
+        };
         add(IssueType::ReservedFolderName, options, text);
     }
     issues
 }
 
 fn recommended(path: &FolderPath, limits: &Limits, merge: bool) -> Vec<RemediationAction> {
-    let issues = folder_issues(path, path, limits, merge);
+    let issues = own_issues(path, path, limits, merge);
     issues
         .iter()
         .map(|issue| issue.recommended_action)
@@ -298,14 +414,20 @@ fn sanitize(path: &FolderPath, limits: &Limits, keep_reserved: bool) -> Option<F
     (wanted || !limits.is_reserved(&path)).then_some(path)
 }
 
-/// Repairs every name and cuts nothing.
+fn is_faulty(name: &str, limits: &Limits) -> bool {
+    name.trim().is_empty() || name.contains(limits.illegal)
+}
+
+/// Repairs every name with a fault and cuts nothing. Another name keeps its blanks, or a folder would
+/// leave its parent.
 fn clean(path: &FolderPath, limits: &Limits, keep_reserved: bool) -> FolderPath {
     let mut path = FolderPath(
         path.segments()
             .iter()
             .map(|name| match name.replace(limits.illegal, "_").trim() {
+                _ if !is_faulty(name, limits) => name.clone(),
                 "" => "_".to_owned(),
-                name => name.to_owned(),
+                repaired => repaired.to_owned(),
             })
             .collect(),
     );
@@ -313,7 +435,7 @@ fn clean(path: &FolderPath, limits: &Limits, keep_reserved: bool) -> FolderPath 
         && limits.is_reserved(&path)
         && let Some(first) = path.0.first_mut()
     {
-        first.push('_');
+        *first = format!("{}_", first.trim());
     }
     path
 }
@@ -677,7 +799,17 @@ mod tests {
                 vec![rename("X", "a:b")],
                 Err(vec![IssueType::IllegalFolderName]),
             ),
+            (
+                &["a:b", "q"],
+                vec![rename("a:b", "q ")],
+                Err(vec![IssueType::FolderCollision]),
+            ),
             (&[" "], vec![], Ok(paths(&["_"]))),
+            (
+                &["Clients ", "Clients /a:b"],
+                vec![],
+                Ok(paths(&["Clients ", "Clients /a_b"])),
+            ),
             // Merge answers the reserved name, sanitize the character.
             (
                 &["Archive/a:b"],
@@ -718,6 +850,239 @@ mod tests {
 
         let issues = resolve_with(&graph(), &folders(&subfolders), &[rename("X", "Y")]);
         assert_eq!(issues.unwrap_err()[0].path, path("X/Sub"));
+    }
+
+    /// Type, folder and options of every issue in the plan.
+    fn planned(to: ProviderId, names: &[&str]) -> Vec<(IssueType, String, Vec<RemediationAction>)> {
+        let issues = analyze(to, &[named(names)]).issues;
+        issues
+            .into_iter()
+            .map(|issue| (issue.issue_type, issue.path.to_string(), issue.options))
+            .collect()
+    }
+
+    #[test]
+    fn two_names_of_one_standard_folder_are_a_collision() {
+        let collision = |name: &str| {
+            let options = vec![MergeFolder, RenameFolder];
+            (IssueType::FolderCollision, name.to_owned(), options)
+        };
+        let names = ["Sent", "Sent Items", "Trash", "Deleted Items"];
+        assert_eq!(
+            planned(ProviderId::Graph, &names),
+            [collision("Sent Items"), collision("Deleted Items")]
+        );
+        assert_eq!(resolved(&graph(), &names, &[]), Ok(paths(&names)));
+        assert_eq!(
+            resolved(
+                &graph(),
+                &["Projects", "Sent Items"],
+                &[rename("Projects", "Sent")]
+            ),
+            Err(vec![IssueType::FolderCollision])
+        );
+        assert_eq!(
+            planned(ProviderId::Graph, &["[Gmail]/Sent Mail", "Sent"]),
+            [collision("Sent")]
+        );
+        assert_eq!(
+            planned(ProviderId::Graph, &["Projects/Sent", "Projects/Sent Items"]),
+            []
+        );
+        assert_eq!(
+            planned(ProviderId::Graph, &["Archivio"]),
+            [(
+                IssueType::ReservedFolderName,
+                "Archivio".to_owned(),
+                vec![SanitizeFolderName, MergeFolder, RenameFolder]
+            )]
+        );
+    }
+
+    #[test]
+    fn a_long_parent_gets_the_issue_of_its_children() {
+        let gmail = destination_limits(ProviderId::Gmail);
+        for length in [224, 230] {
+            let parent = "p".repeat(length);
+            let child = format!("{parent}/c");
+            let names = [&parent[..], &child];
+            assert_eq!(
+                planned(ProviderId::Gmail, &names),
+                [(
+                    IssueType::FolderPathTooLong,
+                    parent.clone(),
+                    vec![RenameFolder]
+                )]
+            );
+            assert_eq!(
+                analyze(ProviderId::Gmail, &[named(&names)]).issues[0].description,
+                "The folders below have no room: the destination allows 225 characters for a path. \
+                 Give this folder a shorter name."
+            );
+            assert_eq!(
+                resolved(&gmail, &names, &[rename(&parent, "P")]),
+                Ok(paths(&["P", "P/c"]))
+            );
+            assert_eq!(
+                resolved(&gmail, &names, &[]),
+                Err(vec![IssueType::FolderPathTooLong])
+            );
+        }
+
+        // Two children that will share a name are a collision, also while the parent leaves no room.
+        let parent = "p".repeat(230);
+        let blank = format!("{parent}/ ");
+        let names = [&parent[..], &blank, &format!("{parent}/_")];
+        let issues = planned(ProviderId::Gmail, &names);
+        let collision = vec![MergeFolder, RenameFolder];
+        assert_eq!(issues[2], (IssueType::FolderCollision, blank, collision));
+        assert_eq!(issues.len(), 3);
+
+        for (upper, lower, on_lower) in [(100, 123, true), (123, 100, false), (112, 111, false)] {
+            let upper = "u".repeat(upper);
+            let lower = format!("{upper}/{}", "l".repeat(lower));
+            let names = [
+                &upper[..],
+                &lower,
+                &format!("{lower}/c"),
+                &format!("{lower}/d"),
+            ];
+            let path = if on_lower { &lower } else { &upper };
+            assert_eq!(
+                planned(ProviderId::Gmail, &names),
+                [(
+                    IssueType::FolderPathTooLong,
+                    path.clone(),
+                    vec![RenameFolder]
+                )]
+            );
+        }
+        let upper = "u".repeat(112);
+        let lower = format!("{upper}/{}", "l".repeat(112));
+        let tie = planned(ProviderId::Gmail, &[&upper, &lower, &format!("{lower}/c")]);
+        assert_eq!(tie[0].1, lower);
+        assert_eq!(tie.len(), 1);
+    }
+
+    #[test]
+    fn a_rename_never_merges_two_folders_below_it() {
+        let gmail = destination_limits(ProviderId::Gmail);
+        let one = format!("foo/{}1", "n".repeat(220));
+        let two = format!("foo/{}2", "n".repeat(220));
+        let names = ["Foo", "foo", &one, &two];
+        assert_eq!(planned(ProviderId::Gmail, &names).len(), 1);
+        assert_eq!(
+            resolved(&gmail, &names, &[rename("foo", "foo 2")]),
+            Err(vec![IssueType::FolderCollision])
+        );
+        // The plan reported these two, and the answer on the first one is merge.
+        assert_eq!(
+            resolved(
+                &graph(),
+                &["P", "P/a:b", "P/a_b"],
+                &[
+                    rename("P", "Q"),
+                    fix("P/a:b", SanitizeFolderName),
+                    fix("P/a:b", MergeFolder)
+                ]
+            ),
+            Ok(paths(&["Q", "Q/a_b", "Q/a_b"]))
+        );
+        // The answer rename is no merge, also when both folders move with their parent.
+        assert_eq!(
+            resolved(
+                &graph(),
+                &["P", "P/a:b", "P/a_b"],
+                &[rename("P", "Q"), rename("P/a:b", "a_b")]
+            ),
+            Err(vec![IssueType::FolderCollision])
+        );
+        // A folder that came later does not join a renamed one, in either order.
+        for names in [["X", "a:b"], ["a:b", "X"]] {
+            assert_eq!(
+                resolved(&graph(), &names, &[rename("X", "a_b")]),
+                Err(vec![IssueType::FolderCollision])
+            );
+        }
+    }
+
+    #[test]
+    fn limits_table() {
+        let values = |to| {
+            let limits = destination_limits(to);
+            (
+                (limits.max_depth, limits.max_path),
+                limits.illegal.iter().collect::<String>(),
+                limits.separator,
+                (limits.max_message, limits.warn_message),
+                limits.reserved.join(" "),
+            )
+        };
+        assert_eq!(
+            values(ProviderId::Graph),
+            (
+                (Some(300), Some(16_000)),
+                "/\\:*?\"<>|".to_owned(),
+                '/',
+                (Some(157_286_400), Some(35_000_000)),
+                "Archive Outbox".to_owned()
+            )
+        );
+        assert_eq!(
+            values(ProviderId::Imap),
+            (
+                (None, None),
+                "/\0\r\n\t".to_owned(),
+                '/',
+                (None, None),
+                String::new()
+            )
+        );
+        assert_eq!(
+            values(ProviderId::Gmail),
+            (
+                (None, Some(225)),
+                "/".to_owned(),
+                '/',
+                (Some(36_700_160), None),
+                "STARRED IMPORTANT UNREAD CHAT CATEGORY_PERSONAL CATEGORY_SOCIAL \
+                 CATEGORY_PROMOTIONS CATEGORY_UPDATES CATEGORY_FORUMS"
+                    .to_owned()
+            )
+        );
+    }
+
+    fn rename_is_offered_only_where_it_helps() {
+        let both = vec![SanitizeFolderName, RenameFolder];
+        let sanitize_only = vec![SanitizeFolderName];
+        let kept = vec![SanitizeFolderName, MergeFolder];
+        for (name, issue_type, options) in [
+            ("a/b:c", IssueType::IllegalFolderName, both.clone()),
+            ("a:b/c", IssueType::IllegalFolderName, sanitize_only.clone()),
+            (
+                "a:b/c:d",
+                IssueType::IllegalFolderName,
+                sanitize_only.clone(),
+            ),
+            (" /c", IssueType::IllegalFolderName, sanitize_only),
+            ("Archive/x", IssueType::ReservedFolderName, kept),
+        ] {
+            assert_eq!(
+                planned(ProviderId::Graph, &[name]),
+                [(issue_type, name.to_owned(), options)]
+            );
+        }
+        for (name, text) in [
+            (" ", "Folder name is empty."),
+            ("a/", "Folder name is empty."),
+            (
+                " /b:c",
+                "Folder name contains characters the destination does not allow.",
+            ),
+        ] {
+            let issues = analyze(ProviderId::Graph, &[named(&[name])]).issues;
+            assert_eq!(issues[0].description, text, "{name:?}");
+        }
     }
 
     #[test]
@@ -766,6 +1131,8 @@ mod tests {
             assert_eq!(issue.path, path(name));
             assert_eq!(issues.len(), if name == "Archive/x" { 2 } else { 1 });
         }
+
+        rename_is_offered_only_where_it_helps();
 
         let run = |to, messages, bytes| {
             analyze(to, &[mailbox(1, vec![scanned("Inbox", messages, bytes)])])

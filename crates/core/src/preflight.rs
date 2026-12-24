@@ -191,10 +191,11 @@ fn scope_issues(mailboxes: &[ScannedMailbox]) -> impl Iterator<Item = Issue> {
 fn all_folder_issues(limits: &Limits, folders: &[ScannedFolder]) -> Vec<Issue> {
     let paths: Vec<_> = folders.iter().map(|scanned| &scanned.folder.path).collect();
     let owners = planned_owners(limits, &paths);
+    let found = folder_issues(paths.iter().map(|&path| (path, path, false)), limits);
     let mut issues = Vec::new();
-    for (index, scanned) in folders.iter().enumerate() {
+    for (index, (scanned, found)) in folders.iter().zip(found).enumerate() {
         let path = paths[index];
-        issues.extend(folder_issues(path, path, limits, false));
+        issues.extend(found);
         if owners[index] != index {
             issues.push(collision(path, paths[owners[index]]));
         }

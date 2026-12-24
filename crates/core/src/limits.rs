@@ -1,6 +1,6 @@
 //! What each destination refuses.
 
-use crate::{FolderPath, IssueType, ProviderId, lower};
+use crate::{FolderPath, FolderRole, IssueType, ProviderId, known_role, lower};
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -71,10 +71,14 @@ impl Limits {
         }
     }
 
+    /// Also in another language: a destination finds its own folder by the role of the name.
     pub(crate) fn is_reserved(&self, path: &FolderPath) -> bool {
         path.segments().first().is_some_and(|first| {
+            let role = known_role(first);
             let first = lower(first.trim());
-            self.reserved.iter().any(|name| lower(name) == first)
+            self.reserved.iter().any(|name| {
+                lower(name) == first || (role != FolderRole::None && known_role(name) == role)
+            })
         })
     }
 

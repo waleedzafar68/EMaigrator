@@ -5,6 +5,7 @@ use emaigrator_core::{
     Account, AttachmentMeta, Attachments, AuthMethod, Flags, FolderPath, FolderRole,
     IdentityFields, IdentityKey, ItemKind, MessageMeta, MigrationKey, Opened, RawMessage,
     SourceRef, TenantId, bracketed_message_id, in_scope, known_role, missing_attachments,
+    standard_folder,
 };
 use time::{OffsetDateTime, macros::datetime};
 use uuid::Uuid;
@@ -357,4 +358,25 @@ fn missing_attachments_vector() {
         missing_attachments(std::slice::from_ref(&pdf), &other_type),
         [pdf]
     );
+}
+
+#[test]
+fn standard_folder_vectors() {
+    use FolderRole::{Archive, Drafts, Inbox, None, Sent, Trash};
+    for (segments, expected) in [
+        (&["INBOX"][..], (Inbox, 1)),
+        (&["Inbox", "Sent"], (Inbox, 1)),
+        (&["Sent Items", "2024"], (Sent, 1)),
+        (&[" gesendete elemente "], (Sent, 1)),
+        (&["Archivio"], (Archive, 1)),
+        (&["[Gmail]", "Sent Mail"], (Sent, 2)),
+        (&["[gmail]", "Drafts", "Old"], (Drafts, 2)),
+        (&["[Google Mail]", "Bin"], (Trash, 2)),
+        (&["[Gmail]"], (None, 0)),
+        (&["[Gmail]", "Projects"], (None, 0)),
+        (&["Projects", "Sent"], (None, 0)),
+        (&[], (None, 0)),
+    ] {
+        assert_eq!(standard_folder(&path(segments)), expected, "{segments:?}");
+    }
 }

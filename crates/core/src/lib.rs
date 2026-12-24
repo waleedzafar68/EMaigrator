@@ -13,7 +13,7 @@ mod who;
 pub use catalog::{ERROR_RULES, explain};
 pub use error::{ErrorClass, ErrorCode, ErrorRule, MailError, RemediationAction, Severity};
 pub use fixes::{FolderFix, resolve_destinations};
-pub use folder::{Folder, FolderPath, FolderRole, in_scope, known_role};
+pub use folder::{Folder, FolderPath, FolderRole, in_scope, known_role, standard_folder};
 pub use identity::{IdentityFields, IdentityKey, MigrationKey, bracketed_message_id};
 pub use limits::{Limits, destination_limits};
 pub use message::{
