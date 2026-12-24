@@ -107,10 +107,15 @@ impl Engine {
     /// Claims work until `stop`. Then finishes the message in progress, releases every lease and returns within 25 s.
     /// `Err`: no round has worked for ten leases. The process must start again.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) -> R<()> {
-        let work = self.in_time(&stop, self.work(None, &stop));
+        // Both loops in a box, because every caller would else hold a copy of their size.
+        let mut work = Box::pin(self.in_time(&stop, self.work(None, &stop)));
         // Only here: a command for one job deletes no old record (OPS-NEW-15).
-        let old = retention::keep(&self.store, self.retention, &stop);
-        let (ended, ()) = tokio::join!(work, old);
+        let old = Box::pin(retention::keep(&self.store, self.retention, &stop));
+        // The sweeps end with `stop`, and never keep a claim loop that has ended from returning.
+        let ended = tokio::select! {
+            ended = &mut work => ended,
+            () = old => work.await,
+        };
         ended.map_or(Ok(()), |ended| ended.map(drop))
     }
 
