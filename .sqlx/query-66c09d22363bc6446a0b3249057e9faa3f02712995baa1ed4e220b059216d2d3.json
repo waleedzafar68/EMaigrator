@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare save_test(uuid, text, boolean, text)\nupdate connections set tested_at = now(), test_ok = $3, test_code = $4 where job_id = $1 and side = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "66c09d22363bc6446a0b3249057e9faa3f02712995baa1ed4e220b059216d2d3"
+}

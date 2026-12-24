@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare drop_fixes(uuid)\ndelete from folder_fixes where mailbox_id in (select id from mailboxes where job_id = $1)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f955e9b48a042d822144d02c0eeee064d832cf76e58b0e2b5206c465d94e4613"
+}

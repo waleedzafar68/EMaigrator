@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare delete_job(uuid)\ndelete from jobs where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7fbd82632495bf642414b153fa106f36cfe56c021d815fc0d14a721f38b4357b"
+}

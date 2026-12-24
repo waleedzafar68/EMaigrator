@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare save_progress(uuid, int, int, int, int, int, jsonb, timestamptz)\nupdate mailboxes set total = $2, migrated = $3, skipped = $4, failed = $5, msgs_per_min = $6, current_folder = $7, throttled_until = $8\nwhere id = $1 and status = 'Running'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Jsonb",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aef8d35d53293aca113bceaa9b7d89c1723ade85b268e9bc0d981a61d4b55864"
+}

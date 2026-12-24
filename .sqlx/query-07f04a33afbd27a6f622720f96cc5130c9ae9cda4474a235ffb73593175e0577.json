@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare start_preflight(uuid)\nupdate jobs set status = 'PreFlight', preflight_no = preflight_no + 1, plan = null, error_code = null, version = version + 1\nwhere id = $1 returning preflight_no\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "preflight_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "preflight_no"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "07f04a33afbd27a6f622720f96cc5130c9ae9cda4474a235ffb73593175e0577"
+}

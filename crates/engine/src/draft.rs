@@ -1,0 +1,239 @@
+//! The edits of a job before its approval. Each one is a transaction that begins with `lock_job`.
+
+use emaigrator_connectors::ConnectionSpec;
+use emaigrator_core::{
+    Access, Account, Action, AuthMethod, ErrorCode, FolderPath, JobStatus, Mode, ProviderId, Side,
+};
+use secrecy::SecretString;
+use sqlx::{PgConnection, PgTransaction, types::Json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    Job, Store, StoreError,
+    control::{begin, commit, lowercase, ring, stop},
+    jobs::word,
+    secrets::{column, keeps_secret, put_credential},
+    store::decode,
+};
+
+type R<T> = Result<T, StoreError>;
+
+const REFUSED: StoreError = StoreError::NotReady("VALIDATION_FAILED");
+
+#[derive(Clone, Debug)]
+pub struct NewConnection {
+    pub side: Side,
+    pub auth: AuthMethod,
+    pub spec: ConnectionSpec,
+    /// `None` keeps the stored one, only when provider, method, host and account are the same (G-134).
+    pub secret: Option<SecretString>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scope {
+    pub is_batch: bool,
+    pub pairs: Vec<Pair>,
+    pub include: Vec<FolderPath>,
+    pub exclude: Vec<FolderPath>,
+    pub since: Option<OffsetDateTime>,
+    pub before: Option<OffsetDateTime>,
+    pub store_subjects: bool,
+    pub keep_secrets_until: Option<OffsetDateTime>,
+}
+
+/// `source_secret`: only for providers without one admin credential (G-63).
+#[derive(Clone, Debug)]
+pub struct Pair {
+    pub source: Account,
+    pub dest: Account,
+    pub source_secret: Option<SecretString>,
+}
+
+/// The end of every edit: back to Draft, without the plan and the answers to it. `step`: the floor of `wizard_step`.
+async fn edited(mut tx: PgTransaction<'_>, access: Access, job: Uuid, step: i32) -> R<Job> {
+    sqlx::query_file!("src/sql/to_draft.sql", job, step)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query_file!("src/sql/drop_fixes.sql", job)
+        .execute(&mut *tx)
+        .await?;
+    commit(tx, access, job).await
+}
+
+/// The connection of one side, its secret, and the passwords of its pairs.
+async fn drop_side(conn: &mut PgConnection, job: Uuid, side: Side) -> R<()> {
+    sqlx::query_file!("src/sql/drop_side.sql", job, column(side))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+impl Store {
+    pub async fn set_providers(
+        &self,
+        access: Access,
+        job: Uuid,
+        from: ProviderId,
+        to: ProviderId,
+    ) -> R<Job> {
+        let (mut tx, found) = begin(self, access, job, Action::Edit).await?;
+        let words = (lowercase(from), lowercase(to));
+        sqlx::query_file!("src/sql/set_providers.sql", job, words.0, words.1)
+            .execute(&mut *tx)
+            .await?;
+        if found.from != Some(from) {
+            drop_side(&mut tx, job, Side::From).await?;
+        }
+        if found.to != Some(to) {
+            drop_side(&mut tx, job, Side::To).await?;
+        }
+        edited(tx, access, job, 2).await
+    }
+
+    pub async fn set_mode(&self, access: Access, job: Uuid, mode: Mode) -> R<Job> {
+        let (mut tx, _) = begin(self, access, job, Action::Edit).await?;
+        sqlx::query_file!("src/sql/set_mode.sql", job, lowercase(mode))
+            .execute(&mut *tx)
+            .await?;
+        edited(tx, access, job, 2).await
+    }
+
+    pub async fn set_connection(
+        &self,
+        access: Access,
+        job: Uuid,
+        connection: NewConnection,
+    ) -> R<Job> {
+        let NewConnection {
+            side,
+            auth,
+            spec,
+            secret,
+        } = connection;
+        let (mut tx, found) = begin(self, access, job, Action::Edit).await?;
+        let provider = match side {
+            Side::From => found.from,
+            Side::To => found.to,
+        };
+        if provider != Some(spec.provider()) {
+            return Err(REFUSED);
+        }
+        let sides = sqlx::query_file!("src/sql/connections_of.sql", job)
+            .fetch_all(&mut *tx)
+            .await?;
+        let old: Option<(ConnectionSpec, AuthMethod)> =
+            match sides.into_iter().find(|row| row.side == column(side)) {
+                Some(row) => Some((decode(row.settings)?, word(row.auth)?)),
+                None => None,
+            };
+        let kept = old
+            .as_ref()
+            .is_some_and(|(old, method)| keeps_secret((old, *method), (&spec, auth)));
+        if secret.is_none() && !kept {
+            return Err(REFUSED);
+        }
+        // Unchanged: the result of its test stays.
+        if secret.is_some() || old.is_none_or(|old| old != (spec.clone(), auth)) {
+            if !kept {
+                // The passwords of the pairs were typed for the old server.
+                drop_side(&mut tx, job, side).await?;
+            }
+            sqlx::query_file!(
+                "src/sql/save_connection.sql",
+                job,
+                column(side),
+                lowercase(spec.provider()),
+                // The stored word of a method is the name of its variant.
+                format!("{auth:?}"),
+                Json(&spec) as _
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(secret) = secret {
+            put_credential(&mut tx, &*self.keys, found.tenant, job, side, None, &secret).await?;
+        }
+        edited(tx, access, job, 2).await
+    }
+
+    /// The status stays.
+    pub async fn save_test(
+        &self,
+        access: Access,
+        job: Uuid,
+        side: Side,
+        result: Result<(), ErrorCode>,
+    ) -> R<()> {
+        let (mut tx, _) = begin(self, access, job, Action::Edit).await?;
+        let code = result.as_ref().err().map(ErrorCode::as_str);
+        let (side, ok) = (column(side), result.is_ok());
+        let saved = sqlx::query_file!("src/sql/save_test.sql", job, side, ok, code)
+            .execute(&mut *tx)
+            .await?;
+        if saved.rows_affected() == 0 {
+            return Err(REFUSED);
+        }
+        commit(tx, access, job).await?;
+        Ok(())
+    }
+
+    /// Replaces the mailboxes, and with them the passwords of the pairs.
+    pub async fn set_scope(&self, access: Access, job: Uuid, scope: Scope) -> R<Job> {
+        let (mut tx, found) = begin(self, access, job, Action::Edit).await?;
+        sqlx::query_file!(
+            "src/sql/set_scope.sql",
+            job,
+            scope.is_batch,
+            Json(&scope.include) as _,
+            Json(&scope.exclude) as _,
+            scope.since,
+            scope.before,
+            scope.store_subjects,
+            scope.keep_secrets_until
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(checked)?;
+        sqlx::query_file!("src/sql/clear_mailboxes.sql", job)
+            .execute(&mut *tx)
+            .await?;
+        for (position, pair) in (1..).zip(&scope.pairs) {
+            let id = Uuid::now_v7();
+            let (source, dest) = (pair.source.as_str(), pair.dest.as_str());
+            sqlx::query_file!("src/sql/add_mailbox.sql", id, job, position, source, dest)
+                .execute(&mut *tx)
+                .await
+                .map_err(checked)?;
+            if let Some(secret) = &pair.source_secret {
+                let (keys, own) = (&*self.keys, Some(id));
+                put_credential(&mut tx, keys, found.tenant, job, Side::From, own, secret).await?;
+            }
+        }
+        edited(tx, access, job, 3).await
+    }
+
+    /// Draft: the job and all its rows are deleted. Else the same as `cancel`.
+    pub async fn discard(&self, access: Access, job: Uuid) -> R<()> {
+        let (mut tx, found) = begin(self, access, job, Action::Discard).await?;
+        if found.status == JobStatus::Draft {
+            sqlx::query_file!("src/sql/delete_job.sql", job)
+                .execute(&mut *tx)
+                .await?;
+            ring(&mut tx, "em_events", &job.to_string()).await?;
+            tx.commit().await?;
+        } else {
+            stop(&mut tx, &found).await?;
+            commit(tx, access, job).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A date range or a list of pairs that the tables refuse is input that the caller should have checked.
+fn checked(error: sqlx::Error) -> StoreError {
+    let refused = error
+        .as_database_error()
+        .is_some_and(|error| error.is_check_violation() || error.is_unique_violation());
+    if refused { REFUSED } else { error.into() }
+}

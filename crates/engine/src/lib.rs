@@ -1,5 +1,8 @@
 //! Runs migrations.
 
+#[doc(hidden)]
+pub mod control;
+mod draft;
 mod jobs;
 #[doc(hidden)]
 pub mod ledger;
@@ -11,6 +14,8 @@ mod store;
 
 use std::time::Duration;
 
+pub use control::{BadAnswers, Resolution, check_answers};
+pub use draft::{NewConnection, Pair, Scope};
 pub use jobs::{Counts, Job, Mailbox};
 pub use secrets::{KeyWrapper, MissingSecret, SecretError, key_wrapper, open, seal};
 pub use store::{Page, Store, StoreError};

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare enqueue_preflight(uuid)\ninsert into work (id, kind, lane, job_id, run_no, priority, max_attempts)\nselect gen_random_uuid(), 'preflight', 'preflight:' || id, id, preflight_no, -10, 3 from jobs where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ae3fa19805fafabf1cd14d01fb20b0933b52a285df1964f2be52d1b4296651b"
+}

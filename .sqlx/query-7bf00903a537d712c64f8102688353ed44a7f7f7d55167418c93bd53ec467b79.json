@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare clear_mailboxes(uuid)\ndelete from mailboxes where job_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7bf00903a537d712c64f8102688353ed44a7f7f7d55167418c93bd53ec467b79"
+}

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare fail_preflight(uuid, int, text)\nupdate jobs set status = 'Draft', plan = null, error_code = $3, version = version + 1\nwhere id = $1 and status = 'PreFlight' and preflight_no = $2 returning version\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8cbb1f9aaf09bd4b97ef58557d8abb545d9644dc176cbdf1584ef58fa6185201"
+}

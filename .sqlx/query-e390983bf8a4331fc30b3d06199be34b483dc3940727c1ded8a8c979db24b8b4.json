@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare start_run(uuid, text, text[])\n-- $1 job, $2 mode, $3 statuses it may start from. 0 rows: 409 INVALID_STATE. A job cancelled before its first run never got an approval.\nupdate jobs set status = 'Running', mode = $2, desired_state = 'run', run_no = run_no + 1,\n    started_at = now(), finished_at = null, error_code = null, version = version + 1\nwhere id = $1 and status = any($3) and (status <> 'Cancelled' or run_no > 0) and data_deleted_at is null and exists (select 1 from mailboxes m where m.job_id = $1)\nreturning run_no\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e390983bf8a4331fc30b3d06199be34b483dc3940727c1ded8a8c979db24b8b4"
+}

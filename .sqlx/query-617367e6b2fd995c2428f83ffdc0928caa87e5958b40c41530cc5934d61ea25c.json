@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare to_draft(uuid, int)\nupdate jobs set status = 'Draft', plan = null, error_code = null, wizard_step = greatest(wizard_step, $2), version = version + 1 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "617367e6b2fd995c2428f83ffdc0928caa87e5958b40c41530cc5934d61ea25c"
+}

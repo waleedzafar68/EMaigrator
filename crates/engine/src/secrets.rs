@@ -251,7 +251,7 @@ pub struct MissingSecret {
 }
 
 /// The word of the `side` column.
-fn column(side: Side) -> &'static str {
+pub(crate) fn column(side: Side) -> &'static str {
     match side {
         Side::From => "from",
         Side::To => "to",

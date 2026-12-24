@@ -7,10 +7,17 @@ use std::{
 };
 
 use async_trait::async_trait;
-use emaigrator_core::{Access, DatabaseSettings, SecretMode, SecretSettings, TenantId};
-use emaigrator_engine::{KeyWrapper, SecretError, Store, key_wrapper};
+use emaigrator_connectors::{ConnectionSpec, ImapTls};
+use emaigrator_core::{
+    Access, Account, AuthMethod, DatabaseSettings, Issue, Plan, ProviderId, SecretMode,
+    SecretSettings, Side, TenantId,
+};
+use emaigrator_engine::{
+    KeyWrapper, LEASE, NewConnection, Pair, Scope, SecretError, Store, control, key_wrapper, queue,
+};
 use emaigrator_testkit::database;
-use sqlx::{ConnectOptions, PgPool};
+use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -99,6 +106,125 @@ pub async fn db_on(pool: PgPool) -> Db {
         tenant,
         me: Access::Tenant(tenant),
     }
+}
+
+pub fn account(address: &str) -> Account {
+    Account::parse(address).unwrap()
+}
+
+/// The source of `ready`: one password for each mailbox.
+pub fn imap(own: &str) -> NewConnection {
+    NewConnection {
+        side: Side::From,
+        auth: AuthMethod::ImapBasic,
+        spec: ConnectionSpec::Imap {
+            host: "imap.old.example.com".into(),
+            port: 993,
+            tls: ImapTls::Implicit,
+            account: Some(account(own)),
+        },
+        secret: Some(format!("pw-{own}").into()),
+    }
+}
+
+/// The destination of `ready`: one secret opens every mailbox.
+pub fn graph() -> NewConnection {
+    NewConnection {
+        side: Side::To,
+        auth: AuthMethod::GraphAppOAuth,
+        spec: ConnectionSpec::Graph {
+            tenant_id: "tenant".into(),
+            client_id: "client".into(),
+            account: None,
+        },
+        secret: Some("app-secret".into()),
+    }
+}
+
+/// The scope of `ready`.
+pub fn scope(pairs: &[(&str, &str)]) -> Scope {
+    let pairs = pairs
+        .iter()
+        .enumerate()
+        .map(|(index, (source, dest))| Pair {
+            source: account(source),
+            dest: account(dest),
+            source_secret: (index > 0).then(|| format!("pw-{source}").into()),
+        });
+    let pairs: Vec<_> = pairs.collect();
+    Scope {
+        is_batch: pairs.len() > 1,
+        pairs,
+        include: vec![],
+        exclude: vec![],
+        since: None,
+        before: None,
+        store_subjects: false,
+        keep_secrets_until: Some(OffsetDateTime::now_utc() + Duration::DAY),
+    }
+}
+
+/// Draft, imap to graph, both sides saved and tested, scope set. The secrets are kept for one day,
+/// so that a test may run the job again. The password of a source is `pw-<address>`. The first pair
+/// uses the one of the connection, each further pair has its own `source_secret`.
+pub async fn ready(db: &Db, pairs: &[(&str, &str)]) -> Uuid {
+    let (store, me) = (&db.store, db.me);
+    let job = store.create_job(db.tenant, None).await.unwrap().id;
+    let (from, to) = (ProviderId::Imap, ProviderId::Graph);
+    store.set_providers(me, job, from, to).await.unwrap();
+    for connection in [imap(pairs[0].0), graph()] {
+        let side = connection.side;
+        store.set_connection(me, job, connection).await.unwrap();
+        store.save_test(me, job, side, Ok(())).await.unwrap();
+    }
+    store.set_scope(me, job, scope(pairs)).await.unwrap();
+    job
+}
+
+/// `start_preflight`, then the end of the scan with these issues.
+pub async fn awaiting(db: &Db, job: Uuid, issues: Vec<Issue>) {
+    let pool = db.store.pool();
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let scan = queue::claim(pool, "scan", LEASE, Some(job)).await.unwrap();
+    let scan = scan.unwrap();
+    let plan = Plan {
+        issues,
+        ..Plan::default()
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let current = control::finish_preflight(&mut tx, job, scan.run_no, Ok(&plan)).await;
+    assert!(current.unwrap());
+    queue::complete(&mut tx, &scan).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Running, from a plan without issues.
+pub async fn approved(db: &Db, pairs: &[(&str, &str)]) -> Uuid {
+    let job = ready(db, pairs).await;
+    awaiting(db, job, vec![]).await;
+    db.store.approve(db.me, job, vec![]).await.unwrap();
+    job
+}
+
+/// Every row that an action can change, as JSON. The same text: nothing changed.
+pub async fn snapshot(db: &Db) -> String {
+    let mut all = Vec::new();
+    for table in [
+        "jobs",
+        "mailboxes",
+        "connections",
+        "credentials",
+        "folder_fixes",
+        "work",
+    ] {
+        let rows = format!("select jsonb_agg(to_jsonb(t) order by t::text)::text from {table} t");
+        let rows: Option<String> = sqlx::query_scalar(AssertSqlSafe(rows))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        all.push(format!("{table}: {}\n", rows.unwrap_or_default()));
+    }
+    all.concat()
 }
 
 /// Keeps what a `tracing` subscriber writes.

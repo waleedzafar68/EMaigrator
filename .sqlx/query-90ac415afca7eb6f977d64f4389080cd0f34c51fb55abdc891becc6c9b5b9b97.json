@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare finish_job(uuid)\n-- $1 job, after lock_job and finish_mailbox. 0 rows: other mailboxes are still open. Not while desired_state is pause: resume calls it.\nupdate jobs j set\n    status = case when j.desired_state = 'cancel' then 'Cancelled'\n                  when s.failed = s.n then 'Failed'\n                  when s.failed + s.partial + s.cancelled > 0 then 'Partial'\n                  else 'Completed' end,\n    finished_at = now(), version = j.version + 1\nfrom (select count(*) n,\n             count(*) filter (where status = 'Failed') failed,\n             count(*) filter (where status = 'Partial') partial,\n             count(*) filter (where status = 'Cancelled') cancelled,\n             count(*) filter (where status in ('Pending','Running')) open\n      from mailboxes where job_id = $1) s\nwhere j.id = $1 and j.status in ('Running','Paused') and s.open = 0\nreturning j.status, j.run_no\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "90ac415afca7eb6f977d64f4389080cd0f34c51fb55abdc891becc6c9b5b9b97"
+}
