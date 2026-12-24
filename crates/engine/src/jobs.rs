@@ -8,7 +8,7 @@ use serde::{
     Deserialize,
     de::{IntoDeserializer, value},
 };
-use sqlx::types::JsonValue;
+use sqlx::{PgExecutor, types::JsonValue};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -95,7 +95,7 @@ struct JobRow {
 }
 
 /// The value of a text column.
-fn word<'de, T: Deserialize<'de>>(text: String) -> Result<T, sqlx::Error> {
+pub(crate) fn word<'de, T: Deserialize<'de>>(text: String) -> Result<T, sqlx::Error> {
     decode(IntoDeserializer::<value::Error>::into_deserializer(text))
 }
 
@@ -168,6 +168,19 @@ impl TryFrom<JobRow> for Job {
     }
 }
 
+/// `Store::job` on the connection of a transaction.
+pub(crate) async fn read_job(
+    on: impl PgExecutor<'_>,
+    access: Access,
+    id: Uuid,
+) -> Result<Job, StoreError> {
+    let row = sqlx::query_file_as!(JobRow, "src/sql/job_get.sql", id, only(access))
+        .fetch_optional(on)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    Ok(row.try_into()?)
+}
+
 impl Store {
     pub async fn create_job(&self, tenant: TenantId, by: Option<Uuid>) -> Result<Job, StoreError> {
         let id = Uuid::now_v7();
@@ -178,11 +191,7 @@ impl Store {
     }
 
     pub async fn job(&self, access: Access, id: Uuid) -> Result<Job, StoreError> {
-        let row = sqlx::query_file_as!(JobRow, "src/sql/job_get.sql", id, only(access))
-            .fetch_optional(self.pool())
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        Ok(row.try_into()?)
+        read_job(self.pool(), access, id).await
     }
 
     pub async fn jobs(

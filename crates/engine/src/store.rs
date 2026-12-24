@@ -41,7 +41,7 @@ pub struct Page {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
-    keys: Arc<dyn KeyWrapper>,
+    pub(crate) keys: Arc<dyn KeyWrapper>,
 }
 
 impl Store {

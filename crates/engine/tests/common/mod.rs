@@ -4,14 +4,32 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use emaigrator_core::{Access, DatabaseSettings, TenantId};
-use emaigrator_engine::{KeyWrapper, SecretError, Store};
+use emaigrator_core::{Access, DatabaseSettings, SecretMode, SecretSettings, TenantId};
+use emaigrator_engine::{KeyWrapper, SecretError, Store, key_wrapper};
 use emaigrator_testkit::database;
 use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// Keeps a data key as it is. 03.3 brings the real one.
+/// Bytes `00` to `1F`. A published test key.
+pub const TEST_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+pub fn secret_settings(master: Option<&str>, previous: &[&str]) -> SecretSettings {
+    SecretSettings {
+        mode: SecretMode::LocalKey,
+        master_key: master.map(Into::into),
+        previous_keys: previous.iter().map(|&key| key.into()).collect(),
+        key_url: None,
+    }
+}
+
+pub async fn keys(master: &str, previous: &[&str]) -> Arc<dyn KeyWrapper> {
+    key_wrapper(&secret_settings(Some(master), previous))
+        .await
+        .unwrap()
+}
+
+/// Keeps a data key as it is. For tests that need a key service of their own.
 pub struct PlainKey;
 
 #[async_trait]
@@ -47,7 +65,7 @@ pub fn settings(pool: &PgPool) -> DatabaseSettings {
 
 /// A `Store` of its own on the database of `pool`.
 pub async fn store(pool: &PgPool) -> Store {
-    Store::connect(&settings(pool), Arc::new(PlainKey))
+    Store::connect(&settings(pool), keys(TEST_KEY, &[]).await)
         .await
         .unwrap()
 }

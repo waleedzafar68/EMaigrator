@@ -12,10 +12,13 @@ workspace = true
 [dependencies]
 emaigrator-connectors.workspace = true
 emaigrator-core.workspace = true
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 async-trait = "0.1.92"
+base64 = "0.23.1"
 getrandom = "0.4.4"
 secrecy = "0.10.3"
 serde = "1"
+sha2 = "0.11.3"
 sqlx.workspace = true
 thiserror = "2.0.24"
 time = "0.3.55"
@@ -26,4 +29,5 @@ zeroize = "1.9.2"
 [dev-dependencies]
 emaigrator-testkit.workspace = true
 tokio = { version = "1.55.0", features = ["macros", "rt", "time"] }
+toml = "1.2.3"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }

@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare credential_for(uuid, text, uuid, boolean)\n-- $1 job, $2 side, $3 mailbox, $4 may the secret of the connection be used for this mailbox (R-36)\nselect id, sealed from credentials where job_id = $1 and side = $2 and (mailbox_id = $3 or ($4 and mailbox_id is null))\norder by mailbox_id nulls last limit 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "credentials",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "credentials",
+            "name": "sealed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "d514ff8429eeb354bef881676d30174ece1b07c486e80f1bd7934986faab760c"
+}
