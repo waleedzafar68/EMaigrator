@@ -487,7 +487,6 @@ async fn a_removed_draft_is_not_done() {
     for (call, code) in [
         (SESSION, "graph:attachment-upload-failed"),
         (PATCH, "graph:400:ErrorInvalidRequest"),
-        (MOVE, "graph:400:ErrorInvalidRequest"),
     ] {
         let (setup, notes) = (Setup::new().await, Notes::default());
         setup.fake.fault(call, 1, Fault::Status(400));
@@ -496,6 +495,35 @@ async fn a_removed_draft_is_not_done() {
         setup.assert_clean(0);
         created(setup.write(&mail, notes.repeat(), &notes).await);
         assert_eq!(setup.target()[0].attachments, ["big.bin"], "{call}");
+        setup.assert_clean(1);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_move_keeps_the_finished_draft() {
+    let mail = Mail::with_file(Some(BIG));
+    for with_id in [true, false] {
+        let (setup, notes) = (Setup::new().await, Notes::default());
+        setup.fake.fault(MOVE, 1, Fault::Status(400));
+        let done = setup.write(&mail, Attempt::First, &notes).await;
+        assert_error(done, "graph:400:ErrorInvalidRequest", ErrorClass::Rejected);
+        let sent = calls(&setup.requests(0));
+        assert!(!sent.contains(&"POST permanentDelete".to_owned()));
+        let drafts = setup.drafts();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].migration_key, Some(mail.key.to_hex()));
+        assert_eq!(drafts[0].attachments, ["big.bin"]);
+        assert_eq!(setup.target().len(), 0);
+
+        let id = notes.last().unwrap();
+        let draft = with_id.then(|| id.clone());
+        let before = setup.mark();
+        let done = setup.write(&mail, Attempt::Repeat { draft }, &notes).await;
+        assert_eq!(done, Ok(Written::AlreadyThere(id)));
+        let sent = calls(&setup.requests(before));
+        let sent: Vec<_> = sent.iter().filter(|c| !c.starts_with("GET ")).collect();
+        assert_eq!(sent, ["POST move"]);
+        assert_eq!(setup.target()[0].attachments, ["big.bin"]);
         setup.assert_clean(1);
     }
 }
@@ -804,17 +832,6 @@ async fn a_draft_whose_removal_can_still_come_is_not_done() {
     let mail = Mail::small();
     let key = Some(mail.key.to_hex());
 
-    // The move is refused, and the removal after it gets no answer.
-    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
-    setup.fake.fault(MOVE, 1, Fault::Status(400));
-    setup.fake.fault(REMOVE, 1, late(1500));
-    let done = setup.write(&mail, Attempt::First, &notes).await;
-    assert_error(done, "graph:400:ErrorInvalidRequest", ErrorClass::Rejected);
-    assert_eq!(setup.drafts()[0].migration_key, key);
-    created(setup.write(&mail, notes.repeat(), &notes).await);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    setup.assert_clean(1);
-
     // A second removal is refused, and the first one can still come.
     let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
     setup.fake.fault(PATCH, 1, late(1200));
@@ -859,10 +876,16 @@ async fn a_draft_whose_removal_can_still_come_is_not_done() {
     }
 
     // A removal that was refused does not come later: the finished draft is only moved.
-    let (setup, notes) = (Setup::new().await, Notes::default());
-    setup.fake.fault(MOVE, 1, Fault::Status(400));
+    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+    setup.fake.fault(PATCH, 1, late(1200));
     setup.fake.fault(REMOVE, 1, Fault::Status(403));
-    _ = setup.write(&mail, Attempt::First, &notes).await;
+    let done = setup.write(&mail, Attempt::First, &notes).await;
+    assert_error(done, "graph:timeout", TRANSIENT);
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_error(done, "graph:403:ErrorAccessDenied", ErrorClass::Fatal);
+    while setup.drafts()[0].migration_key.is_none() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let id = notes.last().unwrap();
     let done = setup.write(&mail, notes.repeat(), &notes).await;
     assert_eq!(done, Ok(Written::AlreadyThere(id)));
@@ -1551,7 +1574,7 @@ async fn a_lost_target_folder_is_looked_up_again() {
     setup.fake.fault(MOVE, 1, Fault::Status(404));
     let done = setup.first(&Mail::small()).await;
     assert_error(done, "graph:404:ErrorItemNotFound", ErrorClass::Rejected);
-    setup.assert_clean(0);
+    assert_eq!((setup.drafts().len(), setup.target().len()), (1, 0));
     let before = setup.mark();
     setup.mailbox.ensure_folder(&path(&TARGET)).await.unwrap();
     assert!(setup.mark() > before, "the folders are read again");
@@ -1572,7 +1595,7 @@ async fn a_lost_target_folder_is_looked_up_again() {
     let done = write(&mailbox, &inbox, &Mail::small(), Attempt::First, &notes).await;
     assert_error(done, "graph:404:unknown", ErrorClass::Rejected);
     let last = calls(&seen.lock().unwrap()).pop();
-    assert_eq!(last.as_deref(), Some("POST permanentDelete"));
+    assert_eq!(last.as_deref(), Some("POST move"));
     let before = seen.lock().unwrap().len();
     mailbox.ensure_folder(&path(&["Inbox"])).await.unwrap();
     assert!(seen.lock().unwrap().len() > before);

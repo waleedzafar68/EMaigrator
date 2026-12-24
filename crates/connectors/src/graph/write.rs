@@ -178,14 +178,15 @@ impl GraphMailbox {
             _ = self.remove(&draft.0).await;
             return Err(error);
         }
-        let done = self.complete(to, &draft, request.meta, &key, &files).await;
-        if let Err(error) = &done
-            && matches!(error.class, ErrorClass::Rejected | ErrorClass::Fatal)
-        {
-            // When this fails too, the saved id lets the next run remove it.
-            _ = self.remove(&draft.0).await;
+        if let Err(error) = self.complete(&draft, request.meta, &key, &files).await {
+            if matches!(error.class, ErrorClass::Rejected | ErrorClass::Fatal) {
+                // When this fails too, the saved id lets the next run remove it.
+                _ = self.remove(&draft.0).await;
+            }
+            return Err(error);
         }
-        done.map(Written::Created)
+        // The draft has our key now, so an error of the move removes nothing.
+        self.move_to(to, &draft.0).await.map(Written::Created)
     }
 
     fn drafts(&self) -> MutexGuard<'_, Drafts> {
@@ -318,15 +319,14 @@ impl GraphMailbox {
             .map(|(_, id)| id))
     }
 
-    /// Everything between the import and the message in its folder.
+    /// Everything between the import and the move. Our key comes last.
     async fn complete(
         &self,
-        to: &Folder,
         draft: &DestId,
         meta: &MessageMeta,
         key: &str,
         files: &[Part],
-    ) -> Result<DestId, MailError> {
+    ) -> Result<(), MailError> {
         for file in files {
             self.upload(&draft.0, file).await?;
         }
@@ -347,7 +347,7 @@ impl GraphMailbox {
             "singleValueExtendedProperties": properties,
         }));
         self.call(Method::PATCH, &message(&draft.0), body).await?;
-        self.move_to(to, &draft.0).await
+        Ok(())
     }
 
     /// The last step of a complete draft. One for the Drafts folder is there already.
