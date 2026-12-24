@@ -437,3 +437,27 @@ fn body_text_has_fixed_results_for_stored_identity_keys() {
     assert_eq!(body("shift_jis", b"\x93\xfa\x96\x7b"), "日本");
     assert_eq!(body("iso-2022-jp", b"\x1b$BF|K\\\x1b(B"), "日本");
 }
+
+#[test]
+fn parts_gives_nothing_that_a_damaged_structure_could_have_broken() {
+    let with_line = |line: &str| pdf("a.pdf", 0) + &format!("AAAA\r\n{line}\r\nBBBB");
+    let shortened = mixed(&[TEXT, &with_line("--b1 any words")]);
+    let closed_early = mixed(&[TEXT, &with_line("--b1--anything")]);
+    let undecoded = mixed(&[&encoded(
+        "base64\r\nContent-Transfer-Encoding: 7bit",
+        "QUJD",
+    )]);
+    // Past the parser's part limit the last part holds everything that follows.
+    let mut many = vec![TEXT.to_owned(); 9_998];
+    many.push(pdf("a.pdf", 3));
+    many.extend([TEXT.to_owned(), TEXT.to_owned()]);
+    let many = mixed(&many.iter().map(String::as_str).collect::<Vec<_>>());
+
+    for message in [&shortened, &closed_early, &undecoded, &many] {
+        let wanted = attachments(&raw(message));
+        assert_ne!(wanted, []);
+        let found = parts(&raw(message), &wanted);
+        let bytes: Vec<_> = found.iter().map(|part| &part.bytes).collect();
+        assert!(bytes.is_empty(), "{bytes:?}");
+    }
+}

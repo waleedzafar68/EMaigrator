@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use mail_parser::{ContentType, Encoding, MessageParser, MessagePart, PartFlags, PartId};
+use mail_parser::{ContentType, Encoding, Message, MessageParser, MessagePart, PartFlags, PartId};
 
 use crate::{AttachmentMeta, Part, RawMessage, message::attachment_key};
 
@@ -49,30 +49,7 @@ pub fn split(raw: &RawMessage, max: usize) -> Result<(Bytes, Vec<Part>), SplitEr
     if msg.root().parts().any(sealed) || is_sealed_file(&root) {
         return Err(SplitError::Sealed);
     }
-    // Past a limit of the parser one part can swallow all that follows it.
-    if msg
-        .parts()
-        .any(|p| p.flags().contains(PartFlags::LIMIT_REACHED))
-    {
-        return Err(SplitError::StillTooLarge);
-    }
-    // Before any cut: a part that does not start after its own boundary line, or that has a MIME
-    // field twice, is read in another way by other readers, so no offset can be trusted.
-    let boundaries: Boundaries<'_> = msg
-        .root()
-        .parts()
-        .filter_map(|p| Some((p.id(), p.boundary()?)))
-        .collect();
-    let trusted = |p: MessagePart<'_>| {
-        !has_doubled_mime_field(&p)
-            && p.parent().is_none_or(|parent| {
-                let boundary = boundaries.get(&parent.id());
-                boundary.is_some_and(|b| boundary_line_start(bytes, &p, b).is_some())
-            })
-    };
-    if !msg.root().parts().all(trusted) {
-        return Err(SplitError::StillTooLarge);
-    }
+    let boundaries = trusted_boundaries(&msg).ok_or(SplitError::StillTooLarge)?;
     let newline = match bytes.iter().position(|&b| b == b'\n') {
         Some(at) if bytes[..at].ends_with(b"\r") => "\r\n",
         Some(_) => "\n",
@@ -107,9 +84,13 @@ pub fn attachments(raw: &RawMessage) -> Vec<AttachmentMeta> {
 
 /// The named attachments with their decoded bytes, for a reconcile repair.
 ///
-/// It can return fewer parts than wanted, and the caller must count that as a failed repair.
+/// It can return fewer parts than wanted, and the caller must count that as a failed repair. From
+/// a message whose structure is damaged it returns none, so that no broken file is uploaded.
 pub fn parts(raw: &RawMessage, wanted: &[AttachmentMeta]) -> Vec<Part> {
     let Some(msg) = MessageParser::new().parse(&raw.0[..]) else {
+        return Vec::new();
+    };
+    let Some(boundaries) = trusted_boundaries(&msg) else {
         return Vec::new();
     };
     let mut left: HashMap<String, usize> = HashMap::new();
@@ -119,6 +100,8 @@ pub fn parts(raw: &RawMessage, wanted: &[AttachmentMeta]) -> Vec<Part> {
     msg.root()
         .parts()
         .filter(is_file)
+        // A file that `split` would not cut out may be shorter than it was.
+        .filter(|p| p.parent().is_none() || cut_range(&raw.0, p, &boundaries).is_some())
         .filter_map(|p| {
             let count = left.get_mut(&attachment_key(&meta(&p)))?;
             if *count == 0 {
@@ -154,6 +137,32 @@ pub fn body_text(raw: &RawMessage) -> String {
                 Cow::into_owned,
             )
         })
+}
+
+/// The boundaries of the outer message, when its offsets can be trusted. `None` when a limit of
+/// the parser was reached, a part does not start after its own boundary line, or a part has a
+/// MIME field twice and is read in another way by other readers.
+fn trusted_boundaries<'m>(msg: &'m Message<'_>) -> Option<Boundaries<'m>> {
+    // Past a limit of the parser one part can swallow all that follows it.
+    if msg
+        .parts()
+        .any(|p| p.flags().contains(PartFlags::LIMIT_REACHED))
+    {
+        return None;
+    }
+    let boundaries: Boundaries<'m> = msg
+        .root()
+        .parts()
+        .filter_map(|p| Some((p.id(), p.boundary()?)))
+        .collect();
+    let trusted = |p: MessagePart<'m>| {
+        !has_doubled_mime_field(&p)
+            && p.parent().is_none_or(|parent| {
+                let boundary = boundaries.get(&parent.id());
+                boundary.is_some_and(|b| boundary_line_start(msg.raw(), &p, b).is_some())
+            })
+    };
+    msg.root().parts().all(trusted).then_some(boundaries)
 }
 
 /// A type without a subtype says nothing, so it counts as no type: `text/plain`.
@@ -240,6 +249,7 @@ fn part(p: &MessagePart<'_>) -> Option<Part> {
 
 /// The library drops a lost character without a word. It shows before `=` or at the end, as one
 /// symbol left over (no whole byte) or as unused bits that no encoder sets.
+/// shortcut: a loss can also leave whole groups or zero bits; the bytes cannot show it, so it passes.
 fn has_whole_base64(body: &[u8]) -> bool {
     let (mut symbols, mut last) = (0, 0);
     for &byte in body.iter().filter(|b| !b.is_ascii_whitespace()).chain(b"=") {
