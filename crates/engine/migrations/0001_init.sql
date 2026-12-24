@@ -125,6 +125,7 @@ create table credentials (
     created_at timestamptz not null default now(),
     unique nulls not distinct (job_id, side, mailbox_id)
 );
+create index credentials_mailbox on credentials (mailbox_id);   -- for the cascade from mailboxes
 
 create table folders (
     id             bigint generated always as identity primary key,
@@ -200,6 +201,7 @@ create table work (
 create index work_ready  on work (priority, run_at) where state = 'ready';
 create index work_leased on work (lease_until)      where state = 'leased';
 create index work_job    on work (job_id);
+create index work_mailbox on work (mailbox_id);                 -- for the cascade from mailboxes
 create unique index work_one_per_lane on work (lane) where state = 'leased';
 create unique index work_one_open_mailbox on work (mailbox_id) where kind = 'mailbox' and state in ('ready','held','leased');
 

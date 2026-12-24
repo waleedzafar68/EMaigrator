@@ -40,6 +40,8 @@ pub struct Scope {
     pub before: Option<OffsetDateTime>,
     pub store_subjects: bool,
     pub keep_secrets_until: Option<OffsetDateTime>,
+    /// The source connection that the passwords of the pairs were typed for. Needed with a `source_secret`, and the stored one must be the same by `keeps_secret`.
+    pub typed_for: Option<(ConnectionSpec, AuthMethod)>,
 }
 
 /// `source_secret`: only for providers without one admin credential (G-63).
@@ -59,6 +61,21 @@ async fn edited(mut tx: PgTransaction<'_>, access: Access, job: Uuid, step: i32)
         .execute(&mut *tx)
         .await?;
     commit(tx, access, job).await
+}
+
+/// The connection of one side as it is stored.
+async fn stored(
+    conn: &mut PgConnection,
+    job: Uuid,
+    side: Side,
+) -> R<Option<(ConnectionSpec, AuthMethod)>> {
+    let sides = sqlx::query_file!("src/sql/connections_of.sql", job)
+        .fetch_all(conn)
+        .await?;
+    let Some(row) = sides.into_iter().find(|row| row.side == column(side)) else {
+        return Ok(None);
+    };
+    Ok(Some((decode(row.settings)?, word(row.auth)?)))
 }
 
 /// The connection of one side, its secret, and the passwords of its pairs.
@@ -119,14 +136,7 @@ impl Store {
         if provider != Some(spec.provider()) {
             return Err(REFUSED);
         }
-        let sides = sqlx::query_file!("src/sql/connections_of.sql", job)
-            .fetch_all(&mut *tx)
-            .await?;
-        let old: Option<(ConnectionSpec, AuthMethod)> =
-            match sides.into_iter().find(|row| row.side == column(side)) {
-                Some(row) => Some((decode(row.settings)?, word(row.auth)?)),
-                None => None,
-            };
+        let old = stored(&mut tx, job, side).await?;
         let kept = old
             .as_ref()
             .is_some_and(|(old, method)| keeps_secret((old, *method), (&spec, auth)));
@@ -149,7 +159,8 @@ impl Store {
                 Json(&spec) as _
             )
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(checked)?;
         }
         if let Some(secret) = secret {
             put_credential(&mut tx, &*self.keys, found.tenant, job, side, None, &secret).await?;
@@ -157,30 +168,56 @@ impl Store {
         edited(tx, access, job, 2).await
     }
 
+    /// `tested`: what was tested, with the id that `credential_for` gave. `false`: the connection or its secret changed meanwhile, nothing is stored.
     /// The status stays.
     pub async fn save_test(
         &self,
         access: Access,
         job: Uuid,
         side: Side,
+        tested: (&ConnectionSpec, Uuid),
         result: Result<(), ErrorCode>,
-    ) -> R<()> {
+    ) -> R<bool> {
         let (mut tx, _) = begin(self, access, job, Action::Edit).await?;
         let code = result.as_ref().err().map(ErrorCode::as_str);
-        let (side, ok) = (column(side), result.is_ok());
-        let saved = sqlx::query_file!("src/sql/save_test.sql", job, side, ok, code)
+        let (spec, credential) = tested;
+        let saved = sqlx::query_file!(
+            "src/sql/save_test.sql",
+            job,
+            column(side),
+            result.is_ok(),
+            code,
+            Json(spec) as _,
+            credential
+        )
+        .execute(&mut *tx)
+        .await?;
+        if saved.rows_affected() == 0 {
+            return Ok(false);
+        }
+        // The event streams compare it.
+        sqlx::query_file!("src/sql/raise_version.sql", job)
             .execute(&mut *tx)
             .await?;
-        if saved.rows_affected() == 0 {
-            return Err(REFUSED);
-        }
         commit(tx, access, job).await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Replaces the mailboxes, and with them the passwords of the pairs.
     pub async fn set_scope(&self, access: Access, job: Uuid, scope: Scope) -> R<Job> {
         let (mut tx, found) = begin(self, access, job, Action::Edit).await?;
+        if scope.pairs.iter().any(|pair| pair.source_secret.is_some()) {
+            // A form in an old tab holds passwords that were typed for the server before.
+            let source = stored(&mut tx, job, Side::From).await?;
+            let same = source.zip(scope.typed_for).is_some_and(
+                |((stored, method), (typed, typed_method))| {
+                    keeps_secret((&stored, method), (&typed, typed_method))
+                },
+            );
+            if !same {
+                return Err(REFUSED);
+            }
+        }
         sqlx::query_file!(
             "src/sql/set_scope.sql",
             job,
@@ -230,10 +267,12 @@ impl Store {
     }
 }
 
-/// A date range or a list of pairs that the tables refuse is input that the caller should have checked.
+/// A date range, a list of pairs or a NUL that PostgreSQL refuses is input that the caller should have checked.
 fn checked(error: sqlx::Error) -> StoreError {
-    let refused = error
-        .as_database_error()
-        .is_some_and(|error| error.is_check_violation() || error.is_unique_violation());
+    let refused = error.as_database_error().is_some_and(|error| {
+        error.is_check_violation()
+            || error.is_unique_violation()
+            || error.code().as_deref() == Some("22P05")
+    });
     if refused { REFUSED } else { error.into() }
 }

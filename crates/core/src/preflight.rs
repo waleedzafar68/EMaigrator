@@ -1,6 +1,6 @@
 //! What the user must know and decide before the first write.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -101,6 +101,7 @@ pub struct ScannedMailbox {
 #[serde(rename_all = "camelCase")]
 pub struct Estimate {
     pub mailbox_count: u64,
+    /// Folders with `selectable` true.
     pub folder_count: u64,
     pub message_count: u64,
     pub total_bytes: u64,
@@ -111,6 +112,10 @@ pub struct Estimate {
 pub struct Plan {
     pub issues: Vec<Issue>,
     pub estimate: Estimate,
+    /// All folders of each mailbox that has an issue with the option `RenameFolder`, so that `check_answers`
+    /// sees every name that is taken.
+    #[serde(default)]
+    pub folders: BTreeMap<Uuid, Vec<FolderPath>>,
 }
 
 pub fn analyze(to: ProviderId, mailboxes: &[ScannedMailbox]) -> Plan {
@@ -126,7 +131,11 @@ pub(crate) fn analyze_with(limits: &Limits, to: ProviderId, mailboxes: &[Scanned
         let seconds = duration(to, messages, bytes);
         let estimate = &mut plan.estimate;
         estimate.mailbox_count += 1;
-        estimate.folder_count += mailbox.folders.len() as u64;
+        let with_mail = mailbox
+            .folders
+            .iter()
+            .filter(|scanned| scanned.folder.selectable);
+        estimate.folder_count += with_mail.count() as u64;
         estimate.message_count += messages;
         estimate.total_bytes += bytes;
         estimate.estimated_duration_seconds += seconds;
@@ -138,6 +147,14 @@ pub(crate) fn analyze_with(limits: &Limits, to: ProviderId, mailboxes: &[Scanned
         issues.extend(all_folder_issues(limits, &mailbox.folders));
         for issue in &mut issues {
             issue.mailbox_id = mailbox.mailbox_id;
+        }
+        let may_rename = |issue: &Issue| issue.options.contains(&RemediationAction::RenameFolder);
+        if issues.iter().any(may_rename) {
+            let paths = mailbox
+                .folders
+                .iter()
+                .map(|scanned| scanned.folder.path.clone());
+            plan.folders.insert(mailbox.mailbox_id, paths.collect());
         }
         plan.issues.append(&mut issues);
     }

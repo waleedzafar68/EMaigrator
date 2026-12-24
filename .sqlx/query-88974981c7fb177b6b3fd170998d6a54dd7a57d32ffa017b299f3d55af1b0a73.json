@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare raise_version(uuid)\nupdate jobs set version = version + 1 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "88974981c7fb177b6b3fd170998d6a54dd7a57d32ffa017b299f3d55af1b0a73"
+}

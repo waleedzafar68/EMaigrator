@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare cancel_idle(uuid)\nwith w as (\n    update work set state = 'done', lease_token = null, lease_owner = null, lease_until = null\n    where job_id = $1 and (state in ('ready','held') or (state = 'leased' and lease_until < now())) and kind <> 'email'\n    returning mailbox_id)\nupdate mailboxes set status = 'Cancelled', finished_at = now(), current_folder = null, msgs_per_min = 0, throttled_until = null\nwhere job_id = $1 and status in ('Pending','Running') and id in (select mailbox_id from w)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "71dafa65fa64c5f166cbc9a974e2b2af6ec4d15557eb2252531fc429179b9b95"
+}

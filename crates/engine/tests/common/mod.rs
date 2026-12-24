@@ -9,11 +9,12 @@ use std::{
 use async_trait::async_trait;
 use emaigrator_connectors::{ConnectionSpec, ImapTls};
 use emaigrator_core::{
-    Access, Account, AuthMethod, DatabaseSettings, Issue, Plan, ProviderId, SecretMode,
+    Access, Account, AuthMethod, DatabaseSettings, ErrorCode, Issue, Plan, ProviderId, SecretMode,
     SecretSettings, Side, TenantId,
 };
 use emaigrator_engine::{
     KeyWrapper, LEASE, NewConnection, Pair, Scope, SecretError, Store, control, key_wrapper, queue,
+    secrets::credential_for,
 };
 use emaigrator_testkit::database;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
@@ -141,8 +142,33 @@ pub fn graph() -> NewConnection {
     }
 }
 
-/// The scope of `ready`.
+/// The id of the secret that opens this connection, as a test of it gets it.
+pub async fn credential(db: &Db, job: Uuid, connection: &NewConnection) -> Uuid {
+    let method = (&connection.spec, connection.auth);
+    let found = credential_for(&db.store, db.tenant, job, connection.side, method, None).await;
+    found.unwrap().0
+}
+
+/// `save_test` for this connection with the secret that is stored now.
+pub async fn tested(
+    db: &Db,
+    job: Uuid,
+    connection: &NewConnection,
+    result: Result<(), ErrorCode>,
+) -> bool {
+    let tried = (&connection.spec, credential(db, job, connection).await);
+    let saved = db
+        .store
+        .save_test(db.me, job, connection.side, tried, result);
+    saved.await.unwrap()
+}
+
+/// The scope of `ready`. The passwords of the pairs were typed for `imap` of the first source.
 pub fn scope(pairs: &[(&str, &str)]) -> Scope {
+    let typed_for = pairs.first().map(|(own, _)| {
+        let connection = imap(own);
+        (connection.spec, connection.auth)
+    });
     let pairs = pairs
         .iter()
         .enumerate()
@@ -161,6 +187,7 @@ pub fn scope(pairs: &[(&str, &str)]) -> Scope {
         before: None,
         store_subjects: false,
         keep_secrets_until: Some(OffsetDateTime::now_utc() + Duration::DAY),
+        typed_for,
     }
 }
 
@@ -173,9 +200,9 @@ pub async fn ready(db: &Db, pairs: &[(&str, &str)]) -> Uuid {
     let (from, to) = (ProviderId::Imap, ProviderId::Graph);
     store.set_providers(me, job, from, to).await.unwrap();
     for connection in [imap(pairs[0].0), graph()] {
-        let side = connection.side;
-        store.set_connection(me, job, connection).await.unwrap();
-        store.save_test(me, job, side, Ok(())).await.unwrap();
+        let saved = store.set_connection(me, job, connection.clone()).await;
+        saved.unwrap();
+        assert!(tested(db, job, &connection, Ok(())).await);
     }
     store.set_scope(me, job, scope(pairs)).await.unwrap();
     job

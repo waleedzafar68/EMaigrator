@@ -659,6 +659,29 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_holds_every_name_where_a_folder_may_get_a_new_one() {
+        let mut asked = named(&["Projects", "a:b", "Shared"]);
+        asked.folders[2].folder.selectable = false;
+        // Its only question is about the size of messages.
+        let mut large = mailbox(2, vec![scanned("Inbox", 1, 0)]);
+        large.folders[0].too_large = 1;
+        let plan = analyze(ProviderId::Graph, &[asked, large]);
+        let all = ["Projects", "a:b", "Shared"].map(path).to_vec();
+        assert_eq!(plan.folders, [(Uuid::from_u128(1), all)].into());
+
+        let mut json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(serde_json::from_value::<Plan>(json.clone()).unwrap(), plan);
+        // A plan that was stored before the field existed.
+        json.as_object_mut().unwrap().remove("folders");
+        assert!(
+            serde_json::from_value::<Plan>(json)
+                .unwrap()
+                .folders
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn core_new_9_a_cut_never_breaks_a_name() {
         let none: &[&str] = &[];
         for (from, max_path, reserved, to) in [
@@ -696,7 +719,10 @@ mod tests {
 
     #[test]
     fn core_new_10_the_estimate_adds_up_the_mailboxes() {
-        let one = mailbox(1, vec![scanned("Inbox", 100, 0), scanned("Sent", 50, 0)]);
+        let mut one = mailbox(1, vec![scanned("Inbox", 100, 0), scanned("Sent", 50, 0)]);
+        // Holds folders and no mail. The run makes it too, but it is no folder of mail.
+        one.folders.push(scanned("Shared", 0, 0));
+        one.folders[2].folder.selectable = false;
         let two = mailbox(2, vec![scanned("Inbox", 650, 48_750_000)]);
         let estimate = analyze(ProviderId::Graph, &[one, two]).estimate;
         assert_eq!(estimate.mailbox_count, 2);

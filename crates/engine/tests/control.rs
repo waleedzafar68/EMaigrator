@@ -8,13 +8,18 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Db, account, approved, awaiting, db, graph, imap, ready, scope, snapshot};
+use common::{
+    Db, Log, account, approved, awaiting, credential, db, graph, imap, ready, scope, snapshot,
+    tested,
+};
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
     Action, AuthMethod, DestId, ErrorCode, Folder, FolderPath, FolderRole, IdentityKey, Issue,
     IssueType, JobStatus, MailboxStatus, Mode, Plan, ProviderId,
-    RemediationAction::{self, FlattenFolder, RenameFolder, SanitizeFolderName, SkipMessage},
-    Severity, Side, SourceRef, allowed_from,
+    RemediationAction::{
+        self, FlattenFolder, MergeFolder, RenameFolder, SanitizeFolderName, SkipMessage,
+    },
+    ScannedFolder, ScannedMailbox, Severity, Side, SourceRef, allowed_from, analyze,
 };
 use emaigrator_engine::{
     Job, LEASE, NewConnection, Resolution, StoreError, check_answers,
@@ -467,11 +472,12 @@ async fn g61_discard_of_a_running_job_cancels_the_work() {
     assert_eq!(snapshot(&db).await, before);
 }
 
-/// The 13 functions that depend on the status.
-const FUNCTIONS: [(&str, Action); 13] = [
+/// The 14 functions that depend on the status.
+const FUNCTIONS: [(&str, Action); 14] = [
     ("set_providers", Action::Edit),
     ("set_mode", Action::Edit),
     ("set_connection", Action::Edit),
+    ("save_test", Action::Edit),
     ("set_scope", Action::Edit),
     ("start_preflight", Action::StartPreflight),
     ("approve", Action::Approve),
@@ -493,6 +499,12 @@ async fn call(db: &Db, function: &str, job: Uuid) -> Result<(), StoreError> {
         }
         "set_mode" => store.set_mode(me, job, Mode::Reconcile).await,
         "set_connection" => store.set_connection(me, job, imap(A.0)).await,
+        "save_test" => {
+            let connection = imap(A.0);
+            let tried = (&connection.spec, credential(db, job, &connection).await);
+            let saved = store.save_test(me, job, Side::From, tried, Ok(())).await;
+            return saved.map(|stored| assert!(stored));
+        }
         "set_scope" => store.set_scope(me, job, scope(&[A])).await,
         "start_preflight" => store.start_preflight(me, job).await,
         "approve" => store.approve(me, job, vec![]).await,
@@ -547,7 +559,7 @@ async fn g62_every_action_is_refused_outside_its_states() {
         }
         sql(&db, "delete from jobs").await;
     }
-    assert_eq!(refused, 81);
+    assert_eq!(refused, 88);
 }
 
 #[tokio::test]
@@ -989,7 +1001,7 @@ fn moved(own: &str, to_host: Option<&str>, to_port: u16, secret: Option<&str>) -
 async fn an_edit_clears_what_it_must_and_nothing_else() {
     let db = db().await;
     let (store, me) = (&db.store, db.me);
-    let tested = "select test_ok, tested_at is not null from connections where side = 'from'";
+    let result = "select test_ok, tested_at is not null from connections where side = 'from'";
     let job = ready(&db, &[A, B]).await;
     awaiting(&db, job, vec![]).await;
     sql(
@@ -1012,26 +1024,26 @@ async fn an_edit_clears_what_it_must_and_nothing_else() {
         .set_connection(me, job, moved(A.0, None, 993, None))
         .await
         .unwrap();
-    assert_eq!(ask(&db, tested).await, "t,t");
+    assert_eq!(ask(&db, result).await, "t,t");
     // Another port.
     let other_port = moved(A.0, None, 143, None);
     store
         .set_connection(me, job, other_port.clone())
         .await
         .unwrap();
-    assert_eq!(ask(&db, tested).await, ",f");
+    assert_eq!(ask(&db, result).await, ",f");
     assert_eq!(
         password(&db, job, &other_port).await,
         "pw-a@old.example.com"
     );
     // The same connection with a new secret was not tested either.
-    store.save_test(me, job, Side::From, Ok(())).await.unwrap();
+    assert!(tested(&db, job, &other_port, Ok(())).await);
     let new_secret = moved(A.0, None, 143, Some("new"));
     store
         .set_connection(me, job, new_secret.clone())
         .await
         .unwrap();
-    assert_eq!(ask(&db, tested).await, ",f");
+    assert_eq!(ask(&db, result).await, ",f");
     assert_eq!(password(&db, job, &new_secret).await, "new");
 
     // Another host.
@@ -1068,11 +1080,13 @@ async fn an_edit_clears_what_it_must_and_nothing_else() {
     };
     for (asked, stored) in [(30, 14), (1, 1)] {
         let mut kept = scope(&[A, B]);
+        kept.typed_for = Some((other_host.spec.clone(), other_host.auth));
         kept.keep_secrets_until = Some(now + time::Duration::days(asked));
         let job = store.set_scope(me, job, kept).await.unwrap();
         assert!(near(job.keep_secrets_until.unwrap(), stored));
     }
     let mut no_date = scope(&[A, B]);
+    no_date.typed_for = Some((other_host.spec, other_host.auth));
     no_date.keep_secrets_until = None;
     let job = store.set_scope(me, job, no_date).await.unwrap();
     assert_eq!(job.keep_secrets_until, None);
@@ -1144,10 +1158,7 @@ async fn an_approval_needs_every_secret() {
     assert_eq!(saved.unwrap().status, JobStatus::Draft);
     // The new password was not tested yet.
     not_ready(db.store.start_preflight(db.me, job).await, NO_CONNECTION);
-    db.store
-        .save_test(db.me, job, Side::From, Ok(()))
-        .await
-        .unwrap();
+    assert!(tested(&db, job, &imap(A.0), Ok(())).await);
     awaiting(&db, job, vec![]).await;
     let running = db.store.approve(db.me, job, vec![]).await.unwrap();
     assert_eq!(running.status, JobStatus::Running);
@@ -1230,14 +1241,11 @@ async fn a_scan_needs_two_good_tests_and_a_mailbox() {
         assert_eq!(snapshot(&db).await, before);
     };
     let fault = code("imap:auth-failed");
-    store
-        .save_test(me, job, Side::From, Err(fault))
-        .await
-        .unwrap();
+    assert!(tested(&db, job, &imap(A.0), Err(fault)).await);
     let test = "select test_ok, test_code from connections where side = 'from'";
     assert_eq!(ask(&db, test).await, "f,imap:auth-failed");
     refused(NO_CONNECTION).await;
-    store.save_test(me, job, Side::From, Ok(())).await.unwrap();
+    assert!(tested(&db, job, &imap(A.0), Ok(())).await);
     assert_eq!(ask(&db, test).await, "t,");
 
     store.set_scope(me, job, scope(&[])).await.unwrap();
@@ -1249,8 +1257,9 @@ async fn a_scan_needs_two_good_tests_and_a_mailbox() {
     refused(NO_CONNECTION).await;
 
     let empty = store.create_job(db.tenant, None).await.unwrap().id;
-    let nothing = store.save_test(me, empty, Side::To, Ok(())).await;
-    not_ready(nothing, "VALIDATION_FAILED");
+    let tried = (&graph().spec, credential(&db, job, &graph()).await);
+    let nothing = store.save_test(me, empty, Side::To, tried, Ok(())).await;
+    assert!(!nothing.unwrap());
 }
 
 #[tokio::test]
@@ -1345,11 +1354,325 @@ fn a_clash_names_the_answers_that_caused_it() {
     let answers = [clean("i1"), clean("i2"), answer("i3", SkipMessage)];
     assert_eq!(blamed(ProviderId::Graph, issues, &answers), ["i2"]);
 
+    // The new name takes the name that the other folder gets, whichever comes first.
+    let both = [SanitizeFolderName, RenameFolder];
+    let about = |id, path: &[&str]| question(Uuid::from_u128(1), id, illegal, path, &both);
+    for order in [["a:b", "B?x"], ["B?x", "a:b"]] {
+        let issues = order.map(|name| about(name, &[name])).to_vec();
+        let answers = [clean("a:b"), rename("B?x", "a_b")];
+        assert_eq!(blamed(ProviderId::Graph, issues, &answers), ["B?x"]);
+    }
+
     // Nobody was asked about the long parent, so the answer below it is named.
     let long = "p".repeat(300);
-    let issues = vec![about("i1", &[&long, "a:b"]), about("i2", &["z"])];
+    let issues = vec![about("i1", &["z"]), about("i2", &[&long, "a:b"])];
     let answers = [clean("i1"), clean("i2")];
-    assert_eq!(blamed(ProviderId::Gmail, issues, &answers), ["i1"]);
+    assert_eq!(blamed(ProviderId::Gmail, issues, &answers), ["i2"]);
+}
+
+#[test]
+fn a_new_name_must_be_free_in_the_whole_mailbox() {
+    let mailbox = Uuid::from_u128(1);
+    // The first folder has the question. The others are in the mailbox and nobody was asked about them.
+    let blamed = |id: &str, name: &str, others: &[&[&str]]| {
+        let issue = question(
+            mailbox,
+            "i1",
+            IssueType::IllegalFolderName,
+            &["a:b"],
+            &[RenameFolder],
+        );
+        let other = question(
+            mailbox,
+            "i2",
+            IssueType::IllegalFolderName,
+            &["z?"],
+            &[SanitizeFolderName],
+        );
+        let paths = [&[&["a:b"][..], &["z?"]][..], others].concat();
+        let paths = paths
+            .iter()
+            .map(|path| question(mailbox, "", issue.issue_type, path, &[SkipMessage]).path);
+        let plan = Plan {
+            folders: [(mailbox, paths.collect())].into(),
+            issues: vec![issue, other],
+            ..Plan::default()
+        };
+        let answers = [rename(id, name), answer("i2", SanitizeFolderName)];
+        let bad = check_answers(ProviderId::Graph, &plan, &answers);
+        bad.err()
+            .unwrap_or_default()
+            .wrong
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    for name in ["Projects", "projects", "Inbox"] {
+        let others = [&["Projects"][..], &["Inbox"]];
+        assert_eq!(blamed("i1", name, &others), ["i1"], "{name}");
+        assert_eq!(blamed("i1", "Free", &others), [""; 0]);
+    }
+    // The parent moves both folders below it, so its new name is not the cause.
+    let issues = vec![
+        question(
+            mailbox,
+            "i1",
+            IssueType::IllegalFolderName,
+            &["a:b"],
+            &[RenameFolder],
+        ),
+        question(
+            mailbox,
+            "i2",
+            IssueType::IllegalFolderName,
+            &["a:b", "c?"],
+            &[RenameFolder],
+        ),
+    ];
+    let mut paths: Vec<_> = issues.iter().map(|issue| issue.path.clone()).collect();
+    paths.push(FolderPath(vec!["a:b".into(), "d".into()]));
+    let mut plan = Plan {
+        folders: [(mailbox, paths)].into(),
+        issues,
+        ..Plan::default()
+    };
+    let answers = [rename("i1", "Free"), rename("i2", "d")];
+    let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
+    assert_eq!(bad.wrong.into_keys().collect::<Vec<_>>(), ["i2"]);
+    // Both folders below it get the name `c_`. The answer of the second one is to blame.
+    let (illegal, clean) = (IssueType::IllegalFolderName, [SanitizeFolderName]);
+    let third = question(mailbox, "i3", illegal, &["a:b", "c*"], &clean);
+    plan.issues[1].options = clean.to_vec();
+    plan.folders
+        .get_mut(&mailbox)
+        .unwrap()
+        .push(third.path.clone());
+    plan.issues.push(third);
+    let clean = |id| answer(id, SanitizeFolderName);
+    let answers = [rename("i1", "Free"), clean("i2"), clean("i3")];
+    let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
+    assert_eq!(bad.wrong.into_keys().collect::<Vec<_>>(), ["i3"]);
+    // The fault stands at `a:b/c`. The new name of its parent is to blame.
+    let below = [&["a:b", "c"][..], &["Projects", "c"]];
+    assert_eq!(blamed("i1", "Projects", &below), ["i1"]);
+    assert_eq!(blamed("i1", "Free", &below), [""; 0]);
+}
+
+#[test]
+fn a_long_new_name_is_blamed_for_the_room_it_takes() {
+    let mailbox = Uuid::from_u128(1);
+    let illegal = IssueType::IllegalFolderName;
+    let long = |last: &str| format!("{}{last}", "n".repeat(200));
+    // Nobody was asked about the folders in `below`.
+    let blamed = |below: &[&[&str]], names: [&str; 2]| {
+        let issues = vec![
+            question(mailbox, "i1", illegal, &["p"], &[RenameFolder]),
+            question(mailbox, "i2", illegal, &["p", "s"], &[RenameFolder]),
+            question(mailbox, "i3", illegal, &["z"], &[SanitizeFolderName]),
+        ];
+        let paths = issues.iter().map(|issue| issue.path.clone());
+        let below = below
+            .iter()
+            .map(|path| question(mailbox, "", illegal, path, &[SkipMessage]).path);
+        let plan = Plan {
+            folders: [(mailbox, paths.chain(below).collect())].into(),
+            issues,
+            ..Plan::default()
+        };
+        let [first, second] = names;
+        let answers = [
+            rename("i1", first),
+            rename("i2", second),
+            answer("i3", SanitizeFolderName),
+        ];
+        let bad = check_answers(ProviderId::Gmail, &plan, &answers);
+        let wrong = bad.err().unwrap_or_default().wrong;
+        wrong.into_keys().collect::<Vec<_>>()
+    };
+    let wide = "q".repeat(100);
+    // The two names differ in the last letter only, and a cut makes them one.
+    let (a, b) = (long("a"), long("b"));
+    let cut = [&["p", "s", &a][..], &["p", "s", &b]];
+    assert_eq!(blamed(&cut, ["x", "y"]), [""; 0]);
+    assert_eq!(blamed(&cut, [&wide, "y"]), ["i1"]);
+    assert_eq!(blamed(&cut, ["x", &wide]), ["i2"]);
+    // No room at all for `c`.
+    let full = [&["p", "s", &a][..], &["p", "s", &a, "c"]];
+    assert_eq!(blamed(&full, ["x", "y"]), [""; 0]);
+    assert_eq!(blamed(&full, [&wide, "y"]), ["i1"]);
+    assert_eq!(blamed(&full, ["x", &wide]), ["i2"]);
+}
+
+#[tokio::test]
+async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
+    let db = db().await;
+    let job = ready(&db, &[A]).await;
+    let mailbox = db.store.mailboxes(db.me, job).await.unwrap()[0].id;
+    let scanned_folder = |name: &str| ScannedFolder {
+        folder: Folder {
+            path: FolderPath(vec![name.into()]),
+            native: name.into(),
+            role: FolderRole::None,
+            selectable: true,
+            hidden: false,
+            count: None,
+        },
+        messages: 0,
+        bytes: 0,
+        too_large: 0,
+        large: 0,
+    };
+    let scan = ScannedMailbox {
+        mailbox_id: mailbox,
+        caps_missing: [].into(),
+        scope_missing: [].into(),
+        folders: ["Projects", "a:b"].map(scanned_folder).into(),
+    };
+    let plan = analyze(ProviderId::Graph, &[scan]);
+    db.store.start_preflight(db.me, job).await.unwrap();
+    assert!(scanned(&db, job, 1, Ok(&plan)).await);
+
+    let before = snapshot(&db).await;
+    let taken = vec![rename("i1", "Projects")];
+    not_ready(db.store.approve(db.me, job, taken).await, UNRESOLVED);
+    assert_eq!(snapshot(&db).await, before);
+    let free = vec![rename("i1", "Projects 2")];
+    let running = db.store.approve(db.me, job, free).await.unwrap();
+    assert_eq!(running.status, JobStatus::Running);
+}
+
+#[test]
+fn a_merged_folder_gets_no_new_name() {
+    let options = [MergeFolder, RenameFolder];
+    let about = |id, issue_type| question(Uuid::nil(), id, issue_type, &["a:b"], &options);
+    let plan = Plan {
+        issues: vec![
+            about("i1", IssueType::IllegalFolderName),
+            about("i2", IssueType::FolderCollision),
+        ],
+        ..Plan::default()
+    };
+    let both = [rename("i1", "Projects"), answer("i2", MergeFolder)];
+    for answers in [both.clone(), {
+        let [one, two] = both;
+        [two, one]
+    }] {
+        let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
+        assert_eq!(bad.wrong.len(), 1);
+        let text = "This folder is merged, so it cannot get a new name.";
+        assert_eq!(bad.wrong["i1"], text);
+    }
+}
+
+#[tokio::test]
+async fn a_test_counts_only_for_what_was_tested() {
+    let db = db().await;
+    let (store, me) = (&db.store, db.me);
+    let result = "select test_ok, test_code from connections where side = 'from'";
+    let host = Some("imap.other.example.com");
+    // What the user saves while the test runs, and whether the result still counts.
+    let cases = [
+        (None, true),
+        (Some(moved(A.0, None, 993, None)), true),
+        (Some(moved(A.0, host, 993, Some("other"))), false),
+        (Some(moved(A.0, None, 993, Some("new"))), false),
+        (Some(moved(A.0, None, 143, None)), false),
+    ];
+    for (saved, counts) in cases {
+        let job = ready(&db, &[A]).await;
+        let first = imap(A.0);
+        let tried = (&first.spec, credential(&db, job, &first).await);
+        let case = format!("{saved:?}");
+        let changed = saved.is_some();
+        if let Some(saved) = saved {
+            store.set_connection(me, job, saved).await.unwrap();
+        }
+        let before = (
+            snapshot(&db).await,
+            store.job(me, job).await.unwrap().version,
+        );
+        let stored = store.save_test(me, job, Side::From, tried, Ok(())).await;
+        assert_eq!(stored.unwrap(), counts, "{case}");
+        let version = store.job(me, job).await.unwrap().version;
+        assert_eq!(version, before.1 + i64::from(counts), "{case}");
+        if counts {
+            assert_eq!(ask(&db, result).await, "t,", "{case}");
+        } else {
+            assert!(changed);
+            assert_eq!(snapshot(&db).await, before.0, "{case}");
+            assert_eq!(ask(&db, result).await, ",", "{case}");
+            // A draft that nobody tested does not start.
+            not_ready(store.reconcile(me, job).await, NO_CONNECTION);
+        }
+        sql(&db, "delete from jobs").await;
+    }
+
+    // A late failure does not replace the good test of the new connection.
+    let job = ready(&db, &[A]).await;
+    let first = imap(A.0);
+    let old = credential(&db, job, &first).await;
+    let second = moved(A.0, host, 993, Some("other"));
+    store.set_connection(me, job, second.clone()).await.unwrap();
+    assert!(tested(&db, job, &second, Ok(())).await);
+    let before = snapshot(&db).await;
+    let late = Err(code("imap:auth-failed"));
+    let stored = store.save_test(me, job, Side::From, (&first.spec, old), late);
+    assert!(!stored.await.unwrap());
+    assert_eq!(snapshot(&db).await, before);
+}
+
+#[tokio::test]
+async fn a_password_of_a_pair_stays_with_its_server() {
+    let db = db().await;
+    let (store, me) = (&db.store, db.me);
+    let job = ready(&db, &[A, B]).await;
+    let host = Some("imap.other.example.com");
+    let second = moved(A.0, host, 993, Some("other"));
+    store.set_connection(me, job, second.clone()).await.unwrap();
+    assert_eq!(store.missing_secrets(me, job).await.unwrap().len(), 1);
+
+    // The form of the first tab, still open, holds the password for the first server.
+    let mut form = scope(&[A, B]);
+    let before = snapshot(&db).await;
+    let refused = store.set_scope(me, job, form.clone()).await;
+    not_ready(refused, "VALIDATION_FAILED");
+    form.typed_for = None;
+    let refused = store.set_scope(me, job, form.clone()).await;
+    not_ready(refused, "VALIDATION_FAILED");
+    assert_eq!(snapshot(&db).await, before);
+    assert_eq!(store.missing_secrets(me, job).await.unwrap().len(), 1);
+
+    // Another port is the same server.
+    form.typed_for = Some((moved(A.0, host, 143, None).spec, second.auth));
+    store.set_scope(me, job, form).await.unwrap();
+    assert_eq!(store.missing_secrets(me, job).await.unwrap(), []);
+    // Without a password there is nothing to protect.
+    let mut without = scope(&[A, B]);
+    without.typed_for = None;
+    without.pairs[1].source_secret = None;
+    store.set_scope(me, job, without).await.unwrap();
+
+    // No source connection yet.
+    let empty = store.create_job(db.tenant, None).await.unwrap().id;
+    let refused = store.set_scope(me, empty, scope(&[A, B])).await;
+    not_ready(refused, "VALIDATION_FAILED");
+}
+
+#[tokio::test]
+async fn a_nul_is_wrong_input() {
+    let db = db().await;
+    let job = ready(&db, &[A]).await;
+    let before = snapshot(&db).await;
+    let mut filter = scope(&[A]);
+    filter.include = vec![FolderPath(vec!["a\0b".into()])];
+    let refused = db.store.set_scope(db.me, job, filter).await;
+    not_ready(refused, "VALIDATION_FAILED");
+    let mut connection = graph();
+    if let ConnectionSpec::Graph { client_id, .. } = &mut connection.spec {
+        client_id.push('\0');
+    }
+    let refused = db.store.set_connection(db.me, job, connection).await;
+    not_ready(refused, "VALIDATION_FAILED");
+    assert_eq!(snapshot(&db).await, before);
 }
 
 /// Waits until `count` connections of this database stand behind a lock.
@@ -1414,7 +1737,7 @@ async fn every_change_rings_the_bell_of_its_listeners() {
 
     store.set_mode(me, job, Mode::Migrate).await.unwrap();
     assert_eq!(rang(&db, &mut bells, job).await, ["event"]);
-    store.save_test(me, job, Side::To, Ok(())).await.unwrap();
+    assert!(tested(&db, job, &graph(), Ok(())).await);
     assert_eq!(rang(&db, &mut bells, job).await, ["event"]);
     store.start_preflight(me, job).await.unwrap();
     assert_eq!(rang(&db, &mut bells, job).await, ["work", "event"]);
@@ -1617,4 +1940,72 @@ async fn fail_dead_closes_what_dead_work_left_open_in_this_run_only() {
     dead.unwrap();
     assert_eq!(mailboxes(&db, job).await, [M::Running]);
     assert_eq!(status(&db, job).await, JobStatus::Running);
+}
+
+#[tokio::test]
+async fn an_error_at_one_dead_item_does_not_stop_the_others() {
+    let db = db().await;
+    let mut jobs = Vec::new();
+    for pair in [A, B, C] {
+        jobs.push(approved(&db, &[pair]).await);
+    }
+    sql(&db, "update work set state = 'dead' where kind = 'mailbox'").await;
+    let [first, broken, last] = jobs[..] else {
+        panic!("three jobs");
+    };
+    sql(
+        &db,
+        "create function refuse() returns trigger language plpgsql as $$ begin raise exception 'canary-text'; end $$",
+    )
+    .await;
+    let trigger = format!(
+        "create trigger refuse before update on mailboxes for each row when (old.job_id = '{broken}') execute function refuse()"
+    );
+    sql(&db, &trigger).await;
+
+    let log = Log::default();
+    {
+        let _guard = log.catch();
+        control::fail_dead(&db.store).await.unwrap();
+    }
+    for (job, expected) in [
+        (first, JobStatus::Failed),
+        (broken, JobStatus::Running),
+        (last, JobStatus::Failed),
+    ] {
+        assert_eq!(status(&db, job).await, expected);
+    }
+    let lines = log.text();
+    let lines: Vec<_> = lines
+        .lines()
+        .filter(|line| line.contains("dead work"))
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains(&broken.to_string()) && lines[0].contains("P0001"));
+    assert!(!log.text().contains("canary-text"));
+
+    // The next round finds it again.
+    sql(&db, "drop trigger refuse on mailboxes").await;
+    control::fail_dead(&db.store).await.unwrap();
+    assert_eq!(status(&db, broken).await, JobStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_cancelled_mailbox_shows_no_old_progress() {
+    let db = db().await;
+    let job = approved(&db, &[A]).await;
+    claim_for(&db, Some(job), Duration::from_millis(1))
+        .await
+        .unwrap();
+    sql(
+        &db,
+        "update mailboxes set msgs_per_min = 9, current_folder = '[\"Inbox\"]', throttled_until = now()",
+    )
+    .await;
+    // The worker is gone.
+    sleep(Duration::from_millis(20)).await;
+    let cancelled = db.store.cancel(db.me, job).await.unwrap();
+    assert_eq!(cancelled.status, JobStatus::Cancelled);
+    let progress = "select status, msgs_per_min, current_folder, throttled_until from mailboxes";
+    assert_eq!(ask(&db, progress).await, "Cancelled,0,,");
 }

@@ -2,14 +2,16 @@
 //! Every transaction here and in `draft.rs` begins with `lock_job`, and changes all or nothing.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Debug,
     time::Duration,
 };
 
 use emaigrator_core::{
-    Access, Action, ErrorCode, Folder, FolderFix, FolderRole, Issue, JobStatus, MailboxStatus,
-    Mode, Plan, ProviderId, RemediationAction, allowed_from, resolve_destinations,
+    Access, Action, ErrorCode, Folder, FolderFix, FolderPath, FolderRole, Issue, IssueType,
+    JobStatus, MailboxStatus, Mode, Plan, ProviderId, RemediationAction, allowed_from,
+    resolve_destinations,
 };
 use sqlx::{
     PgConnection, PgTransaction,
@@ -22,7 +24,7 @@ use crate::{
     Counts, Job, Store, StoreError,
     jobs::{read_job, word},
     ledger,
-    queue::{self, Given, Kind, Leased, Wish},
+    queue::{self, Dead, Given, Kind, Leased, Wish},
     secrets::missing,
 };
 
@@ -57,6 +59,12 @@ pub fn check_answers(
 ) -> Result<Vec<(Uuid, FolderFix)>, BadAnswers> {
     let open = || plan.issues.iter().filter(|issue| !issue.options.is_empty());
     let issues: HashMap<_, _> = open().map(|issue| (issue.id.as_str(), issue)).collect();
+    let merged: HashSet<_> = answers
+        .iter()
+        .filter(|answer| answer.action == RemediationAction::MergeFolder)
+        .filter_map(|answer| issues.get(answer.issue_id.as_str()))
+        .map(|issue| (issue.mailbox_id, &issue.path))
+        .collect();
     let mut answered = HashSet::new();
     let mut names = HashMap::new();
     let mut given: BTreeMap<Uuid, Vec<(&Issue, FolderFix)>> = BTreeMap::new();
@@ -81,6 +89,9 @@ pub fn check_answers(
                     break 'check Err("This folder needs a new name.");
                 }
                 let folder = (issue.mailbox_id, &issue.path);
+                if merged.contains(&folder) {
+                    break 'check Err("This folder is merged, so it cannot get a new name.");
+                }
                 if *names.entry(folder).or_insert(name) != name {
                     break 'check Err("This folder has two different new names.");
                 }
@@ -106,8 +117,9 @@ pub fn check_answers(
     let missing = open().filter(|issue| !answered.contains(issue.id.as_str()));
     bad.missing = missing.map(|issue| issue.id.clone()).collect();
     if bad == BadAnswers::default() {
-        for answers in given.values() {
-            bad.wrong.append(&mut clashes(to, answers));
+        for (mailbox, answers) in &given {
+            let all = plan.folders.get(mailbox).map(Vec::as_slice);
+            bad.wrong.append(&mut clashes(to, all, answers));
         }
     }
     if bad != BadAnswers::default() {
@@ -129,14 +141,23 @@ fn names_a_folder(action: RemediationAction) -> bool {
     )
 }
 
-/// What the destination says to the new names of one mailbox, by issue id.
-fn clashes(to: ProviderId, answers: &[(&Issue, FolderFix)]) -> BTreeMap<String, String> {
+/// What the destination says to the new names of one mailbox, by issue id. `all`: every folder of the
+/// mailbox. A plan from before that field has only the folders that somebody was asked about.
+fn clashes(
+    to: ProviderId,
+    all: Option<&[FolderPath]>,
+    answers: &[(&Issue, FolderFix)],
+) -> BTreeMap<String, String> {
     let mut seen = HashSet::new();
-    let folders: Vec<_> = answers
+    let asked = answers.iter().map(|(issue, _)| &issue.path);
+    let paths: Vec<_> = all.map_or_else(
+        || asked.filter(|&path| seen.insert(path)).collect(),
+        |all| all.iter().collect(),
+    );
+    let folders: Vec<_> = paths
         .iter()
-        .filter(|(issue, _)| seen.insert(&issue.path))
-        .map(|(issue, _)| Folder {
-            path: issue.path.clone(),
+        .map(|&path| Folder {
+            path: path.clone(),
             native: String::new(),
             role: FolderRole::None,
             selectable: true,
@@ -145,26 +166,48 @@ fn clashes(to: ProviderId, answers: &[(&Issue, FolderFix)]) -> BTreeMap<String, 
         })
         .collect();
     let fixes: Vec<_> = answers.iter().map(|(_, fix)| fix.clone()).collect();
+    let by_text: HashMap<_, _> = paths.iter().map(|&path| (path.to_string(), path)).collect();
     let mut wrong = BTreeMap::new();
     for fault in resolve_destinations(to, &folders, &fixes)
         .err()
         .unwrap_or_default()
     {
-        // The new name is to blame, else any answer about the name of the folder. A fault may also stand at
-        // a parent that nobody was asked about: then the answers below it.
+        // A clash names the other folder in quotes.
+        let quoted = fault.description.split_once('"').map(|(_, rest)| rest);
+        let other = quoted
+            .and_then(|rest| rest.rsplit_once('"'))
+            .filter(|_| fault.issue_type == IssueType::FolderCollision)
+            .and_then(|(text, _)| by_text.get(text));
+        // Nobody may have been asked about the folder with the fault. A path that is too long: the longest
+        // new name in it. Else the new name of the folder or of its nearest parent, then the same for the
+        // other folder, then another answer about its name, then the answers below it. A new name that
+        // moves both folders comes last: it is the cause only when it leaves so little room that names are cut.
         let rank = |fix: &FolderFix| {
-            let own = fix.source == fault.path;
-            match fix.action {
-                RemediationAction::RenameFolder if own => Some(0),
-                action if own && names_a_folder(action) => Some(1),
-                _ => {
-                    let below = fix.source.segments().starts_with(fault.path.segments());
-                    below.then_some(2)
-                }
+            let renames = fix.action == RemediationAction::RenameFolder;
+            let moves =
+                |path: &FolderPath| renames && path.segments().starts_with(fix.source.segments());
+            let (this, that) = (moves(&fault.path), other.is_some_and(|path| moves(path)));
+            let below = fix.source.segments().starts_with(fault.path.segments());
+            let length = Reverse(fix.new_name.as_ref().map_or(0, |name| name.chars().count()));
+            if fault.issue_type == IssueType::FolderPathTooLong && (this || renames && below) {
+                Some((0, length))
+            } else if this != that {
+                Some((u8::from(that), Reverse(fix.source.depth())))
+            } else if this {
+                Some((4, length))
+            } else if !names_a_folder(fix.action) {
+                None
+            } else if fix.source == fault.path {
+                Some((2, Reverse(0)))
+            } else {
+                below.then_some((3, Reverse(0)))
             }
         };
         let first = answers.iter().filter_map(|(_, fix)| rank(fix)).min();
-        for (issue, _) in answers.iter().filter(|(_, fix)| rank(fix) == first) {
+        let blamed = answers.iter().filter(|(_, fix)| rank(fix) == first);
+        // No case without a rank is known. One answer is named then, so that the refusal is not lost.
+        let count = if first.is_some() { answers.len() } else { 1 };
+        for (issue, _) in blamed.take(count) {
             wrong.insert(issue.id.clone(), fault.description.clone());
         }
     }
@@ -570,25 +613,39 @@ async fn finish_mailbox(
     Ok(())
 }
 
-/// After `queue::bury`: closes what the dead items leave open. One transaction per item.
+/// After `queue::bury`: closes what the dead items leave open. One transaction per item. An item with
+/// an error stays for the next round and does not stop the others.
 pub async fn fail_dead(store: &Store) -> R<()> {
-    let gave_up = ErrorCode::new(GAVE_UP);
     for dead in queue::dead_open(store.pool()).await? {
-        let mut tx = store.pool().begin().await?;
-        let job = lock(&mut tx, dead.job).await?;
-        if dead.kind == Kind::Preflight {
-            finish_preflight(&mut tx, dead.job, dead.run_no, Err(&gave_up)).await?;
-        } else if let Some(mailbox) = dead.mailbox
-            // The user may have started a new run since the look at the queue.
-            && job.is_some_and(|(_, run_no)| run_no == dead.run_no)
-        {
-            let counts = ledger::counts(&mut tx, mailbox, dead.run_no).await?;
-            save_counts(&mut tx, mailbox, counts).await?;
-            finish_mailbox(&mut tx, mailbox, MailboxStatus::Failed, Some(&gave_up)).await?;
-            close_job(&mut tx, dead.job).await?;
-            ring(&mut tx, "em_events", &dead.job.to_string()).await?;
+        if let Err(error) = close_dead(store, &dead).await {
+            let code = match &error {
+                StoreError::Database(error) => error
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code),
+                _ => None,
+            };
+            tracing::error!(job = %dead.job, ?code, "dead work stays open: {error}");
         }
-        tx.commit().await?;
     }
+    Ok(())
+}
+
+async fn close_dead(store: &Store, dead: &Dead) -> R<()> {
+    let gave_up = ErrorCode::new(GAVE_UP);
+    let mut tx = store.pool().begin().await?;
+    let job = lock(&mut tx, dead.job).await?;
+    if dead.kind == Kind::Preflight {
+        finish_preflight(&mut tx, dead.job, dead.run_no, Err(&gave_up)).await?;
+    } else if let Some(mailbox) = dead.mailbox
+        // The user may have started a new run since the look at the queue.
+        && job.is_some_and(|(_, run_no)| run_no == dead.run_no)
+    {
+        let counts = ledger::counts(&mut tx, mailbox, dead.run_no).await?;
+        save_counts(&mut tx, mailbox, counts).await?;
+        finish_mailbox(&mut tx, mailbox, MailboxStatus::Failed, Some(&gave_up)).await?;
+        close_job(&mut tx, dead.job).await?;
+        ring(&mut tx, "em_events", &dead.job.to_string()).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }

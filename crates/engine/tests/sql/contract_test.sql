@@ -149,7 +149,9 @@ delete from jobs where status in ('Draft','Paused');
 begin; execute start_run(:J, 'migrate', '{Completed,Partial,Failed,Cancelled}') \gset r_
 execute reset_mailboxes(:J); execute enqueue_run(:J, :r_run_no); commit;
 execute claim(:A, 'w1', 60, :J) \gset k_
+update mailboxes set status = 'Running', msgs_per_min = 40, current_folder = '["Inbox"]', throttled_until = now();
 begin; execute lock_job(:J); execute cancel(:J); execute cancel_idle(:J); execute finish_job(:J); commit;
+select pg_temp.ok((select count(*) = 1 from mailboxes where status = 'Cancelled' and msgs_per_min = 0 and current_folder is null and throttled_until is null), 'a mailbox without a worker is cancelled and shows no old progress');
 execute heartbeat(:'k_id', :A, 60) \gset k_
 select pg_temp.ok(:'k_desired_state' = 'cancel', 'the heartbeat tells the worker about the cancel');
 select pg_temp.ok((select status = 'Running' and desired_state = 'cancel' from jobs), 'cancel waits for the leased mailbox');
