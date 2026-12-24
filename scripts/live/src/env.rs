@@ -17,8 +17,11 @@ pub fn hide(text: &str) -> String {
     for (name, value) in vars {
         // ASCII lower case keeps every byte position, so a hit in the copy is a hit in the text.
         let value = value.to_ascii_lowercase();
-        while let Some(at) = out.to_ascii_lowercase().find(&value) {
-            out.replace_range(at..at + value.len(), &format!("<{name}>"));
+        let (put, mut from) = (format!("<{name}>"), 0);
+        // The search goes on behind the placeholder: a value can be part of its own variable's name.
+        while let Some(at) = out[from..].to_ascii_lowercase().find(&value) {
+            out.replace_range(from + at..from + at + value.len(), &put);
+            from += at + put.len();
         }
     }
     mask_addresses(&mask_ids(&out))

@@ -85,6 +85,9 @@ fn live_values_are_hidden_in_errors() {
         env::hide("'other.one@test.example.org' (request 0F8FAD5B-d9cb-469f-a165-70867728950e)."),
         "'<address>' (request <id>)."
     );
+    // a value that is part of its own placeholder must not be found in it again
+    unsafe { std::env::set_var("LIVE_EXPORT_BUCKET", "export") };
+    assert_eq!(env::hide("no export here, no EXPORT"), "no <LIVE_EXPORT_BUCKET> here, no <LIVE_EXPORT_BUCKET>");
 }
 
 #[tokio::test]
