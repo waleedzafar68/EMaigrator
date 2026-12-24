@@ -1732,3 +1732,58 @@ async fn a_folder_list_is_whole_or_an_error() {
         ErrorClass::Unavailable,
     );
 }
+
+/// Every scan and every test begins with this list, so a hostile server must not fill the memory
+/// with it.
+#[tokio::test(start_paused = true)]
+async fn a_folder_list_has_its_own_limit() {
+    let done = b"{tag} OK done\r\n";
+    let listed = async |mut answer: Vec<u8>| {
+        answer.extend_from_slice(done);
+        let steps = signed_in([Step::Cmd("LIST", answer)]);
+        let source = Servers::new(vec![steps]).open().await.unwrap();
+        source.list_folders().await
+    };
+    // Long lines, so that only their size is over a limit, and not their number. No folder of
+    // these holds mail, so none is counted.
+    let name = "n".repeat(1_000);
+    let mut long = Vec::new();
+    for number in 0..5_200 {
+        let line = format!("* LIST (\\Noselect) \"/\" {name}{number}\r\n");
+        long.extend_from_slice(line.as_bytes());
+    }
+    assert!(long.len() > 5 * 1024 * 1024);
+    check(
+        &listed(long).await.unwrap_err(),
+        "imap:too-big",
+        ErrorClass::Rejected,
+    );
+
+    let mut many = Vec::new();
+    for number in 0..20_000 {
+        let line = format!("* LIST (\\Noselect) \"/\" f{number}\r\n");
+        many.extend_from_slice(line.as_bytes());
+    }
+    assert_eq!(listed(many).await.unwrap().len(), 20_000);
+
+    // Two lines of 1 MiB that cannot be read and differ only in their last byte. Every byte of
+    // the second pair is one that takes four in text.
+    for filler in [b'x', 0xfc] {
+        let damaged = |last: u8| {
+            let mut line = b"* LIST () \"/\" \"a\" ".to_vec();
+            line.resize(1024 * 1024, filler);
+            line.extend_from_slice(&[last, b'"', b'\r', b'\n']);
+            line
+        };
+        let mut two = damaged(b'1');
+        two.extend(damaged(b'2'));
+        let folders = listed(two).await.unwrap();
+        let [one, other] = &folders[..] else {
+            panic!("{} folders", folders.len())
+        };
+        assert!(one.native.len() <= 300, "{}", one.native.len());
+        assert!(other.native.len() <= 300, "{}", other.native.len());
+        assert_ne!(one.native, other.native);
+        assert_ne!(one.path, other.path);
+    }
+}

@@ -8,7 +8,10 @@ use std::{
 use base64::{
     Engine as _,
     alphabet::IMAP_MUTF7,
-    engine::{GeneralPurpose, general_purpose::NO_PAD},
+    engine::{
+        GeneralPurpose,
+        general_purpose::{NO_PAD, STANDARD_NO_PAD},
+    },
 };
 use bytes::Bytes;
 use emaigrator_core::{
@@ -28,6 +31,7 @@ use io_imap::{
     },
 };
 use mail_parser::{AddressList, MessageParser};
+use sha2::{Digest as _, Sha256};
 use time::{OffsetDateTime, UtcOffset};
 
 /// What a line may begin with that has nothing to do with the command. Most of them also begin with
@@ -216,8 +220,19 @@ pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
     Some(found.into_iter().map(|(_, folder)| folder).collect())
 }
 
+/// How much of a name that cannot be read is kept as text. A server can send megabytes of it.
+const SHOWN: usize = 200;
+
+/// A longer one keeps its beginning, its length and a hash, so that it is still one of a kind.
 fn unreadable(name: &[u8]) -> String {
-    format!("{UNREADABLE}{}", name.escape_ascii())
+    let text = name.escape_ascii().take(SHOWN + 1);
+    let mut shown: String = text.map(char::from).collect();
+    if shown.len() > SHOWN {
+        shown.truncate(SHOWN);
+        let hash = STANDARD_NO_PAD.encode(Sha256::digest(name));
+        shown = format!("{shown}#{}#{hash}", name.len());
+    }
+    format!("{UNREADABLE}{shown}")
 }
 
 /// Never empty, and without an empty segment.

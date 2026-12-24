@@ -23,7 +23,7 @@ use reqwest::{
 };
 use secrecy::ExposeSecret;
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 pub use auth::Tokens;
@@ -147,6 +147,32 @@ impl GraphMailbox {
                 return Err(error);
             }
             refused = Some(token);
+        }
+    }
+}
+
+impl GraphMailbox {
+    /// Asks whether the app may write, without writing: Graph cannot create a folder without a
+    /// name. It answers 403 without the right and 400 with it.
+    pub(crate) async fn may_write(&self) -> Result<(), MailError> {
+        #[derive(Deserialize)]
+        struct Made {
+            id: String,
+        }
+        let body = Body::Json(json!({ "displayName": "" }));
+        match self.call(Method::POST, "/mailFolders", body).await {
+            // Not expected. What was made goes again, and the right is there all the same.
+            Ok(reply) => {
+                if let Ok(made) = read::<Made>(&reply) {
+                    let path = format!("/mailFolders/{}", encode(&made.id));
+                    if let Err(error) = self.call(Method::DELETE, &path, Body::Empty).await {
+                        tracing::warn!(code = %error.code, "the folder of the test stays");
+                    }
+                }
+                Ok(())
+            }
+            Err(error) if error.code.as_str().starts_with("graph:400:") => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }

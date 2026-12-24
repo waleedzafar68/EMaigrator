@@ -77,6 +77,7 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^gmail:(404(:|$)|label-not-found$)", "GMAIL_NOT_FOUND", "The mailbox, the message or the label was not found in Gmail.", "Check whether it was renamed or deleted, then run again.", Nothing, Warning, GOOGLE),
     rule(r"^gmail:(413(:|$)|too-large$)", "GMAIL_MESSAGE_TOO_LARGE", "The message is larger than Gmail accepts.", "Save this message as a file, or leave it out.", Skip, Warning, NOT_MOVED),
     rule(r"^gmail:4\d\d(:|$)", "GMAIL_REQUEST_REFUSED", "Google refused this message.", "Run again. If the same message fails again, copy it by hand.", Skip, Warning, ISSUES),
+    rule(r"^gmail:config$", "GMAIL_SETTINGS_INVALID", "The connection settings are not complete.", "Open the connection step, complete every field and test again.", Nothing, Blocker, GOOGLE),
     rule(r"^(engine:source-gone|imap:message-gone)$", "SOURCE_MESSAGE_GONE", "The message was moved or deleted at the source during the run.", "Nothing to do. Run again to copy it from its new folder.", Nothing, Info, AGAIN),
     rule(r"^engine:missing-at-destination$", "MISSING_AT_DESTINATION", "Some copied messages were not found at the destination when the run ended.", "Use Check and repair (reconcile). It copies only what is missing.", Retry, Warning, RECONCILE),
     rule(r"^engine:worker-gave-up$", "MAILBOX_GAVE_UP", "The program stopped several times while it worked on this mailbox.", "Run again. If it happens again, look at the log of the program.", Retry, Blocker, ISSUES),

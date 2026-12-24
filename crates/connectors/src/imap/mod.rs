@@ -10,6 +10,8 @@ use emaigrator_core::{AuthMethod, ErrorClass, ImapSettings, MailError, MailSourc
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub(crate) use client::trust;
+
 use self::{
     client::{Server, dialer, error},
     source::ImapSource,

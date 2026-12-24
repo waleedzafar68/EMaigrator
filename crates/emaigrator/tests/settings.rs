@@ -127,7 +127,6 @@ fn g46_every_setting_has_a_reader_or_a_task() {
         max_mailboxes copies_per_mailbox memory_budget_mb
         log_days ledger_days
         json_logs otlp_endpoint metrics_listen
-        import_mode
         listen
         allow_insecure_http trusted_proxies
         smtp

@@ -69,9 +69,7 @@ async fn resolve_with(
     let literal = bare.parse::<IpAddr>().ok();
     let name = host.strip_suffix('.').unwrap_or(host);
     // A name that no server can have. DNS would only say "no answer", and the runner would try again.
-    if literal.is_none()
-        && (name.len() > 253 || name.contains(not_in_a_name) || name.split('.').any(str::is_empty))
-    {
+    if !is_well_formed(host) {
         return Err(error(ErrorClass::Fatal, "imap:config"));
     }
     let blocked = || error(ErrorClass::Fatal, "imap:host-blocked");
@@ -102,6 +100,17 @@ async fn resolve_with(
         return Err(blocked());
     }
     Ok(addresses)
+}
+
+/// An IP address, or a name that a server can have.
+pub fn is_well_formed(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    let name = host.strip_suffix('.').unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok()
+        || name.len() <= 253 && !name.contains(not_in_a_name) && !name.split('.').any(str::is_empty)
 }
 
 fn not_in_a_name(c: char) -> bool {

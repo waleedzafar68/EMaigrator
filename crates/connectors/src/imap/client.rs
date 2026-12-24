@@ -64,6 +64,9 @@ const LINES: ImapSendBudget = ImapSendBudget {
     responses: 100_000,
     octets: 16 * 1024 * 1024,
 };
+/// What a folder list may hold in all. Every scan and every test begins with one, so a hostile
+/// server must not cost much memory there.
+const FOLDER_LIST: usize = 4 * 1024 * 1024;
 /// What the sign-in, or the answer with a body, may hold in lines. Small, because a line that is
 /// all short words takes about 40 times its size in memory. A literal takes only its size.
 const WORDS: u32 = 1024 * 1024;
@@ -242,7 +245,7 @@ impl fmt::Display for Server {
     }
 }
 
-fn trust(extra_ca_file: Option<&Path>) -> Result<ClientConfig, MailError> {
+pub fn trust(extra_ca_file: Option<&Path>) -> Result<ClientConfig, MailError> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let verifier = match extra_ca_file {
         None => Verifier::new(provider.clone()),
@@ -452,8 +455,12 @@ impl Session {
         stage: Stage,
         command: CommandBody<'static>,
     ) -> Result<ImapSendOutput, MailError> {
+        let listing = matches!(command, CommandBody::List { .. });
         let mut send = ImapSend::command(command);
         send.budget = LINES;
+        if listing {
+            send.budget.octets = FOLDER_LIST;
+        }
         let Limits { line, response, .. } = self.limits;
         if stage == Stage::Body {
             send.budget.octets += response as usize;

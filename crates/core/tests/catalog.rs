@@ -37,6 +37,7 @@ GMAIL_ACCESS_DENIED: gmail:401:authError gmail:403:domainPolicy gmail:403:insuff
 GMAIL_NOT_FOUND: gmail:404:notFound gmail:label-not-found
 GMAIL_MESSAGE_TOO_LARGE: gmail:413 gmail:too-large
 GMAIL_REQUEST_REFUSED: gmail:400:invalidArgument
+GMAIL_SETTINGS_INVALID: gmail:config
 SOURCE_MESSAGE_GONE: engine:source-gone imap:message-gone
 MISSING_AT_DESTINATION: engine:missing-at-destination
 MAILBOX_GAVE_UP: engine:worker-gave-up
