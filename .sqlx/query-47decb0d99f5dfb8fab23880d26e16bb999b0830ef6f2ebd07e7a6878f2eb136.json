@@ -1,0 +1,184 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare unit(uuid)\nselect j.tenant_id, j.status, j.mode, j.run_no, j.from_provider, j.to_provider, j.include_folders, j.exclude_folders, j.since, j.before, j.store_subjects,\n       m.source_account, m.dest_account, m.enumerated_run\nfrom mailboxes m join jobs j on j.id = m.job_id where m.id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "from_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "from_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "to_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "to_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "include_folders",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "include_folders"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "exclude_folders",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "exclude_folders"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "since"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "before",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "store_subjects",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "store_subjects"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "source_account",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "source_account"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "dest_account",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "dest_account"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "enumerated_run",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "enumerated_run"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "47decb0d99f5dfb8fab23880d26e16bb999b0830ef6f2ebd07e7a6878f2eb136"
+}

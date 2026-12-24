@@ -15,6 +15,7 @@ emaigrator-core.workspace = true
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 async-trait = "0.1.92"
 base64 = "0.23.1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 secrecy = "0.10.3"
 serde = "1"
@@ -22,13 +23,15 @@ sha2 = "0.11.3"
 sqlx.workspace = true
 thiserror = "2.0.24"
 time = "0.3.55"
-tokio = { version = "1.55.0", features = ["time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
+tokio-util = "0.7.20"
 uuid = { version = "1.30.0", features = ["v7"] }
 tracing = "0.1.45"
+whoami = { version = "2.0.2", default-features = false, features = ["std"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
 emaigrator-testkit.workspace = true
-tokio = { version = "1.55.0", features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 toml = "1.2.3"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }

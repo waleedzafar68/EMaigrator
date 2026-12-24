@@ -64,7 +64,7 @@ async fn edited(mut tx: PgTransaction<'_>, access: Access, job: Uuid, step: i32)
 }
 
 /// The connection of one side as it is stored.
-async fn stored(
+pub(crate) async fn stored(
     conn: &mut PgConnection,
     job: Uuid,
     side: Side,

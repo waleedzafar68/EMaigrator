@@ -626,6 +626,7 @@ dependencies = [
  "emaigrator-connectors",
  "emaigrator-core",
  "emaigrator-testkit",
+ "futures-util",
  "getrandom 0.4.4",
  "secrecy",
  "serde",
@@ -634,10 +635,12 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "whoami",
  "zeroize",
 ]
 

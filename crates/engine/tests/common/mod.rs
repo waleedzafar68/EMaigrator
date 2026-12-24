@@ -2,23 +2,35 @@
 //! What the database tests of this crate share.
 
 use std::{
+    collections::HashMap,
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use async_trait::async_trait;
-use emaigrator_connectors::{ConnectionSpec, ImapTls};
+use emaigrator_connectors::{ConnectionSpec, ConnectorFactory, Endpoint, ImapTls};
 use emaigrator_core::{
-    Access, Account, AuthMethod, DatabaseSettings, ErrorCode, Issue, Plan, ProviderId, SecretMode,
-    SecretSettings, Side, TenantId,
+    Access, Account, Attachments, Attempt, AuthMethod, DatabaseSettings, DestEntry, DestId,
+    EngineSettings, ErrorCode, Flags, Folder, FolderPath, IdentityFields, IdentityKey, Issue,
+    ItemKind, JobStatus, ListItem, ListQuery, MailDestination, MailError, MailSource, MessageMeta,
+    MigrationKey, Opened, Part, Plan, Probe, ProviderId, RawMessage, RetentionSettings, SecretMode,
+    SecretSettings, Side, SourceCaps, SourceRef, TenantId, WriteJournal, WriteRequest, Written,
+    known_role,
 };
 use emaigrator_engine::{
-    KeyWrapper, LEASE, NewConnection, Pair, Scope, SecretError, Store, control, key_wrapper, queue,
-    secrets::credential_for,
+    Engine, KeyWrapper, LEASE, NewConnection, Pair, Scope, SecretError, Store, Timing, control,
+    key_wrapper, queue, secrets::credential_for,
 };
-use emaigrator_testkit::database;
+use emaigrator_testkit::{database, message};
+use futures_util::{
+    StreamExt,
+    stream::{self, BoxStream},
+};
+use secrecy::ExposeSecret;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -283,4 +295,582 @@ impl io::Write for Log {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+// ---------- both ends in memory ----------
+
+const fn ms(n: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(n)
+}
+
+pub const FAST: Timing = Timing {
+    lease: ms(1000),
+    heartbeat: ms(250),
+    heartbeat_timeout: ms(150),
+    give_up: ms(700),
+    poll: ms(50),
+    unit_waits: [ms(50); 4],
+    message_waits: [ms(20); 3],
+    throttle: ms(50),
+    progress: ms(50),
+    shutdown: ms(1000),
+};
+
+/// `size` is what the listing reports. `raw` is what `open` gives.
+#[derive(Clone)]
+pub struct Msg {
+    pub n: u32,
+    pub message_id: Option<String>,
+    pub received: OffsetDateTime,
+    pub subject: String,
+    pub size: Option<u64>,
+    pub flags: Flags,
+    pub labels: Vec<String>,
+    pub kind: ItemKind,
+    pub raw: Vec<u8>,
+}
+
+/// `m<n>@example.com`, received 2026-01-10T00:00:00Z plus n minutes.
+pub fn msg(n: u32) -> Msg {
+    let id = format!("m{n}@example.com");
+    let subject = format!("Subject {n}");
+    let raw = message(
+        Some(&format!("<{id}>")),
+        &subject,
+        &format!("body {n}"),
+        &[],
+    );
+    let start = OffsetDateTime::from_unix_timestamp(1_768_003_200).unwrap();
+    Msg {
+        n,
+        message_id: Some(id),
+        received: start + Duration::minutes(n.into()),
+        subject,
+        size: Some(raw.len() as u64),
+        flags: Flags::default(),
+        labels: vec![],
+        kind: ItemKind::Mail,
+        raw,
+    }
+}
+
+/// A message where it lies. `id` and `key`: only at a destination.
+#[derive(Clone)]
+struct Held {
+    msg: Msg,
+    id: DestId,
+    key: Option<MigrationKey>,
+}
+
+struct Place {
+    path: FolderPath,
+    native: String,
+    selectable: bool,
+    held: Vec<Held>,
+}
+
+impl Place {
+    fn folder(&self) -> Folder {
+        Folder {
+            path: self.path.clone(),
+            native: self.native.clone(),
+            role: known_role(self.path.name()),
+            selectable: self.selectable,
+            hidden: false,
+            count: Some(self.held.len() as u64),
+        }
+    }
+}
+
+#[derive(Default)]
+struct World {
+    accounts: HashMap<String, Vec<Place>>,
+    journal: Vec<String>,
+    faults: HashMap<String, (usize, MailError)>,
+    crashes: Vec<String>,
+    blocks: HashMap<String, (watch::Sender<bool>, watch::Receiver<()>)>,
+    queries: Vec<ListQuery>,
+    sign_ins: Vec<(String, String)>,
+    written: Vec<(String, Flags, Vec<String>)>,
+    ids: u32,
+}
+
+impl World {
+    fn place(&mut self, account: &str, folder: &[&str]) -> &mut Place {
+        let path = FolderPath(folder.iter().map(|&name| name.to_owned()).collect());
+        let places = self.accounts.entry(account.to_owned()).or_default();
+        let at = places.iter().position(|place| place.path == path);
+        let at = at.unwrap_or_else(|| {
+            places.push(Place {
+                native: path.to_string(),
+                path,
+                selectable: true,
+                held: vec![],
+            });
+            places.len() - 1
+        });
+        &mut places[at]
+    }
+
+    fn native(&mut self, account: &str, native: &str) -> Option<&mut Place> {
+        let places = self.accounts.get_mut(account)?;
+        places.iter_mut().find(|place| place.native == native)
+    }
+
+    fn fault(&mut self, call: &str) -> Result<(), MailError> {
+        match self.faults.get_mut(call) {
+            Some((times, error)) if *times > 0 => {
+                *times -= 1;
+                Err(error.clone())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn held(msg: Msg) -> Held {
+    Held {
+        msg,
+        id: DestId(String::new()),
+        key: None,
+    }
+}
+
+/// A `ConnectorFactory` with both ends in memory, keyed by address. It honours `Attempt::Repeat` and
+/// ignores `ListQuery.window`. A call is in the journal as soon as it begins, by a name such as
+/// `source a@old.example.com`, `list_messages Inbox`, `open Inbox 7`, `ensure_folder A_B`, `write 7` or
+/// `list_entries Inbox`. A fault of `list_messages Inbox 7` makes that one message `Unreadable`, and one
+/// of `answer to write 7` comes when the message is already there.
+#[derive(Clone, Default)]
+pub struct Fake(Arc<Mutex<World>>);
+
+/// A call waits until this is dropped.
+pub struct Block {
+    reached: watch::Receiver<bool>,
+    open: watch::Sender<()>,
+}
+
+impl Block {
+    pub async fn reached(&self) {
+        let mut reached = self.reached.clone();
+        let wait = reached.wait_for(|&reached| reached);
+        let came = tokio::time::timeout(ms(10_000), wait).await;
+        assert!(came.is_ok(), "the call never came");
+    }
+
+    /// `false`: whoever made the call has dropped it. One receiver is that of the `Fake`.
+    pub fn is_waiting(&self) -> bool {
+        self.open.receiver_count() > 1
+    }
+}
+
+impl Fake {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    fn world(&self) -> MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+
+    /// Adds them, makes the folder.
+    pub fn put(&self, account: &str, folder: &[&str], messages: Vec<Msg>) {
+        let mut world = self.world();
+        let place = world.place(account, folder);
+        place.held.extend(messages.into_iter().map(held));
+    }
+
+    /// One more folder with the same path under another native name, as no connector may list it.
+    pub fn put_twin(&self, account: &str, folder: &[&str], messages: Vec<Msg>) {
+        let mut world = self.world();
+        let path = world.place(account, folder).path.clone();
+        world.accounts.get_mut(account).unwrap().push(Place {
+            native: format!("{path} twin"),
+            path,
+            selectable: true,
+            held: messages.into_iter().map(held).collect(),
+        });
+    }
+
+    /// A folder that holds only other folders.
+    pub fn put_container(&self, account: &str, folder: &[&str]) {
+        self.world().place(account, folder).selectable = false;
+    }
+
+    /// The first message n of the folder.
+    pub fn remove(&self, account: &str, folder: &[&str], n: u32) {
+        self.take(account, folder, n);
+    }
+
+    pub fn remove_folder(&self, account: &str, folder: &[&str]) {
+        let mut world = self.world();
+        let path = world.place(account, folder).path.clone();
+        let places = world.accounts.get_mut(account).unwrap();
+        places.retain(|place| place.path != path);
+    }
+
+    fn take(&self, account: &str, folder: &[&str], n: u32) -> Held {
+        let mut world = self.world();
+        let held = &mut world.place(account, folder).held;
+        let at = held.iter().position(|held| held.msg.n == n).unwrap();
+        held.remove(at)
+    }
+
+    /// Keeps id and key, makes the folder.
+    pub fn move_to(&self, account: &str, folder: &[&str], n: u32, to: &[&str]) {
+        let held = self.take(account, folder, n);
+        self.world().place(account, to).held.push(held);
+    }
+
+    pub fn fail(&self, call: &str, times: usize, error: MailError) {
+        self.world().faults.insert(call.to_owned(), (times, error));
+    }
+
+    /// The call panics each time.
+    pub fn crash(&self, call: &str) {
+        self.world().crashes.push(call.to_owned());
+    }
+
+    pub fn block(&self, call: &str) -> Block {
+        let (reach, reached) = watch::channel(false);
+        let (open, opened) = watch::channel(());
+        let blocks = &mut self.world().blocks;
+        blocks.insert(call.to_owned(), (reach, opened));
+        Block { reached, open }
+    }
+
+    pub fn journal(&self) -> Vec<String> {
+        self.world().journal.clone()
+    }
+
+    /// Raw list of Message-IDs, doubles stay visible.
+    pub fn mail_in(&self, account: &str, folder: &[&str]) -> Vec<String> {
+        let mut world = self.world();
+        let held = &world.place(account, folder).held;
+        held.iter()
+            .map(|held| held.msg.message_id.clone().unwrap_or_default())
+            .collect()
+    }
+
+    pub fn queries(&self) -> Vec<ListQuery> {
+        self.world().queries.clone()
+    }
+
+    /// Address and password of each `source` call.
+    pub fn sign_ins(&self) -> Vec<(String, String)> {
+        self.world().sign_ins.clone()
+    }
+
+    /// Message-ID, flags and labels of each `write`.
+    pub fn written(&self) -> Vec<(String, Flags, Vec<String>)> {
+        self.world().written.clone()
+    }
+
+    fn mailbox(&self, at: &Endpoint) -> Open {
+        Open {
+            fake: self.clone(),
+            account: at.mailbox.as_str().to_owned(),
+        }
+    }
+
+    async fn call(&self, name: String) -> Result<(), MailError> {
+        let block = {
+            let mut world = self.world();
+            world.journal.push(name.clone());
+            world.blocks.get(&name).map(|(reach, opened)| {
+                reach.send_replace(true);
+                opened.clone()
+            })
+        };
+        if let Some(mut opened) = block {
+            // An error: the block is dropped.
+            let _ = opened.changed().await;
+        }
+        let mut world = self.world();
+        let crashes = world.crashes.contains(&name);
+        let done = world.fault(&name);
+        drop(world);
+        assert!(!crashes, "a crash that the test asked for");
+        done
+    }
+}
+
+/// One open mailbox, as source or as destination.
+struct Open {
+    fake: Fake,
+    account: String,
+}
+
+#[async_trait]
+impl ConnectorFactory for Fake {
+    async fn source(&self, at: &Endpoint) -> Result<Box<dyn MailSource>, MailError> {
+        let open = self.mailbox(at);
+        let secret = at.credential.secret.expose_secret().to_owned();
+        let sign_in = (open.account.clone(), secret);
+        self.world().sign_ins.push(sign_in);
+        self.call(format!("source {}", open.account)).await?;
+        Ok(Box::new(open))
+    }
+
+    async fn destination(&self, at: &Endpoint) -> Result<Box<dyn MailDestination>, MailError> {
+        let open = self.mailbox(at);
+        self.call(format!("destination {}", open.account)).await?;
+        Ok(Box::new(open))
+    }
+
+    async fn probe(&self, _: Side, at: &Endpoint) -> Result<Probe, MailError> {
+        let open = self.mailbox(at);
+        self.call(format!("probe {}", open.account)).await?;
+        Ok(Probe {
+            folders: open.folders().len() as u64,
+            messages: None,
+        })
+    }
+}
+
+impl Open {
+    fn folders(&self) -> Vec<Folder> {
+        let world = self.fake.world();
+        let places = world.accounts.get(&self.account);
+        places.into_iter().flatten().map(Place::folder).collect()
+    }
+
+    fn items(&self, folder: &Folder) -> Vec<ListItem> {
+        let mut world = self.fake.world();
+        let place = world.native(&self.account, &folder.native).unwrap();
+        let messages: Vec<_> = place.held.iter().map(|held| held.msg.clone()).collect();
+        let mut items = Vec::new();
+        for msg in messages {
+            let at = SourceRef(msg.n.to_string());
+            if let Err(error) = world.fault(&format!("list_messages {} {}", folder.path, msg.n)) {
+                items.push(ListItem::Unreadable { at, error });
+                continue;
+            }
+            let id = msg.message_id.as_deref();
+            let identity = id
+                .and_then(IdentityKey::from_message_id)
+                .unwrap_or_else(|| {
+                    IdentityKey::from_fields(&IdentityFields {
+                        from: "",
+                        to: "",
+                        subject: &msg.subject,
+                        date: Some(msg.received),
+                        body: "",
+                    })
+                });
+            items.push(ListItem::Message(Box::new(MessageMeta {
+                at,
+                identity,
+                message_id: msg.message_id,
+                received_at: Some(msg.received),
+                subject: Some(msg.subject),
+                flags: msg.flags,
+                labels: msg.labels,
+                size: msg.size,
+                attachments: Attachments::Unknown,
+                kind: msg.kind,
+            })));
+        }
+        items
+    }
+
+    fn entries(&self, folder: &Folder) -> Vec<DestEntry> {
+        let mut world = self.fake.world();
+        let place = world.native(&self.account, &folder.native).unwrap();
+        let entry = |held: &Held| DestEntry {
+            id: held.id.clone(),
+            message_id: held.msg.message_id.clone(),
+            key: held.key,
+            attachments: Attachments::Unknown,
+        };
+        place.held.iter().map(entry).collect()
+    }
+}
+
+#[async_trait]
+impl MailSource for Open {
+    fn caps(&self) -> SourceCaps {
+        SourceCaps {
+            flags: true,
+            received_date: true,
+            date_filter: false,
+            counts: true,
+            attachments: false,
+        }
+    }
+
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
+        self.fake.call("list_folders".to_owned()).await?;
+        Ok(self.folders())
+    }
+
+    fn list_messages<'a>(
+        &'a self,
+        folder: &'a Folder,
+        query: ListQuery,
+    ) -> BoxStream<'a, Result<ListItem, MailError>> {
+        stream::once(async move {
+            self.fake.world().queries.push(query);
+            let name = format!("list_messages {}", folder.path);
+            self.fake.call(name).await.map(|()| self.items(folder))
+        })
+        .flat_map(|listed| {
+            let items = match listed {
+                Ok(items) => items.into_iter().map(Ok).collect(),
+                Err(error) => vec![Err(error)],
+            };
+            stream::iter(items)
+        })
+        .boxed()
+    }
+
+    async fn open(&self, folder: &Folder, at: &SourceRef) -> Result<Opened, MailError> {
+        let name = format!("open {} {}", folder.path, at.0);
+        self.fake.call(name).await?;
+        let mut world = self.fake.world();
+        let place = world.native(&self.account, &folder.native);
+        let mut held = place.iter().flat_map(|place| &place.held);
+        let found = held.find(|held| held.msg.n.to_string() == at.0);
+        let msg = &found
+            .ok_or_else(|| MailError {
+                class: emaigrator_core::ErrorClass::Gone,
+                code: ErrorCode::new("imap:message-gone"),
+            })?
+            .msg;
+        Ok(Opened {
+            raw: RawMessage(msg.raw.clone().into()),
+            flags: msg.flags,
+            labels: msg.labels.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl MailDestination for Open {
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
+        self.fake
+            .call("list_folders at the destination".to_owned())
+            .await?;
+        Ok(self.folders())
+    }
+
+    async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError> {
+        self.fake.call(format!("ensure_folder {path}")).await?;
+        let names: Vec<_> = path.segments().iter().map(String::as_str).collect();
+        let mut world = self.fake.world();
+        Ok(world.place(&self.account, &names).folder())
+    }
+
+    async fn write(
+        &self,
+        to: &Folder,
+        request: WriteRequest<'_>,
+        journal: &dyn WriteJournal,
+    ) -> Result<Written, MailError> {
+        let meta = request.meta;
+        self.fake.call(format!("write {}", meta.at.0)).await?;
+        let key = Some(request.key);
+        let id = {
+            let mut world = self.fake.world();
+            if let Attempt::Repeat { .. } = request.attempt {
+                let place = world.native(&self.account, &to.native).unwrap();
+                if let Some(there) = place.held.iter().find(|held| held.key == key) {
+                    return Ok(Written::AlreadyThere(there.id.clone()));
+                }
+            }
+            world.ids += 1;
+            DestId(format!("id-{}", world.ids))
+        };
+        journal.draft_created(&id).await?;
+        let message_id = meta.message_id.clone();
+        let msg = Msg {
+            message_id: message_id.clone(),
+            flags: meta.flags,
+            labels: meta.labels.clone(),
+            raw: request.raw.0.to_vec(),
+            ..msg(meta.at.0.parse().unwrap())
+        };
+        let mut world = self.fake.world();
+        let place = world.native(&self.account, &to.native).unwrap();
+        place.held.push(Held {
+            msg,
+            id: id.clone(),
+            key,
+        });
+        let line = (
+            message_id.unwrap_or_default(),
+            meta.flags,
+            meta.labels.clone(),
+        );
+        world.written.push(line);
+        world.fault(&format!("answer to write {}", meta.at.0))?;
+        Ok(Written::Created(id))
+    }
+
+    fn list_entries<'a>(
+        &'a self,
+        folder: &'a Folder,
+        _: bool,
+    ) -> BoxStream<'a, Result<DestEntry, MailError>> {
+        stream::once(async move {
+            let name = format!("list_entries {}", folder.path);
+            self.fake.call(name).await.map(|()| self.entries(folder))
+        })
+        .flat_map(|listed| {
+            let entries = match listed {
+                Ok(entries) => entries.into_iter().map(Ok).collect(),
+                Err(error) => vec![Err(error)],
+            };
+            stream::iter(entries)
+        })
+        .boxed()
+    }
+
+    async fn add_attachments(&self, _: &Folder, _: &DestId, _: Vec<Part>) -> Result<(), MailError> {
+        unimplemented!("no reconcile yet")
+    }
+}
+
+/// Default settings.
+pub fn engine(db: &Db, fake: &Arc<Fake>) -> Arc<Engine> {
+    engine_with(db, fake, EngineSettings::default())
+}
+
+pub fn engine_with(db: &Db, fake: &Arc<Fake>, settings: EngineSettings) -> Arc<Engine> {
+    Engine::with_timing(
+        db.store.clone(),
+        fake.clone(),
+        None,
+        settings,
+        RetentionSettings::default(),
+        "http://localhost:8080".into(),
+        FAST,
+    )
+}
+
+/// Waits for a finished status. Fails after 20 s.
+pub async fn finished(db: &Db, job: Uuid) -> JobStatus {
+    use JobStatus as S;
+    let wait = async {
+        loop {
+            let status = db.store.job(db.me, job).await.unwrap().status;
+            if matches!(status, S::Completed | S::Partial | S::Failed | S::Cancelled) {
+                return status;
+            }
+            tokio::time::sleep(ms(10)).await;
+        }
+    };
+    let status = tokio::time::timeout(ms(20_000), wait).await;
+    assert!(status.is_ok(), "the job never ended");
+    status.unwrap()
+}
+
+/// `Engine::run`, stops at a finished status, fails after 20 s.
+pub async fn run_to_end(db: &Db, fake: &Arc<Fake>, job: Uuid) -> JobStatus {
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(engine(db, fake).run(stop.clone()));
+    let status = finished(db, job).await;
+    stop.cancel();
+    run.await.unwrap();
+    status
 }

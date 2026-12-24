@@ -1,0 +1,389 @@
+//! Claims work and does it. Every way out of a mailbox ends in a stored state or in an expired lease.
+
+mod lease;
+mod mailbox;
+
+use std::{collections::VecDeque, future::pending, sync::Arc, time::Duration};
+
+use emaigrator_connectors::{ConnectorFactory, Credential, Endpoint};
+use emaigrator_core::{
+    Access, Account, EngineSettings, ErrorCode, JobStatus, Probe, RetentionSettings, Side,
+};
+use sqlx::postgres::PgListener;
+use tokio::{
+    sync::Semaphore,
+    task::{JoinError, JoinSet},
+    time::{Instant, sleep},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub use lease::{LeaseGuard, Timing, elapsed};
+
+use crate::{
+    Mailer, SecretError, Store, StoreError, control,
+    draft::stored,
+    queue::{self, Kind, Leased},
+    secrets::credential_for,
+};
+
+type R<T> = Result<T, StoreError>;
+
+/// Places that only take scans and mail, so they never wait behind long mailboxes.
+const SMALL_PLACES: usize = 2;
+/// After `Timing::shutdown`: for the last transactions of the mailboxes.
+const LAST_WORDS: Duration = Duration::from_secs(4);
+const MINUTE: Duration = Duration::from_secs(60);
+
+pub struct Engine {
+    store: Store,
+    connectors: Arc<dyn ConnectorFactory>,
+    #[expect(dead_code, reason = "06.5 sends the mail")]
+    mailer: Option<Arc<dyn Mailer>>,
+    settings: EngineSettings,
+    #[expect(dead_code, reason = "03.7 deletes old rows")]
+    retention: RetentionSettings,
+    #[expect(dead_code, reason = "06.5 writes it into the mail")]
+    public_url: String,
+    timing: Timing,
+    /// `<host name>:<process id>`, for people only.
+    owner: String,
+    /// `memory_budget_mb` in KiB, for every mailbox together.
+    memory: Semaphore,
+    memory_kib: u32,
+}
+
+impl Engine {
+    pub fn new(
+        store: Store,
+        connectors: Arc<dyn ConnectorFactory>,
+        mailer: Option<Arc<dyn Mailer>>,
+        settings: EngineSettings,
+        retention: RetentionSettings,
+        public_url: String,
+    ) -> Arc<Self> {
+        let timing = Timing::default();
+        Self::with_timing(
+            store, connectors, mailer, settings, retention, public_url, timing,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn with_timing(
+        store: Store,
+        connectors: Arc<dyn ConnectorFactory>,
+        mailer: Option<Arc<dyn Mailer>>,
+        settings: EngineSettings,
+        retention: RetentionSettings,
+        public_url: String,
+        timing: Timing,
+    ) -> Arc<Self> {
+        let host = whoami::hostname().unwrap_or_default();
+        let memory_kib = settings.memory_budget_mb.saturating_mul(1024);
+        let memory_kib = u32::try_from(memory_kib).unwrap_or(u32::MAX);
+        Arc::new(Self {
+            store,
+            connectors,
+            mailer,
+            settings,
+            retention,
+            public_url,
+            timing,
+            owner: format!("{host}:{}", std::process::id()),
+            memory: Semaphore::new(memory_kib as usize),
+            memory_kib,
+        })
+    }
+
+    /// Claims work until `stop`. Then finishes the message in progress, releases every lease and returns within 25 s.
+    pub async fn run(self: Arc<Self>, stop: CancellationToken) {
+        // Without a job of its own the loop ends only with `stop`.
+        _ = self.in_time(&stop, self.work(None, &stop)).await;
+    }
+
+    /// The command line: works only on this job. Returns when the job is not in `PreFlight` or `Running` any more and none of its
+    /// items is leased, or when `stop` fires.
+    pub async fn run_job(self: Arc<Self>, job: Uuid, stop: CancellationToken) -> R<JobStatus> {
+        let status = self.status(job).await?;
+        if !is_active(status) {
+            return Err(StoreError::InvalidState(status));
+        }
+        match self.in_time(&stop, self.work(Some(job), &stop)).await {
+            Some(ended) => match ended? {
+                Some(status) => Ok(status),
+                None => self.status(job).await,
+            },
+            None => self.status(job).await,
+        }
+    }
+
+    async fn status(&self, job: Uuid) -> R<JobStatus> {
+        Ok(self.store.job(Access::System, job).await?.status)
+    }
+
+    /// `None`: the work has not ended in time after `stop`, and is dropped. Its leases run out.
+    async fn in_time<T>(
+        &self,
+        stop: &CancellationToken,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let late = async {
+            stop.cancelled().await;
+            sleep(self.timing.shutdown + LAST_WORDS).await;
+        };
+        tokio::select! {
+            biased;
+            done = work => Some(done),
+            () = late => None,
+        }
+    }
+
+    /// The loop. `Some`: the job `only` has ended.
+    async fn work(
+        self: &Arc<Self>,
+        only: Option<Uuid>,
+        stop: &CancellationToken,
+    ) -> R<Option<JobStatus>> {
+        let (mut mailboxes, mut small) = (JoinSet::new(), JoinSet::new());
+        let mut bell = None;
+        let mut failing = false;
+        while !stop.is_cancelled() {
+            if bell.is_none() {
+                bell = self.bell().await.ok();
+            }
+            match self.round(only, &mut mailboxes, &mut small, stop).await {
+                Ok(None) => failing = false,
+                Err(StoreError::NotFound) if only.is_some() => return Err(StoreError::NotFound),
+                Err(error) => {
+                    if !failing {
+                        tracing::error!(
+                            code = sql_state(&error),
+                            "the queue is out of reach: {error}"
+                        );
+                    }
+                    failing = true;
+                }
+                ended => return ended,
+            }
+            let rings = async {
+                match &mut bell {
+                    // Not while the database is away: each error would start a round at once.
+                    Some(bell) if !failing => bell.recv().await.is_ok(),
+                    _ => pending().await,
+                }
+            };
+            let heard = tokio::select! {
+                () = stop.cancelled() => true,
+                Some(ended) = mailboxes.join_next() => { note(ended); true }
+                Some(ended) = small.join_next() => { note(ended); true }
+                heard = rings => heard,
+                () = sleep(self.timing.poll) => true,
+            };
+            if !heard {
+                bell = None;
+            }
+        }
+        while let Some(ended) = mailboxes.join_next().await {
+            note(ended);
+        }
+        while let Some(ended) = small.join_next().await {
+            note(ended);
+        }
+        Ok(None)
+    }
+
+    async fn bell(&self) -> sqlx::Result<PgListener> {
+        let mut bell = PgListener::connect_with(self.store.pool()).await?;
+        bell.listen_all(["em_work"]).await?;
+        Ok(bell)
+    }
+
+    /// Closes what dead workers left, then claims until every place is taken. A claim that was sent is
+    /// never dropped, also after `stop`: the item could be leased to nobody. It is given back at once.
+    async fn round(
+        self: &Arc<Self>,
+        only: Option<Uuid>,
+        mailboxes: &mut JoinSet<()>,
+        small: &mut JoinSet<()>,
+        stop: &CancellationToken,
+    ) -> R<Option<JobStatus>> {
+        let (pool, lease) = (self.store.pool(), self.timing.lease);
+        for places in [&mut *mailboxes, &mut *small] {
+            while let Some(ended) = places.try_join_next() {
+                note(ended);
+            }
+        }
+        queue::bury(pool).await?;
+        control::fail_dead(&self.store).await?;
+        while only.is_none() && small.len() < SMALL_PLACES && !stop.is_cancelled() {
+            let Some(leased) = queue::claim_small(pool, &self.owner, lease).await? else {
+                break;
+            };
+            small.spawn(self.clone().item(leased, stop.clone()));
+        }
+        while mailboxes.len() < self.settings.max_mailboxes && !stop.is_cancelled() {
+            if let Some(job) = only {
+                queue::free_lane(pool, job).await?;
+            }
+            let Some(leased) = queue::claim(pool, &self.owner, lease, only).await? else {
+                break;
+            };
+            mailboxes.spawn(self.clone().item(leased, stop.clone()));
+        }
+        let Some(job) = only else { return Ok(None) };
+        let status = self.status(job).await?;
+        let leased = sqlx::query_file_scalar!("src/sql/is_leased.sql", job)
+            .fetch_one(pool)
+            .await?;
+        Ok((!is_active(status) && leased == Some(false)).then_some(status))
+    }
+
+    async fn item(self: Arc<Self>, leased: Leased, stop: CancellationToken) {
+        let done = match leased.kind {
+            Kind::Mailbox => return mailbox::run(self, leased, stop).await,
+            _ if stop.is_cancelled() => self.give_back(&leased).await,
+            Kind::Preflight => self.preflight(&leased).await,
+            Kind::Email => self.email(&leased).await,
+        };
+        if let Err(error) = done {
+            let code = sql_state(&error);
+            tracing::error!(job = %leased.job, code, "the lease of an item runs out: {error}");
+        }
+    }
+
+    async fn give_back(&self, leased: &Leased) -> R<()> {
+        let mut conn = self.store.pool().acquire().await?;
+        queue::release(&mut conn, leased).await?;
+        Ok(())
+    }
+
+    /// A stand-in: 04.7 brings the scan.
+    async fn preflight(&self, leased: &Leased) -> R<()> {
+        let mut tx = self.store.pool().begin().await?;
+        let gave_up = ErrorCode::new("engine:worker-gave-up");
+        control::finish_preflight(&mut tx, leased.job, leased.run_no, Err(&gave_up)).await?;
+        if queue::complete(&mut tx, leased).await?.is_some() {
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    /// Without a mailer there is nothing to do. 06.5 adds the sending.
+    async fn email(&self, leased: &Leased) -> R<()> {
+        let mut conn = self.store.pool().acquire().await?;
+        queue::complete(&mut conn, leased).await?;
+        Ok(())
+    }
+
+    /// Opens the stored connection and tests it. Saves the result.
+    pub async fn test_connection(
+        &self,
+        access: Access,
+        job: Uuid,
+        side: Side,
+    ) -> R<Result<Probe, ErrorCode>> {
+        let store = &self.store;
+        let tenant = store.job(access, job).await?.tenant;
+        let read = async || {
+            let mut conn = store.pool().acquire().await?;
+            let found = stored(&mut conn, job, side).await?;
+            found.ok_or(StoreError::NotReady("CONNECTION_NOT_TESTED"))
+        };
+        let mut connection = read().await?;
+        loop {
+            let (spec, auth) = &connection;
+            let (own, account) = if let Some(account) = spec.default_account() {
+                (None, account.clone())
+            } else {
+                let mut all = store.mailboxes(access, job).await?.into_iter();
+                let first = all.next().ok_or(StoreError::NotReady("NO_MAILBOXES"))?;
+                let account: Account = match side {
+                    Side::From => first.source,
+                    Side::To => first.dest,
+                };
+                (Some(first.id), account)
+            };
+            let mailbox = own.map(|id| (id, &account));
+            let found = credential_for(store, tenant, job, side, (spec, *auth), mailbox).await;
+            let (id, secret) = match found {
+                Err(StoreError::Secret(SecretError::Broken)) => {
+                    // Saved anew in the meantime? Then this is not about the secret.
+                    let now = read().await?;
+                    if now == connection {
+                        return Ok(Err(ErrorCode::new("engine:secret-unreadable")));
+                    }
+                    connection = now;
+                    continue;
+                }
+                found => found?,
+            };
+            let at = Endpoint {
+                spec: spec.clone(),
+                credential: Credential {
+                    auth: *auth,
+                    secret,
+                },
+                mailbox: account,
+            };
+            let probe = self.connectors.probe(side, &at).await;
+            let probe = probe.map_err(|error| error.code);
+            let result = probe.as_ref().map(|_| ()).map_err(Clone::clone);
+            // `false`: changed while it was tested. The user sees the answer, and the job counts as untested.
+            store
+                .save_test(access, job, side, (spec, id), result)
+                .await?;
+            return Ok(probe);
+        }
+    }
+}
+
+fn is_active(status: JobStatus) -> bool {
+    matches!(status, JobStatus::PreFlight | JobStatus::Running)
+}
+
+/// Never the text of a panic: it may hold mail.
+fn note(ended: Result<(), JoinError>) {
+    if ended.is_err_and(|error| error.is_panic()) {
+        tracing::error!("a worker crashed, its lease runs out");
+    }
+}
+
+/// The five characters of PostgreSQL. No other part of a database error may reach a log.
+fn sql_state(error: &StoreError) -> Option<String> {
+    match error {
+        StoreError::Database(error) => Some(error.as_database_error()?.code()?.into_owned()),
+        _ => None,
+    }
+}
+
+/// Messages of the last 60 s. Before 60 s have passed: scaled up. First 5 s: 0.
+pub struct Rate {
+    start: Instant,
+    done: VecDeque<Instant>,
+}
+
+impl Rate {
+    pub fn new(start: Instant) -> Self {
+        Self {
+            start,
+            done: VecDeque::new(),
+        }
+    }
+
+    pub fn done(&mut self, at: Instant) {
+        self.done.push_back(at);
+        while self.done.front().is_some_and(|&old| at - old >= MINUTE) {
+            self.done.pop_front();
+        }
+    }
+
+    pub fn per_minute(&self, now: Instant) -> i32 {
+        let passed = now - self.start;
+        if passed < Duration::from_secs(5) {
+            return 0;
+        }
+        let recent = self.done.iter().filter(|&&at| now - at < MINUTE).count();
+        let millis = passed.min(MINUTE).as_millis();
+        i32::try_from(recent as u128 * MINUTE.as_millis() / millis).unwrap_or(i32::MAX)
+    }
+}
