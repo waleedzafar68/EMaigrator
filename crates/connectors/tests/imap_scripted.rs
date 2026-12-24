@@ -38,7 +38,7 @@ use tokio::{
 const GREETING: &str = "* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\n";
 const LIMITS: Limits = Limits {
     idle: Duration::from_secs(120),
-    line: 16 * 1024 * 1024,
+    line: 8 * 1024 * 1024,
     response: 200 * 1024 * 1024,
 };
 const THROTTLED: ErrorClass = ErrorClass::Throttled { retry_after: None };
@@ -428,6 +428,27 @@ async fn a_line_over_the_limit_costs_only_its_message() {
     check(error, "imap:too-big", ErrorClass::Rejected);
     assert_eq!(meta(&found[2]).at, at(9));
     assert_eq!(servers.dials(), 1);
+}
+
+/// A `SEARCH` answer is one line, so the limit is also the largest folder.
+#[tokio::test(start_paused = true)]
+async fn a_folder_of_a_million_messages_fits_into_a_line() {
+    // The last server is gone after the search, so a listing that goes on ends there.
+    for (count, code, class) in [
+        (1_000_000, "imap:connect-failed", ErrorClass::Unavailable),
+        (1_200_000, "imap:too-big", ErrorClass::Rejected),
+    ] {
+        let mut uids = String::new();
+        for uid in 1_000_000..1_000_000 + count {
+            write!(uids, " {uid}").unwrap();
+        }
+        let steps = signed_in([examine(count), search(&uids)]);
+        let servers = Servers::new(vec![steps]);
+        let source = servers.open_with(pacer(), Limits::default()).await.unwrap();
+        let found = list(&*source).await;
+        assert_eq!(found.len(), 1);
+        check(found[0].as_ref().unwrap_err(), code, class);
+    }
 }
 
 /// Many short words take far more memory than they are long, so only a literal may be large.

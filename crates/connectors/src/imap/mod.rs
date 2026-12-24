@@ -67,7 +67,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             idle: Duration::from_secs(120),
-            line: 16 * 1024 * 1024,
+            line: 8 * 1024 * 1024,
             response: 200 * 1024 * 1024,
         }
     }
