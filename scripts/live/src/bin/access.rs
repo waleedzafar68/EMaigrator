@@ -7,9 +7,22 @@ use std::{process::Command, time::Duration};
 const LOGIN: &str = "https://login.microsoftonline.com";
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 
-/// A3 is good only as a refusal with a code. 200 means the app can open a mailbox outside its scope.
-fn refused(status: u16, code: &str) -> bool {
-    status == 403 && !code.is_empty()
+/// The mailbox outside the scope must be refused with 403 and a code; 200 means the app can open it.
+/// The refusal proves that only while the app opens `own`, a mailbox inside the scope: a new grant
+/// refuses everything for up to 2 hours.
+fn a3(own: u16, status: u16, code: &str) -> Result<String, String> {
+    let seen = format!("{status} {code}").trim().to_owned();
+    if own != 200 {
+        return Err(format!("not proved: the app cannot open its own mailbox yet (the other one answered {seen})"));
+    }
+    if status == 403 && !code.is_empty() { Ok(seen) } else { Err(seen) }
+}
+
+/// The account is one path segment: a guest name holds `#`, which would cut the URL.
+fn inbox_url(user: &str) -> reqwest::Url {
+    let mut url = reqwest::Url::parse(GRAPH).expect("constant URL");
+    url.path_segments_mut().expect("https URL has a path").extend(["users", user, "mailFolders", "inbox"]);
+    url
 }
 
 /// The code of an AWS error; the rest of the message can hold ids.
@@ -29,7 +42,7 @@ fn report(id: &str, result: Result<String, String>, failed: &mut bool) {
 
 /// Status and error code of `GET /users/{u}/mailFolders/inbox`.
 async fn inbox(c: &reqwest::Client, token: &str, user: &str) -> Result<(u16, String), String> {
-    let request = c.get(format!("{GRAPH}/users/{user}/mailFolders/inbox")).bearer_auth(token);
+    let request = c.get(inbox_url(user)).bearer_auth(token);
     // The URL holds the address: it never goes into an error text.
     let r = send(request, true, 4, Duration::from_secs(60)).await.map_err(|e| e.without_url().to_string())?;
     let status = r.status().as_u16();
@@ -70,7 +83,7 @@ async fn main() {
     let app = (want("A2") || want("A3"))
         .then(|| (need("LIVE_GRAPH_TENANT_ID"), need("LIVE_GRAPH_CLIENT_ID"), need("LIVE_GRAPH_CLIENT_SECRET")));
     let inside = want("A2").then(|| [need("LIVE_GRAPH_ACCOUNT"), need("LIVE_GRAPH_SECOND_ACCOUNT")]);
-    let outside = want("A3").then(|| need("LIVE_GRAPH_BLOCKED_ACCOUNT"));
+    let outside = want("A3").then(|| (need("LIVE_GRAPH_ACCOUNT"), need("LIVE_GRAPH_BLOCKED_ACCOUNT")));
     let workmail = (want("A1") || want("A4"))
         .then(|| (need("LIVE_WORKMAIL_REGION"), need("LIVE_WORKMAIL_ACCOUNT"), need("LIVE_WORKMAIL_PASSWORD")));
     let cloud = want("A5").then(|| {
@@ -100,11 +113,12 @@ async fn main() {
             };
             report("A2", result.await, &mut failed);
         }
-        if let Some(user) = &outside {
+        if let Some((own, blocked)) = &outside {
             let result = async {
-                let (status, code) = inbox(&c, token.as_ref().map_err(String::clone)?, user).await?;
-                let seen = format!("{status} {code}").trim().to_owned();
-                if refused(status, &code) { Ok(seen) } else { Err(seen) }
+                let token = token.as_ref().map_err(String::clone)?;
+                let (own, _) = inbox(&c, token, own).await?;
+                let (status, code) = inbox(&c, token, blocked).await?;
+                a3(own, status, &code)
             };
             report("A3", result.await, &mut failed);
         }
@@ -112,7 +126,11 @@ async fn main() {
     if let Some(account) = &workmail {
         for (id, examine) in [("A1", true), ("A4", false)] {
             if want(id) {
-                report(id, folders(account, examine).await.map_err(|e| e.to_string()), &mut failed);
+                let result = match tokio::time::timeout(Duration::from_secs(60), folders(account, examine)).await {
+                    Ok(r) => r.map_err(|e| imap::describe(&*e)),
+                    Err(_) => Err("no answer within 60 s".to_owned()),
+                };
+                report(id, result, &mut failed);
             }
         }
     }
@@ -135,11 +153,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_refusal_with_a_code_passes_a3() {
-        assert!(refused(403, "ErrorAccessDenied"));
-        assert!(!refused(200, ""));
-        assert!(!refused(403, ""));
-        assert!(!refused(404, "ErrorItemNotFound"));
+    fn a3_needs_an_open_own_mailbox_and_a_refusal_with_a_code() {
+        assert_eq!(a3(200, 403, "ErrorAccessDenied"), Ok("403 ErrorAccessDenied".to_owned()));
+        for own in [403, 401, 404] {
+            let e = a3(own, 403, "ErrorAccessDenied").unwrap_err();
+            assert!(e.starts_with("not proved: the app cannot open its own mailbox yet"), "{e}");
+        }
+        assert!(a3(200, 200, "").is_err());
+        assert!(a3(200, 403, "").is_err());
+        assert!(a3(200, 404, "ErrorItemNotFound").is_err());
+    }
+
+    #[test]
+    fn the_account_is_one_path_segment() {
+        let url = inbox_url("a_b.example.com#EXT#/x?y@example.com");
+        assert!(url.as_str().ends_with("/v1.0/users/a_b.example.com%23EXT%23%2Fx%3Fy@example.com/mailFolders/inbox"), "{url}");
     }
 
     #[test]

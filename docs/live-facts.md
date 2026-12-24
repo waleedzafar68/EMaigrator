@@ -14,7 +14,7 @@ The programs are in `scripts/live/`. Variable names are in `scripts/live/env.exa
 |---|---|---|---|---|
 | A1 | Does the WorkMail test mailbox answer over IMAP? | `access A1`: LOGIN, EXAMINE INBOX. Waits for the WorkMail test mailbox | open | |
 | A2 | Can the app open both Microsoft 365 test mailboxes? | `access A2`: token, then GET the inbox of each. Waits for the Microsoft 365 test tenant and app | open | |
-| A3 | Is a mailbox outside the app's scope refused? | `access A3`: the same GET, expected 403 with a code. Waits for the Microsoft 365 test tenant and app | open | |
+| A3 | Is a mailbox outside the app's scope refused? | `access A3`: the same GET, expected 403 with a code, and in the same run 200 for `LIVE_GRAPH_ACCOUNT`. Waits for the Microsoft 365 test tenant and app | open | |
 | A4 | Does the seed hold 10, 1, 1 and 0 messages in its four folders? | `seed --test-mailbox` once, then `access A4`: IMAP STATUS. Waits for the WorkMail test mailbox | open | |
 | A5 | Do the WorkMail organization and the export bucket answer? | `access A5`: aws describe-organization and get-bucket-location. Waits for the organization and the bucket | open | |
 

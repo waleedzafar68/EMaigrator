@@ -1,8 +1,8 @@
 //! The 12 messages every live check compares against, and the code that places and counts them.
-use crate::imap::Imap;
+use crate::imap::{Imap, describe};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use io_imap::{
-    client::ImapClientAsync,
+    client::{ImapClientAsync, ImapClientError},
     rfc3501::append::ImapMessageAppendOptions,
     types::{
         flag::Flag,
@@ -99,19 +99,28 @@ async fn separator<S: AsyncRead + AsyncWrite + Unpin + Send>(c: &mut Imap<S>) ->
     Ok(root.first().and_then(|r| r.1).ok_or("the server names no folder separator")?.inner())
 }
 
+fn half_done(what: &str, e: ImapClientError) -> String {
+    format!("{what} was not placed: {}. Delete the folder {TOP} by hand, then run again", describe(&e))
+}
+
 /// Creates the folders and appends the 12 messages. Stops before any change when the top folder exists.
 pub async fn place<S: AsyncRead + AsyncWrite + Unpin + Send>(c: &mut Imap<S>) -> Result<(), Box<dyn Error>> {
     let sep = separator(c).await?;
-    if !c.list(Mailbox::try_from("")?, ListMailbox::try_from(TOP)?).await?.data.is_empty() {
+    let top = c.list(Mailbox::try_from("")?, ListMailbox::try_from(TOP)?).await?;
+    // A line the library cannot read may be the folder itself.
+    if !top.skipped.is_empty() {
+        return Err("a line of the folder list cannot be read: nothing was changed".into());
+    }
+    if !top.data.is_empty() {
         return Err(format!("the folder {TOP} is already there: delete it by hand, then run again").into());
     }
     let seeds = seed();
     // A set in path order: a parent comes before its children.
     let folders: BTreeSet<&[&str]> = seeds.iter().flat_map(|s| (0..=s.folder.len()).map(|n| &s.folder[..n])).collect();
     for folder in folders {
-        c.create(mailbox(path(sep, folder))?).await?;
+        c.create(mailbox(path(sep, folder))?).await.map_err(|e| half_done("a folder", e))?;
     }
-    for s in &seeds {
+    for (n, s) in (1..).zip(&seeds) {
         let flags = s.flags.split_whitespace().map(|f| match f {
             r"\Seen" => Flag::Seen,
             r"\Flagged" => Flag::Flagged,
@@ -122,7 +131,9 @@ pub async fn place<S: AsyncRead + AsyncWrite + Unpin + Send>(c: &mut Imap<S>) ->
         let date = chrono::DateTime::parse_from_str(s.internal_date, "%d-%b-%Y %H:%M:%S %z")?;
         let opts = ImapMessageAppendOptions { flags: flags.collect(), date: Some(date.try_into()?), non_sync: false };
         // Never repeated: an APPEND whose answer is lost may have landed.
-        c.append_from(mailbox(path(sep, s.folder))?, s.mime.len().try_into()?, opts, &mut &s.mime[..]).await?;
+        c.append_from(mailbox(path(sep, s.folder))?, s.mime.len().try_into()?, opts, &mut &s.mime[..])
+            .await
+            .map_err(|e| half_done(&format!("message {n}"), e))?;
     }
     Ok(())
 }

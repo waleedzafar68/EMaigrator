@@ -25,6 +25,32 @@ async fn waits_as_told_and_does_not_replay_unsafe_posts() {
     assert_eq!(send(c.post(s.uri() + "/b").body("x"), false, 3, Duration::from_secs(9)).await.unwrap().status(), 503);
 }
 
+/// The server reads the POST and closes without an answer: the message may have landed.
+#[tokio::test]
+async fn a_lost_answer_is_not_replayed() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a", l.local_addr().unwrap());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0; 1024]);
+            while !got.ends_with(b"the body") {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 { break; }
+                got.extend_from_slice(&buf[..n]);
+            }
+            count.fetch_add(1, SeqCst);
+        }
+    });
+    let post = reqwest::Client::new().post(url).body("the body");
+    assert!(send(post, false, 3, Duration::from_secs(9)).await.is_err());
+    assert_eq!(seen.load(SeqCst), 1);
+}
+
 #[tokio::test]
 async fn graph_token_import_and_upload_session() {
     let s = MockServer::start().await;

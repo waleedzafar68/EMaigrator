@@ -156,3 +156,17 @@ pub async fn workmail(region: &str, account: &str, password: &str) -> Result<Ima
     c.login(account, password, Default::default()).await?;
     Ok(c)
 }
+
+/// The text of an error. For a refusal by the server: the command, NO, BAD or BYE, and the response code.
+/// The server's own words are left out, because they can name the mailbox.
+pub fn describe(e: &(dyn std::error::Error + 'static)) -> String {
+    let text = e.to_string();
+    let Some(imap) = e.downcast_ref::<ImapClientError>() else { return text };
+    let Some((command, rest)) = text.split_once(" failed: ") else { return text };
+    let Some(kind @ ("NO" | "BAD" | "BYE")) = rest.split(' ').next() else { return text };
+    // The first word only: a code can carry arguments, a referral URL for one.
+    let code = imap.status().and_then(|s| s.code_bytes()).and_then(|c| {
+        String::from_utf8_lossy(&c).split_whitespace().next().map(|w| format!(" [{w}]"))
+    });
+    format!("{command} {kind}{}", code.unwrap_or_default())
+}

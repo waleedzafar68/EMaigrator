@@ -1,5 +1,6 @@
 //! Places the seed in the WorkMail test mailbox: `seed --test-mailbox`.
 use live::{env::{hide, need}, imap, seed};
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
@@ -12,8 +13,13 @@ async fn main() {
         let mut c = imap::workmail(&region, &account, &password).await?;
         seed::place(&mut c).await
     };
-    if let Err(e) = run.await {
-        eprintln!("seed stopped: {}", hide(&e.to_string()));
+    let stopped = match tokio::time::timeout(Duration::from_secs(60), run).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(imap::describe(&*e)),
+        Err(_) => Some(format!("no end within 60 s. If the folder {} is there, delete it by hand, then run again", seed::TOP)),
+    };
+    if let Some(why) = stopped {
+        eprintln!("seed stopped: {}", hide(&why));
         std::process::exit(1);
     }
     println!("12 messages placed under {}. By hand now: the contact and the event.", seed::TOP);
