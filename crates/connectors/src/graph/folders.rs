@@ -40,10 +40,10 @@ struct Item {
 }
 
 #[derive(Deserialize)]
-struct Page {
-    value: Vec<Item>,
+pub(super) struct Page<T> {
+    pub value: Vec<T>,
     #[serde(rename = "@odata.nextLink")]
-    next_link: Option<String>,
+    pub next_link: Option<String>,
 }
 
 struct Node {
@@ -170,9 +170,8 @@ fn children_of(folder: &Folder) -> String {
     }
 }
 
-/// The server does not know a folder id of the tree any more. `unknown`: the body with the code
-/// broke off.
-fn is_lost(error: &MailError) -> bool {
+/// The server does not know this id any more. `unknown`: the body with the code broke off.
+pub(super) fn is_lost(error: &MailError) -> bool {
     let codes = ["graph:404:ErrorItemNotFound", "graph:404:unknown"];
     error.class == ErrorClass::Rejected && codes.contains(&error.code.as_str())
 }
@@ -278,7 +277,7 @@ impl GraphMailbox {
         );
         if folder.path.depth() < TOO_MANY {
             for _ in 0..TOO_MANY {
-                let page: Page = read(&self.call(Method::GET, &path, Body::Empty).await?)?;
+                let page: Page<Item> = read(&self.call(Method::GET, &path, Body::Empty).await?)?;
                 for item in page.value {
                     // A saved search is no place for mail.
                     if item.kind.as_deref() != Some("#microsoft.graph.mailSearchFolder") {

@@ -2,15 +2,21 @@
 
 mod auth;
 mod folders;
+mod write;
 
 use std::{sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use bytes::Bytes;
-use emaigrator_core::{AuthMethod, ErrorClass, ErrorCode, MailError};
+use emaigrator_core::{
+    AuthMethod, DestEntry, DestId, ErrorClass, ErrorCode, Folder, FolderPath, MailDestination,
+    MailError, Part, WriteJournal, WriteRequest, Written,
+};
+use futures_core::stream::BoxStream;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{
     Method, Request, Url,
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+    header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue},
 };
 use secrecy::ExposeSecret;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -41,6 +47,7 @@ pub struct GraphMailbox {
 enum Body {
     Empty,
     Json(Value),
+    Text(String),
 }
 
 impl GraphMailbox {
@@ -100,6 +107,7 @@ impl GraphMailbox {
         let body = match body {
             Body::Empty => None,
             Body::Json(json) => Some(("application/json", Bytes::from(json.to_string()))),
+            Body::Text(text) => Some(("text/plain", Bytes::from(text))),
         };
         let mut refused = None;
         loop {
@@ -112,6 +120,9 @@ impl GraphMailbox {
             if let Some((kind, bytes)) = &body {
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
                 *request.body_mut() = Some(bytes.clone().into());
+            } else if method == Method::POST {
+                // The library leaves it out over HTTP/1.1, and RFC 9110, section 8.6, asks for it.
+                headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
             }
             let reply = self.http.send(&self.pacer, request).await.map_err(|none| {
                 let error = no_answer(none);
@@ -132,6 +143,43 @@ impl GraphMailbox {
             }
             refused = Some(token);
         }
+    }
+}
+
+#[async_trait]
+impl MailDestination for GraphMailbox {
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
+        self.list_folders().await
+    }
+
+    async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError> {
+        self.ensure_folder(path).await
+    }
+
+    async fn write(
+        &self,
+        to: &Folder,
+        request: WriteRequest<'_>,
+        journal: &dyn WriteJournal,
+    ) -> Result<Written, MailError> {
+        self.write(to, request, journal).await
+    }
+
+    fn list_entries<'a>(
+        &'a self,
+        folder: &'a Folder,
+        attachments: bool,
+    ) -> BoxStream<'a, Result<DestEntry, MailError>> {
+        self.list_entries(folder, attachments)
+    }
+
+    async fn add_attachments(
+        &self,
+        _folder: &Folder,
+        at: &DestId,
+        parts: Vec<Part>,
+    ) -> Result<(), MailError> {
+        self.add_attachments(at, &parts).await
     }
 }
 

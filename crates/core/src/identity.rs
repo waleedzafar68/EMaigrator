@@ -72,7 +72,7 @@ fn clean_message_id(raw: &str) -> Option<String> {
 }
 
 /// `2026-01-02T03:04:05Z`, the fraction cut (CORE-6). Empty for a date that has no UTC form.
-fn utc_seconds(date: OffsetDateTime) -> String {
+pub fn utc_seconds(date: OffsetDateTime) -> String {
     date.checked_to_offset(UtcOffset::UTC)
         .map_or_else(String::new, |utc| {
             format!(

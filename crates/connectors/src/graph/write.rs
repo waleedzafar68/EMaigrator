@@ -1,0 +1,508 @@
+//! Writing one message, and reading what is there. The move comes last, so a message in its folder
+//! is complete.
+
+use std::{
+    time::{Duration, SystemTime},
+    vec,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use emaigrator_core::{
+    AttachmentMeta, Attachments, Attempt, DestEntry, DestId, ErrorClass, Folder, FolderRole,
+    MailError, MessageMeta, MigrationKey, Part, WriteJournal, WriteRequest, Written,
+    bracketed_message_id, mime, utc_seconds,
+};
+use futures_core::stream::BoxStream;
+use futures_util::stream;
+use reqwest::{Method, header::DATE};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
+use tokio::time::Instant;
+
+use super::{
+    Body, GraphMailbox, encode, error_code, failure,
+    folders::{Page, is_lost},
+    mail_error, no_answer, read,
+};
+use crate::http::NoAnswer;
+
+/// Fixed for ever: a later run finds our mail by it.
+const KEY: &str = "String {3b74794e-38b4-45dd-850a-9732dc65db17} Name MigrationKey";
+const RECEIVED: &str = "SystemTime 0x0E06";
+
+/// Raw bytes of one import. As base64 it stays below the 4,000,000 bytes of one request.
+const LARGEST_IMPORT: usize = 2_990_000;
+/// From this size on an attachment goes through an upload session.
+const SESSION_FROM: usize = 3_000_000;
+const UPLOAD_PART: usize = 3_932_160;
+
+/// The server's clock counts whole seconds. A draft of a worker that was killed is at least 15 s old.
+const CLOCK_MARGIN: Duration = Duration::from_secs(5);
+/// Pages of one list. A folder holds at most 1,000,000 messages, so more is an endless answer.
+const TOO_MANY: usize = 10_000;
+
+const EML: &str = ".eml";
+
+/// A message, with the properties that the call asked for.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    id: String,
+    parent_folder_id: Option<String>,
+    created_date_time: Option<String>,
+    internet_message_id: Option<String>,
+    has_attachments: Option<bool>,
+    single_value_extended_properties: Option<Vec<Property>>,
+}
+
+#[derive(Deserialize)]
+struct Property {
+    value: String,
+}
+
+impl Item {
+    /// The only property that a call here expands.
+    fn key(&self) -> Option<&str> {
+        let properties = self.single_value_extended_properties.as_deref()?;
+        Some(&properties.first()?.value)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct File {
+    name: Option<String>,
+    size: Option<i64>,
+    content_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    upload_url: String,
+}
+
+fn messages_of(folder: &str) -> String {
+    format!("/mailFolders/{}/messages", encode(folder))
+}
+
+fn message(id: &str) -> String {
+    format!("/messages/{}", encode(id))
+}
+
+/// The value of `$expand` that shows the migration key.
+fn with_key() -> String {
+    encode(&format!(
+        "singleValueExtendedProperties($filter=id eq '{KEY}')"
+    ))
+}
+
+fn parse_key(hex: &str) -> Option<MigrationKey> {
+    let mut key = MigrationKey([0; 32]);
+    for (byte, pair) in key.0.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    (key.to_hex() == hex).then_some(key)
+}
+
+fn upload_failed() -> MailError {
+    mail_error(ErrorClass::Rejected, "graph:attachment-upload-failed")
+}
+
+impl GraphMailbox {
+    pub(super) async fn write(
+        &self,
+        to: &Folder,
+        request: WriteRequest<'_>,
+        journal: &dyn WriteJournal,
+    ) -> Result<Written, MailError> {
+        let key = request.key.to_hex();
+        if let Attempt::Repeat { draft } = &request.attempt
+            && let Some(there) = self.look_first(to, &key, draft.as_ref()).await?
+        {
+            return Ok(Written::AlreadyThere(DestId(there)));
+        }
+        let rejected = |code| Err(mail_error(ErrorClass::Rejected, code));
+        let (rest, files) = match mime::split(&request.raw, LARGEST_IMPORT) {
+            Ok(split) => split,
+            Err(mime::SplitError::NotMime) => (request.raw.0.clone(), Vec::new()),
+            Err(mime::SplitError::Sealed) => return rejected("graph:too-large-signed"),
+            Err(mime::SplitError::StillTooLarge) => return rejected("graph:too-large"),
+        };
+        let draft = self.import(request.meta, &rest).await?;
+        let noted = journal.draft_created(&draft).await;
+        if let Err(error) = noted {
+            // Nobody else knows this id. The error of the journal counts, not the one of the removal.
+            _ = self.remove(&draft.0).await;
+            return Err(error);
+        }
+        let done = self.complete(to, &draft, request.meta, &key, &files).await;
+        if let Err(error) = &done
+            && matches!(error.class, ErrorClass::Rejected | ErrorClass::Fatal)
+        {
+            // When this fails too, the saved id lets the next run remove it.
+            _ = self.remove(&draft.0).await;
+        }
+        done.map(Written::Created)
+    }
+
+    /// The id of the message when an earlier try has finished it. Else removes what that try left.
+    async fn look_first(
+        &self,
+        to: &Folder,
+        key: &str,
+        draft: Option<&DestId>,
+    ) -> Result<Option<String>, MailError> {
+        let there = match self.with_our_key(&to.native, key).await {
+            Ok(there) => there,
+            Err(error) => return Err(self.forget_lost_folder(error).await),
+        };
+        if let Some(item) = there.into_iter().next() {
+            return Ok(Some(item.id));
+        }
+        let Some(DestId(saved)) = draft else {
+            for item in self.with_our_key("drafts", key).await? {
+                self.remove(&item.id).await?;
+            }
+            return Ok(None);
+        };
+        let path = format!("{}?$select=id,parentFolderId", message(saved));
+        let item: Item = match self.call(Method::GET, &path, Body::Empty).await {
+            Ok(reply) => read(&reply)?,
+            Err(error)
+                if error.class == ErrorClass::Rejected
+                    && error.code.as_str().starts_with("graph:404:") =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let path = "/mailFolders/drafts?$select=id";
+        let drafts: Item = read(&self.call(Method::GET, path, Body::Empty).await?)?;
+        let folder = item.parent_folder_id;
+        // Without its folder nobody can say whether it is complete.
+        if folder.ok_or_else(|| no_answer(NoAnswer::Lost))? != drafts.id {
+            return Ok(Some(item.id));
+        }
+        self.remove(saved).await?;
+        Ok(None)
+    }
+
+    async fn with_our_key(&self, folder: &str, key: &str) -> Result<Vec<Item>, MailError> {
+        let filter = format!(
+            "singleValueExtendedProperties/Any(ep: ep/id eq '{KEY}' and ep/value eq '{key}')"
+        );
+        let path = format!(
+            "{}?$select=id&$filter={}",
+            messages_of(folder),
+            encode(&filter)
+        );
+        Ok(self.all(path).await?.0)
+    }
+
+    async fn import(&self, meta: &MessageMeta, mime: &Bytes) -> Result<DestId, MailError> {
+        let start = Instant::now();
+        let body = Body::Text(STANDARD.encode(mime));
+        let sent = self.call(Method::POST, "/messages", body).await;
+        let error = match sent.and_then(|reply| read::<Item>(&reply)) {
+            Ok(item) => return Ok(DestId(item.id)),
+            Err(error) => error,
+        };
+        // Also after a 504 and the like, where a gateway lost the answer.
+        if matches!(error.class, ErrorClass::Transient { .. })
+            && let Some(id) = meta.message_id.as_deref().and_then(bracketed_message_id)
+            && let Ok(Some(draft)) = self.lost_draft(&id, start).await
+        {
+            return Ok(DestId(draft));
+        }
+        Err(error)
+    }
+
+    /// The draft of an import whose answer was lost. Only one that was made since `start` can be
+    /// ours: an older one may belong to the user, or to another message with this Message-ID.
+    async fn lost_draft(
+        &self,
+        message_id: &str,
+        start: Instant,
+    ) -> Result<Option<String>, MailError> {
+        let filter = format!("internetMessageId eq '{}'", message_id.replace('\'', "''"));
+        let path = format!(
+            "{}?$select=id,createdDateTime&$filter={}&$expand={}",
+            messages_of("drafts"),
+            encode(&filter),
+            with_key()
+        );
+        let (drafts, server_time) = self.all::<Item>(path).await?;
+        // The clock of this computer may be wrong, so `start` is told in the time of the server.
+        let since = server_time.and_then(|now| now.checked_sub(start.elapsed() + CLOCK_MARGIN));
+        let Some(since) = since.map(|since| utc_seconds(since.into())) else {
+            return Ok(None);
+        };
+        Ok(drafts
+            .into_iter()
+            .filter(|draft| draft.key().is_none())
+            .filter_map(|draft| Some((draft.created_date_time?, draft.id)))
+            // Both are `2026-01-02T03:04:05Z`, so the order of the texts is the order of the times.
+            .filter(|(created, _)| *created >= since)
+            .max()
+            .map(|(_, id)| id))
+    }
+
+    /// Everything between the import and the message in its folder.
+    async fn complete(
+        &self,
+        to: &Folder,
+        draft: &DestId,
+        meta: &MessageMeta,
+        key: &str,
+        files: &[Part],
+    ) -> Result<DestId, MailError> {
+        for file in files {
+            self.upload(&draft.0, file).await?;
+        }
+        let mut properties = vec![json!({ "id": KEY, "value": key })];
+        let received = meta.received_at.map_or_default(utc_seconds);
+        if !received.is_empty() {
+            properties.push(json!({ "id": RECEIVED, "value": received }));
+        }
+        let status = if meta.flags.flagged {
+            "flagged"
+        } else {
+            "notFlagged"
+        };
+        let body = Body::Json(json!({
+            "isRead": meta.flags.seen,
+            "flag": { "flagStatus": status },
+            "categories": meta.labels,
+            "singleValueExtendedProperties": properties,
+        }));
+        let path = message(&draft.0);
+        self.call(Method::PATCH, &path, body).await?;
+        if to.role == FolderRole::Drafts {
+            // It is there already, and the key says that it is complete.
+            return Ok(draft.clone());
+        }
+        let body = Body::Json(json!({ "destinationId": to.native }));
+        match self.call(Method::POST, &format!("{path}/move"), body).await {
+            Ok(reply) => Ok(DestId(read::<Item>(&reply)?.id)),
+            Err(error) => Err(self.forget_lost_folder(error).await),
+        }
+    }
+
+    /// Lets the next `ensure_folder` read the folders again when this one is gone.
+    async fn forget_lost_folder(&self, error: MailError) -> MailError {
+        if is_lost(&error) {
+            *self.tree.lock().await = None;
+        }
+        error
+    }
+
+    /// Not DELETE: that would put half a message into Deleted Items.
+    async fn remove(&self, id: &str) -> Result<(), MailError> {
+        let path = format!("{}/permanentDelete", message(id));
+        match self.call(Method::POST, &path, Body::Empty).await {
+            Err(error) if !is_lost(&error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Tries the other way once when the size does not fit the first one.
+    async fn upload(&self, id: &str, file: &Part) -> Result<(), MailError> {
+        let path = format!("{}/attachments", message(id));
+        let mut name = file.name.clone();
+        if file.content_type.eq_ignore_ascii_case("message/rfc822")
+            && !name.to_ascii_lowercase().ends_with(EML)
+        {
+            name.push_str(EML);
+        }
+        let sent = if file.bytes.len() < SESSION_FROM {
+            match self.upload_whole(&path, &name, file).await {
+                Err(error) if error.code.as_str().starts_with("graph:413:") => {
+                    self.upload_in_parts(&path, &name, file).await
+                }
+                sent => sent,
+            }
+        } else {
+            match self.upload_in_parts(&path, &name, file).await {
+                Err(error)
+                    if error
+                        .code
+                        .as_str()
+                        .ends_with(":ErrorAttachmentSizeShouldNotBeLessThanMinimumSize") =>
+                {
+                    self.upload_whole(&path, &name, file).await
+                }
+                sent => sent,
+            }
+        };
+        sent.map_err(|error| match error.class {
+            ErrorClass::Rejected => upload_failed(),
+            _ => error,
+        })
+    }
+
+    async fn upload_whole(&self, path: &str, name: &str, file: &Part) -> Result<(), MailError> {
+        let body = Body::Json(json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": name,
+            "contentType": file.content_type,
+            "isInline": file.inline,
+            "contentId": file.content_id,
+            "contentBytes": STANDARD.encode(&file.bytes),
+        }));
+        self.call(Method::POST, path, body).await.map(drop)
+    }
+
+    async fn upload_in_parts(&self, path: &str, name: &str, file: &Part) -> Result<(), MailError> {
+        let total = file.bytes.len();
+        let body = Body::Json(json!({ "AttachmentItem": {
+            "attachmentType": "file",
+            "name": name,
+            "contentType": file.content_type,
+            "size": total,
+            "isInline": file.inline,
+            "contentId": file.content_id,
+        }}));
+        let path = format!("{path}/createUploadSession");
+        let session: Session = read(&self.call(Method::POST, &path, body).await?)?;
+        let to = self
+            .http
+            .upload_url(&session.upload_url)
+            .ok_or_else(|| no_answer(NoAnswer::HostRefused))?;
+        for start in (0..total).step_by(UPLOAD_PART) {
+            let end = total.min(start + UPLOAD_PART);
+            let range = format!("bytes {start}-{}/{total}", end - 1);
+            let part = file.bytes.slice(start..end);
+            let sent = self.http.put_part(&self.pacer, &to, &range, part).await;
+            let reply = sent.map_err(no_answer)?;
+            let status = reply.status;
+            let good = if end == total {
+                status == 201
+            } else {
+                (200..300).contains(&status)
+            };
+            if !good {
+                tracing::debug!(status, "an upload part was refused");
+                return Err(match status {
+                    // 401 and 403 speak of the upload address, which expires, and not of the sign-in.
+                    200..300 | 401 | 403 => upload_failed(),
+                    _ => failure(status, error_code(&reply).as_deref(), reply.retry_after),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes on after a file that is refused, and gives the last such error. Any other error ends it.
+    pub(super) async fn add_attachments(
+        &self,
+        at: &DestId,
+        files: &[Part],
+    ) -> Result<(), MailError> {
+        let mut done = Ok(());
+        for file in files {
+            match self.upload(&at.0, file).await {
+                Err(error) if error.class == ErrorClass::Rejected => done = Err(error),
+                sent => sent?,
+            }
+        }
+        done
+    }
+
+    /// Drop the stream before the next request of this mailbox, see `call`.
+    pub(super) fn list_entries<'a>(
+        &'a self,
+        folder: &Folder,
+        attachments: bool,
+    ) -> BoxStream<'a, Result<DestEntry, MailError>> {
+        let first = format!(
+            "{}?$top=1000&$select=id,internetMessageId,hasAttachments&$expand={}",
+            messages_of(&folder.native),
+            with_key()
+        );
+        let start = (Some(first), Vec::<Item>::new().into_iter(), 0);
+        Box::pin(stream::try_unfold(
+            start,
+            move |(mut next, mut items, mut pages): (_, vec::IntoIter<Item>, _)| async move {
+                loop {
+                    if let Some(item) = items.next() {
+                        let entry = self.entry(item, attachments).await?;
+                        return Ok(Some((entry, (next, items, pages))));
+                    }
+                    let Some(path) = next else { return Ok(None) };
+                    let (page, _) = self.page(&path, &mut pages).await?;
+                    (next, items) = (page.next_link, page.value.into_iter());
+                }
+            },
+        ))
+    }
+
+    async fn entry(&self, item: Item, attachments: bool) -> Result<DestEntry, MailError> {
+        let attachments = match (attachments, item.has_attachments) {
+            (false, _) => Attachments::Unknown,
+            (true, Some(false)) => Attachments::Known(Vec::new()),
+            (true, _) => Attachments::Known(self.files_of(&item.id).await?),
+        };
+        Ok(DestEntry {
+            key: item.key().and_then(parse_key),
+            id: DestId(item.id),
+            message_id: item.internet_message_id,
+            attachments,
+        })
+    }
+
+    async fn files_of(&self, id: &str) -> Result<Vec<AttachmentMeta>, MailError> {
+        let path = format!("{}/attachments?$select=name,size,contentType", message(id));
+        let (files, _) = self.all::<File>(path).await?;
+        let meta = |file: File| {
+            let mail = file
+                .content_type
+                .as_ref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("message/rfc822"));
+            AttachmentMeta {
+                // The ending that `upload` added.
+                name: file.name.map(|name| match name.strip_suffix(EML) {
+                    Some(own) if mail => own.to_owned(),
+                    _ => name,
+                }),
+                content_type: file.content_type,
+                size: file.size.and_then(|size| u64::try_from(size).ok()),
+            }
+        };
+        Ok(files.into_iter().map(meta).collect())
+    }
+
+    /// Every item of a list, and the server's time in its last answer. A page without items is not
+    /// the end: only a missing next link is.
+    async fn all<T: DeserializeOwned>(
+        &self,
+        path: String,
+    ) -> Result<(Vec<T>, Option<SystemTime>), MailError> {
+        let (mut items, mut pages) = (Vec::new(), 0);
+        let mut next = path;
+        loop {
+            let (page, server_time) = self.page(&next, &mut pages).await?;
+            items.extend(page.value);
+            match page.next_link {
+                Some(link) => next = link,
+                None => return Ok((items, server_time)),
+            }
+        }
+    }
+
+    async fn page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        pages: &mut usize,
+    ) -> Result<(Page<T>, Option<SystemTime>), MailError> {
+        *pages += 1;
+        if *pages > TOO_MANY {
+            return Err(no_answer(NoAnswer::Lost));
+        }
+        let reply = self.call(Method::GET, path, Body::Empty).await?;
+        let date = reply.headers.get(DATE).and_then(|date| date.to_str().ok());
+        let date = date.and_then(|date| httpdate::parse_http_date(date).ok());
+        Ok((read(&reply)?, date))
+    }
+}
