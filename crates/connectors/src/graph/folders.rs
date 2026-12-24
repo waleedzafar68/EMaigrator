@@ -8,6 +8,7 @@ use emaigrator_core::{
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::time::Instant;
 use unicode_normalization::UnicodeNormalization as _;
 
 use super::{Body, GraphMailbox, encode, no_answer, read};
@@ -58,6 +59,10 @@ pub(super) struct Tree {
     by_id: HashMap<String, usize>,
     /// By parent and name in lower case. Never a joined text: a name may hold a `/`.
     by_name: HashMap<(usize, String), usize>,
+    /// A test of the connection asks nothing after this. `None`: a run, which reads everything.
+    stop: Option<Instant>,
+    /// Something was not asked, so a folder may be missing. Such a tree is never kept.
+    partial: bool,
 }
 
 fn root() -> Folder {
@@ -80,7 +85,21 @@ impl Tree {
             }],
             by_id: HashMap::new(),
             by_name: HashMap::new(),
+            stop: None,
+            partial: false,
         }
+    }
+
+    fn out_of_time(&mut self) -> bool {
+        let late = self.stop.is_some_and(|stop| Instant::now() >= stop);
+        self.partial |= late;
+        late
+    }
+
+    /// All but the root.
+    fn folders(&self) -> Vec<Folder> {
+        let below = self.nodes[1..].iter();
+        below.map(|node| node.folder.clone()).collect()
     }
 
     /// A known id stays where it is, so a folder that names itself as its child ends the walk.
@@ -193,8 +212,17 @@ fn of_the_mailbox(mut error: MailError) -> MailError {
 impl GraphMailbox {
     pub async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
         let mut kept = self.tree.lock().await;
-        let nodes = &self.loaded(&mut kept).await?.nodes;
-        Ok(nodes[1..].iter().map(|node| node.folder.clone()).collect())
+        Ok(self.loaded(&mut kept).await?.folders())
+    }
+
+    /// For a test of the connection: the folders that can be read before `stop`, and whether those
+    /// are all. They are not kept: a run reads everything.
+    pub(crate) async fn folders_until(
+        &self,
+        stop: Instant,
+    ) -> Result<(Vec<Folder>, bool), MailError> {
+        let tree = self.read_tree(Some(stop)).await?;
+        Ok((tree.folders(), !tree.partial))
     }
 
     /// Finds or makes the folder and its parents. Asking twice gives the same id.
@@ -218,13 +246,17 @@ impl GraphMailbox {
     async fn loaded<'a>(&self, kept: &'a mut Option<Tree>) -> Result<&'a mut Tree, MailError> {
         let tree = match kept.take() {
             Some(tree) => tree,
-            None => match self.walk().await {
-                // A folder was deleted during the walk.
-                Err(error) if is_lost(&error) => self.walk().await?,
-                walked => walked?,
-            },
+            None => self.read_tree(None).await?,
         };
         Ok(kept.insert(tree))
+    }
+
+    async fn read_tree(&self, stop: Option<Instant>) -> Result<Tree, MailError> {
+        match self.walk(stop).await {
+            // A folder was deleted during the walk.
+            Err(error) if is_lost(&error) => self.walk(stop).await,
+            walked => walked,
+        }
     }
 
     /// Whether the mailbox shows a folder of that id. The folders are read again before a "no",
@@ -235,9 +267,14 @@ impl GraphMailbox {
         Ok(self.loaded(&mut kept).await?.by_id.contains_key(id))
     }
 
-    async fn walk(&self) -> Result<Tree, MailError> {
+    async fn walk(&self, stop: Option<Instant>) -> Result<Tree, MailError> {
+        let mut tree = Tree::new();
+        tree.stop = stop;
         let mut standard = Vec::new();
         for (name, role) in STANDARD {
+            if tree.out_of_time() {
+                break;
+            }
             let path = format!(
                 "/mailFolders/{name}?$select=id,displayName,parentFolderId,childFolderCount"
             );
@@ -248,7 +285,6 @@ impl GraphMailbox {
                 Err(error) => return Err(of_the_mailbox(error)),
             }
         }
-        let mut tree = Tree::new();
         let top = self.read_children(&mut tree, 0).await;
         top.map_err(of_the_mailbox)?;
         let mut next = 1;
@@ -285,6 +321,10 @@ impl GraphMailbox {
         );
         if folder.path.depth() < TOO_MANY {
             for _ in 0..TOO_MANY {
+                // Between two requests, so that a server that hangs is still named as one.
+                if tree.out_of_time() {
+                    return Ok(());
+                }
                 let page: Page<Item> = read(&self.call(Method::GET, &path, Body::Empty).await?)?;
                 for item in page.value {
                     // A saved search is no place for mail.

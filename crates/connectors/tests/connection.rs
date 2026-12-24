@@ -26,6 +26,7 @@ use log::Log;
 use secrecy::SecretString;
 use tokio::{
     net::TcpListener,
+    task::JoinHandle,
     time::{Instant, timeout},
 };
 
@@ -199,6 +200,9 @@ fn a_host_and_a_client_id_must_look_like_one() {
         "a!b.invalid",
         "-a.invalid",
         "a.-b.invalid",
+        "a-.invalid",
+        "a.b-",
+        "a-.example",
         "m\u{fc}nchen.invalid",
         "mail.example.org\u{fe0f}",
         "127.1",
@@ -212,12 +216,16 @@ fn a_host_and_a_client_id_must_look_like_one() {
         "mail.example.org.",
         "xn--mnchen-3ya.de",
         "my_server",
-        "a-.example",
+        "a-b.example",
         "10.0.0.1",
         "3com.example",
     ] {
         assert!(imap_spec(&[("host", good)]).is_ok(), "{good}");
     }
+    let label = "a".repeat(63);
+    assert!(imap_spec(&[("host", &format!("{label}.example"))]).is_ok());
+    let longer = format!("a{label}.example");
+    assert_eq!(wrong(imap_spec(&[("host", &longer)])), ["host"]);
     let long = "c".repeat(3_000_000);
     for client in ["c", "a\nb", long.as_str()] {
         let spec = graph_spec(&[("tenantId", FakeGraph::TENANT), ("clientId", client)]);
@@ -416,6 +424,16 @@ async fn write_check(
     body: &'static str,
     removal: u16,
 ) -> (Result<Probe, MailError>, Vec<String>, String) {
+    write_check_after(false, status, body, removal).await
+}
+
+/// With `slow`, the folders below the first of two take 41 s, so the second one is not asked.
+async fn write_check_after(
+    slow: bool,
+    status: u16,
+    body: &'static str,
+    removal: u16,
+) -> (Result<Probe, MailError>, Vec<String>, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -431,6 +449,14 @@ async fn write_check(
                 (status, body)
             } else if method == Method::DELETE {
                 (removal, "")
+            } else if path.ends_with("/childFolders") {
+                tokio::time::sleep(Duration::from_secs(41)).await;
+                (200, r#"{"value":[]}"#)
+            } else if path.ends_with("/mailFolders") && slow {
+                (
+                    200,
+                    r#"{"value":[{"id":"listed-1","childFolderCount":1},{"id":"listed-2","childFolderCount":1}]}"#,
+                )
             } else if path.ends_with("/mailFolders") {
                 (
                     200,
@@ -451,7 +477,18 @@ async fn write_check(
     };
     let connectors = connectors(ImapSettings::default(), LimitSettings::default(), urls);
     let (log, _guard) = Log::start();
-    let probe = connectors.probe(Side::To, &graph_at(NEW, "any")).await;
+    let at = graph_at(NEW, "any");
+    let probe = if slow {
+        let asked = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("/childFolders"))
+        };
+        timed(&connectors, Side::To, at, asked).await.0
+    } else {
+        connectors.probe(Side::To, &at).await
+    };
     let removed = seen.lock().unwrap().clone();
     let removed = removed
         .iter()
@@ -510,6 +547,16 @@ async fn a_400_passes_only_when_graph_says_what_it_refused() {
         write_check(400, r#"{"error":{"code":"ErrorInvalidRequest"}}"#, 204).await;
     assert!(probe.is_ok(), "{probe:?}");
     assert_eq!(removed, [""; 0]);
+    // One line for the log says what Graph said.
+    let failed = |probe: Result<Probe, MailError>, warnings: &str, said: &str| {
+        check(
+            &probe.unwrap_err(),
+            "graph:write-check-failed",
+            ErrorClass::Fatal,
+        );
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(said), "{warnings}");
+    };
     for code in [
         "ErrorAccessDenied",
         "Authorization_RequestDenied",
@@ -518,30 +565,147 @@ async fn a_400_passes_only_when_graph_says_what_it_refused() {
         "MailboxNotEnabledForRESTAPI",
         "mailboxnotsupportedforrestapi",
     ] {
-        let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#).leak();
-        let (probe, _, _) = write_check(400, body, 204).await;
-        assert_eq!(
-            probe.unwrap_err().code.as_str(),
-            format!("graph:400:{code}")
-        );
+        let body = format!(r#"{{"error":{{"code":"{code}","message":"of {NEW}"}}}}"#).leak();
+        let (probe, _, warnings) = write_check(400, body, 204).await;
+        assert!(!warnings.contains(NEW), "{warnings}");
+        failed(probe, &warnings, code);
     }
     for body in [
         "",
         "<html>Bad Request</html>",
         r#"{"error":{"code":"a b"}}"#,
     ] {
-        let (probe, _, _) = write_check(400, body, 204).await;
-        check(&probe.unwrap_err(), "graph:400", ErrorClass::Rejected);
+        let (probe, _, warnings) = write_check(400, body, 204).await;
+        failed(probe, &warnings, "graph:400:unknown");
     }
 }
 
-/// Waits until the server has the request. From then on only the clock of the test runs, so a
-/// wait of minutes costs nothing.
-async fn until(seen: impl Fn() -> bool) {
+/// A list that is not complete cannot say that a folder is new.
+#[tokio::test]
+async fn a_test_that_did_not_read_every_folder_removes_nothing() {
+    let made = r#"{"id":"made-1"}"#;
+    let (probe, removed, warnings) = write_check_after(true, 201, made, 204).await;
+    let expected = Probe {
+        folders: 3,
+        messages: None,
+    };
+    assert_eq!(probe, Ok(expected));
+    assert_eq!(removed, [""; 0]);
+    assert_eq!(
+        warnings.matches("graph:test-folder-left").count(),
+        1,
+        "{warnings}"
+    );
+}
+
+/// Whoever does not know whether the folder was made says that it may be there.
+#[tokio::test]
+async fn a_write_check_without_a_clear_answer_leaves_a_warning() {
+    let fake = FakeGraph::start().await;
+    fake.add_mailbox(NEW);
+    let connectors = graph_connectors(&fake);
+    let at = graph_at(NEW, FakeGraph::SECRET);
+    let warned = |log: &Log| log.text().matches("graph:test-folder-left").count();
+
+    for (fault, times) in [
+        (Fault::ApplyThenDrop, 1),
+        (Fault::ApplyThenStatus(504, String::new()), 1),
+        (Fault::Status(403), 0),
+        (Fault::Status(429), 0),
+    ] {
+        let (log, _guard) = Log::start();
+        fake.fault("POST /mailFolders", 1, fault.clone());
+        assert!(connectors.probe(Side::To, &at).await.is_err(), "{fault:?}");
+        assert_eq!(warned(&log), times, "{fault:?}");
+    }
+
+    // The throttle of the last one holds the next requests back for a while.
+    let connectors = graph_connectors(&fake);
+    let (log, _guard) = Log::start();
+    fake.fault("POST /mailFolders", 1, Fault::Delay(HOUR));
+    let posts = || made(&fake);
+    let before = posts();
+    let (probe, _) = timed(&connectors, Side::To, at, || posts() > before).await;
+    check(&probe.unwrap_err(), "graph:timeout", TRANSIENT);
+    assert_eq!(warned(&log), 1, "{}", log.text());
+}
+
+/// How often the write check was sent.
+fn made(fake: &FakeGraph) -> usize {
+    let requests = fake.requests();
+    let sent = |line: &&String| line.starts_with("POST ") && line.ends_with("/mailFolders");
+    requests.iter().filter(sent).count()
+}
+
+/// The folders with a fixed name are seven requests before the first list.
+#[tokio::test]
+async fn a_slow_microsoft_365_still_passes_the_test() {
+    let fake = FakeGraph::start().await;
+    fake.add_mailbox(NEW);
+    fake.fault("*", usize::MAX, Fault::Delay(Duration::from_secs(9)));
+    let connectors = graph_connectors(&fake);
+    let asked = || !fake.requests().is_empty();
+    let at = graph_at(NEW, FakeGraph::SECRET);
+    let (probe, _) = timed(&connectors, Side::To, at, asked).await;
+    assert_eq!(probe.unwrap().messages, None);
+    assert_eq!(made(&fake), 1);
+}
+
+/// Graph needs a request for each folder that has folders, so these do not fit into a test. Such a
+/// mailbox passes all the same, or its owner could never start.
+#[tokio::test]
+async fn a_mailbox_with_very_many_folders_passes_the_test() {
+    for (parents, delay) in [(1_100, 0), (700, 100)] {
+        let fake = FakeGraph::start().await;
+        fake.add_mailbox(NEW);
+        for number in 0..parents {
+            fake.add_folder(NEW, &[&format!("p{number}"), "c"]);
+        }
+        if delay > 0 {
+            fake.fault("*", usize::MAX, Fault::Delay(Duration::from_millis(delay)));
+        }
+        let connectors = graph_connectors(&fake);
+        let at = graph_at(NEW, FakeGraph::SECRET);
+        let asked = || !fake.requests().is_empty();
+        let (probe, took) = timed(&connectors, Side::To, at.clone(), asked).await;
+        let probe = probe.unwrap();
+        assert!(probe.folders >= 500, "{}", probe.folders);
+        assert_eq!(probe.messages, None);
+        assert!((40..=60).contains(&took), "{took}");
+        assert_eq!(made(&fake), 1);
+        assert!(!fake.requests().iter().any(|l| l.starts_with("DELETE ")));
+
+        // A run reads them all, however long that takes. Shown once: it is the slower half.
+        if delay > 0 {
+            let run = connectors.destination(&at).await.unwrap();
+            let ticks = pause();
+            let start = Instant::now();
+            let folders = run.list_folders().await.unwrap();
+            assert!(start.elapsed() > Duration::from_secs(60));
+            ticks.abort();
+            tokio::time::resume();
+            assert!(folders.len() > 2 * parents, "{}", folders.len());
+        }
+    }
+}
+
+/// Stops the real clock, so that a wait of minutes costs nothing. A paused clock jumps to the next
+/// timer while a request is on the wire: the ticks keep that next timer close. Abort them to end.
+fn pause() -> JoinHandle<()> {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+}
+
+/// Waits until the server has the request, then stops the real clock.
+async fn until(seen: impl Fn() -> bool) -> JoinHandle<()> {
     while !seen() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::pause();
+    pause()
 }
 
 /// Runs a test of the connection against a server that stops answering at the request that `seen`
@@ -555,9 +719,10 @@ async fn timed(
     let connectors = Arc::clone(connectors);
     let start = Instant::now();
     let probe = tokio::spawn(async move { connectors.probe(side, &at).await });
-    until(seen).await;
+    let ticks = until(seen).await;
     let probe = probe.await.unwrap();
     let took = start.elapsed().as_secs();
+    ticks.abort();
     tokio::time::resume();
     (probe, took)
 }

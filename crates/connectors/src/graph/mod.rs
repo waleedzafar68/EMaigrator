@@ -153,47 +153,65 @@ impl GraphMailbox {
 
 impl GraphMailbox {
     /// Asks whether the app may write, without writing: Graph cannot create a folder without a
-    /// name. It answers 403 without the right and 400 with it. `read_before` are the folders that
-    /// the mailbox has.
-    pub(crate) async fn may_write(&self, read_before: &[Folder]) -> Result<(), MailError> {
+    /// name. It answers 403 without the right and 400 with it. `read_before` are all folders of
+    /// the mailbox, or `None` when not all of them were read.
+    pub(crate) async fn may_write(&self, read_before: Option<&[Folder]>) -> Result<(), MailError> {
         let body = Body::Json(json!({ "displayName": "" }));
+        // shortcut: this also warns when the time ends while the request still waits for the
+        // pacer. Telling that apart takes a hook in `Http`.
+        let mut left = Left(true);
         match self.call(Method::POST, "/mailFolders", body).await {
             // Not expected. The right is there all the same.
             Ok(reply) => {
-                self.remove_made(&reply, read_before).await;
+                left.0 = !self.remove_made(&reply, read_before).await;
                 Ok(())
             }
-            // Only a 400 that says what it refused, and that is not the right or the mailbox.
-            // When fact M15 is known, exactly one code is left here.
-            Err(error) => match error.code.as_str().strip_prefix("graph:400:") {
-                Some("unknown") => Err(mail_error(ErrorClass::Rejected, "graph:400")),
-                Some(code) if !refuses_the_right(code) => Ok(()),
-                _ => Err(error),
-            },
+            Err(error) => {
+                left.0 = may_have_acted(&error);
+                // Only a 400 that says what it refused, and that is not the right or the mailbox,
+                // proves the right. When fact M15 is known, exactly one code is left here.
+                match error.code.as_str().strip_prefix("graph:400:") {
+                    Some(code) if code != "unknown" && !refuses_the_right(code) => Ok(()),
+                    Some(_) => {
+                        tracing::warn!(code = %error.code, "the write check proves nothing");
+                        Err(mail_error(ErrorClass::Fatal, "graph:write-check-failed"))
+                    }
+                    None => Err(error),
+                }
+            }
         }
     }
 
     /// Removes what the write check made, but only what is surely new: deleting a folder of the
-    /// user would be far worse than leaving an empty one.
-    async fn remove_made(&self, reply: &Reply, read_before: &[Folder]) {
+    /// user would be far worse than leaving an empty one. Says whether it did.
+    async fn remove_made(&self, reply: &Reply, read_before: Option<&[Folder]>) -> bool {
         #[derive(Deserialize)]
         struct Made {
             id: String,
         }
-        let mut left = Left(true);
         let made = (reply.status == 201).then(|| read::<Made>(reply).ok());
         // A word of letters is the fixed name of a folder, as `inbox`, and no id.
         let new = made.flatten().map(|made| made.id).filter(|id| {
             !id.bytes().all(|b| b.is_ascii_alphabetic())
                 && !matches!(id.as_str(), "." | "..")
-                && !read_before.iter().any(|folder| folder.native == *id)
+                && read_before.is_some_and(|all| !all.iter().any(|folder| folder.native == *id))
         });
         let Some(id) = new else {
-            return;
+            return false;
         };
         let path = format!("/mailFolders/{}", encode(&id));
-        left.0 = self.call(Method::DELETE, &path, Body::Empty).await.is_err();
+        self.call(Method::DELETE, &path, Body::Empty).await.is_ok()
     }
+}
+
+/// Whether a request that ended in this error may have been carried out. Not after a 3xx or a 4xx,
+/// and not when nothing was sent.
+fn may_have_acted(error: &MailError) -> bool {
+    let code = error.code.as_str();
+    matches!(
+        code,
+        "graph:timeout" | "graph:connection-lost" | "graph:over-quota"
+    ) || code.starts_with("graph:5")
 }
 
 /// Warns when it goes while the folder of the test may still be there, also when the caller gives
@@ -350,6 +368,30 @@ mod tests {
     use emaigrator_core::explain;
 
     use super::*;
+
+    #[test]
+    fn only_a_request_that_may_have_been_carried_out_leaves_something() {
+        let acted = |code: &str| may_have_acted(&mail_error(ErrorClass::Rejected, code));
+        for code in [
+            "timeout",
+            "connection-lost",
+            "500:x",
+            "503:serviceUnavailable",
+            "over-quota",
+        ] {
+            assert!(acted(&format!("graph:{code}")), "{code}");
+        }
+        for code in [
+            "connect-failed",
+            "host-refused",
+            "400:x",
+            "403:x",
+            "429:throttled",
+            "token:x",
+        ] {
+            assert!(!acted(&format!("graph:{code}")), "{code}");
+        }
+    }
 
     #[test]
     #[rustfmt::skip]

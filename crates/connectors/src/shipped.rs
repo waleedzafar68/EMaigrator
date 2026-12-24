@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -11,13 +12,14 @@ use emaigrator_core::{
     ErrorClass, ErrorCode, GraphImport, GraphSettings, ImapSettings, LimitSettings,
     MailDestination, MailError, MailSource, Probe, ProviderId, Side,
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::{
     BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError,
     graph::{GraphMailbox, Tokens},
     http::Http,
     imap,
+    spec::unbracketed,
 };
 
 /// One request to Microsoft 365 with its whole answer.
@@ -27,6 +29,9 @@ const TEST: Duration = Duration::from_secs(60);
 /// And it stops counting after this: a mailbox with thousands of folders must pass, or its owner
 /// can never start.
 const COUNTING: Duration = Duration::from_secs(20);
+/// Microsoft 365 needs a request for each folder that has folders. A test stops reading them after
+/// this, so that the write check still fits.
+const WALK: Duration = Duration::from_secs(40);
 
 /// The shipped factory. Owns one HTTP client, one token cache and one pacer per mailbox and server.
 pub struct Connectors {
@@ -85,26 +90,28 @@ impl Connectors {
     }
 
     async fn test(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {
-        let folders = match side {
+        // `all`: no folder can be missing from the list.
+        let (folders, all) = match side {
             Side::From => {
                 let limits = imap::Limits {
                     counting: Some(COUNTING),
                     ..imap::Limits::default()
                 };
-                self.open(at, limits).await?.list_folders().await?
+                (self.open(at, limits).await?.list_folders().await?, true)
             }
             Side::To => {
                 let mailbox = self.graph(at)?;
-                let folders = mailbox.list_folders().await?;
-                mailbox.may_write(&folders).await?;
-                folders
+                let (folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
+                mailbox.may_write(all.then_some(folders.as_slice())).await?;
+                (folders, all)
             }
         };
         // Unknown as soon as one folder with mail gave no count: a smaller total would be wrong.
         let with_mail = folders.iter().filter(|folder| folder.selectable);
+        let messages = with_mail.map(|folder| folder.count).sum::<Option<u64>>();
         Ok(Probe {
             folders: folders.len() as u64,
-            messages: with_mail.map(|folder| folder.count).sum(),
+            messages: messages.filter(|_| all),
         })
     }
 
@@ -126,7 +133,11 @@ fn key(at: &Endpoint) -> Key {
         ConnectionSpec::Graph { client_id, .. } => client_id.to_ascii_lowercase(),
         spec => imap::server(spec).map_or_else(String::new, |server| {
             let host = server.host.strip_suffix('.').unwrap_or(&server.host);
-            format!("{}:{}", host.to_ascii_lowercase(), server.port)
+            // One address has many spellings.
+            let host = unbracketed(host)
+                .parse::<IpAddr>()
+                .map_or_else(|_| host.to_ascii_lowercase(), |address| address.to_string());
+            format!("{host}:{}", server.port)
         }),
     };
     let mailbox = at.mailbox.as_str().to_ascii_lowercase();
@@ -222,6 +233,15 @@ mod tests {
                 at(imap("mail.example.org", 993), user),
             ),
             (at(graph("ab-1"), user), at(graph("AB-1"), user)),
+            // One address, however it is written.
+            (
+                at(imap("[2606:4700::1111]", 993), user),
+                at(imap("2606:4700:0:0:0:0:0:1111", 993), user),
+            ),
+            (
+                at(imap("93.184.216.34", 993), user),
+                at(imap("[93.184.216.34]", 993), user),
+            ),
         ] {
             assert_eq!(key(&one), key(&other));
         }

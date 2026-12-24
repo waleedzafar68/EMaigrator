@@ -99,20 +99,25 @@ fn is_under_workmail(host: &str) -> bool {
     host.ends_with(".awsapps.com")
 }
 
+/// An IPv6 address may stand in brackets.
+pub(crate) fn unbracketed(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// An IP address, or a host name in ASCII. A name in other letters has its `xn--` form.
 fn is_host(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    if bare.parse::<IpAddr>().is_ok() {
+    if unbracketed(host).parse::<IpAddr>().is_ok() {
         return true;
     }
     let name = host.strip_suffix('.').unwrap_or(host);
     let label = |label: &str| {
         let mut bytes = label.bytes();
         !label.is_empty()
+            && label.len() <= 63
             && !label.starts_with('-')
+            && !label.ends_with('-')
             && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
     // System resolvers read `127.1` and `0x7f000001` as addresses.

@@ -28,6 +28,7 @@ GRAPH_SIGNED_MESSAGE_TOO_LARGE: graph:too_large_signed graph:413:too_large_signe
 GRAPH_MESSAGE_TOO_LARGE: graph:413 graph:too-large
 GRAPH_NOT_FOUND: graph:404:ErrorItemNotFound
 GRAPH_REQUEST_REFUSED: graph:409:ErrorFolderExists graph:400
+GRAPH_WRITE_CHECK_FAILED: graph:write-check-failed
 GRAPH_SETTINGS_INVALID: graph:config
 GRAPH_ADDRESS_REFUSED: graph:host-refused
 GMAIL_DAILY_LIMIT: gmail:403:dailyLimitExceeded gmail:403:quotaExceeded
