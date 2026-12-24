@@ -15,7 +15,7 @@ use emaigrator_core::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest as _, Sha256};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -299,8 +299,8 @@ fn may_lend((spec, auth): (&ConnectionSpec, AuthMethod), mailbox: &Account) -> b
 }
 
 /// `None`, or a method with one secret for all: the secret of the connection. `Some`: the mailbox's
-/// own secret, else the one of the connection if `may_lend` allows it. Nothing found:
-/// `SecretError::Broken`.
+/// own secret, else the one of the connection if `may_lend` allows it. Nothing found, or `connection`
+/// is not the stored one any more: `SecretError::Broken`.
 #[doc(hidden)]
 pub async fn credential_for(
     store: &Store,
@@ -317,7 +317,10 @@ pub async fn credential_for(
         job,
         column(side),
         own.map(|(id, _)| id),
-        lend
+        lend,
+        // The stored word of a method is the name of its variant.
+        format!("{:?}", connection.1),
+        Json(connection.0) as _
     )
     .fetch_optional(store.pool())
     .await?

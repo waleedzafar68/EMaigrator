@@ -20,6 +20,7 @@ use emaigrator_core::{
         self, FlattenFolder, MergeFolder, RenameFolder, SanitizeFolderName, SkipMessage,
     },
     ScannedFolder, ScannedMailbox, Severity, Side, SourceRef, allowed_from, analyze,
+    resolve_destinations,
 };
 use emaigrator_engine::{
     Job, LEASE, NewConnection, Resolution, StoreError, check_answers,
@@ -1507,25 +1508,13 @@ async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
     let db = db().await;
     let job = ready(&db, &[A]).await;
     let mailbox = db.store.mailboxes(db.me, job).await.unwrap()[0].id;
-    let scanned_folder = |name: &str| ScannedFolder {
-        folder: Folder {
-            path: FolderPath(vec![name.into()]),
-            native: name.into(),
-            role: FolderRole::None,
-            selectable: true,
-            hidden: false,
-            count: None,
-        },
-        messages: 0,
-        bytes: 0,
-        too_large: 0,
-        large: 0,
-    };
     let scan = ScannedMailbox {
         mailbox_id: mailbox,
         caps_missing: [].into(),
         scope_missing: [].into(),
-        folders: ["Projects", "a:b"].map(scanned_folder).into(),
+        folders: [&["Projects"], &["a:b"]]
+            .map(|path| scanned_folder(path))
+            .into(),
     };
     let plan = analyze(ProviderId::Graph, &[scan]);
     db.store.start_preflight(db.me, job).await.unwrap();
@@ -1540,26 +1529,75 @@ async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
     assert_eq!(running.status, JobStatus::Running);
 }
 
+fn scanned_folder(path: &[&str]) -> ScannedFolder {
+    ScannedFolder {
+        folder: Folder {
+            path: FolderPath(path.iter().map(|&name| name.into()).collect()),
+            native: path.join("/"),
+            role: FolderRole::None,
+            selectable: true,
+            hidden: false,
+            count: None,
+        },
+        messages: 0,
+        bytes: 0,
+        too_large: 0,
+        large: 0,
+    }
+}
+
+#[test]
+fn a_merge_of_the_folder_above_leaves_the_name_free() {
+    let mailbox = Uuid::from_u128(1);
+    let (archive, below) = (&["Archive"][..], &["Archive", "2019: Q1"][..]);
+    let scan = ScannedMailbox {
+        mailbox_id: mailbox,
+        caps_missing: [].into(),
+        scope_missing: [].into(),
+        folders: [archive, below].map(scanned_folder).into(),
+    };
+    let folders: Vec<_> = scan.folders.iter().map(|it| it.folder.clone()).collect();
+    let plan = analyze(ProviderId::Graph, &[scan]);
+    // The bad character is in the folder's own name, the reserved name is the one of its parent.
+    let answers: Vec<_> = plan
+        .issues
+        .iter()
+        .map(|issue| match issue.issue_type {
+            IssueType::IllegalFolderName => rename(&issue.id, "2019 Q1"),
+            _ => answer(&issue.id, MergeFolder),
+        })
+        .collect();
+    let about_below = plan.issues.iter().filter(|it| it.path.segments() == below);
+    assert_eq!(about_below.count(), 2);
+
+    let fixes = check_answers(ProviderId::Graph, &plan, &answers).unwrap();
+    let fixes: Vec<_> = fixes.into_iter().map(|(_, fix)| fix).collect();
+    let resolved = resolve_destinations(ProviderId::Graph, &folders, &fixes).unwrap();
+    assert_eq!(resolved[1].1.segments(), ["Archive", "2019 Q1"]);
+}
+
 #[test]
 fn a_merged_folder_gets_no_new_name() {
     let options = [MergeFolder, RenameFolder];
     let about = |id, issue_type| question(Uuid::nil(), id, issue_type, &["a:b"], &options);
-    let plan = Plan {
-        issues: vec![
-            about("i1", IssueType::IllegalFolderName),
-            about("i2", IssueType::FolderCollision),
-        ],
-        ..Plan::default()
-    };
-    let both = [rename("i1", "Projects"), answer("i2", MergeFolder)];
-    for answers in [both.clone(), {
-        let [one, two] = both;
-        [two, one]
-    }] {
-        let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
-        assert_eq!(bad.wrong.len(), 1);
-        let text = "This folder is merged, so it cannot get a new name.";
-        assert_eq!(bad.wrong["i1"], text);
+    for merged in [IssueType::FolderCollision, IssueType::ReservedFolderName] {
+        let plan = Plan {
+            issues: vec![
+                about("i1", IssueType::IllegalFolderName),
+                about("i2", merged),
+            ],
+            ..Plan::default()
+        };
+        let both = [rename("i1", "Projects"), answer("i2", MergeFolder)];
+        for answers in [both.clone(), {
+            let [one, two] = both;
+            [two, one]
+        }] {
+            let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
+            assert_eq!(bad.wrong.len(), 1);
+            let text = "This folder is merged, so it cannot get a new name.";
+            assert_eq!(bad.wrong["i1"], text);
+        }
     }
 }
 
@@ -1681,6 +1719,36 @@ async fn waiting(db: &Db, count: u32) {
     while ask(db, query).await != count.to_string() {
         sleep(Duration::from_millis(5)).await;
     }
+}
+
+#[tokio::test]
+async fn dead_work_ends_its_round_when_the_database_is_gone() {
+    let db = db().await;
+    for pair in [A, B, C] {
+        approved(&db, &[pair]).await;
+    }
+    sql(&db, "update work set state = 'dead' where kind = 'mailbox'").await;
+    let mut other = db.pool.begin().await.unwrap();
+    sqlx::query("select id from jobs for update")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+
+    let log = Log::default();
+    let guard = log.catch();
+    // The first item has its connection. For the second there is none any more.
+    let (round, ()) = tokio::join!(control::fail_dead(&db.store), async {
+        waiting(&db, 1).await;
+        tokio::join!(db.store.pool().close(), async {
+            other.commit().await.unwrap();
+        });
+    });
+    drop(guard);
+    let gone = StoreError::Database(sqlx::Error::PoolClosed);
+    assert_eq!(format!("{:?}", round.unwrap_err()), format!("{gone:?}"));
+    assert!(!log.text().contains("dead work"));
+    let open = "select count(*) from jobs where status = 'Running'";
+    assert_eq!(ask(&db, open).await, "2");
 }
 
 #[tokio::test]

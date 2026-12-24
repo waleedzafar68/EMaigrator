@@ -287,7 +287,8 @@ impl Pairs {
 #[tokio::test]
 async fn g134_saving_twice_keeps_one_secret() {
     let pairs = pairs().await;
-    let spec = imap("a@old.example.com");
+    pairs.connection("from", "imap", "ImapBasic", SOURCE).await;
+    let spec = imap("A@OLD.example.com");
     let connection = (&spec, AuthMethod::ImapBasic);
     let mailbox = Some((pairs.a.0, &pairs.a.1));
 
@@ -373,6 +374,9 @@ fn a_blank_secret_is_kept_only_for_the_same_account() {
 #[tokio::test]
 async fn a_password_opens_only_its_own_mailbox() {
     let pairs = pairs().await;
+    let stored = SOURCE.replace("A@OLD", "a@old");
+    pairs.connection("from", "imap", "ImapBasic", &stored).await;
+    pairs.connection("to", "graph", "GraphAppOAuth", APP).await;
     let spec = imap("a@old.example.com");
     let connection = (&spec, AuthMethod::ImapBasic);
     pairs.put(Side::From, None, "pw-a").await;
@@ -712,6 +716,9 @@ async fn a_secret_is_dated_when_it_is_written() {
 #[tokio::test]
 async fn one_secret_for_all_is_never_taken_from_a_mailbox() {
     let pairs = pairs().await;
+    pairs
+        .connection("from", "graph", "GraphAppOAuth", APP)
+        .await;
     pairs.put(Side::From, Some(pairs.a.0), "old-own").await;
     pairs.put(Side::From, None, "new-app").await;
     let app = graph();
@@ -741,6 +748,32 @@ async fn another_tenant_never_waits_for_a_job() {
         matches!(renewed, Ok(Err(StoreError::NotFound))),
         "{renewed:?}"
     );
+}
+
+#[tokio::test]
+async fn a_password_goes_only_to_the_connection_it_is_stored_with() {
+    let pairs = pairs().await;
+    pairs.connection("from", "imap", "ImapBasic", SOURCE).await;
+    // The other side stays at the old host and does not count.
+    pairs.connection("to", "imap", "ImapBasic", SOURCE).await;
+    pairs.put(Side::From, None, "pw-a").await;
+    let old = imap("A@OLD.example.com");
+    let opens = async |spec, auth| pairs.opens(Side::From, (spec, auth), None).await;
+    let basic = AuthMethod::ImapBasic;
+    assert_eq!(opens(&old, basic).await.as_deref(), Some("pw-a"));
+    assert_eq!(opens(&old, AuthMethod::WorkMailImpersonation).await, None);
+
+    // Another save changes the host after the caller has read the connection.
+    sqlx::query("update connections set settings = settings || '{\"host\":\"new.example.com\"}' where side = 'from'")
+        .execute(&pairs.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(opens(&old, basic).await, None);
+    let mut new = old.clone();
+    if let ConnectionSpec::Imap { host, .. } = &mut new {
+        "new.example.com".clone_into(host);
+    }
+    assert_eq!(opens(&new, basic).await.as_deref(), Some("pw-a"));
 }
 
 /// The ways a text could show up: as it is, in base64, in hex and as a list of bytes.

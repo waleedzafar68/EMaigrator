@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare credential_for(uuid, text, uuid, boolean, text, jsonb)\n-- $1 job, $2 side, $3 mailbox, $4 may the secret of the connection be used for this mailbox (R-36), $5 method and $6 settings of the\n-- connection that the caller will open. 0 rows when it is not the stored one any more: a new password never goes to the old server\nselect id, sealed from credentials where job_id = $1 and side = $2 and (mailbox_id = $3 or ($4 and mailbox_id is null))\n    and exists (select 1 from connections c where c.job_id = $1 and c.side = $2 and c.auth = $5 and c.settings = $6)\norder by mailbox_id nulls last limit 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "credentials",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "credentials",
+            "name": "sealed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bool",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "5c151cfc69c73a1c248597bfb18c6b68fa7f63c5ce4581a22b016da7b990f3f3"
+}

@@ -63,6 +63,11 @@ pub fn check_answers(
         .iter()
         .filter(|answer| answer.action == RemediationAction::MergeFolder)
         .filter_map(|answer| issues.get(answer.issue_id.as_str()))
+        // A reserved name further down is the one of the first folder, and this folder is not merged.
+        .filter(|issue| {
+            issue.issue_type == IssueType::FolderCollision
+                || issue.issue_type == IssueType::ReservedFolderName && issue.path.depth() == 1
+        })
         .map(|issue| (issue.mailbox_id, &issue.path))
         .collect();
     let mut answered = HashSet::new();
@@ -614,10 +619,14 @@ async fn finish_mailbox(
 }
 
 /// After `queue::bury`: closes what the dead items leave open. One transaction per item. An item with
-/// an error stays for the next round and does not stop the others.
+/// an error stays for the next round and does not stop the others, unless the database is gone.
 pub async fn fail_dead(store: &Store) -> R<()> {
     for dead in queue::dead_open(store.pool()).await? {
         if let Err(error) = close_dead(store, &dead).await {
+            use sqlx::Error as E;
+            if let StoreError::Database(E::Io(_) | E::PoolTimedOut | E::PoolClosed) = error {
+                return Err(error);
+            }
             let code = match &error {
                 StoreError::Database(error) => error
                     .as_database_error()
