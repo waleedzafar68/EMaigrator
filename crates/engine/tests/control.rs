@@ -1554,26 +1554,37 @@ fn a_merge_of_the_folder_above_leaves_the_name_free() {
         mailbox_id: mailbox,
         caps_missing: [].into(),
         scope_missing: [].into(),
-        folders: [archive, below].map(scanned_folder).into(),
+        folders: [archive, below, &["Archive", "Old"]]
+            .map(scanned_folder)
+            .into(),
     };
     let folders: Vec<_> = scan.folders.iter().map(|it| it.folder.clone()).collect();
     let plan = analyze(ProviderId::Graph, &[scan]);
     // The bad character is in the folder's own name, the reserved name is the one of its parent.
-    let answers: Vec<_> = plan
-        .issues
-        .iter()
-        .map(|issue| match issue.issue_type {
-            IssueType::IllegalFolderName => rename(&issue.id, "2019 Q1"),
-            _ => answer(&issue.id, MergeFolder),
-        })
-        .collect();
+    let answers = |name: &str| -> Vec<_> {
+        plan.issues
+            .iter()
+            .map(|issue| match issue.issue_type {
+                IssueType::IllegalFolderName => rename(&issue.id, name),
+                _ => answer(&issue.id, MergeFolder),
+            })
+            .collect()
+    };
     let about_below = plan.issues.iter().filter(|it| it.path.segments() == below);
     assert_eq!(about_below.count(), 2);
 
-    let fixes = check_answers(ProviderId::Graph, &plan, &answers).unwrap();
+    let fixes = check_answers(ProviderId::Graph, &plan, &answers("2019 Q1")).unwrap();
     let fixes: Vec<_> = fixes.into_iter().map(|(_, fix)| fix).collect();
     let resolved = resolve_destinations(ProviderId::Graph, &folders, &fixes).unwrap();
     assert_eq!(resolved[1].1.segments(), ["Archive", "2019 Q1"]);
+
+    // That merge is no answer to a clash.
+    let bad = check_answers(ProviderId::Graph, &plan, &answers("Old")).unwrap_err();
+    let mut illegal = plan.issues.iter();
+    let illegal = illegal.find(|it| it.issue_type == IssueType::IllegalFolderName);
+    let text = "This folder and \"Archive/Old\" would become one folder.";
+    let id = illegal.unwrap().id.clone();
+    assert_eq!(bad.wrong, [(id, text.to_owned())].into());
 }
 
 #[test]

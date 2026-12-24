@@ -38,6 +38,8 @@ struct Move<'a> {
     renamed: Option<usize>,
     /// May share its name. A folder that moves with a renamed parent takes over the parent's answer.
     merge: bool,
+    /// Goes into the standard folder when its first name is reserved.
+    keeps_reserved: bool,
 }
 impl Move<'_> {
     /// Moved by a rename, and nobody said that it may share its name.
@@ -74,7 +76,7 @@ fn resolve_with(
     let results = moves
         .iter()
         .zip(sound)
-        .map(|(to, sound)| (to.source, &to.path, to.merge && sound));
+        .map(|(to, sound)| (to.source, &to.path, to.keeps_reserved && sound));
     let mut issues = folder_issues(results, limits);
     for (index, owner) in collisions(&moves, &planned) {
         issues[index].push(collision(moves[index].source, moves[owner].source));
@@ -100,13 +102,19 @@ fn move_folder<'a>(
     limits: &Limits,
 ) -> (Move<'a>, bool) {
     let own = fixes.get(source.segments());
+    let merges = |here: &Vec<&FolderFix>| here.iter().any(|fix| fix.action == MergeFolder);
+    let own_merge = own.is_some_and(merges);
     let mut to = Move {
         source,
         path: source.clone(),
         fixed: own.is_some(),
         renamed: None,
-        merge: own.is_some_and(|own| own.iter().any(|fix| fix.action == MergeFolder)),
+        merge: false,
+        keeps_reserved: own_merge,
     };
+    // Merge beside a new name. On the first level the folder joins the one with that name. Further down
+    // the merge can only be about the reserved name above.
+    let (mut joins, mut stays) = (false, false);
     for (level, name) in to.path.0.iter_mut().enumerate() {
         let Some(here) = fixes.get(&source.segments()[..=level]) else {
             continue;
@@ -118,16 +126,22 @@ fn move_folder<'a>(
         {
             new_name.trim().clone_into(name);
             to.renamed = Some(level);
-            to.merge |= here.iter().any(|fix| fix.action == MergeFolder);
+            if merges(here) {
+                joins |= level == 0;
+                stays |= level > 0;
+            }
         }
     }
+    // Without a collision in the plan, the folder's own merge is about the reserved name too.
+    to.merge = own_merge && collides && !to.has_new_name() || joins;
+    to.keeps_reserved |= joins || stays;
     let actions = own.map_or_else(
-        || recommended(&to.path, limits, to.merge),
+        || recommended(&to.path, limits, to.keeps_reserved),
         |own| own.iter().map(|fix| fix.action).collect(),
     );
     // shortcut: a folder with a bad character, a reserved name and a collision goes to the `_` name,
     // until FolderFix says which issue was answered.
-    let keep_reserved = to.merge && !collides;
+    let keep_reserved = stays || to.keeps_reserved && !collides;
     let sound = apply(&mut to.path, &actions, limits, keep_reserved);
     (to, sound)
 }
@@ -878,6 +892,11 @@ mod tests {
                 vec![rename("X", "Y"), fix("X", MergeFolder)],
                 Ok(paths(&["Y", "Y/Sub", "Y/Sub"])),
             ),
+            (
+                &["X", "X/Sub"],
+                vec![rename("X", "Archive"), fix("X", MergeFolder)],
+                Ok(paths(&["Archive", "Archive/Sub"])),
+            ),
             // An answer about messages says nothing about the name.
             (
                 &["Archive"],
@@ -1292,6 +1311,82 @@ mod tests {
             Severity::Warning,
             path("Old"),
             "No folder has the name \"Old\", so this filter does nothing.",
+        );
+    }
+
+    #[test]
+    fn a_merge_for_a_reserved_name_joins_no_other_folder() {
+        let collision = Err(vec![IssueType::FolderCollision]);
+        // Every folder keeps the reserved name, and the second one gets a new name.
+        let all_merged = |names: &[&str], new_name: &str| {
+            let mut fixes: Vec<_> = names.iter().map(|name| fix(name, MergeFolder)).collect();
+            fixes.push(rename("Archive/2019: Q1", new_name));
+            resolved(&graph(), names, &fixes)
+        };
+        let names = ["Archive", "Archive/2019: Q1", "Archive/Old"];
+        assert_eq!(all_merged(&names, "Old"), collision);
+        assert_eq!(
+            all_merged(&names, "2019 Q1"),
+            Ok(paths(&["Archive", "Archive/2019 Q1", "Archive/Old"]))
+        );
+        // Also when the plan had a collision for it with a third folder.
+        let names = [
+            "Archive",
+            "Archive/2019_ Q1",
+            "Archive/2019: Q1",
+            "Archive/Old",
+        ];
+        assert_eq!(all_merged(&names, "Old"), collision);
+
+        // The other folder gets the taken name only by its own clean-up, in either order.
+        let mut names = ["Archive/2019: Q1", "Archive/Old?"];
+        for _ in 0..2 {
+            let mut fixes: Vec<_> = names.iter().map(|name| fix(name, MergeFolder)).collect();
+            fixes.push(rename("Archive/2019: Q1", "Old_"));
+            fixes.push(fix("Archive/Old?", SanitizeFolderName));
+            assert_eq!(resolved(&graph(), &names, &fixes), collision, "{names:?}");
+            names.reverse();
+        }
+
+        // A folder below it, with an answer of its own about the reserved name and without one.
+        let names = [
+            "Archive",
+            "Archive/2019: Q1",
+            "Archive/2019: Q1/Sub",
+            "Archive/Old/Sub",
+        ];
+        assert_eq!(all_merged(&names, "Old"), collision);
+        let fixes = [
+            fix("Archive", MergeFolder),
+            rename("Archive/2019: Q1", "Old"),
+            fix("Archive/2019: Q1", MergeFolder),
+            fix("Archive/Old/Sub", MergeFolder),
+        ];
+        assert_eq!(resolved(&graph(), &names, &fixes), collision);
+
+        // Two folders and the ones below them collide in the plan. The new name ends that.
+        let names = [
+            "Archive",
+            "Archive/2019_ Q1",
+            "Archive/2019_ Q1/a_b",
+            "Archive/2019: Q1",
+            "Archive/2019: Q1/a:b",
+        ];
+        let mut fixes: Vec<_> = names[..4]
+            .iter()
+            .map(|name| fix(name, MergeFolder))
+            .collect();
+        fixes.push(fix("Archive/2019: Q1", SanitizeFolderName));
+        fixes.push(rename("Archive/2019: Q1", "Old 2"));
+        assert_eq!(
+            resolved(&graph(), &names, &fixes),
+            Ok(paths(&[
+                "Archive",
+                "Archive/2019_ Q1",
+                "Archive/2019_ Q1/a_b",
+                "Archive/Old 2",
+                "Archive/Old 2/a_b"
+            ]))
         );
     }
 
