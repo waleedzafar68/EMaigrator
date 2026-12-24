@@ -147,6 +147,8 @@ impl SignIn {
             }
             // "Try later" is no refusal.
             408 | 429 => unavailable(),
+            // A body that broke off is empty too. It does not say that the secret is wrong.
+            400..500 if reply.body.is_empty() => unavailable(),
             400..500 => {
                 let refused = serde_json::from_slice::<Refused>(&reply.body);
                 let error = refused.map_or_default(|refused| refused.error);

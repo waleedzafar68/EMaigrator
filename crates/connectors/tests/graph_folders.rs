@@ -541,7 +541,7 @@ impl Scripted {
 }
 
 /// Answers what `answer` says. `None`: a token `t1`, `t2` and so on, a standard folder that is not
-/// there, or an empty list. Refuses a request without the `Prefer` header. The inbox is there and has the id `inbox-id`.
+/// there, or an empty list. `Value::Null` is an answer without a body. Refuses a request without the `Prefer` header. The inbox is there and has the id `inbox-id`.
 async fn scripted(
     answer: impl Fn(&Ask) -> Option<(u16, Value)> + Send + Sync + 'static,
 ) -> Scripted {
@@ -580,7 +580,12 @@ async fn scripted(
                     (404, json!({"error": {"code": "ErrorItemNotFound"}}))
                 }
             });
-            (StatusCode::from_u16(status).unwrap(), body.to_string())
+            let body = if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            (StatusCode::from_u16(status).unwrap(), body)
         },
     );
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -956,12 +961,16 @@ async fn a_status_counts_when_its_body_breaks_off() {
 
 #[tokio::test]
 async fn a_busy_sign_in_host_is_no_refusal() {
-    for status in [400, 401] {
-        let server = scripted(move |ask| {
-            let body = json!({"error": "temporarily_unavailable"});
-            ask.line.ends_with("/token").then_some((status, body))
-        })
-        .await;
+    let busy = json!({"error": "temporarily_unavailable"});
+    // Without a body nobody has said that the secret is wrong.
+    for (status, body) in [
+        (400, busy.clone()),
+        (401, busy),
+        (400, Value::Null),
+        (401, Value::Null),
+    ] {
+        let server =
+            scripted(move |ask| ask.line.ends_with("/token").then(|| (status, body.clone()))).await;
         assert_error(
             server.client().open().list_folders().await,
             "graph:token:unavailable",
