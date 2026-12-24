@@ -49,7 +49,7 @@ const CHUNK: usize = 1000;
 /// Counted for a message whose size nobody knows.
 const UNKNOWN_SIZE: u64 = 35 * 1024 * 1024;
 
-fn failure(class: ErrorClass, code: &str) -> MailError {
+pub(super) fn failure(class: ErrorClass, code: &str) -> MailError {
     MailError {
         class,
         code: ErrorCode::new(code),

@@ -2,6 +2,7 @@
 
 mod lease;
 mod mailbox;
+mod preflight;
 
 use std::{collections::VecDeque, future::pending, io::ErrorKind, sync::Arc, time::Duration};
 
@@ -260,7 +261,7 @@ impl Engine {
         let done = match leased.kind {
             Kind::Mailbox => return mailbox::run(self, leased, stop).await,
             _ if stop.is_cancelled() => self.in_lease(self.give_back(&leased)).await,
-            Kind::Preflight => self.in_lease(self.preflight(&leased)).await,
+            Kind::Preflight => self.preflight(&leased, &stop).await,
             Kind::Email => self.in_lease(self.email(&leased)).await,
         };
         if let Err(error) = done {
@@ -272,17 +273,6 @@ impl Engine {
     async fn give_back(&self, leased: &Leased) -> R<()> {
         let mut conn = self.store.pool().acquire().await?;
         queue::release(&mut conn, leased).await?;
-        Ok(())
-    }
-
-    /// A stand-in: 04.7 brings the scan.
-    async fn preflight(&self, leased: &Leased) -> R<()> {
-        let mut tx = self.store.pool().begin().await?;
-        let gave_up = ErrorCode::new("engine:worker-gave-up");
-        control::finish_preflight(&mut tx, leased.job, leased.run_no, Err(&gave_up)).await?;
-        if queue::complete(&mut tx, leased).await?.is_some() {
-            tx.commit().await?;
-        }
         Ok(())
     }
 

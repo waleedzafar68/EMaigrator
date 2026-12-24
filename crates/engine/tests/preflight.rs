@@ -1,0 +1,684 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers, not reached by allow-unwrap-in-tests"
+)]
+
+mod common;
+
+use std::{sync::Arc, time::Duration};
+
+use common::{Db, FAST, Fake, Log, Msg, account, db, engine, msg, ready, scope};
+use emaigrator_connectors::{ConnectionSpec, ConnectorFactory, Connectors, ImapTls};
+use emaigrator_core::{
+    AuthMethod, ErrorCode, FolderPath, GraphSettings, ImapSettings, IssueType, ItemKind, JobStatus,
+    LimitSettings, ProviderId, RetentionSettings, Side, destination_limits,
+};
+use emaigrator_engine::{Engine, Job, NewConnection, Scope, Timing};
+use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
+use sqlx::AssertSqlSafe;
+use time::macros::datetime;
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const A: (&str, &str) = ("a@old.example.com", "x@new.example.com");
+const B: (&str, &str) = ("b@old.example.com", "y@new.example.com");
+const OLD: &str = A.0;
+const DATE: &str = "11-Jan-2026 12:00:00 +0000";
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// Real connectors against both fake servers. Each source user has the password `pw-<address>`.
+struct World {
+    db: Db,
+    imap: FakeImap,
+    graph: FakeGraph,
+    connectors: Arc<dyn ConnectorFactory>,
+}
+
+async fn world(users: &[(&str, &str)]) -> World {
+    let (db, imap, graph) = (
+        db().await,
+        FakeImap::start('/').await,
+        FakeGraph::start().await,
+    );
+    for (source, dest) in users {
+        imap.add_user(source, &format!("pw-{source}"));
+        graph.add_mailbox(dest);
+    }
+    let settings = ImapSettings {
+        allowed_private_hosts: vec!["localhost".into()],
+        allowed_ports: vec![imap.port()],
+        extra_ca_file: Some(imap.ca_file()),
+    };
+    let (graph_settings, limits) = (GraphSettings::default(), LimitSettings::default());
+    let connectors = Connectors::new(settings, graph_settings, limits, graph.urls()).unwrap();
+    World {
+        db,
+        imap,
+        graph,
+        connectors,
+    }
+}
+
+impl World {
+    fn put(&self, user: &str, folder: &str, date: &str, size: usize) {
+        let id = format!("<{}@example.com>", Uuid::now_v7().simple());
+        let bare = message(Some(&id), "s", "", &[]).len();
+        let mail = message(Some(&id), "s", &"x".repeat(size - bare), &[]);
+        self.imap.append(user, folder, "", date, &mail);
+    }
+
+    fn engine(&self) -> Arc<Engine> {
+        self.engine_with(FAST)
+    }
+
+    fn engine_with(&self, timing: Timing) -> Arc<Engine> {
+        Engine::with_timing(
+            self.db.store.clone(),
+            self.connectors.clone(),
+            None,
+            emaigrator_core::EngineSettings::default(),
+            RetentionSettings::default(),
+            "http://localhost:8080".into(),
+            timing,
+        )
+    }
+
+    /// A job through the public functions, both sides tested.
+    async fn job(&self, pairs: &[(&str, &str)], change: impl FnOnce(Scope) -> Scope) -> Uuid {
+        let (store, me) = (&self.db.store, self.db.me);
+        let job = store.create_job(self.db.tenant, None).await.unwrap().id;
+        let (from, to) = (ProviderId::Imap, ProviderId::Graph);
+        store.set_providers(me, job, from, to).await.unwrap();
+        let spec = ConnectionSpec::Imap {
+            host: "localhost".into(),
+            port: self.imap.port(),
+            tls: ImapTls::Implicit,
+            account: Some(account(pairs[0].0)),
+        };
+        let source = NewConnection {
+            side: Side::From,
+            auth: AuthMethod::ImapBasic,
+            spec: spec.clone(),
+            secret: Some(format!("pw-{}", pairs[0].0).into()),
+        };
+        let dest = NewConnection {
+            side: Side::To,
+            auth: AuthMethod::GraphAppOAuth,
+            spec: ConnectionSpec::Graph {
+                tenant_id: FakeGraph::TENANT.into(),
+                client_id: FakeGraph::CLIENT.into(),
+                account: None,
+            },
+            secret: Some(FakeGraph::SECRET.into()),
+        };
+        store.set_connection(me, job, source).await.unwrap();
+        store.set_connection(me, job, dest).await.unwrap();
+        let scope = Scope {
+            typed_for: Some((spec, AuthMethod::ImapBasic)),
+            ..scope(pairs)
+        };
+        store.set_scope(me, job, change(scope)).await.unwrap();
+        let engine = self.engine();
+        for side in [Side::From, Side::To] {
+            engine
+                .test_connection(me, job, side)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        job
+    }
+
+    /// `start_preflight`, then an engine until the scan has ended.
+    async fn scan(&self, job: Uuid) -> Job {
+        self.db
+            .store
+            .start_preflight(self.db.me, job)
+            .await
+            .unwrap();
+        let running = start(self.engine());
+        let ended = ended(&self.db, job).await;
+        running.stop().await;
+        ended
+    }
+}
+
+struct Running {
+    stop: CancellationToken,
+    run: JoinHandle<()>,
+}
+
+fn start(engine: Arc<Engine>) -> Running {
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(engine.run(stop.clone()));
+    Running { stop, run }
+}
+
+impl Running {
+    async fn stop(self) {
+        self.stop.cancel();
+        self.run.await.unwrap();
+    }
+}
+
+/// Asks every 10 ms. Fails after 20 s.
+async fn until(what: &str, check: impl AsyncFn() -> bool) {
+    let wait = async {
+        while !check().await {
+            sleep(ms(10)).await;
+        }
+    };
+    let came = timeout(ms(20_000), wait).await;
+    assert!(came.is_ok(), "never came: {what}");
+}
+
+async fn job_of(db: &Db, job: Uuid) -> Job {
+    db.store.job(db.me, job).await.unwrap()
+}
+
+/// Waits until the job is not in pre-flight any more.
+async fn ended(db: &Db, job: Uuid) -> Job {
+    until("the end of the scan", async || {
+        job_of(db, job).await.status != JobStatus::PreFlight
+    })
+    .await;
+    job_of(db, job).await
+}
+
+/// State and attempt of each scan of the job, the oldest first.
+async fn items(db: &Db, job: Uuid) -> String {
+    let query = "select string_agg(state || ' ' || attempt, ', ' order by run_no) from work
+                 where job_id = $1 and kind = 'preflight'";
+    let text = sqlx::query_scalar::<_, Option<String>>(query)
+        .bind(job)
+        .fetch_one(&db.pool);
+    text.await.unwrap().unwrap_or_default()
+}
+
+async fn change(db: &Db, job: Uuid, query: &str) {
+    let query = sqlx::query(AssertSqlSafe(query.to_owned())).bind(job);
+    query.execute(&db.pool).await.unwrap();
+}
+
+fn code(job: &Job) -> Option<&str> {
+    job.error_code.as_ref().map(ErrorCode::as_str)
+}
+
+fn path(names: &[&str]) -> FolderPath {
+    FolderPath(names.iter().map(|&name| name.to_owned()).collect())
+}
+
+/// How many commands began with this.
+fn sent(imap: &FakeImap, start: &str) -> usize {
+    let commands = imap.commands().into_iter();
+    commands
+        .filter(|command| command.starts_with(start))
+        .count()
+}
+
+/// The lines of this level.
+fn lines(log: &Log, level: &str) -> Vec<String> {
+    let mark = format!(" {level} ");
+    let text = log.text();
+    let lines = text.lines().filter(|line| line.contains(&mark));
+    lines.map(str::to_owned).collect()
+}
+
+#[tokio::test]
+async fn g10_a_queued_scan_ends_in_awaiting_approval() {
+    let world = world(&[A]).await;
+    for _ in 0..3 {
+        world.put(OLD, "INBOX", DATE, 1_000);
+    }
+    let job = world.job(&[A], |scope| scope).await;
+    let requests = world.graph.requests();
+    let before = world.imap.commands().len();
+
+    let found = world.scan(job).await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    assert_eq!(found.plan.unwrap().estimate.message_count, 3);
+    assert_eq!(items(&world.db, job).await, "done 1");
+    // Nothing is written: the destination is not asked at all, the source only reads.
+    assert_eq!(world.graph.requests(), requests);
+    let reads = [
+        "CAPABILITY",
+        "AUTHENTICATE",
+        "LIST",
+        "STATUS",
+        "EXAMINE",
+        "UID SEARCH",
+        "UID FETCH",
+        "LOGOUT",
+    ];
+    let commands = world.imap.commands();
+    for command in &commands[before..] {
+        assert!(
+            reads.iter().any(|read| command.starts_with(read)),
+            "not a read: {command}"
+        );
+    }
+
+    // Queued while no engine runs: a restart loses nothing.
+    let again = world.db.store.start_preflight(world.db.me, job).await;
+    assert_eq!(again.unwrap().status, JobStatus::PreFlight);
+    let running = start(world.engine());
+    let found = ended(&world.db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    assert_eq!(items(&world.db, job).await, "done 1, done 1");
+}
+
+#[tokio::test]
+async fn g11_a_failed_scan_sets_draft_with_a_code_and_one_log_line() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    world
+        .imap
+        .answer("AUTHENTICATE", 1, "NO [AUTHENTICATIONFAILED] no");
+    let log = Log::default();
+    let guard = log.catch();
+    let found = world.scan(job).await;
+    drop(guard);
+
+    assert_eq!(found.status, JobStatus::Draft);
+    assert_eq!(code(&found), Some("imap:auth-failed"));
+    assert!(found.plan.is_none());
+    assert_eq!(items(&world.db, job).await, "done 1");
+    let errors = lines(&log, "ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(&job.to_string()), "{errors:?}");
+    assert!(errors[0].contains("imap:auth-failed"), "{errors:?}");
+    for private in [OLD, A.1, "pw-", FakeGraph::SECRET] {
+        assert!(!log.text().contains(private), "{private} is in the log");
+    }
+}
+
+#[tokio::test]
+async fn f5_every_message_size_is_checked_before_the_run() {
+    let (db, fake) = (db().await, Fake::new());
+    let limits = destination_limits(ProviderId::Graph);
+    let (max, warn) = (limits.max_message.unwrap(), limits.warn_message.unwrap());
+    let sizes = [
+        Some(max + 1),
+        Some(max),
+        Some(warn + 1),
+        Some(warn),
+        Some(10_000),
+        None,
+    ];
+    let messages = (1..).zip(sizes).map(|(n, size)| Msg { size, ..msg(n) });
+    fake.put(OLD, &["Inbox"], messages.collect());
+    let job = ready(&db, &[A]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+
+    let plan = found.plan.unwrap();
+    assert_eq!(plan.estimate.message_count, 6);
+    let known: u64 = sizes.iter().flatten().sum();
+    assert_eq!(plan.estimate.total_bytes, known + 75_000);
+    let count = |wanted| {
+        let issues = plan.issues.iter();
+        let issues = issues.filter(move |issue| issue.issue_type == wanted);
+        issues.map(|issue| issue.count).collect::<Vec<_>>()
+    };
+    assert_eq!(count(IssueType::MessageTooLarge), [Some(1)]);
+    assert_eq!(count(IssueType::MessageLarge), [Some(2)]);
+    // What the fake cannot supply is named.
+    assert_eq!(count(IssueType::MissingCapability).len(), 2);
+}
+
+#[tokio::test]
+async fn core_new_10_the_estimate_sums_every_mailbox() {
+    let world = world(&[A, B]).await;
+    for (user, count) in [(A.0, 2), (B.0, 3)] {
+        for _ in 0..count {
+            world.put(user, "INBOX", DATE, 1_000);
+        }
+    }
+    let job = world.job(&[A, B], |scope| scope).await;
+    let found = world.scan(job).await;
+    assert_eq!(
+        found.status,
+        JobStatus::AwaitingApproval,
+        "{:?}",
+        found.error_code
+    );
+    let estimate = found.plan.unwrap().estimate;
+    assert_eq!(estimate.mailbox_count, 2);
+    assert_eq!(estimate.message_count, 5);
+    assert_eq!(estimate.total_bytes, 5_000);
+}
+
+#[tokio::test]
+async fn api_new_6_the_estimate_counts_only_mail_inside_the_window() {
+    let world = world(&[A]).await;
+    // V-8.
+    for date in [
+        "09-Jan-2026 23:59:59 +0000",
+        "09-Jan-2026 23:30:00 -0800",
+        "11-Jan-2026 23:59:59 +0000",
+        "11-Jan-2026 23:30:00 -0800",
+    ] {
+        world.put(OLD, "INBOX", date, 1_000);
+    }
+    let window = |scope| Scope {
+        since: Some(datetime!(2026-01-10 00:00 UTC)),
+        before: Some(datetime!(2026-01-12 00:00 UTC)),
+        ..scope
+    };
+    let job = world.job(&[A], window).await;
+    let found = world.scan(job).await;
+    assert_eq!(found.plan.unwrap().estimate.message_count, 2);
+
+    let job = world
+        .job(&[A], |scope| Scope {
+            exclude: vec![path(&["INBOX"])],
+            ..window(scope)
+        })
+        .await;
+    let found = world.scan(job).await;
+    assert_eq!(found.plan.unwrap().estimate.message_count, 0);
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_listed_does_not_stop_the_scan() {
+    for (answer, expected) in [
+        ("NO not allowed", "imap:command-no"),
+        ("NO [NONEXISTENT] gone", "imap:folder-not-found"),
+    ] {
+        let world = world(&[A]).await;
+        world.imap.add_folder(OLD, "Projects", "");
+        for (folder, count) in [("INBOX", 2), ("Projects", 3)] {
+            for _ in 0..count {
+                world.put(OLD, folder, DATE, 1_000);
+            }
+        }
+        let job = world.job(&[A], |scope| scope).await;
+        world.imap.answer("EXAMINE", 1, answer);
+        let log = Log::default();
+        let guard = log.catch();
+        let found = world.scan(job).await;
+        drop(guard);
+
+        assert_eq!(found.status, JobStatus::AwaitingApproval);
+        let estimate = found.plan.unwrap().estimate;
+        assert_eq!((estimate.folder_count, estimate.message_count), (1, 3));
+        let warnings = lines(&log, "WARN");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let mailbox = world.db.store.mailboxes(world.db.me, job).await.unwrap()[0].id;
+        for part in [expected, &job.to_string(), &mailbox.to_string()] {
+            assert!(warnings[0].contains(part), "{warnings:?}");
+        }
+        assert!(!warnings[0].contains("INBOX"), "{warnings:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_filter_that_matches_no_folder_is_in_the_plan() {
+    let world = world(&[A]).await;
+    world.imap.add_folder(OLD, "Projects", "");
+    let exclude = |scope| Scope {
+        exclude: vec![path(&["Projcts"])],
+        ..scope
+    };
+    let job = world.job(&[A], exclude).await;
+    let plan = world.scan(job).await.plan.unwrap();
+    let missing: Vec<_> = plan
+        .issues
+        .iter()
+        .filter(|issue| issue.issue_type == IssueType::ScopeNotFound)
+        .map(|issue| issue.path.clone())
+        .collect();
+    assert_eq!(missing, [path(&["Projcts"])]);
+    assert_eq!(plan.estimate.folder_count, 2);
+
+    // An entry that does name a folder is not reported, also when it takes that folder out.
+    let both = |scope| Scope {
+        include: vec![path(&["inbox"]), path(&["Projects"]), path(&["Archiv"])],
+        exclude: vec![path(&["Projects"])],
+        ..scope
+    };
+    let job = world.job(&[A], both).await;
+    let plan = world.scan(job).await.plan.unwrap();
+    let missing: Vec<_> = plan
+        .issues
+        .iter()
+        .filter(|issue| issue.issue_type == IssueType::ScopeNotFound)
+        .map(|issue| issue.path.clone())
+        .collect();
+    assert_eq!(missing, [path(&["Archiv"])]);
+    assert_eq!(plan.estimate.folder_count, 1);
+}
+
+/// A folder that only holds folders is not listed, but its name is taken. An unreadable message
+/// counts, what is no mail does not.
+#[tokio::test]
+async fn the_scan_counts_what_the_run_will_copy() {
+    let (db, fake) = (db().await, Fake::new());
+    let calendar = Msg {
+        kind: ItemKind::Calendar,
+        ..msg(3)
+    };
+    let inbox = vec![msg(1), msg(2), calendar];
+    let size = inbox[0].size.unwrap();
+    fake.put(OLD, &["Inbox"], inbox);
+    fake.put_container(OLD, &["A:B"]);
+    let unreadable = emaigrator_core::MailError {
+        class: emaigrator_core::ErrorClass::Rejected,
+        code: ErrorCode::new("imap:bad-body"),
+    };
+    fake.fail("list_messages Inbox 2", 1, unreadable);
+    let job = ready(&db, &[A]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+
+    let plan = found.plan.unwrap();
+    assert_eq!(plan.estimate.folder_count, 1);
+    assert_eq!(plan.estimate.message_count, 2);
+    assert_eq!(plan.estimate.total_bytes, size + 75_000);
+    let mailbox = db.store.mailboxes(db.me, job).await.unwrap()[0].id;
+    assert!(plan.folders[&mailbox].contains(&path(&["A:B"])));
+    let journal = fake.journal();
+    assert!(
+        !journal.contains(&"list_messages A:B".to_owned()),
+        "{journal:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_late_result_of_an_old_scan_is_dropped() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    world.imap.fault("LIST", 1, Fault::Delay(ms(1_000)));
+    let lists = sent(&world.imap, "LIST");
+    world
+        .db
+        .store
+        .start_preflight(world.db.me, job)
+        .await
+        .unwrap();
+    let running = start(world.engine());
+    until("the listing", async || sent(&world.imap, "LIST") > lists).await;
+    world.db.store.cancel(world.db.me, job).await.unwrap();
+    until("the end of the item", async || {
+        items(&world.db, job).await == "done 1"
+    })
+    .await;
+    running.stop().await;
+    let found = job_of(&world.db, job).await;
+    assert_eq!(found.status, JobStatus::Cancelled);
+    assert!(found.plan.is_none() && found.error_code.is_none());
+}
+
+#[tokio::test]
+async fn a_scan_whose_worker_died_three_times_ends_in_draft() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    world
+        .db
+        .store
+        .start_preflight(world.db.me, job)
+        .await
+        .unwrap();
+    change(
+        &world.db,
+        job,
+        "update work set state = 'leased', attempt = 3, lease_token = gen_random_uuid(),
+             lease_owner = 'dead', lease_until = now() - interval '1 hour' where job_id = $1",
+    )
+    .await;
+    let running = start(world.engine());
+    let found = ended(&world.db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::Draft);
+    assert_eq!(code(&found), Some("engine:worker-gave-up"));
+}
+
+#[tokio::test]
+async fn a_server_that_is_away_is_asked_again() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    world
+        .imap
+        .answer("AUTHENTICATE", 1, "NO [UNAVAILABLE] later");
+    let found = world.scan(job).await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    assert_eq!(items(&world.db, job).await, "done 2");
+}
+
+#[tokio::test]
+async fn after_three_tries_the_scan_gives_the_job_back_with_the_code() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    world
+        .imap
+        .answer("AUTHENTICATE", 3, "NO [UNAVAILABLE] later");
+    let log = Log::default();
+    let guard = log.catch();
+    let found = world.scan(job).await;
+    drop(guard);
+    assert_eq!(found.status, JobStatus::Draft);
+    assert_eq!(code(&found), Some("imap:unavailable"));
+    assert_eq!(items(&world.db, job).await, "dead 3");
+    assert_eq!(lines(&log, "ERROR").len(), 1);
+}
+
+#[tokio::test]
+async fn a_secret_that_cannot_be_opened_ends_the_scan() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    change(
+        &world.db,
+        job,
+        "update credentials set sealed = '\\x01'::bytea where job_id = $1",
+    )
+    .await;
+    let found = world.scan(job).await;
+    assert_eq!(found.status, JobStatus::Draft);
+    assert_eq!(code(&found), Some("engine:secret-unreadable"));
+    // At once: another try cannot open it either.
+    assert_eq!(items(&world.db, job).await, "done 1");
+}
+
+/// Another worker has the item: the scan stops in the middle and writes nothing.
+#[tokio::test]
+async fn a_scan_that_lost_its_lease_stops_and_writes_nothing() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    world.imap.fault("LIST", 1, Fault::Delay(ms(1_000)));
+    let (lists, examines) = (sent(&world.imap, "LIST"), sent(&world.imap, "EXAMINE"));
+    world
+        .db
+        .store
+        .start_preflight(world.db.me, job)
+        .await
+        .unwrap();
+    let running = start(world.engine());
+    until("the listing", async || sent(&world.imap, "LIST") > lists).await;
+    change(
+        &world.db,
+        job,
+        "update work set lease_token = gen_random_uuid(), lease_until = now() + interval '1 hour'
+             where job_id = $1",
+    )
+    .await;
+    sleep(ms(1_500)).await;
+    running.stop().await;
+    assert_eq!(sent(&world.imap, "EXAMINE"), examines, "the scan went on");
+    assert_eq!(job_of(&world.db, job).await.status, JobStatus::PreFlight);
+    assert_eq!(items(&world.db, job).await, "leased 1");
+}
+
+#[tokio::test]
+async fn a_stop_gives_the_scan_back() {
+    let world = world(&[A]).await;
+    let job = world.job(&[A], |scope| scope).await;
+    world.imap.fault("LIST", 1, Fault::Delay(ms(10_000)));
+    let lists = sent(&world.imap, "LIST");
+    world
+        .db
+        .store
+        .start_preflight(world.db.me, job)
+        .await
+        .unwrap();
+    let running = start(world.engine());
+    until("the listing", async || sent(&world.imap, "LIST") > lists).await;
+    let stopped = timeout(ms(3_000), running.stop()).await;
+    assert!(stopped.is_ok(), "the stop waited for the scan");
+    assert_eq!(items(&world.db, job).await, "ready 0");
+    assert_eq!(job_of(&world.db, job).await.status, JobStatus::PreFlight);
+}
+
+/// No heartbeat has seen it yet: the transaction of the end alone keeps the result out.
+#[tokio::test]
+async fn the_result_of_a_lost_lease_is_not_stored() {
+    let long = Duration::from_secs(60);
+    let slow = Timing {
+        lease: long,
+        heartbeat: long,
+        give_up: long,
+        ..FAST
+    };
+    for answer in [None, Some("NO [UNAVAILABLE] later")] {
+        let world = world(&[A]).await;
+        let job = world.job(&[A], |scope| scope).await;
+        world.imap.fault("LIST", 1, Fault::Delay(ms(1_000)));
+        if let Some(answer) = answer {
+            world.imap.answer("EXAMINE", 1, answer);
+        }
+        let lists = sent(&world.imap, "LIST");
+        world
+            .db
+            .store
+            .start_preflight(world.db.me, job)
+            .await
+            .unwrap();
+        let running = start(world.engine_with(slow));
+        until("the listing", async || sent(&world.imap, "LIST") > lists).await;
+        change(
+            &world.db,
+            job,
+            "update work set lease_token = gen_random_uuid(),
+                 lease_until = now() + interval '1 hour' where job_id = $1",
+        )
+        .await;
+        until("the folder", async || sent(&world.imap, "EXAMINE") > 0).await;
+        sleep(ms(500)).await;
+        running.stop().await;
+        let found = job_of(&world.db, job).await;
+        assert_eq!(found.status, JobStatus::PreFlight);
+        assert!(found.plan.is_none());
+        assert_eq!(items(&world.db, job).await, "leased 1");
+    }
+}
