@@ -3,17 +3,18 @@
 mod lease;
 mod mailbox;
 
-use std::{collections::VecDeque, future::pending, sync::Arc, time::Duration};
+use std::{collections::VecDeque, future::pending, io::ErrorKind, sync::Arc, time::Duration};
 
 use emaigrator_connectors::{ConnectorFactory, Credential, Endpoint};
 use emaigrator_core::{
-    Access, Account, EngineSettings, ErrorCode, JobStatus, Probe, RetentionSettings, Side,
+    Access, Account, EngineSettings, ErrorClass, ErrorCode, JobStatus, MailError, Probe,
+    RetentionSettings, Side,
 };
 use sqlx::postgres::PgListener;
 use tokio::{
     sync::Semaphore,
     task::{JoinError, JoinSet},
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -33,6 +34,10 @@ type R<T> = Result<T, StoreError>;
 const SMALL_PLACES: usize = 2;
 /// After `Timing::shutdown`: for the last transactions of the mailboxes.
 const LAST_WORDS: Duration = Duration::from_secs(4);
+/// After `LAST_WORDS`: for the status that `run_job` answers with.
+const LAST_LOOK: Duration = Duration::from_secs(1);
+/// A server that asks for more waits no longer than this.
+const LONGEST_WAIT: Duration = Duration::from_hours(24);
 const MINUTE: Duration = Duration::from_secs(60);
 
 pub struct Engine {
@@ -104,16 +109,19 @@ impl Engine {
     /// The command line: works only on this job. Returns when the job is not in `PreFlight` or `Running` any more and none of its
     /// items is leased, or when `stop` fires.
     pub async fn run_job(self: Arc<Self>, job: Uuid, stop: CancellationToken) -> R<JobStatus> {
-        let status = self.status(job).await?;
-        if !is_active(status) {
-            return Err(StoreError::InvalidState(status));
-        }
-        match self.in_time(&stop, self.work(Some(job), &stop)).await {
-            Some(ended) => match ended? {
+        let work = async {
+            let status = self.status(job).await?;
+            if !is_active(status) {
+                return Err(StoreError::InvalidState(status));
+            }
+            match self.work(Some(job), &stop).await? {
                 Some(status) => Ok(status),
                 None => self.status(job).await,
-            },
-            None => self.status(job).await,
+            }
+        };
+        match self.in_time(&stop, work).await {
+            Some(ended) => ended,
+            None => within(LAST_LOOK, self.status(job)).await,
         }
     }
 
@@ -138,6 +146,13 @@ impl Engine {
         }
     }
 
+    /// A query on a connection that went silent never ends by itself. A lease that such a query took or
+    /// held runs out, as after a crash.
+    fn in_lease<T>(&self, query: impl Future<Output = R<T>>) -> impl Future<Output = R<T>> {
+        // In a box, because every caller would else hold a copy of its size.
+        within(self.timing.lease, Box::pin(query))
+    }
+
     /// The loop. `Some`: the job `only` has ended.
     async fn work(
         self: &Arc<Self>,
@@ -149,9 +164,10 @@ impl Engine {
         let mut failing = false;
         while !stop.is_cancelled() {
             if bell.is_none() {
-                bell = self.bell().await.ok();
+                bell = self.in_lease(self.bell()).await.ok();
             }
-            match self.round(only, &mut mailboxes, &mut small, stop).await {
+            let round = self.round(only, &mut mailboxes, &mut small, stop);
+            match self.in_lease(round).await {
                 Ok(None) => failing = false,
                 Err(StoreError::NotFound) if only.is_some() => return Err(StoreError::NotFound),
                 Err(error) => {
@@ -192,14 +208,16 @@ impl Engine {
         Ok(None)
     }
 
-    async fn bell(&self) -> sqlx::Result<PgListener> {
+    async fn bell(&self) -> R<PgListener> {
         let mut bell = PgListener::connect_with(self.store.pool()).await?;
+        // Not `listen`: the check that every setting has a reader would take it for the setting `listen`.
         bell.listen_all(["em_work"]).await?;
         Ok(bell)
     }
 
-    /// Closes what dead workers left, then claims until every place is taken. A claim that was sent is
-    /// never dropped, also after `stop`: the item could be leased to nobody. It is given back at once.
+    /// Closes what dead workers left, then claims until every place is taken. `stop` does not drop a claim
+    /// that was sent: the item could be leased to nobody. It is given back at once. Only `in_lease` drops
+    /// one, when no answer comes. If it took an item, that lease runs out and the next round claims it.
     async fn round(
         self: &Arc<Self>,
         only: Option<Uuid>,
@@ -241,9 +259,9 @@ impl Engine {
     async fn item(self: Arc<Self>, leased: Leased, stop: CancellationToken) {
         let done = match leased.kind {
             Kind::Mailbox => return mailbox::run(self, leased, stop).await,
-            _ if stop.is_cancelled() => self.give_back(&leased).await,
-            Kind::Preflight => self.preflight(&leased).await,
-            Kind::Email => self.email(&leased).await,
+            _ if stop.is_cancelled() => self.in_lease(self.give_back(&leased)).await,
+            Kind::Preflight => self.in_lease(self.preflight(&leased)).await,
+            Kind::Email => self.in_lease(self.email(&leased)).await,
         };
         if let Err(error) = done {
             let code = sql_state(&error);
@@ -335,6 +353,41 @@ impl Engine {
             return Ok(probe);
         }
     }
+}
+
+async fn within<T>(limit: Duration, query: impl Future<Output = R<T>>) -> R<T> {
+    let late = |_| Err(sqlx::Error::Io(ErrorKind::TimedOut.into()).into());
+    timeout(limit, query).await.unwrap_or_else(late)
+}
+
+/// How long to wait before the same request is sent again. `failures`: how often it was `Transient`.
+/// `Err`: not worth another try. The fourth `Transient` comes back as it is: a message fails with it.
+pub(super) fn retry_wait(
+    timing: &Timing,
+    error: MailError,
+    failures: &mut usize,
+) -> Result<Duration, MailError> {
+    match error.class {
+        ErrorClass::Throttled { retry_after } => {
+            let named = retry_after.filter(|wait| !wait.is_zero());
+            Ok(named.unwrap_or(timing.throttle).min(LONGEST_WAIT))
+        }
+        ErrorClass::Transient { retry_after } => {
+            let wait = *timing.message_waits.get(*failures).ok_or(error)?;
+            *failures += 1;
+            Ok(retry_after.unwrap_or_default().clamp(wait, LONGEST_WAIT))
+        }
+        _ => Err(error),
+    }
+}
+
+/// For a request that is about no single message: the fourth `Transient` means that the server is away.
+pub(super) fn server_away(error: MailError) -> MailError {
+    let class = match error.class {
+        ErrorClass::Transient { .. } => ErrorClass::Unavailable,
+        class => class,
+    };
+    MailError { class, ..error }
 }
 
 fn is_active(status: JobStatus) -> bool {

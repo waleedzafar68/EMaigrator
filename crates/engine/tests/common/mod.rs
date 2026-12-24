@@ -77,12 +77,12 @@ pub struct Db {
     pub me: Access,
 }
 
-/// The settings of a `Store` with 4 connections on the database of `pool`.
+/// The settings of a `Store` with 5 connections on the database of `pool`.
 pub fn settings(pool: &PgPool) -> DatabaseSettings {
     DatabaseSettings {
         url: pool.connect_options().to_url_lossy().to_string().into(),
         password: None,
-        max_connections: 4,
+        max_connections: 5,
     }
 }
 
@@ -393,6 +393,7 @@ struct World {
     sign_ins: Vec<(String, String)>,
     written: Vec<(String, Flags, Vec<String>)>,
     ids: u32,
+    pace: std::time::Duration,
 }
 
 impl World {
@@ -439,8 +440,9 @@ fn held(msg: Msg) -> Held {
 /// A `ConnectorFactory` with both ends in memory, keyed by address. It honours `Attempt::Repeat` and
 /// ignores `ListQuery.window`. A call is in the journal as soon as it begins, by a name such as
 /// `source a@old.example.com`, `list_messages Inbox`, `open Inbox 7`, `ensure_folder A_B`, `write 7` or
-/// `list_entries Inbox`. A fault of `list_messages Inbox 7` makes that one message `Unreadable`, and one
-/// of `answer to write 7` comes when the message is already there.
+/// `list_entries Inbox`. A fault of `list_messages Inbox 7` makes that one message `Unreadable`, one of
+/// `list_messages Inbox before 7` breaks the listing there, and one of `answer to write 7` comes when
+/// the message is already there.
 #[derive(Clone, Default)]
 pub struct Fake(Arc<Mutex<World>>);
 
@@ -524,6 +526,11 @@ impl Fake {
 
     pub fn fail(&self, call: &str, times: usize, error: MailError) {
         self.world().faults.insert(call.to_owned(), (times, error));
+    }
+
+    /// The time that each item of `list_messages` takes.
+    pub fn pace(&self, pace: std::time::Duration) {
+        self.world().pace = pace;
     }
 
     /// The call panics each time.
@@ -635,15 +642,21 @@ impl Open {
         places.into_iter().flatten().map(Place::folder).collect()
     }
 
-    fn items(&self, folder: &Folder) -> Vec<ListItem> {
+    fn items(&self, folder: &Folder) -> Vec<Result<ListItem, MailError>> {
         let mut world = self.fake.world();
         let place = world.native(&self.account, &folder.native).unwrap();
         let messages: Vec<_> = place.held.iter().map(|held| held.msg.clone()).collect();
         let mut items = Vec::new();
         for msg in messages {
             let at = SourceRef(msg.n.to_string());
+            if let Err(error) =
+                world.fault(&format!("list_messages {} before {}", folder.path, msg.n))
+            {
+                items.push(Err(error));
+                break;
+            }
             if let Err(error) = world.fault(&format!("list_messages {} {}", folder.path, msg.n)) {
-                items.push(ListItem::Unreadable { at, error });
+                items.push(Ok(ListItem::Unreadable { at, error }));
                 continue;
             }
             let id = msg.message_id.as_deref();
@@ -658,7 +671,7 @@ impl Open {
                         body: "",
                     })
                 });
-            items.push(ListItem::Message(Box::new(MessageMeta {
+            items.push(Ok(ListItem::Message(Box::new(MessageMeta {
                 at,
                 identity,
                 message_id: msg.message_id,
@@ -669,7 +682,7 @@ impl Open {
                 size: msg.size,
                 attachments: Attachments::Unknown,
                 kind: msg.kind,
-            })));
+            }))));
         }
         items
     }
@@ -714,12 +727,13 @@ impl MailSource for Open {
             let name = format!("list_messages {}", folder.path);
             self.fake.call(name).await.map(|()| self.items(folder))
         })
-        .flat_map(|listed| {
-            let items = match listed {
-                Ok(items) => items.into_iter().map(Ok).collect(),
-                Err(error) => vec![Err(error)],
-            };
-            stream::iter(items)
+        .flat_map(|listed| stream::iter(listed.unwrap_or_else(|error| vec![Err(error)])))
+        .then(async |item| {
+            let pace = self.fake.world().pace;
+            if !pace.is_zero() {
+                tokio::time::sleep(pace).await;
+            }
+            item
         })
         .boxed()
     }
@@ -837,14 +851,23 @@ pub fn engine(db: &Db, fake: &Arc<Fake>) -> Arc<Engine> {
 }
 
 pub fn engine_with(db: &Db, fake: &Arc<Fake>, settings: EngineSettings) -> Arc<Engine> {
+    engine_on(&db.store, fake, settings, FAST)
+}
+
+pub fn engine_on(
+    store: &Store,
+    fake: &Arc<Fake>,
+    settings: EngineSettings,
+    timing: Timing,
+) -> Arc<Engine> {
     Engine::with_timing(
-        db.store.clone(),
+        store.clone(),
         fake.clone(),
         None,
         settings,
         RetentionSettings::default(),
         "http://localhost:8080".into(),
-        FAST,
+        timing,
     )
 }
 

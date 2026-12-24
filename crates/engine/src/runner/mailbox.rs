@@ -21,7 +21,7 @@ use emaigrator_core::{
     WriteRequest, Written, destination_limits, in_scope, resolve_destinations,
 };
 use futures_util::{FutureExt, StreamExt, future::join, stream};
-use sqlx::{PgPool, PgTransaction, Postgres, pool::PoolConnection, types::JsonValue};
+use sqlx::{PgPool, PgTransaction, types::JsonValue};
 use time::OffsetDateTime;
 use tokio::{
     sync::{OnceCell, SemaphorePermit},
@@ -30,9 +30,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Engine, LeaseGuard, Rate, Timing, sql_state};
+use super::{Engine, LeaseGuard, Rate, Timing, retry_wait, server_away, sql_state};
 use crate::{
-    Counts, SecretError, StoreError,
+    Counts, SecretError, Store, StoreError,
     control::{self, End, Ended, lowercase, ring},
     draft::stored,
     jobs::word,
@@ -48,8 +48,6 @@ type R<T> = Result<T, MailError>;
 const CHUNK: usize = 1000;
 /// Counted for a message whose size nobody knows.
 const UNKNOWN_SIZE: u64 = 35 * 1024 * 1024;
-/// A server that asks for more waits no longer than this.
-const LONGEST_WAIT: Duration = Duration::from_hours(24);
 
 fn failure(class: ErrorClass, code: &str) -> MailError {
     MailError {
@@ -66,7 +64,10 @@ fn interrupted() -> MailError {
 /// Any database error: the mailbox is tried again, and no message is to blame.
 fn database(error: impl Into<StoreError>) -> MailError {
     let error = error.into();
-    tracing::warn!(code = sql_state(&error), "a mailbox stops: {error}");
+    tracing::warn!(
+        code = sql_state(&error),
+        "the work on a mailbox stops: {error}"
+    );
     failure(ErrorClass::Unavailable, "engine:unreachable")
 }
 
@@ -117,7 +118,8 @@ pub(super) async fn run(engine: Arc<Engine>, lease: Leased, stop: CancellationTo
             ErrorClass::Rejected | ErrorClass::Gone | ErrorClass::Fatal => End::Failed(&error.code),
         },
     };
-    match control::end_mailbox(&hold.engine.store, &hold.lease, end).await {
+    let stored = control::end_mailbox(&hold.engine.store, &hold.lease, end);
+    match hold.engine.in_lease(stored).await {
         Ok(Ended::Lost) => tracing::warn!(%mailbox, "the lease was lost at the end"),
         Ok(ended) => tracing::info!(%mailbox, ?end, ?ended, "work on a mailbox ended"),
         Err(error) => {
@@ -196,24 +198,29 @@ impl Hold {
         self.lease.run_no
     }
 
-    /// For reads.
-    async fn conn(&self) -> R<PoolConnection<Postgres>> {
-        self.pool().acquire().await.map_err(database)
+    /// Every query of a claim goes through here. The heartbeat has a connection of its own, so the
+    /// lease alone does not end a query whose connection went silent.
+    fn db<T, E: Into<StoreError>>(
+        &self,
+        query: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = R<T>> {
+        let query = async { query.await.map_err(Into::into) };
+        let query = self.engine.in_lease(query);
+        async { query.await.map_err(database) }
     }
 
     /// The only way to write `ledger`, `folders` or `mailboxes`.
     async fn fenced(&self) -> R<PgTransaction<'_>> {
-        let tx = queue::fenced(self.pool(), &self.lease).await;
-        tx.map_err(database)?.ok_or_else(interrupted)
+        let tx = self.db(queue::fenced(self.pool(), &self.lease)).await?;
+        tx.ok_or_else(interrupted)
     }
 
     /// Reads the wish of the user.
     async fn ask(&self) -> R<()> {
         *lock(&self.asked) = Instant::now();
-        match queue::wish(self.pool(), &self.lease).await {
-            Ok(Some(Wish::Run)) => Ok(()),
-            Ok(_) => Err(interrupted()),
-            Err(error) => Err(database(error)),
+        match self.db(queue::wish(self.pool(), &self.lease)).await? {
+            Some(Wish::Run) => Ok(()),
+            _ => Err(interrupted()),
         }
     }
 
@@ -250,26 +257,16 @@ impl Hold {
 
     /// Waits when the same request is worth another try. `Err`: it is not, or the work must stop.
     async fn again(&self, error: MailError, failures: &mut usize) -> R<()> {
-        let wait = match error.class {
-            ErrorClass::Throttled { retry_after } => {
-                let named = retry_after.filter(|wait| !wait.is_zero());
-                let wait = named.unwrap_or(self.timing().throttle).min(LONGEST_WAIT);
-                lock(&self.progress).throttled_until = Some(OffsetDateTime::now_utc() + wait);
-                wait
-            }
-            ErrorClass::Transient { retry_after } => {
-                let Some(&wait) = self.timing().message_waits.get(*failures) else {
-                    return Err(error);
-                };
-                *failures += 1;
-                retry_after.unwrap_or_default().clamp(wait, LONGEST_WAIT)
-            }
-            _ => return Err(error),
-        };
+        let throttled = matches!(error.class, ErrorClass::Throttled { .. });
+        let wait = retry_wait(self.timing(), error, failures)?;
+        if throttled {
+            lock(&self.progress).throttled_until = Some(OffsetDateTime::now_utc() + wait);
+        }
         self.unless_stopped(sleep(wait)).await
     }
 
-    /// A request that is about no single message. When it fails for the fourth time, the mailbox waits.
+    /// A request that is about no single message: a read, or a folder that is made. It may be dropped
+    /// at any moment, so a pause ends it within `poll`. When it fails for the fourth time, the mailbox waits.
     async fn call<T, F>(&self, request: impl Fn() -> F) -> R<T>
     where
         F: Future<Output = R<T>>,
@@ -277,19 +274,12 @@ impl Hold {
         let mut failures = 0;
         loop {
             self.check().await?;
-            let error = match request().await {
+            let error = match self.unless_stopped(Box::pin(request())).await? {
                 Ok(done) => return Ok(done),
                 Err(error) => error,
             };
-            self.again(error, &mut failures).await.map_err(|error| {
-                let gave_up = matches!(error.class, ErrorClass::Transient { .. });
-                let class = if gave_up {
-                    ErrorClass::Unavailable
-                } else {
-                    error.class
-                };
-                MailError { class, ..error }
-            })?;
+            let again = self.again(error, &mut failures).await;
+            again.map_err(server_away)?;
         }
     }
 
@@ -306,8 +296,9 @@ impl Hold {
     }
 
     async fn count(&self, tx: &mut PgTransaction<'_>) -> R<()> {
-        let counts = ledger::counts(tx, self.mailbox, self.run_no()).await;
-        lock(&self.progress).counts = counts.map_err(database)?;
+        let counts = self.db(ledger::counts(tx, self.mailbox, self.run_no()));
+        let counts = counts.await?;
+        lock(&self.progress).counts = counts;
         Ok(())
     }
 
@@ -333,15 +324,25 @@ impl Hold {
                 () = sleep(self.timing().progress) => {}
             }
             let shown = self.shown();
-            // After an error the next round tries again, and the guard knows when the lease is lost.
-            if shown != stored && self.save(&shown).await.is_ok() {
-                stored = shown;
+            if shown == stored {
+                continue;
+            }
+            match self.engine.in_lease(self.save(&shown)).await {
+                Ok(()) => stored = shown,
+                // The next round tries again.
+                Err(error) => {
+                    let (mailbox, code) = (self.mailbox, sql_state(&error));
+                    tracing::warn!(%mailbox, code, "the progress is not saved, the work goes on: {error}");
+                }
             }
         }
     }
 
-    async fn save(&self, shown: &Shown) -> R<()> {
-        let mut tx = self.fenced().await?;
+    async fn save(&self, shown: &Shown) -> Result<(), StoreError> {
+        let Some(mut tx) = queue::fenced(self.pool(), &self.lease).await? else {
+            // The guard knows it too.
+            return Ok(());
+        };
         let folder = shown.folder.as_ref();
         sqlx::query_file!(
             "src/sql/save_progress.sql",
@@ -355,12 +356,11 @@ impl Hold {
             shown.throttled_until
         )
         .execute(&mut *tx)
-        .await
-        .map_err(database)?;
-        tx.commit().await.map_err(database)?;
+        .await?;
+        tx.commit().await?;
         let job = self.lease.job.to_string();
-        let bell = ring(&mut *self.conn().await?, "em_events", &job).await;
-        bell.map_err(database)
+        ring(&mut *self.pool().acquire().await?, "em_events", &job).await?;
+        Ok(())
     }
 
     /// `made_progress` gave every attempt back, so the waits begin again.
@@ -375,8 +375,8 @@ impl Hold {
     /// After a commit that made a row Migrated.
     async fn made_progress(&self) -> R<()> {
         if !self.copied.load(Ordering::Relaxed) {
-            let made = queue::made_progress(self.pool(), &self.lease).await;
-            made.map_err(database)?;
+            self.db(queue::made_progress(self.pool(), &self.lease))
+                .await?;
             self.copied.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -391,9 +391,9 @@ impl Hold {
             Outcome::Failed(_) => added.failed = 1,
         }
         let mut tx = self.fenced().await?;
-        let changed = ledger::finish_row(&mut tx, row, self.run_no(), outcome).await;
-        let changed = changed.map_err(database)?;
-        tx.commit().await.map_err(database)?;
+        let changed = ledger::finish_row(&mut tx, row, self.run_no(), outcome);
+        let changed = self.db(changed).await?;
+        self.db(tx.commit()).await?;
         if changed {
             let mut progress = lock(&self.progress);
             progress.counts.migrated += added.migrated;
@@ -454,21 +454,27 @@ async fn work(hold: &Hold) -> R<()> {
     hold.ask().await?;
     let settings = settings(hold).await?;
     let mut tx = hold.fenced().await?;
-    let started = sqlx::query_file!("src/sql/start_mailbox.sql", hold.mailbox)
-        .execute(&mut *tx)
-        .await;
-    started.map_err(database)?;
+    let started = sqlx::query_file!("src/sql/start_mailbox.sql", hold.mailbox);
+    hold.db(started.execute(&mut *tx)).await?;
     if settings.enumerated_run != Some(hold.run_no()) {
         // Before the sign-in: a run that fails there does not show the refusal of an earlier run.
-        let cleared = ledger::clear_folder_errors(&mut tx, hold.mailbox).await;
-        cleared.map_err(database)?;
+        hold.db(ledger::clear_folder_errors(&mut tx, hold.mailbox))
+            .await?;
     }
     hold.count(&mut tx).await?;
-    tx.commit().await.map_err(database)?;
+    hold.db(tx.commit()).await?;
 
     // Both secrets come before the first sign-in.
-    let source = endpoint(hold, &settings, Side::From).await?;
-    let dest = endpoint(hold, &settings, Side::To).await?;
+    let open = async |side, own| {
+        let (store, job) = (&hold.engine.store, hold.lease.job);
+        let found = endpoint(store, settings.tenant, job, side, (hold.mailbox, own));
+        // Within the time of a query, and a pause ends it: it may ask a key service.
+        hold.unless_stopped(hold.engine.in_lease(async { Ok(found.await) }))
+            .await?
+            .map_err(database)?
+    };
+    let source = open(Side::From, &settings.source).await?;
+    let dest = open(Side::To, &settings.dest).await?;
     let connectors = &hold.engine.connectors;
     let unit = Unit {
         from: hold.call(|| connectors.source(&source)).await?,
@@ -485,11 +491,8 @@ async fn work(hold: &Hold) -> R<()> {
 }
 
 async fn settings(hold: &Hold) -> R<JobSettings> {
-    let row = sqlx::query_file!("src/sql/unit.sql", hold.mailbox)
-        .fetch_optional(hold.pool())
-        .await
-        .map_err(database)?
-        .ok_or_else(interrupted)?;
+    let row = sqlx::query_file!("src/sql/unit.sql", hold.mailbox).fetch_optional(hold.pool());
+    let row = hold.db(row).await?.ok_or_else(interrupted)?;
     let read = || {
         let missing = |what: &str| sqlx::Error::Decode(format!("no {what}").into());
         Ok(JobSettings {
@@ -511,29 +514,24 @@ async fn settings(hold: &Hold) -> R<JobSettings> {
     read().map_err(|error: sqlx::Error| database(error))
 }
 
-/// The stored connection of one side with the pair's own address.
-async fn endpoint(hold: &Hold, settings: &JobSettings, side: Side) -> R<Endpoint> {
-    let mailbox = match side {
-        Side::From => &settings.source,
-        Side::To => &settings.dest,
-    };
-    let job = hold.lease.job;
+/// The stored connection of one side with the own address of a pair, `(mailboxes.id, address)`.
+/// The scan calls it too.
+pub(super) async fn endpoint(
+    store: &Store,
+    tenant: TenantId,
+    job: Uuid,
+    side: Side,
+    pair: (Uuid, &Account),
+) -> R<Endpoint> {
     let read = async {
-        let stored = stored(&mut *hold.pool().acquire().await?, job, side).await?;
+        let stored = stored(&mut *store.pool().acquire().await?, job, side).await?;
         let (spec, auth) = stored.ok_or(SecretError::Broken)?;
-        let found = credential_for(
-            &hold.engine.store,
-            settings.tenant,
-            job,
-            side,
-            (&spec, auth),
-            Some((hold.mailbox, mailbox)),
-        );
+        let found = credential_for(store, tenant, job, side, (&spec, auth), Some(pair));
         let secret = found.await?.1;
         Ok(Endpoint {
             spec,
             credential: Credential { auth, secret },
-            mailbox: mailbox.clone(),
+            mailbox: pair.1.clone(),
         })
     };
     read.await.map_err(|error| match error {
@@ -570,19 +568,17 @@ impl Unit<'_> {
         let mut rows = Vec::with_capacity(folders.len());
         for (folder, (_, dest)) in folders.iter().zip(&planned) {
             // A stored `dest_path` wins, so a second run never moves a folder.
-            let row = ledger::save_folder(&mut tx, hold.mailbox, folder, dest).await;
-            rows.push(row.map_err(database)?);
+            let row = ledger::save_folder(&mut tx, hold.mailbox, folder, dest);
+            rows.push(hold.db(row).await?);
         }
         let listed: HashSet<_> = rows.iter().map(|row| row.id).collect();
-        let known = ledger::folders(&mut tx, hold.mailbox).await;
-        for row in known.map_err(database)? {
+        for row in hold.db(ledger::folders(&mut tx, hold.mailbox)).await? {
             if !listed.contains(&row.id) {
                 // An earlier run saw it, and the source has it no more.
-                let closed = ledger::close_gone(&mut tx, row.id, run).await;
-                closed.map_err(database)?;
+                hold.db(ledger::close_gone(&mut tx, row.id, run)).await?;
             }
         }
-        tx.commit().await.map_err(database)?;
+        hold.db(tx.commit()).await?;
 
         for row in &rows {
             let dest = hold.call(|| self.to.ensure_folder(&row.dest)).await?;
@@ -598,18 +594,18 @@ impl Unit<'_> {
                 Err(error) if error.class == ErrorClass::Rejected => {
                     tracing::warn!(folder = row.id, code = %error.code, "a folder is left out");
                     let mut tx = hold.fenced().await?;
-                    let refused = ledger::folder_refused(&mut tx, row.id, run, &error.code).await;
-                    refused.map_err(database)?;
+                    let refused = ledger::folder_refused(&mut tx, row.id, run, &error.code);
+                    hold.db(refused).await?;
                     hold.count(&mut tx).await?;
-                    tx.commit().await.map_err(database)?;
+                    hold.db(tx.commit()).await?;
                 }
                 listed => listed?,
             }
         }
         let mut tx = hold.fenced().await?;
-        let listed = ledger::mailbox_listed(&mut tx, hold.mailbox, run).await;
-        listed.map_err(database)?;
-        tx.commit().await.map_err(database)
+        hold.db(ledger::mailbox_listed(&mut tx, hold.mailbox, run))
+            .await?;
+        hold.db(tx.commit()).await
     }
 
     /// The destination path of each folder, in the order of `folders`. `Err`: nothing may be written.
@@ -620,10 +616,8 @@ impl Unit<'_> {
         if paths.len() < folders.len() {
             return Err(refused());
         }
-        let rows = sqlx::query_file!("src/sql/fixes_of.sql", self.hold.mailbox)
-            .fetch_all(self.hold.pool())
-            .await
-            .map_err(database)?;
+        let rows = sqlx::query_file!("src/sql/fixes_of.sql", self.hold.mailbox);
+        let rows = self.hold.db(rows.fetch_all(self.hold.pool())).await?;
         let fixes = rows.into_iter().map(|row| {
             Ok(FolderFix {
                 source: decode(row.source_path)?,
@@ -645,17 +639,15 @@ impl Unit<'_> {
         }
         loop {
             let mut tx = hold.fenced().await?;
-            let more = ledger::seed_rest(&mut tx, hold.mailbox, id, run, &mut numbers).await;
-            if more.map_err(database)? {
-                tx.commit().await.map_err(database)?;
+            let more = ledger::seed_rest(&mut tx, hold.mailbox, id, run, &mut numbers);
+            if hold.db(more).await? {
+                hold.db(tx.commit()).await?;
                 continue;
             }
-            let closed = ledger::close_gone(&mut tx, id, run).await;
-            closed.map_err(database)?;
-            let listed = ledger::folder_listed(&mut tx, id, run).await;
-            listed.map_err(database)?;
+            hold.db(ledger::close_gone(&mut tx, id, run)).await?;
+            hold.db(ledger::folder_listed(&mut tx, id, run)).await?;
             hold.count(&mut tx).await?;
-            return tx.commit().await.map_err(database);
+            return hold.db(tx.commit()).await;
         }
     }
 
@@ -667,6 +659,7 @@ impl Unit<'_> {
         };
         let mut items = self.from.list_messages(folder, query);
         let (mut chunk, mut unreadable, mut left_out) = (Vec::new(), Vec::new(), 0_u64);
+        let mut is_empty = true;
         while let Some(item) = items.next().await {
             match item {
                 Ok(ListItem::Message(meta)) if wanted(&meta, window) => chunk.push(NewRow {
@@ -680,14 +673,20 @@ impl Unit<'_> {
                 Ok(ListItem::Message(_)) => left_out += 1,
                 Ok(ListItem::Unreadable { at, error }) => unreadable.push((at, error.code)),
                 // The folder vanished: whatever it held is gone.
-                Err(error) if error.class == ErrorClass::Gone => break,
+                Err(error) if error.class == ErrorClass::Gone => {
+                    if !is_empty {
+                        // A connector that says so about one message would lose the rest without a sign.
+                        tracing::warn!(folder = id, code = %error.code, "a folder vanished while it was listed");
+                    }
+                    break;
+                }
                 Err(error) => return Err(error),
             }
+            is_empty = false;
             if chunk.len() + unreadable.len() >= CHUNK {
                 let (chunk, unreadable) =
                     (std::mem::take(&mut chunk), std::mem::take(&mut unreadable));
                 self.seed(id, numbers, chunk, unreadable).await?;
-                self.hold.check().await?;
             }
         }
         drop(items);
@@ -711,14 +710,21 @@ impl Unit<'_> {
     ) -> R<()> {
         let (hold, run) = (self.hold, self.hold.run_no());
         let mut tx = hold.fenced().await?;
-        let seeded = ledger::seed_chunk(&mut tx, hold.mailbox, id, run, numbers, chunk).await;
-        seeded.map_err(database)?;
+        let seeded = ledger::seed_chunk(&mut tx, hold.mailbox, id, run, numbers, chunk);
+        hold.db(seeded).await?;
         for (at, code) in &unreadable {
             numbers.unreadable(at);
-            let failed = ledger::seed_failed(&mut tx, hold.mailbox, id, run, at, code).await;
-            failed.map_err(database)?;
+            hold.db(ledger::seed_failed(
+                &mut tx,
+                hold.mailbox,
+                id,
+                run,
+                at,
+                code,
+            ))
+            .await?;
         }
-        tx.commit().await.map_err(database)
+        hold.db(tx.commit()).await
     }
 }
 
@@ -727,17 +733,21 @@ impl Unit<'_> {
     async fn copy(&self, dests: &mut HashMap<i64, Folder>) -> R<()> {
         let hold = self.hold;
         lock(&hold.progress).rate = Rate::new(Instant::now());
-        let folders = ledger::folders(&mut *hold.conn().await?, hold.mailbox).await;
-        for row in folders.map_err(database)? {
+        let folders =
+            async { ledger::folders(&mut *hold.pool().acquire().await?, hold.mailbox).await };
+        for row in hold.db(folders).await? {
             self.copy_folder(row, dests).await?;
         }
         Ok(())
     }
 
     async fn open_rows(&self, folder: i64, after: i64) -> R<Vec<OpenRow>> {
-        let mut conn = self.hold.conn().await?;
-        let rows = ledger::open_rows(&mut conn, self.hold.mailbox, folder, after).await;
-        rows.map_err(database)
+        let hold = self.hold;
+        let rows = async {
+            let mut conn = hold.pool().acquire().await?;
+            ledger::open_rows(&mut conn, hold.mailbox, folder, after).await
+        };
+        hold.db(rows).await
     }
 
     async fn copy_folder(&self, folder: FolderRow, dests: &mut HashMap<i64, Folder>) -> R<()> {
@@ -801,10 +811,10 @@ impl Unit<'_> {
         }
         if !found.is_empty() {
             let mut tx = hold.fenced().await?;
-            let adopted = ledger::adopt(&mut tx, id, hold.run_no(), &found).await;
-            adopted.map_err(database)?;
+            hold.db(ledger::adopt(&mut tx, id, hold.run_no(), &found))
+                .await?;
             hold.count(&mut tx).await?;
-            tx.commit().await.map_err(database)?;
+            hold.db(tx.commit()).await?;
             hold.made_progress().await?;
         }
         let copies = self.hold.engine.settings.copies_per_mailbox;
@@ -884,15 +894,21 @@ pub(super) async fn copy_row(unit: &Unit<'_>, route: &Route, row: &OpenRow) -> R
         let code = ErrorCode::new(&format!("{}:too-large", lowercase(to)));
         return hold.finish_row(row.id, Outcome::Failed(&code)).await;
     }
-    let _memory = hold.memory(row.size).await?;
-    let mut opened = None;
+    let (mut memory, mut opened) = (None, None);
     let mut failures = 0;
     loop {
+        if memory.is_none() {
+            memory = Some(hold.memory(row.size).await?);
+        }
         let error = match try_row(unit, route, row, &mut opened).await {
             Ok(Some(id)) => return hold.finish_row(row.id, Outcome::Migrated(&id)).await,
             Ok(None) => return Ok(()),
             Err(error) => error,
         };
+        if opened.is_none() {
+            // Nothing is in memory, so the other messages may have it during the wait.
+            memory = None;
+        }
         let Err(error) = hold.again(error, &mut failures).await else {
             continue;
         };
@@ -926,9 +942,8 @@ async fn try_row(
     };
     // Its own transaction, before every write: from here on a crash means "look first".
     let mut tx = hold.fenced().await?;
-    let attempt = ledger::begin_write(&mut tx, row.id).await;
-    let attempt = attempt.map_err(database)?;
-    tx.commit().await.map_err(database)?;
+    let attempt = hold.db(ledger::begin_write(&mut tx, row.id)).await?;
+    hold.db(tx.commit()).await?;
     let Some(attempt) = attempt else {
         return Ok(None);
     };
@@ -981,8 +996,9 @@ struct Journal<'a> {
 impl WriteJournal for Journal<'_> {
     async fn draft_created(&self, id: &DestId) -> Result<(), MailError> {
         let mut tx = self.hold.fenced().await?;
-        let noted = ledger::note_draft(&mut tx, self.row, id).await;
-        noted.map_err(database)?;
-        tx.commit().await.map_err(database)
+        self.hold
+            .db(ledger::note_draft(&mut tx, self.row, id))
+            .await?;
+        self.hold.db(tx.commit()).await
     }
 }

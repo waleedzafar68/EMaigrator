@@ -219,7 +219,6 @@ fn core_new_15_days_below_one_stop_the_start() {
         "limits.imap_connections",
         "retention.log_days",
         "retention.ledger_days",
-        "database.max_connections",
     ];
     let mut env: Vec<(String, &str)> = numbers
         .iter()
@@ -228,14 +227,19 @@ fn core_new_15_days_below_one_stop_the_start() {
             (format!("EMAIGRATOR_{name}"), "0")
         })
         .collect();
+    env.push(("EMAIGRATOR_DATABASE__MAX_CONNECTIONS".to_owned(), "4"));
     env.push(("EMAIGRATOR_PUBLIC_URL".to_owned(), "ftp://localhost"));
     let env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (n.as_str(), *v)).collect();
     let mut expected: Vec<String> = numbers
         .iter()
         .map(|key| format!("{key}: must be 1 or more"))
         .collect();
+    expected.push("database.max_connections: must be 5 or more".to_owned());
     expected.push("public_url: must begin with https:// or http://".to_owned());
     assert_eq!(refused(BASE, &env), expected);
+
+    let five = [("EMAIGRATOR_DATABASE__MAX_CONNECTIONS", "5")];
+    assert_eq!(loads(BASE, &five).database.max_connections, 5);
 }
 
 #[test]

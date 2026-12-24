@@ -172,7 +172,7 @@ fn describe(from: ConfigError) -> SettingsError {
     }
 }
 
-/// What the types cannot say: numbers of 1 or more, and an address that is safe to use.
+/// What the types cannot say: the smallest number allowed, and an address that is safe to use.
 fn check(settings: &mut Settings) -> Vec<SettingsError> {
     let Settings {
         engine,
@@ -204,13 +204,16 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
         ("limits.imap_connections", limits.imap_connections == 0),
         ("retention.log_days", retention.log_days == 0),
         ("retention.ledger_days", retention.ledger_days == 0),
-        ("database.max_connections", database.max_connections == 0),
     ]
     .into_iter()
     .filter(|(_, zero)| *zero)
     .map(|(key, _)| error(key, "must be 1 or more"))
     .collect();
 
+    // Two listeners keep one each. The heartbeat, the claim round and the work need one each.
+    if database.max_connections < 5 {
+        errors.push(error("database.max_connections", "must be 5 or more"));
+    }
     match origin(&settings.public_url, settings.allow_insecure_http) {
         Ok(origin) => settings.public_url = origin,
         Err(problem) => errors.push(error("public_url", problem)),

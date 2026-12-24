@@ -8,14 +8,14 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{
-    Db, Fake, Log, Msg, approved, awaiting, db, engine, engine_with, finished, msg, ready,
-    run_to_end, scope,
+    Db, FAST, Fake, Log, Msg, approved, awaiting, db, engine, engine_on, engine_with, finished,
+    msg, ready, run_to_end, scope,
 };
 use emaigrator_core::{
     EngineSettings, ErrorClass, ErrorCode, Flags, FolderPath, Issue, IssueType, ItemKind,
     JobStatus, MailError, MailboxStatus, RemediationAction, Severity,
 };
-use emaigrator_engine::{Counts, Engine, Mailbox, Rate, Resolution, queue};
+use emaigrator_engine::{Counts, Engine, Mailbox, Rate, Resolution, Timing, queue};
 use sqlx::AssertSqlSafe;
 use tokio::{
     task::JoinHandle,
@@ -343,7 +343,18 @@ fn g44_rate_is_messages_of_the_last_minute() {
 async fn g44_a_running_mailbox_shows_its_rate() {
     let (db, fake, job) = one_job(1..=3).await;
     let block = fake.block("write 3");
-    let run = start(engine(&db, &fake));
+    // A mailbox that starts again shows 0, so a busy computer must not cost the lease here.
+    let timing = Timing {
+        lease: ms(30_000),
+        give_up: ms(20_000),
+        ..FAST
+    };
+    let run = start(engine_on(
+        &db.store,
+        &fake,
+        EngineSettings::default(),
+        timing,
+    ));
     block.reached().await;
     sleep(ms(6_000)).await;
     let rate = first(&db, job).await.msgs_per_min;

@@ -1,0 +1,294 @@
+//! The engine behind a relay that loses or holds single statements on their way to PostgreSQL. A
+//! connection that lost one stays open and silent, as after a failover. New connections work.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers, not reached by allow-unwrap-in-tests"
+)]
+
+mod common;
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use common::{
+    Db, FAST, Fake, Log, TEST_KEY, approved, db, engine_on, finished, imap, keys, msg, ready,
+    settings,
+};
+use emaigrator_connectors::ConnectionSpec;
+use emaigrator_core::{EngineSettings, JobStatus, Side};
+use emaigrator_engine::Store;
+use sqlx::ConnectOptions;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, copy, sink},
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+    time::{Instant, sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+
+const A: (&str, &str) = ("a@old.example.com", "x@new.example.com");
+const INBOX: &[&str] = &["Inbox"];
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[derive(Clone)]
+enum Fate {
+    /// The statement never arrives.
+    Lost,
+    /// It arrives, and the answer is lost.
+    AnswerLost,
+    /// It waits until the test lets it go.
+    Held(Arc<Notify>),
+}
+
+#[derive(Default)]
+struct Rules {
+    /// Text of a statement, how often, and what happens to it.
+    fates: Vec<(String, usize, Fate)>,
+    /// Statements that met their fate.
+    met: usize,
+}
+
+#[derive(Clone, Default)]
+struct Relay {
+    rules: Arc<Mutex<Rules>>,
+    /// From now on nothing passes at all, also on new connections.
+    away: CancellationToken,
+}
+
+impl Relay {
+    /// A store whose connections go through a new relay.
+    async fn store(db: &Db) -> (Self, Store) {
+        let relay = Self::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let real = db.pool.connect_options();
+        let server = (real.get_host().to_owned(), real.get_port());
+        let accept = relay.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = TcpStream::connect(server.clone()).await.unwrap();
+                tokio::spawn(accept.clone().pass(client, server));
+            }
+        });
+        let mut through = settings(&db.pool);
+        let url = (*real).clone().host("127.0.0.1").port(port).to_url_lossy();
+        through.url = url.to_string().into();
+        let store = Store::connect(&through, keys(TEST_KEY, &[]).await).await;
+        (relay, store.unwrap())
+    }
+
+    /// The next `times` statements of this file name, each on another connection: `sqlx` sends the text
+    /// of a statement once for each connection.
+    fn set(&self, statement: &str, times: usize, fate: Fate) {
+        let text = format!("-- prepare {statement}");
+        self.rules.lock().unwrap().fates.push((text, times, fate));
+    }
+
+    fn met(&self) -> usize {
+        self.rules.lock().unwrap().met
+    }
+
+    fn fate(&self, bytes: &[u8]) -> Option<Fate> {
+        let mut rules = self.rules.lock().unwrap();
+        let holds = |text: &str| {
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        };
+        let found = rules.fates.iter_mut();
+        let (_, times, fate) = { found }.find(|(text, times, _)| *times > 0 && holds(text))?;
+        *times -= 1;
+        let fate = fate.clone();
+        rules.met += 1;
+        Some(fate)
+    }
+
+    async fn pass(self, client: TcpStream, server: TcpStream) {
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        let there = async {
+            let mut bytes = vec![0; 64 * 1024];
+            loop {
+                let length = from_client.read(&mut bytes).await.unwrap_or(0);
+                if length == 0 {
+                    return None;
+                }
+                let sent = &bytes[..length];
+                match self.fate(sent) {
+                    Some(Fate::Held(go)) => go.notified().await,
+                    Some(Fate::AnswerLost) => return Some(sent.to_vec()),
+                    Some(Fate::Lost) => return Some(vec![]),
+                    None => {}
+                }
+                if to_server.write_all(sent).await.is_err() {
+                    return None;
+                }
+            }
+        };
+        let last = tokio::select! {
+            last = there => last,
+            _ = copy(&mut from_server, &mut to_client) => None,
+            () = self.away.cancelled() => Some(vec![]),
+        };
+        let Some(last) = last else { return };
+        if !last.is_empty() {
+            to_server.write_all(&last).await.unwrap();
+            sleep(ms(200)).await;
+        }
+        // The server is gone, with its locks. Nobody tells the client.
+        drop((from_server, to_server));
+        _ = copy(&mut from_client, &mut sink()).await;
+        drop(to_client);
+    }
+}
+
+/// Copies three messages while this happens to a statement, and gives the log.
+async fn copied(statement: &str, times: usize, then: Fate) -> String {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(A.0, INBOX, (1..=3).map(msg).collect());
+    let job = approved(&db, &[A]).await;
+    let (relay, store) = Relay::store(&db).await;
+    relay.set(statement, times, then);
+    let log = Log::default();
+    let guard = log.catch();
+    let stop = CancellationToken::new();
+    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let run = tokio::spawn(engine.run(stop.clone()));
+    assert_eq!(
+        finished(&db, job).await,
+        JobStatus::Completed,
+        "{statement}"
+    );
+    stop.cancel();
+    run.await.unwrap();
+    drop(guard);
+    assert_eq!(fake.mail_in(A.1, INBOX).len(), 3, "{statement}");
+    assert_eq!(relay.met(), times, "{statement}");
+    log.text()
+}
+
+#[tokio::test]
+async fn a_silent_connection_does_not_stop_the_claim_loop() {
+    for (statement, fate) in [
+        ("bury", Fate::Lost),
+        ("dead_open", Fate::Lost),
+        ("claim_small(", Fate::Lost),
+        ("claim(", Fate::Lost),
+        ("claim(", Fate::AnswerLost),
+    ] {
+        let log = copied(statement, 1, fate).await;
+        let lines = log.matches("the queue is out of reach").count();
+        assert_eq!(lines, 1, "{statement}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_connection_keeps_no_mailbox() {
+    for (statement, fate) in [
+        ("unit", Fate::Lost),
+        ("open_rows", Fate::Lost),
+        ("finish_row", Fate::Lost),
+        ("lock_job", Fate::Lost),
+    ] {
+        copied(statement, 1, fate).await;
+    }
+}
+
+#[tokio::test]
+async fn a_progress_that_is_not_saved_stops_nothing() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(A.0, INBOX, (1..=3).map(msg).collect());
+    let job = approved(&db, &[A]).await;
+    let (relay, store) = Relay::store(&db).await;
+    relay.set("save_progress", 1, Fate::Lost);
+    let block = fake.block("write 2");
+    let log = Log::default();
+    let guard = log.catch();
+    let stop = CancellationToken::new();
+    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let run = tokio::spawn(engine.run(stop.clone()));
+    block.reached().await;
+    let saved = "select total from mailboxes where job_id = $1";
+    let wait = async {
+        loop {
+            let total = sqlx::query_scalar::<_, i32>(saved).bind(job);
+            if total.fetch_one(&db.pool).await.unwrap() == 3 {
+                return;
+            }
+            sleep(ms(20)).await;
+        }
+    };
+    timeout(ms(10_000), wait).await.unwrap();
+    drop(block);
+    assert_eq!(finished(&db, job).await, JobStatus::Completed);
+    stop.cancel();
+    run.await.unwrap();
+    drop(guard);
+    let log = log.text();
+    assert_eq!(log.matches("the progress is not saved").count(), 1, "{log}");
+    assert!(!log.contains("the work on a mailbox stops"), "{log}");
+    assert_eq!(fake.sign_ins().len(), 1);
+}
+
+#[tokio::test]
+async fn silent_connections_give_their_places_in_the_pool_back() {
+    // More than the pool has.
+    copied("bury", 6, Fate::Lost).await;
+}
+
+#[tokio::test]
+async fn run_job_returns_in_time_without_a_database() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(A.0, INBOX, (1..=3).map(msg).collect());
+    let job = approved(&db, &[A]).await;
+    let (relay, store) = Relay::store(&db).await;
+    let block = fake.block("write 2");
+    let stop = CancellationToken::new();
+    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let run = tokio::spawn(engine.run_job(job, stop.clone()));
+    block.reached().await;
+    relay.away.cancel();
+    // Longer than a lease, so that the loop hangs in a round.
+    sleep(ms(1_500)).await;
+    let stopped = Instant::now();
+    stop.cancel();
+    let ended = timeout(ms(20_000), run).await.unwrap().unwrap();
+    assert!(ended.is_err());
+    let took = stopped.elapsed();
+    assert!(took < FAST.shutdown + ms(5_500), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_connection_test_that_meets_a_save_tests_the_new_connection() {
+    let (db, fake) = (db().await, Fake::new());
+    let job = ready(&db, &[A]).await;
+    let (relay, store) = Relay::store(&db).await;
+    let go = Arc::new(Notify::new());
+    relay.set("credential_for", 1, Fate::Held(go.clone()));
+    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let me = db.me;
+    let test = tokio::spawn(async move { engine.test_connection(me, job, Side::From).await });
+    let wait = async {
+        while relay.met() == 0 {
+            sleep(ms(10)).await;
+        }
+    };
+    timeout(ms(10_000), wait).await.unwrap();
+    let mut saved = imap(A.0);
+    if let ConnectionSpec::Imap { host, .. } = &mut saved.spec {
+        *host = "imap.other.example.com".into();
+    }
+    db.store.set_connection(db.me, job, saved).await.unwrap();
+    go.notify_one();
+    test.await.unwrap().unwrap().unwrap();
+    assert_eq!(fake.journal(), ["probe a@old.example.com"]);
+    // `save_test` stores a result only for the connection that is stored now.
+    let ok = "select test_ok from connections where job_id = $1 and side = 'from'";
+    let ok = sqlx::query_scalar::<_, Option<bool>>(ok).bind(job);
+    assert_eq!(ok.fetch_one(&db.pool).await.unwrap(), Some(true));
+}

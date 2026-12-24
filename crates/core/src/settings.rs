@@ -42,6 +42,7 @@ pub struct DatabaseSettings {
     pub url: SecretString,
     /// Wins over a password in `url`. Any character is allowed here (OPS-NEW-19).
     pub password: Option<SecretString>,
+    /// At least 5: two listeners (`em_work`, `em_events`) keep one each for as long as the program runs.
     #[serde(default = "d::ten")]
     pub max_connections: u32,
 }

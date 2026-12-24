@@ -1,18 +1,19 @@
 //! The pool, the schema, and what every read of rows shares.
 
-use std::{str::FromStr, sync::Arc};
+use std::{io::ErrorKind, str::FromStr, sync::Arc};
 
 use emaigrator_core::{DatabaseSettings, JobStatus};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Deserializer};
 use sqlx::{
-    ConnectOptions, PgPool,
+    ConnectOptions, Connection, PgPool,
     migrate::MigrateError,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
+use tokio::time::timeout;
 use tracing::subscriber::{NoSubscriber, with_default};
 
-use crate::{KeyWrapper, SecretError};
+use crate::{HEARTBEAT_TIMEOUT, KeyWrapper, SecretError};
 
 #[derive(thiserror::Error, Debug)]
 pub enum StoreError {
@@ -68,6 +69,15 @@ impl Store {
             ]);
         let pool = PgPoolOptions::new()
             .max_connections(db.max_connections)
+            // `sqlx` asks a connection whether it is alive before it goes back, without a limit: one that went
+            // silent within a query would keep its place in the pool. An error closes it.
+            .after_release(|connection, _| {
+                Box::pin(async move {
+                    let late = |_| Err(sqlx::Error::Io(ErrorKind::TimedOut.into()));
+                    let alive = timeout(HEARTBEAT_TIMEOUT, connection.ping()).await;
+                    alive.unwrap_or_else(late).map(|()| true)
+                })
+            })
             .connect_with(options)
             .await?;
         Ok(Self { pool, keys })

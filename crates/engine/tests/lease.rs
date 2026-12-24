@@ -8,7 +8,7 @@ use std::{
 };
 
 use emaigrator_engine::{LeaseGuard, Timing, elapsed, queue::Wish};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 fn s(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -82,6 +82,50 @@ async fn a_computer_that_slept_has_lost_its_lease() {
     // No time at all: only a first poll that is ready can end before it.
     timeout(Duration::ZERO, guard.lost()).await.unwrap();
     assert_eq!(calls.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_counts_from_the_start_of_a_slow_renewal() {
+    let calls = Calls::default();
+    let counted = calls.clone();
+    let since = now();
+    let guard = LeaseGuard::start(since, Timing::default(), move || {
+        counted.add();
+        let is_first = counted.get() == 1;
+        async move {
+            if !is_first {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            sleep(s(4)).await;
+            Ok(Some(Wish::Run))
+        }
+    });
+    timeout(s(600), guard.lost()).await.unwrap();
+    // The renewal was sent after 20 s and answered after 24 s.
+    assert_eq!(since.0.elapsed(), s(20 + 45));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_renewal_is_sent_after_the_computer_slept() {
+    let ms = Duration::from_millis;
+    let timing = Timing {
+        heartbeat: ms(100),
+        give_up: ms(400),
+        ..Timing::default()
+    };
+    let calls = Calls::default();
+    let counted = calls.clone();
+    let guard = LeaseGuard::start(now(), timing, move || {
+        counted.add();
+        async { Ok(Some(Wish::Run)) }
+    });
+    sleep(ms(150)).await;
+    assert_eq!(calls.get(), 1);
+    // The clock of `tokio` stands still in this test, only the wall clock goes on: as in a sleep.
+    std::thread::sleep(ms(450));
+    sleep(ms(100)).await;
+    assert_eq!(calls.get(), 1);
+    timeout(Duration::ZERO, guard.lost()).await.unwrap();
 }
 
 #[test]
