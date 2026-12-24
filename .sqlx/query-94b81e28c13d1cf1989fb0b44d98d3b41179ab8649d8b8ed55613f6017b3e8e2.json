@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare reopen_row(bigint, int)\n-- $1 ledger id, $2 run. Reconcile only: the live destination lost the message. An open row stays as it is: it may know its draft.\nupdate ledger set status = 'Pending', dest_id = null, error_code = null, run_no = $2, updated_at = now()\nwhere id = $1 and status not in ('Pending','Writing')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "94b81e28c13d1cf1989fb0b44d98d3b41179ab8649d8b8ed55613f6017b3e8e2"
+}

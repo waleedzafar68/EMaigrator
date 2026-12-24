@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare note_draft(bigint, text)\n-- $1 ledger id, $2 destination id\nupdate ledger set dest_id = $2, updated_at = now() where id = $1 and status = 'Writing'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd665042e3d676f30c4e4a0ce2921eaffce3ccba6eedab39788a768c02281777"
+}

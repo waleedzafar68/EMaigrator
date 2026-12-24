@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare mailbox_listed(uuid, int)\nupdate mailboxes set enumerated_run = $2 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de550c5d2b1cb91e0837eddb88f66b1a326b3b4798599b0ea82aca6085ed46bd"
+}

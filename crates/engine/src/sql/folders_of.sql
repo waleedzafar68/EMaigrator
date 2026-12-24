@@ -1,0 +1,2 @@
+-- prepare folders_of(uuid)
+select id, source_path, native, role, dest_path, enumerated_run, error_code from folders where mailbox_id = $1 order by id

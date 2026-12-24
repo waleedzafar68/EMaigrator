@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare finish_row(bigint, text, text, text, int)\n-- $1 ledger id, $2 status, $3 destination id, $4 error code, $5 run. A done row never changes.\nupdate ledger set status = $2, dest_id = coalesce($3, dest_id), error_code = $4, run_no = $5, updated_at = now()\nwhere id = $1 and status not in ('Migrated','Skipped')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5576f8d4876e1ca0bcd4fa8cee29cceb28fa919c3fb8f6fdbdac5b630b4b224e"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare readable_again(bigint, text[])\ndelete from ledger where folder_id = $1 and identity_key = any($2)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2dc2b7057493f74690e197e8ee58a0d6d8fa30bda6cc2cf5b6f1667077194369"
+}

@@ -2,6 +2,8 @@
 
 mod jobs;
 #[doc(hidden)]
+pub mod ledger;
+#[doc(hidden)]
 pub mod queue;
 #[doc(hidden)]
 pub mod secrets;

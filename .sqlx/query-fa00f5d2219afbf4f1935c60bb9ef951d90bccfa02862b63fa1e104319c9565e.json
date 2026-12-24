@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare folders_of(uuid)\nselect id, source_path, native, role, dest_path, enumerated_run, error_code from folders where mailbox_id = $1 order by id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "source_path"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "native",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "native"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "dest_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "dest_path"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "enumerated_run",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "enumerated_run"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "error_code"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "fa00f5d2219afbf4f1935c60bb9ef951d90bccfa02862b63fa1e104319c9565e"
+}

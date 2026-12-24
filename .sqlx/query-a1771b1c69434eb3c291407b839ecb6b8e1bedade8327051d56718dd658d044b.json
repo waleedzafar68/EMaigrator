@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare rows_of(bigint, text[])\nselect identity_key, occurrence, source_ref, size_bytes, coalesce(error_code = 'engine:source-gone', false) as gone\nfrom ledger where folder_id = $1 and identity_key = any($2) order by identity_key, occurrence\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "identity_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "identity_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "occurrence",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "occurrence"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "source_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "source_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "gone",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "a1771b1c69434eb3c291407b839ecb6b8e1bedade8327051d56718dd658d044b"
+}
