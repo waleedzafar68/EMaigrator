@@ -62,7 +62,7 @@ const LONGEST_CALL: Duration = Duration::from_mins(5);
 /// What an answer may hold besides one body.
 const LINES: ImapSendBudget = ImapSendBudget {
     responses: 100_000,
-    octets: 32 * 1024 * 1024,
+    octets: 16 * 1024 * 1024,
 };
 /// What the sign-in, or the answer with a body, may hold in lines. Small, because a line that is
 /// all short words takes about 40 times its size in memory. A literal takes only its size.
@@ -141,11 +141,13 @@ fn explain(stage: Stage, failed: &ImapClientError) -> (MailError, bool) {
     (error(passing, code), false)
 }
 
-/// One line of the server is over the limit. [`Exchange`] has read the answer to its end.
+/// One line, or the whole answer, is over the limit. [`Exchange`] has read the answer to its end.
 fn is_too_long(failed: &ImapClientError) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(failed);
     while let Some(cause) = source {
-        if let Some(ImapSendError::MessageTooLong(_)) = cause.downcast_ref() {
+        if let Some(ImapSendError::MessageTooLong(_) | ImapSendError::ResponseTooLong(_)) =
+            cause.downcast_ref()
+        {
             return true;
         }
         source = cause.source();
@@ -352,7 +354,9 @@ impl ImapCoroutine for Exchange {
             match ImapCoroutine::resume(&mut self.send, fragmentizer, arg.take()) {
                 St::Yielded(wish) => return St::Yielded(wish),
                 // The rest of the answer still comes. The next command must not take it for its own.
-                St::Complete(Err(e @ ImapSendError::MessageTooLong(_))) => self.too_long = Some(e),
+                St::Complete(Err(
+                    e @ (ImapSendError::MessageTooLong(_) | ImapSendError::ResponseTooLong(_)),
+                )) => self.too_long = Some(e),
                 St::Complete(Err(e)) => return St::Complete(Err(e.into())),
                 St::Complete(Ok(out)) => break out,
             }

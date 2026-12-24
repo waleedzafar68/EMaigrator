@@ -451,6 +451,78 @@ async fn a_folder_of_a_million_messages_fits_into_a_line() {
     }
 }
 
+/// Mass mail: 200 messages with 200 KB of recipients each are 40 MB for one set.
+#[tokio::test(start_paused = true)]
+async fn a_set_that_is_too_large_is_asked_for_in_halves() {
+    let one = format!("(NIL NIL \"{}\" \"example.com\")", "x".repeat(974));
+    let people = one.repeat(200);
+    let messages = |uids: std::ops::RangeInclusive<u32>| {
+        let no_one = "NIL NIL NIL NIL \"<";
+        let some = format!("({people}) NIL NIL NIL \"<");
+        let lines = uids.map(|uid| line(uid, uid).replace(no_one, &some));
+        lines.collect::<String>() + "{tag} OK done\r\n"
+    };
+    assert!(messages(1..=200).len() > 40_000_000);
+    let mut all = String::new();
+    for uid in 1..=200 {
+        write!(all, " {uid}").unwrap();
+    }
+    let steps = signed_in([
+        examine(200),
+        search(&all),
+        cmd("UID FETCH 1:200 ", &messages(1..=200)),
+        cmd("UID FETCH 1:100 ", &messages(1..=100)),
+        cmd("UID FETCH 1:50 ", &messages(1..=50)),
+        cmd("UID FETCH 51:100 ", &messages(51..=100)),
+        cmd("UID FETCH 101:200 ", &messages(101..=200)),
+        cmd("UID FETCH 101:150 ", &messages(101..=150)),
+        cmd("UID FETCH 151:200 ", &messages(151..=200)),
+    ]);
+    let servers = Servers::new(vec![steps]);
+    let source = servers.open_with(pacer(), Limits::default()).await.unwrap();
+    let found = list(&*source).await;
+    let refs: Vec<_> = found.iter().map(|item| meta(item).at.clone()).collect();
+    assert_eq!(refs, (1..=200).map(at).collect::<Vec<_>>());
+    assert_eq!(servers.dials(), 1);
+}
+
+/// The same answer would come again, so no new session helps.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_is_too_large_costs_no_new_session() {
+    let flood = format!("* OK {}\r\n", "x".repeat(1_000_000)).repeat(17);
+    let done = "{tag} OK done\r\n";
+    let steps = signed_in([
+        cmd("LIST", &format!("* LIST () \"/\" INBOX\r\n{flood}{done}")),
+        examine(2),
+        cmd("UID SEARCH ALL", &format!("* SEARCH 5 6\r\n{flood}{done}")),
+        examine(2),
+        search(" 5 6"),
+        cmd(
+            "UID FETCH 5:6 ",
+            &format!("{}{}{flood}{done}", line(1, 5), line(2, 6)),
+        ),
+        cmd("UID FETCH 5 ", &format!("{}{done}", line(1, 5))),
+        cmd("UID FETCH 6 ", &format!("{}{flood}{done}", line(2, 6))),
+    ]);
+    let servers = Servers::new(vec![steps]);
+    let source = servers.open().await.unwrap();
+    let too_big = |error: &MailError| check(error, "imap:too-big", ErrorClass::Rejected);
+    too_big(&source.list_folders().await.unwrap_err());
+    let found = list(&*source).await;
+    assert_eq!(found.len(), 1);
+    too_big(found[0].as_ref().unwrap_err());
+
+    let found = list(&*source).await;
+    assert_eq!(found.len(), 2);
+    assert_eq!(meta(&found[0]).at, at(5));
+    let Ok(ListItem::Unreadable { at: which, error }) = &found[1] else {
+        panic!("{:?}", found[1])
+    };
+    assert_eq!(which, &at(6));
+    too_big(error);
+    assert_eq!(servers.dials(), 1);
+}
+
 /// Many short words take far more memory than they are long, so only a literal may be large.
 #[tokio::test]
 async fn only_the_body_itself_may_be_large() {
