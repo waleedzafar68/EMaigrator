@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare release(uuid, uuid)\n-- $1 id, $2 token. Pause or shutdown. Uses no attempt. The job's wish decides the next state.\nwith j as (select j.desired_state from jobs j join work w on w.job_id = j.id where w.id = $1 for share of j)\nupdate work w\nset state = case when (select desired_state from j) = 'pause' then 'held' else 'ready' end,\n    attempt = greatest(w.attempt - 1, 0), lease_token = null, lease_owner = null, lease_until = null\nwhere w.id = $1 and w.lease_token = $2\nreturning w.state\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9c0cd4490c7818ee47daa269a48de1480a43b018b3024ffef50107cf8fc640ca"
+}

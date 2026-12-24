@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare bury\n-- run before every claim round: a dead item blocks its lane. Items whose worker died on the last attempt. Then finish_mailbox(…, 'Failed', 'engine:worker-gave-up') for each.\nupdate work set state = 'dead', last_error = coalesce(last_error, 'engine:worker-gave-up'),\n    lease_token = null, lease_owner = null, lease_until = null\nwhere state = 'leased' and lease_until < now() and attempt >= max_attempts\nreturning id, kind, job_id, mailbox_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "mailbox_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "28e503e4a7c3bda6ffa76863d07268b6a6be5bc1d7fa03bb57724689841ab9ca"
+}

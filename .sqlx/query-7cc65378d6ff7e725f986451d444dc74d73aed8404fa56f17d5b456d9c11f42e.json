@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare fence(uuid, uuid)\n-- first statement of every transaction that writes ledger, folders or mailboxes. 0 rows: lease lost.\nselect 1 as held from work where id = $1 and lease_token = $2 for share\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7cc65378d6ff7e725f986451d444dc74d73aed8404fa56f17d5b456d9c11f42e"
+}

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare heartbeat(uuid, uuid, double precision)\n-- $1 id, $2 token, $3 lease seconds. 0 rows: lease lost. The answer carries the job's pause or cancel wish.\nupdate work w set lease_until = now() + make_interval(secs => $3) from jobs j\nwhere w.id = $1 and w.lease_token = $2 and j.id = w.job_id returning j.desired_state\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "desired_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "desired_state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9446a151389cbc79dd470f4f0765360008f36f7fe79f1bd8b0010ab681e2bc2f"
+}

@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare dead_open\n-- Dead items that left their mailbox or their scan open. No mail: its job is finished already.\nselect w.job_id, w.kind, w.mailbox_id, w.run_no\nfrom work w join jobs j on j.id = w.job_id left join mailboxes m on m.id = w.mailbox_id\nwhere w.state = 'dead'\n  and ((w.kind = 'mailbox' and w.run_no = j.run_no and m.status in ('Pending','Running'))\n    or (w.kind = 'preflight' and w.run_no = j.preflight_no and j.status = 'PreFlight'))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "mailbox_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "run_no"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "4c9fe49395a704c5df42007ec8387c159b6f9400b75239ec09a8ea69ad579c03"
+}
