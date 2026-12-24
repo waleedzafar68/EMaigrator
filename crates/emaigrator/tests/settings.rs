@@ -128,7 +128,6 @@ fn g46_every_setting_has_a_reader_or_a_task() {
         max_mailboxes copies_per_mailbox memory_budget_mb
         log_days ledger_days
         json_logs otlp_endpoint metrics_listen
-        graph_requests_per_10_min graph_open_requests graph_upload_mb_per_5_min imap_connections allowed_private_hosts allowed_ports
         extra_ca_file
         import_mode
         listen

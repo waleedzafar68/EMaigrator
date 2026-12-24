@@ -1,0 +1,339 @@
+//! The HTTP client against a small server that counts.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers, not reached by allow-unwrap-in-tests"
+)]
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use axum::{
+    Router,
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use bytes::Bytes;
+use emaigrator_connectors::{
+    BaseUrls, Pacer, Rates,
+    http::{Http, NoAnswer, retry_after},
+};
+use emaigrator_core::LimitSettings;
+use reqwest::{Request, Url};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+#[derive(Default)]
+struct Seen {
+    open: AtomicUsize,
+    most_open: AtomicUsize,
+    /// Method and path, headers, body, and the time of arrival.
+    requests: Mutex<Vec<(String, HeaderMap, Bytes, Instant)>>,
+}
+
+impl Seen {
+    fn paths(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().map(|(path, ..)| path.clone()).collect()
+    }
+}
+
+/// `/status/503` answers with that status, `/slow` after 50 ms, `/never` not at all.
+async fn answer(
+    State(seen): State<Arc<Seen>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request = (format!("{method} {uri}"), headers, body, Instant::now());
+    seen.requests.lock().unwrap().push(request);
+    let open = seen.open.fetch_add(1, SeqCst) + 1;
+    seen.most_open.fetch_max(open, SeqCst);
+    let wait = match uri.path() {
+        "/slow" => 50,
+        "/never" => 60_000,
+        _ => 0,
+    };
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    seen.open.fetch_sub(1, SeqCst);
+    let Some(status) = uri.path().strip_prefix("/status/") else {
+        return "hello".into_response();
+    };
+    let status: StatusCode = status.parse().unwrap();
+    let headers = match (status.as_u16(), uri.query()) {
+        (302, _) => vec![("location", "/target".to_owned())],
+        (_, Some(wait)) => vec![("retry-after", wait.to_owned())],
+        _ => vec![],
+    };
+    (status, axum::response::AppendHeaders(headers), "no").into_response()
+}
+
+/// The address of a running server and what it has seen.
+async fn server() -> (String, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
+    let app = Router::new().fallback(answer).with_state(Arc::clone(&seen));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (base, seen)
+}
+
+fn client(graph: &str, timeout: Duration) -> Arc<Http> {
+    let urls = BaseUrls {
+        graph: graph.to_owned(),
+        ..BaseUrls::default()
+    };
+    Http::new(&urls, timeout).unwrap()
+}
+
+fn graph_pacer() -> Arc<Pacer> {
+    Pacer::new(Rates::graph(&LimitSettings::default()))
+}
+
+fn request(method: Method, url: &str) -> Request {
+    Request::new(method, url.parse::<Url>().unwrap())
+}
+
+const SHORT: Duration = Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn g38_every_request_takes_a_permit_and_never_more_than_four_are_open() {
+    let (base, seen) = server().await;
+    let (http, pacer) = (client(&base, SHORT), graph_pacer());
+    let calls: Vec<_> = (0..20)
+        .map(|_| {
+            let (http, pacer) = (Arc::clone(&http), Arc::clone(&pacer));
+            let request = request(Method::GET, &format!("{base}/slow"));
+            tokio::spawn(async move { http.send(&pacer, request).await.unwrap().status })
+        })
+        .collect();
+    for call in calls {
+        assert_eq!(call.await.unwrap(), 200);
+    }
+    assert_eq!(seen.requests.lock().unwrap().len(), 20);
+    assert_eq!(seen.most_open.load(SeqCst), 4);
+
+    // 429, 509 and a 503 that names a wait hold back the next request, a read too.
+    for status in [429, 503, 509] {
+        let pacer = graph_pacer();
+        let url = format!("{base}/status/{status}?1");
+        let reply = http
+            .send(&pacer, request(Method::POST, &url))
+            .await
+            .unwrap();
+        assert_eq!(reply.status, status);
+        assert_eq!(reply.retry_after, Some(Duration::from_secs(1)));
+        let answered = Instant::now();
+        let get = request(Method::GET, &format!("{base}/"));
+        assert_eq!(http.send(&pacer, get).await.unwrap().status, 200);
+        let arrived = seen.requests.lock().unwrap().last().unwrap().3;
+        // `answered` is a moment after the pacer began to count.
+        assert!(arrived - answered >= Duration::from_millis(950), "{status}");
+    }
+    for (path, blocked) in [
+        ("/status/429", true),
+        ("/status/509", true),
+        ("/status/503", false),
+        ("/status/500?1", false),
+        ("/", false),
+    ] {
+        let pacer = graph_pacer();
+        let get = request(Method::GET, &format!("{base}{path}"));
+        http.send(&pacer, get).await.unwrap();
+        assert_eq!(pacer.blocked_until().is_some(), blocked, "{path}");
+    }
+}
+
+/// The body counts too: the second request waits for the bytes of the first.
+#[tokio::test]
+async fn a_request_pays_for_its_body() {
+    let (base, _) = server().await;
+    let http = client(&base, SHORT);
+    let pacer = Pacer::new(Rates {
+        bytes_per_second: 1000.0,
+        byte_burst: 1000.0,
+        ..Rates::imap(&LimitSettings::default())
+    });
+    let start = Instant::now();
+    for _ in 0..2 {
+        let mut post = request(Method::POST, &format!("{base}/"));
+        *post.body_mut() = Some(vec![b'x'; 1000].into());
+        assert_eq!(http.send(&pacer, post).await.unwrap().status, 200);
+    }
+    assert!(start.elapsed() >= Duration::from_millis(950));
+}
+
+#[tokio::test]
+async fn graph_new_3_an_import_is_sent_once() {
+    let (base, seen) = server().await;
+    let http = client(&base, SHORT);
+    for status in [503, 504] {
+        let post = request(Method::POST, &format!("{base}/status/{status}"));
+        let reply = http.send(&graph_pacer(), post).await.unwrap();
+        assert_eq!((reply.status, &reply.body[..]), (status, &b"no"[..]));
+    }
+    assert_eq!(seen.paths(), ["POST /status/503", "POST /status/504"]);
+
+    // A server that answers a GET, and reads a POST and hangs up.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&posts);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut text = [0; 4096];
+            while socket.read(&mut text).await.unwrap() > 0 {
+                if text.starts_with(b"POST") {
+                    count.fetch_add(1, SeqCst);
+                    break;
+                }
+                let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                socket.write_all(ok).await.unwrap();
+            }
+        }
+    });
+    // Once on a connection that was used before, once on a new one.
+    let http = client(&base, SHORT);
+    let get = request(Method::GET, &format!("{base}/"));
+    assert!(http.send(&graph_pacer(), get).await.is_ok());
+    for sent in [1, 2] {
+        let post = request(Method::POST, &format!("{base}/"));
+        let answer = http.send(&graph_pacer(), post).await;
+        assert_eq!(answer.err(), Some(NoAnswer::Lost));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(posts.load(SeqCst), sent);
+    }
+}
+
+#[tokio::test]
+async fn redirects_and_other_hosts_are_refused() {
+    let (base, seen) = server().await;
+    let (other, other_seen) = server().await;
+    let http = client(&base, SHORT);
+    let get = request(Method::GET, &format!("{base}/status/302"));
+    let reply = http.send(&graph_pacer(), get).await.unwrap();
+    assert_eq!(reply.status, 302);
+    assert_eq!(reply.headers["location"], "/target");
+    assert_eq!(seen.paths(), ["GET /status/302"]);
+
+    for url in [
+        format!("{other}/"),
+        base.replace("http:", "https:"),
+        "https://graph.microsoft.com/".to_owned(),
+        "https://login.microsoftonline.com.example.com/".to_owned(),
+        "http://login.microsoftonline.com/".to_owned(),
+        "data:text/plain,x".to_owned(),
+    ] {
+        let answer = http.send(&graph_pacer(), request(Method::GET, &url)).await;
+        assert_eq!(answer.err(), Some(NoAnswer::HostRefused), "{url}");
+    }
+    assert_eq!(other_seen.paths(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn no_answer_says_what_happened() {
+    let (base, _) = server().await;
+    let never = request(Method::GET, &format!("{base}/never"));
+    let http = client(&base, Duration::from_millis(100));
+    let answer = http.send(&graph_pacer(), never).await;
+    assert_eq!(answer.err(), Some(NoAnswer::Timeout));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let get = request(Method::GET, &closed);
+    let answer = client(&closed, SHORT).send(&graph_pacer(), get).await;
+    assert_eq!(answer.err(), Some(NoAnswer::Connect));
+}
+
+#[tokio::test]
+async fn an_upload_part_carries_no_sign_in() {
+    let (base, seen) = server().await;
+    let http = client(&base, SHORT);
+    let to = http.upload_url(&format!("{base}/up?token=s3cret")).unwrap();
+    assert!(!format!("{to:?}").contains("s3cret"));
+    let part = Bytes::from_static(b"abc");
+    let reply = http
+        .put_part(&graph_pacer(), &to, "bytes 0-2/10", part)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    {
+        let requests = seen.requests.lock().unwrap();
+        let (path, headers, body, _) = &requests[0];
+        assert_eq!(path, "PUT /up?token=s3cret");
+        assert_eq!(headers["content-range"], "bytes 0-2/10");
+        assert_eq!(headers["content-length"], "3");
+        assert!(!headers.contains_key("authorization"));
+        assert_eq!(&body[..], b"abc");
+    }
+
+    assert!(
+        http.upload_url("https://outlook.office.com/up?a=b")
+            .is_some()
+    );
+    let (other, _) = server().await;
+    for refused in [
+        format!("{other}/up"),
+        "http://outlook.office.com/up".to_owned(),
+        "ftp://outlook.office.com/up".to_owned(),
+        "/up".to_owned(),
+        String::new(),
+        // The library would turn these into an `Authorization` header.
+        "https://user:pass@outlook.office.com/up".to_owned(),
+        "https://user@outlook.office.com/up".to_owned(),
+    ] {
+        assert!(http.upload_url(&refused).is_none(), "{refused}");
+    }
+}
+
+#[test]
+fn a_wrong_base_address_stops_the_start() {
+    for graph in ["", "graph.microsoft.com", "data:text/plain,x"] {
+        let urls = BaseUrls {
+            graph: graph.to_owned(),
+            ..BaseUrls::default()
+        };
+        assert!(Http::new(&urls, SHORT).is_err(), "{graph}");
+    }
+}
+
+#[test]
+fn retry_after_reads_seconds_and_dates() {
+    // 24 December 2026, 12:00:00.
+    let noon = SystemTime::UNIX_EPOCH + Duration::from_hours(499_476);
+    let date = "Thu, 24 Dec 2026 12:00:30 GMT";
+    let digits = "9".repeat(30);
+    for (text, now, seconds) in [
+        ("30", noon, Some(30)),
+        (" 30 ", noon, Some(30)),
+        ("0", noon, Some(0)),
+        (date, noon, Some(30)),
+        (date, noon + Duration::from_mins(1), Some(0)),
+        ("86400", noon, Some(3600)),
+        ("9999999999999999999", noon, Some(3600)),
+        (&digits, noon, Some(3600)),
+        ("Tue, 01 Jan 2030 00:00:00 GMT", noon, Some(3600)),
+        ("-5", noon, None),
+        ("+5", noon, None),
+        ("not-a-number", noon, None),
+        ("", noon, None),
+        (" ", noon, None),
+    ] {
+        assert_eq!(
+            retry_after(text, now),
+            seconds.map(Duration::from_secs),
+            "{text}"
+        );
+    }
+}
