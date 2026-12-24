@@ -235,6 +235,61 @@ async fn a_progress_that_is_not_saved_stops_nothing() {
     assert_eq!(fake.sign_ins().len(), 1);
 }
 
+/// A scan runs longer than one lease, so no limit is around it: each of its queries needs its own.
+#[tokio::test]
+async fn a_silent_connection_does_not_hold_a_scan() {
+    // The first `job_get` is the look before the scan, the second one is the scan's. In the last case
+    // the job has a newer scan number, and the item is only ended.
+    for (statement, times, out_of_date) in [
+        ("job_get", 2, false),
+        ("mailboxes_of", 1, false),
+        ("connections_of", 1, false),
+        ("lock_job", 1, false),
+        ("complete", 1, true),
+    ] {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(A.0, INBOX, vec![msg(1)]);
+        let job = ready(&db, &[A]).await;
+        db.store.start_preflight(db.me, job).await.unwrap();
+        if out_of_date {
+            let newer = "update jobs set preflight_no = preflight_no + 1 where id = $1";
+            sqlx::query(newer)
+                .bind(job)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let (relay, store) = Relay::store(&db).await;
+        relay.set(statement, times, Fate::Lost);
+        let stop = CancellationToken::new();
+        let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+        let run = tokio::spawn(engine.run(stop.clone()));
+        let done = "select state = 'done' from work where job_id = $1 and kind = 'preflight'";
+        let wait = async {
+            while !sqlx::query_scalar::<_, bool>(done)
+                .bind(job)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+            {
+                sleep(ms(20)).await;
+            }
+        };
+        let ended = timeout(ms(15_000), wait).await;
+        assert!(ended.is_ok(), "{statement}: the scan hangs");
+        stop.cancel();
+        run.await.unwrap();
+        assert_eq!(relay.met(), times, "{statement}");
+        let status = db.store.job(db.me, job).await.unwrap().status;
+        let expected = if out_of_date {
+            JobStatus::PreFlight
+        } else {
+            JobStatus::AwaitingApproval
+        };
+        assert_eq!(status, expected, "{statement}");
+    }
+}
+
 #[tokio::test]
 async fn silent_connections_give_their_places_in_the_pool_back() {
     // More than the pool has.

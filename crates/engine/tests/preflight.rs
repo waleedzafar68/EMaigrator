@@ -7,12 +7,14 @@ mod common;
 
 use std::{sync::Arc, time::Duration};
 
-use common::{Db, FAST, Fake, Log, Msg, account, db, engine, msg, ready, run_to_end, scope};
+use common::{
+    Db, FAST, Fake, Log, Msg, account, db, engine, engine_on, msg, ready, run_to_end, scope,
+};
 use emaigrator_connectors::{ConnectionSpec, ConnectorFactory, Connectors, ImapTls};
 use emaigrator_core::{
-    AuthMethod, ErrorClass, ErrorCode, Flags, FolderPath, GraphSettings, ImapSettings, IssueType,
-    ItemKind, JobStatus, LimitSettings, MailError, ProviderId, RetentionSettings, Side,
-    destination_limits,
+    AuthMethod, EngineSettings, ErrorClass, ErrorCode, Flags, FolderPath, GraphSettings,
+    ImapSettings, IssueType, ItemKind, JobStatus, LimitSettings, MailError, ProviderId,
+    RetentionSettings, Side, destination_limits,
 };
 use emaigrator_engine::{Engine, Job, NewConnection, Resolution, Scope, Timing, control};
 use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
@@ -910,6 +912,147 @@ async fn a_refused_sign_in_or_folder_list_ends_the_scan() {
             assert_eq!(items(&db, job).await, "done 1", "{call} {class:?}");
         }
     }
+}
+
+fn passing(class: ErrorClass) -> MailError {
+    MailError {
+        class,
+        code: ErrorCode::new("imap:later"),
+    }
+}
+
+/// How often the fake got this call.
+fn called(fake: &Fake, call: &str) -> usize {
+    fake.journal().iter().filter(|&c| c == call).count()
+}
+
+#[tokio::test]
+async fn passing_faults_cost_no_attempt() {
+    let (db, fake) = (db().await, Fake::new());
+    for folder in ["Inbox", "Sent", "Archive", "Projects"] {
+        fake.put(OLD, &[folder], vec![msg(1), msg(2)]);
+    }
+    let transient = passing(ErrorClass::Transient { retry_after: None });
+    let throttled = passing(ErrorClass::Throttled { retry_after: None });
+    let sign_in = format!("source {OLD}");
+    fake.fail(&sign_in, 1, transient.clone());
+    fake.fail("list_folders", 1, transient.clone());
+    // It breaks after one message, so a folder that does not start from zero counts 3.
+    fake.fail("list_messages Inbox before 2", 1, transient.clone());
+    fake.fail("list_messages Sent", 1, transient);
+    fake.fail("list_messages Archive", 3, throttled);
+    let job = ready(&db, &[A]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    assert_eq!(items(&db, job).await, "done 1");
+    assert_eq!(found.plan.unwrap().estimate.message_count, 8);
+    assert_eq!(called(&fake, &sign_in), 2);
+    for (folder, reads) in [("Inbox", 2), ("Sent", 2), ("Archive", 4), ("Projects", 1)] {
+        let call = format!("list_messages {folder}");
+        assert_eq!(called(&fake, &call), reads, "{folder}");
+    }
+}
+
+#[tokio::test]
+async fn the_fourth_passing_fault_of_one_call_uses_an_attempt() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, &["Inbox"], vec![msg(1)]);
+    let transient = passing(ErrorClass::Transient { retry_after: None });
+    fake.fail("list_messages Inbox", 4, transient);
+    let job = ready(&db, &[A]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    // A long wait for the next attempt, so that the item is seen while it waits.
+    let timing = Timing {
+        unit_waits: [Duration::from_secs(60); 4],
+        ..FAST
+    };
+    let settings = EngineSettings::default();
+    let running = start(engine_on(&db.store, &fake, settings, timing));
+    until("the end of the try", async || {
+        items(&db, job).await == "ready 1" || job_of(&db, job).await.status != JobStatus::PreFlight
+    })
+    .await;
+    running.stop().await;
+    assert_eq!(items(&db, job).await, "ready 1");
+    assert_eq!(job_of(&db, job).await.status, JobStatus::PreFlight);
+    assert_eq!(called(&fake, "list_messages Inbox"), 4);
+}
+
+/// Every write of this table fails until the trigger is dropped. The reads work.
+async fn refuse_writes(db: &Db, table: &str, when: &str) {
+    let text = format!(
+        "create function refuse() returns trigger language plpgsql
+             as $$ begin raise exception 'away'; end $$;
+         create trigger away before update on {table} for each row when ({when})
+             execute function refuse()"
+    );
+    sqlx::raw_sql(AssertSqlSafe(text))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+async fn allow_writes(db: &Db, table: &str) {
+    let text = format!("drop trigger away on {table}");
+    sqlx::raw_sql(AssertSqlSafe(text))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_scan_is_not_thrown_away_when_the_database_is_away_at_its_end() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, &["Inbox"], vec![msg(1)]);
+    let job = ready(&db, &[A]).await;
+    refuse_writes(&db, "jobs", "new.status = 'AwaitingApproval'").await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    until("the listing", async || {
+        called(&fake, "list_messages Inbox") > 0
+    })
+    .await;
+    sleep(ms(300)).await;
+    assert_eq!(job_of(&db, job).await.status, JobStatus::PreFlight);
+    allow_writes(&db, "jobs").await;
+    let found = ended(&db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    assert_eq!(items(&db, job).await, "done 1");
+    assert_eq!(called(&fake, "list_messages Inbox"), 1);
+}
+
+/// The heartbeat fails too, so the lease is given up and the end is not tried again.
+#[tokio::test]
+async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, &["Inbox"], vec![msg(1)]);
+    let job = ready(&db, &[A]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let block = fake.block("list_messages Inbox");
+    let log = Log::default();
+    let guard = log.catch();
+    let running = start(engine(&db, &fake));
+    block.reached().await;
+    refuse_writes(&db, "work", "true").await;
+    drop(block);
+    let tries = || {
+        log.text()
+            .matches("the end of a scan is not stored")
+            .count()
+    };
+    // Longer than `give_up`.
+    sleep(ms(1_500)).await;
+    let before = tries();
+    sleep(ms(500)).await;
+    assert!(before > 0, "the end was never tried");
+    assert_eq!(tries(), before, "tried without the lease");
+    running.stop().await;
+    drop(guard);
+    assert_eq!(job_of(&db, job).await.status, JobStatus::PreFlight);
 }
 
 /// The approved plan against the ledger of the run that follows it.
