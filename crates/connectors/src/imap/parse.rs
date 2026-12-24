@@ -116,25 +116,25 @@ pub fn is_unreadable(native: &str) -> bool {
 }
 
 /// The folders of a `LIST` answer, INBOX first. `native` is the name as the server wrote it, so
-/// that it goes back unchanged. A line that the library cannot read is a folder that cannot be
-/// read. `None` when not even its name is known.
+/// that it goes back unchanged. A line that the library cannot read is a folder of its own that
+/// cannot be read. `None` when not even its name can be guessed.
 pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
-    // The bytes of a name decide which folder it is.
+    // `native` decides which folder it is, because it tells a name from a guess.
     let mut found: Vec<(Vec<u8>, Folder)> = Vec::new();
-    let mut known: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
     let mut add = |name: Vec<u8>, folder: Folder| {
         // Two lines in one, and the second folder would be missing.
         if name.iter().any(|b| b"\r\n".contains(b)) {
             return None;
         }
-        if let Some((_, there)) = known.get(&name).and_then(|at| found.get_mut(*at)) {
+        if let Some((_, there)) = known.get(&folder.native).and_then(|at| found.get_mut(*at)) {
             there.selectable |= folder.selectable;
             if there.role == FolderRole::None {
                 there.role = folder.role;
             }
             return Some(());
         }
-        known.insert(name.clone(), found.len());
+        known.insert(folder.native.clone(), found.len());
         found.push((name, folder));
         Some(())
     };
@@ -182,7 +182,8 @@ pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
         let (separator, name) = name_in(rest)?;
         let folder = Folder {
             path: path_of(&name, separator),
-            native: unreadable(&name),
+            // The whole line. The name is a guess, and two folders may share it.
+            native: unreadable(rest),
             role: FolderRole::None,
             selectable: true,
             hidden: false,
@@ -192,7 +193,9 @@ pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
     }
 
     // A name without mail makes room for the folder that has its path.
-    let with_mail = found.iter().filter(|(_, folder)| folder.selectable);
+    let with_mail = found
+        .iter()
+        .filter(|(_, folder)| folder.selectable && !is_unreadable(&folder.native));
     let with_mail: HashSet<FolderPath> = with_mail.map(|(_, f)| f.path.clone()).collect();
     found.retain(|(_, folder)| folder.selectable || !with_mail.contains(&folder.path));
 
@@ -237,14 +240,22 @@ fn path_of(name: &[u8], separator: Option<char>) -> FolderPath {
     FolderPath(path)
 }
 
-/// `a//b` and `a/b` read the same, and so do two names with different lost letters. The first in
-/// the order of the bytes keeps the path, the next ones get ` (2)`, ` (3)`. So the result does not
-/// depend on the order of the server.
+/// `a//b` and `a/b` read the same, and so do two names with different lost letters. The inbox keeps
+/// the path, then a name that can be read, then the first in the order of the bytes. The next ones
+/// get ` (2)`, ` (3)`. So the result does not depend on the order of the server.
 fn part_equal_paths(found: &mut [(Vec<u8>, Folder)]) {
     let mut taken: HashSet<FolderPath> = found.iter().map(|(_, f)| f.path.clone()).collect();
     let mut last: HashMap<FolderPath, u32> = HashMap::new();
     let mut order: Vec<&mut (Vec<u8>, Folder)> = found.iter_mut().collect();
-    order.sort_by(|a, b| a.0.cmp(&b.0));
+    order.sort_by_cached_key(|(name, folder)| {
+        let native = &folder.native;
+        (
+            folder.role != FolderRole::Inbox,
+            is_unreadable(native),
+            name.clone(),
+            native.clone(),
+        )
+    });
     for (_, folder) in order {
         let number = last.entry(folder.path.clone()).or_default();
         *number += 1;

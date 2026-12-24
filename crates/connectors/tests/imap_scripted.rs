@@ -1037,6 +1037,116 @@ async fn a_folder_with_mail_goes_before_a_name_without() {
     }
 }
 
+/// The name in a damaged line is a guess. The folder that really has this name keeps its mail and
+/// its path, and the damaged line stays a folder of its own.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_folder_line_changes_no_other_folder() {
+    let mail = &b"* LIST () \"/\" Mail"[..];
+    for odd in [
+        &b"* LIST () \"/\" \"Mail\" of Ann\""[..],
+        b"* LIST () \"/\" {4}\r\nMail2025",
+    ] {
+        for lines in [[mail, odd], [odd, mail]] {
+            let (log, _guard) = Log::start();
+            let mut answer = lines.join(&b"\r\n"[..]);
+            answer.extend_from_slice(b"\r\n{tag} OK done\r\n");
+            let steps = signed_in([
+                Step::Cmd("LIST", answer),
+                cmd(
+                    "STATUS Mail ",
+                    "* STATUS Mail (MESSAGES 1)\r\n{tag} OK done\r\n",
+                ),
+                cmd(
+                    "EXAMINE Mail\r",
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n{tag} OK done\r\n",
+                ),
+                search(" 5"),
+                cmd("UID FETCH 5 ", &(line(1, 5) + "{tag} OK done\r\n")),
+            ]);
+            let source = Servers::new(vec![steps]).open().await.unwrap();
+            let folders = source.list_folders().await.unwrap();
+            assert_eq!(folders.len(), 2);
+            let find = |path: &str| folders.iter().find(|f| f.path.0 == [path]).unwrap();
+            let (good, bad) = (find("Mail"), find("Mail (2)"));
+            assert_eq!((good.native.as_str(), good.count), ("Mail", Some(1)));
+            let found: Vec<_> = source.list_messages(good, LIST).collect().await;
+            assert_eq!(meta(&found[0]).at, at(5));
+            rejected(&*source, bad).await;
+            assert!(log.text().contains("folders=1"), "{}", log.text());
+        }
+    }
+}
+
+/// The server has nothing under such a name. Its answer would mean that the folder is empty.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_folder_line_opens_no_name_without_mail() {
+    let name = &b"* LIST (\\Noselect) \"/\" \"a\""[..];
+    // It has the same path, and the guess `a` comes before it in the order of the bytes.
+    let longer = b"* LIST (\\Noselect) \"/\" a/";
+    let odd = b"* LIST () \"/\" \"a\" b\"";
+    // Two damaged lines with one guess are two folders.
+    let more = b"* LIST () \"/\" \"a\" c\"";
+    for lines in [
+        [name, odd, more],
+        [more, odd, name],
+        [longer, odd, more],
+        [more, odd, longer],
+    ] {
+        // No STATUS and no EXAMINE: the script has no step for them.
+        let mut answer = lines.join(&b"\r\n"[..]);
+        answer.extend_from_slice(b"\r\n{tag} OK done\r\n");
+        let source = Servers::new(vec![signed_in([Step::Cmd("LIST", answer)])]);
+        let source = source.open().await.unwrap();
+        let folders = source.list_folders().await.unwrap();
+        let mut found: Vec<_> = folders
+            .iter()
+            .map(|f| (f.path.0.join("|"), f.selectable, f.native.contains(" b")))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                ("a".to_owned(), false, false),
+                ("a (2)".to_owned(), true, true),
+                ("a (3)".to_owned(), true, false),
+            ]
+        );
+        for folder in folders.iter().filter(|f| f.selectable) {
+            rejected(&*source, folder).await;
+        }
+    }
+}
+
+async fn rejected(source: &dyn MailSource, folder: &Folder) {
+    let found: Vec<_> = source.list_messages(folder, LIST).collect().await;
+    assert_eq!(found.len(), 1);
+    check(
+        found[0].as_ref().unwrap_err(),
+        "imap:command-no",
+        ErrorClass::Rejected,
+    );
+}
+
+/// `/INBOX` comes first in the order of the bytes.
+#[tokio::test(start_paused = true)]
+async fn the_inbox_keeps_its_path() {
+    let lines: [&[u8]; 2] = [b"* LIST () \"/\" INBOX", b"* LIST () \"/\" /INBOX"];
+    for lines in [lines, [lines[1], lines[0]]] {
+        let folders = folders(&lines, 2).await;
+        let found: Vec<_> = folders
+            .iter()
+            .map(|f| (f.path.0.join("|"), f.native.as_str(), f.role))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("INBOX".to_owned(), "INBOX", FolderRole::Inbox),
+                ("INBOX (2)".to_owned(), "/INBOX", FolderRole::None),
+            ]
+        );
+    }
+}
+
 /// It cannot be read either, but it is clearly about something else.
 #[tokio::test(start_paused = true)]
 async fn an_odd_line_of_another_kind_disturbs_nothing() {
