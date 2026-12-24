@@ -278,6 +278,19 @@ fn a_header_line_of_blanks_continues_the_field_before_it() {
     );
     let (rest, _) = cut(&message, 1000);
     assert_eq!(rest, format!("{kept}{EMPTY_TEXT}"));
+
+    // The library also ends the headers at a line such as CR CR LF.
+    let message = format!(
+        "From: a@example.com\r\r\nContent-Type: application/pdf\r\r\n\
+         Subject: last\r\r\n\r\r\n{}",
+        "x".repeat(3000)
+    );
+    let (rest, _) = cut(&message, 1000);
+    assert_eq!(
+        rest,
+        format!("From: a@example.com\r\r\nSubject: last\r\r\n{EMPTY_TEXT}")
+    );
+    assert_eq!(body_text(&raw(&rest)), "");
 }
 
 #[test]
@@ -420,6 +433,32 @@ fn a_part_with_a_doubled_mime_field_is_not_cut() {
         SplitError::StillTooLarge.to_string(),
         "cannot be cut small enough"
     );
+    // A boundary is case-sensitive, so these two name different ones.
+    let boundaries = format!(
+        "Content-Type: multipart/mixed; boundary=\"B1\"\r\n{}",
+        mixed(&[TEXT, &file])
+    );
+    assert_eq!(failure(&boundaries, 1000), Some(SplitError::StillTooLarge));
+
+    // The same field twice with one value is read the same by everyone.
+    let twice = encoded(
+        "base64\r\ncontent-transfer-encoding:BASE64 ",
+        &"JVBERi0x".repeat(500),
+    );
+    let pdf_bytes = "%PDF-1".repeat(500);
+    let outer = [
+        "",
+        "Content-Transfer-Encoding: 7bit\r\nContent-Transfer-Encoding: 7bit\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b1\"\r\n",
+    ];
+    for head in outer {
+        let message = format!("{head}{}", mixed(&[TEXT, &twice]));
+        let (rest, cut_parts) = cut(&message, 1000);
+        assert_eq!(rest, format!("{head}{}", mixed(&[TEXT])));
+        assert_eq!(cut_parts[0].bytes, pdf_bytes.as_bytes());
+        let found = parts(&raw(&message), &attachments(&raw(&message)));
+        assert_eq!(found[0].bytes, pdf_bytes.as_bytes());
+    }
 }
 
 /// These results are part of stored identity keys. A change here, also by an update of a

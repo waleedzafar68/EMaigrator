@@ -141,7 +141,7 @@ pub fn body_text(raw: &RawMessage) -> String {
 
 /// The boundaries of the outer message, when its offsets can be trusted. `None` when a limit of
 /// the parser was reached, a part does not start after its own boundary line, or a part has a
-/// MIME field twice and is read in another way by other readers.
+/// MIME field twice with two values and is read in another way by other readers.
 fn trusted_boundaries<'m>(msg: &'m Message<'_>) -> Option<Boundaries<'m>> {
     // Past a limit of the parser one part can swallow all that follows it.
     if msg
@@ -156,7 +156,7 @@ fn trusted_boundaries<'m>(msg: &'m Message<'_>) -> Option<Boundaries<'m>> {
         .filter_map(|p| Some((p.id(), p.boundary()?)))
         .collect();
     let trusted = |p: MessagePart<'m>| {
-        !has_doubled_mime_field(&p)
+        !has_conflicting_mime_field(&p)
             && p.parent().is_none_or(|parent| {
                 let boundary = boundaries.get(&parent.id());
                 boundary.is_some_and(|b| boundary_line_start(msg.raw(), &p, b).is_some())
@@ -181,11 +181,22 @@ fn is_sealed_file(root: &MessagePart<'_>) -> bool {
         })
 }
 
-/// Readers disagree on which of two such fields counts.
-fn has_doubled_mime_field(p: &MessagePart<'_>) -> bool {
-    ["Content-Type", "Content-Transfer-Encoding"]
+/// Readers disagree on which of two such fields counts, unless both say the same. A boundary is
+/// case-sensitive, so only for the encoding does letter case not count.
+fn has_conflicting_mime_field(p: &MessagePart<'_>) -> bool {
+    [("Content-Type", false), ("Content-Transfer-Encoding", true)]
         .into_iter()
-        .any(|field| p.headers().all(field).nth(1).is_some())
+        .any(|(field, any_case)| {
+            let mut values = p.headers().all(field).map(|h| h.raw_value().trim_ascii());
+            let first = values.next().unwrap_or_default();
+            values.any(|value| {
+                if any_case {
+                    !value.eq_ignore_ascii_case(first)
+                } else {
+                    value != first
+                }
+            })
+        })
 }
 
 fn marked_attachment(p: &MessagePart<'_>) -> bool {
@@ -402,6 +413,15 @@ fn without_content_fields(headers: &[u8], newline: &str, empty_text: &str) -> Ve
         if keep {
             rest.extend_from_slice(line);
         }
+    }
+    // The parser also ends the headers at a line such as CR CR LF. It must not stay before ours.
+    while let Some(line) = rest
+        .split_inclusive(|&b| b == b'\n')
+        .next_back()
+        .filter(|line| line.trim_ascii().is_empty())
+    {
+        let kept = rest.len() - line.len();
+        rest.truncate(kept);
     }
     if !rest.is_empty() && !rest.ends_with(b"\n") {
         rest.extend_from_slice(newline.as_bytes());
