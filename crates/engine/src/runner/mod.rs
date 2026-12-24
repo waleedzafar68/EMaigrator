@@ -108,7 +108,7 @@ impl Engine {
     /// `Err`: no round has worked for ten leases. The process must start again.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) -> R<()> {
         let work = self.in_time(&stop, self.work(None, &stop));
-        // Only here: a command for one job deletes nothing that is old (OPS-NEW-15).
+        // Only here: a command for one job deletes no old record (OPS-NEW-15).
         let old = retention::keep(&self.store, self.retention, &stop);
         let (ended, ()) = tokio::join!(work, old);
         ended.map_or(Ok(()), |ended| ended.map(drop))
@@ -118,6 +118,11 @@ impl Engine {
     /// items is leased, or when `stop` fires. `Err` as in `run`.
     pub async fn run_job(self: Arc<Self>, job: Uuid, stop: CancellationToken) -> R<JobStatus> {
         let work = async {
+            // The command line has no loop, and the 30 days of a job left alone are a promise.
+            if let Err(error) = self.in_lease(retention::old_secrets(&self.store)).await {
+                let code = sql_state(&error);
+                tracing::warn!(code, "old secrets stay for now: {error}");
+            }
             let status = self.in_lease(self.status(job)).await?;
             if !is_active(status) {
                 return Err(StoreError::InvalidState(status));

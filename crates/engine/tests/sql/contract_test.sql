@@ -107,6 +107,10 @@ delete from folders where id = :tid;
 begin; execute lock_job(:J); execute pause(:J); execute hold(:J); commit;
 execute release(:'d_id', :B);
 select pg_temp.ok((select state = 'held' and attempt = 0 from work where id = :'d_id'), 'release after pause parks the item');
+insert into work (id, kind, lane, job_id, run_no, max_attempts, state, lease_token, lease_owner, lease_until) values (gen_random_uuid(), 'email', 'probe', :J, 1, 5, 'leased', :A, 'w1', now() + interval '1 minute') returning id as p_id \gset
+execute release(:'p_id', :A);
+select pg_temp.ok((select state = 'ready' from work where id = :'p_id'), 'a mail that is given back during a pause is not parked');
+delete from work where id = :'p_id';
 execute claim(:A, 'w1', 60, null);
 select pg_temp.ok((select count(*) = 0 from work where state = 'leased'), 'nothing is claimable while paused');
 begin; execute lock_job(:J); execute resume(:J); execute unhold(:J); commit;
@@ -196,8 +200,10 @@ execute start_run(:J, 'migrate', '{Completed,Partial,Failed,Cancelled}');
 select pg_temp.ok((select status = 'Failed' from jobs), 'a job without its ledger can never run again');
 
 -- cancelled before the first run
-update jobs set status = 'AwaitingApproval', run_no = 0, data_deleted_at = null, desired_state = 'run'; update mailboxes set status = 'Pending', finished_at = null;
-begin; execute lock_job(:J); execute cancel(:J); execute cancel_unstarted(:J); commit;
+update jobs set status = 'AwaitingApproval', run_no = 0, data_deleted_at = null, desired_state = 'run', keep_secrets_until = now() + interval '1 day'; update mailboxes set status = 'Pending', finished_at = null;
+insert into credentials (id, job_id, side, sealed) values (gen_random_uuid(), :J, 'to', '\x04');
+begin; execute lock_job(:J); execute cancel(:J); execute cancel_unstarted(:J); execute drop_secrets(:J); commit;
+select pg_temp.ok((select count(*) = 0 from credentials), 'a job that never ran keeps no secret, also with a keep date');
 select pg_temp.ok((select status = 'Cancelled' from jobs) and (select count(*) = 2 from mailboxes where status = 'Cancelled'), 'a cancel before the approval closes every mailbox');
 execute start_run(:J, 'migrate', '{Completed,Partial,Failed,Cancelled}');
 select pg_temp.ok((select status = 'Cancelled' from jobs), 'a job that was never approved cannot be run again');

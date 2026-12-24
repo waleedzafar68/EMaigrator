@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare old_subjects(int)\n-- Skips a row that a run holds: it takes it in its next round, and the two never wait for each other.\nupdate ledger set subject = null where id in (\n    select id from ledger where subject is not null and updated_at < now() - make_interval(days => $1)\n    for update skip locked)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e5f4448fd38a0f8f27afb207904ab608ec1dfc5ed857e7469e7bc14794463522"
+}

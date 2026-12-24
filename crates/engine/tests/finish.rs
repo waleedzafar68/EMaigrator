@@ -8,11 +8,18 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{
-    Db, Fake, account, approved, awaiting, db, engine, finished, graph, imap, msg, ready,
-    run_to_end, scope, snapshot, store,
+    Db, FAST, Fake, Log, account, approved, awaiting, db, engine, finished, graph, imap, msg,
+    ready, run_to_end, scope, snapshot, store,
 };
-use emaigrator_core::{Access, ErrorCode, FolderPath, JobStatus, MailboxStatus, RetentionSettings};
-use emaigrator_engine::{Page, Scope, StoreError, sweep};
+use emaigrator_core::{
+    Access, EngineSettings, ErrorClass, ErrorCode, FolderPath, JobStatus, MailError, MailboxStatus,
+    RetentionSettings,
+};
+use emaigrator_engine::{
+    Engine, LEASE, Page, Scope, StoreError,
+    control::{self, End},
+    queue, sweep,
+};
 use sqlx::AssertSqlSafe;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -89,6 +96,45 @@ async fn renew(db: &Db, job: Uuid) {
     }
 }
 
+/// A sign-in or a message that the server refuses for good.
+fn refused() -> MailError {
+    MailError {
+        class: ErrorClass::Fatal,
+        code: ErrorCode::new("imap:auth-failed"),
+    }
+}
+
+/// The secrets of this finished job are due.
+async fn due(db: &Db, job: Uuid) {
+    renew(db, job).await;
+    let passed = "update jobs set keep_secrets_until = now() - interval '1 minute' where id = $1";
+    sql(db, passed, job).await;
+    let stored =
+        "update credentials set created_at = now() - interval '100 days' where job_id = $1";
+    sql(db, stored, job).await;
+}
+
+/// Each statement of this kind fails from now on, until `allow`.
+async fn refuse(db: &Db, event: &str) {
+    let trigger = format!(
+        "create or replace function refuse() returns trigger language plpgsql as
+            $$ begin raise exception 'no'; end $$;
+         create trigger refuse before {event} execute function refuse();"
+    );
+    sqlx::raw_sql(AssertSqlSafe(trigger))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+async fn allow(db: &Db, table: &str) {
+    let drop = format!("drop trigger refuse on {table}");
+    sqlx::query(AssertSqlSafe(drop))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
 async fn status(db: &Db, job: Uuid) -> JobStatus {
     db.store.job(db.me, job).await.unwrap().status
 }
@@ -144,6 +190,25 @@ async fn g24_secrets_are_deleted_when_the_job_ends() {
     sql(&db, passed, kept).await;
     sweep_now(&db).await;
     assert_eq!(secrets(&db, kept).await, "0");
+
+    // A run that is being started keeps its secrets: the sweep comes between the check and the commit.
+    due(&db, kept).await;
+    let hold = "create function held() returns trigger language plpgsql as
+            $$ begin perform pg_advisory_xact_lock(1); return new; end $$;
+        create trigger held before insert on work for each row execute function held();";
+    sqlx::raw_sql(hold).execute(&db.pool).await.unwrap();
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("select pg_advisory_xact_lock(1)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (store, me) = (db.store.clone(), db.me);
+    let rerun = tokio::spawn(async move { store.rerun(me, kept).await });
+    waits_for_a_lock(&db).await;
+    sweep_now(&db).await;
+    gate.commit().await.unwrap();
+    assert_eq!(rerun.await.unwrap().unwrap().status, JobStatus::Running);
+    assert_eq!(secrets(&db, kept).await, "2");
 }
 
 #[tokio::test]
@@ -220,6 +285,33 @@ async fn a_job_left_alone_loses_its_secrets_after_30_days() {
     sql(&db, stored, draft).await;
     sweep_now(&db).await;
     assert_eq!(secrets(&db, draft).await, "2");
+
+    // A Draft whose secret the sweep took must be given one again. The passwords of its pairs stay.
+    let batch = ready(&db, &[A, B]).await;
+    let stored = "update credentials set created_at = now() - interval '31 days'
+        where job_id = $1 and mailbox_id is null";
+    sql(&db, stored, batch).await;
+    sweep_now(&db).await;
+    assert_eq!(secrets(&db, batch).await, "1");
+    for connection in [imap(A.0), graph()] {
+        let mut silent = connection.clone();
+        silent.secret = None;
+        let kept = db.store.set_connection(db.me, batch, silent).await;
+        assert_not_ready(&kept, "VALIDATION_FAILED");
+        let saved = db.store.set_connection(db.me, batch, connection);
+        saved.await.unwrap();
+    }
+    assert_eq!(secrets(&db, batch).await, "3");
+    // Only the password of a pair is gone: the one of the connection is there to keep.
+    let stored = "update credentials set created_at = now() - interval '31 days'
+        where job_id = $1 and mailbox_id is not null";
+    sql(&db, stored, batch).await;
+    sweep_now(&db).await;
+    assert_eq!(secrets(&db, batch).await, "2");
+    let mut silent = imap(A.0);
+    silent.secret = None;
+    let kept = db.store.set_connection(db.me, batch, silent).await;
+    kept.unwrap();
 }
 
 /// Every ledger row of the job, as one hash.
@@ -258,14 +350,21 @@ async fn waits_for_a_lock(db: &Db) {
 
 #[tokio::test]
 async fn g85_old_ledger_rows_are_deleted_and_subjects_cleared() {
-    let (db, fake) = (db().await, mail(&[A.0, B.0, C.0]));
+    let (db, fake) = (db().await, mail(&[A.0, B.0, C.0, D.0]));
+    // Only the first job meets this: it ends Failed.
+    fake.fail("open Inbox 2", 1, refused());
     let mut jobs = Vec::new();
-    for pair in [A, B, C] {
+    for (pair, end) in [
+        (A, JobStatus::Failed),
+        (B, JobStatus::Completed),
+        (C, JobStatus::Completed),
+        (D, JobStatus::Completed),
+    ] {
         let job = with_scope(&db, &[pair], |scope| scope.store_subjects = true).await;
-        assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+        assert_eq!(run_to_end(&db, &fake, job).await, end);
         jobs.push(job);
     }
-    let [old, young, again] = jobs[..] else {
+    let [old, young, again, spare] = jobs[..] else {
         unreachable!()
     };
     let subjects = "select count(l.subject) from ledger l join mailboxes m on m.id = l.mailbox_id where m.job_id = $1";
@@ -283,7 +382,8 @@ async fn g85_old_ledger_rows_are_deleted_and_subjects_cleared() {
         sql(&db, &aged, young).await;
     }
 
-    // The third job ends anew between the list of old jobs and its turn.
+    // The third job ends anew between the list of old jobs and its turn. The due secrets are gone by then.
+    due(&db, young).await;
     let mut run = db.pool.begin().await.unwrap();
     sqlx::query("update jobs set finished_at = now() where id = $1")
         .bind(again)
@@ -293,6 +393,7 @@ async fn g85_old_ledger_rows_are_deleted_and_subjects_cleared() {
     let store = db.store.clone();
     let round = tokio::spawn(async move { sweep(&store, RetentionSettings::default()).await });
     waits_for_a_lock(&db).await;
+    assert_eq!(secrets(&db, young).await, "0");
     run.commit().await.unwrap();
     round.await.unwrap().unwrap();
 
@@ -309,26 +410,93 @@ async fn g85_old_ledger_rows_are_deleted_and_subjects_cleared() {
     let kept = "select string_agg(coalesce(l.subject, 'gone'), ', ' order by l.id) from ledger l
         join mailboxes m on m.id = l.mailbox_id where m.job_id = $1";
     assert_eq!(ask(&db, kept, young).await, "gone, Subject 2");
-    let young = db.store.job(db.me, young).await.unwrap();
-    assert!(young.data_deleted_at.is_none());
+    let found = db.store.job(db.me, young).await.unwrap();
+    assert!(found.data_deleted_at.is_none());
 
     assert_eq!(ledger_of(&db, again).await, all);
 
-    // A job that cannot be deleted does not keep the old secrets in the database.
-    let refuse = "create function refuse() returns trigger language plpgsql as
-            $$ begin raise exception 'no'; end $$;
-        create trigger refuse before update on jobs
-            for each row when (new.data_deleted_at is not null) execute function refuse();";
-    sqlx::raw_sql(refuse).execute(&db.pool).await.unwrap();
-    ended(&db, again, 91).await;
-    let passed = "update jobs set keep_secrets_until = now() - interval '1 minute' where id = $1";
-    sql(&db, passed, young.id).await;
-    let stored =
-        "update credentials set created_at = now() - interval '100 days' where job_id = $1";
-    sql(&db, stored, young.id).await;
+    // More days than PostgreSQL can count back are for ever.
+    let ever = i32::MAX as u32;
+    let settings = RetentionSettings {
+        log_days: ever,
+        ledger_days: ever,
+    };
+    sweep(&db.store, settings).await.unwrap();
+
+    no_part_waits_or_stops_another(&db, young, [again, spare]).await;
+}
+
+/// The parts of a sweep, each once held back or failing. `young`: a finished job with subjects that are
+/// not old enough to lose its ledger. `old_ones`: two jobs whose ledger is still there.
+async fn no_part_waits_or_stops_another(db: &Db, young: Uuid, old_ones: [Uuid; 2]) {
+    let [again, spare] = old_ones;
+    let subjects = "select count(l.subject) from ledger l join mailboxes m on m.id = l.mailbox_id where m.job_id = $1";
+
+    // A row that a run holds does not make the sweep wait, and keeps its subject for now.
+    let aged = "update ledger set subject = 'x', updated_at = now() - interval '31 days'
+        where mailbox_id in (select id from mailboxes where job_id = $1)";
+    sql(db, aged, young).await;
+    let mut listing = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "select l.id from ledger l join mailboxes m on m.id = l.mailbox_id where m.job_id = $1
+         order by l.id limit 1 for update of l",
+    )
+    .bind(young)
+    .execute(&mut *listing)
+    .await
+    .unwrap();
+    due(db, young).await;
+    let round = timeout(
+        Duration::from_secs(5),
+        sweep(&db.store, RetentionSettings::default()),
+    );
+    let round = round.await;
+    assert!(matches!(round, Ok(Ok(()))), "waits for a row: {round:?}");
+    assert_eq!(secrets(db, young).await, "0");
+    assert_eq!(ask(db, subjects, young).await, "1");
+    listing.rollback().await.unwrap();
+
+    // One old job that cannot be deleted does not keep the other one.
+    ended(db, again, 91).await;
+    ended(db, spare, 91).await;
+    let once = "create sequence tries;
+        create function once() returns trigger language plpgsql as
+            $$ begin if nextval('tries') = 1 then raise exception 'no'; end if; return new; end $$;
+        create trigger once before update on jobs
+            for each row when (new.data_deleted_at is not null) execute function once();";
+    sqlx::raw_sql(once).execute(&db.pool).await.unwrap();
     let round = sweep(&db.store, RetentionSettings::default()).await;
     assert!(round.is_err(), "{round:?}");
-    assert_eq!(secrets(&db, young.id).await, "0");
+    let left = [
+        rows(db, again, "ledger").await,
+        rows(db, spare, "ledger").await,
+    ];
+    assert_eq!(
+        left.iter().filter(|&left| left == "0").count(),
+        1,
+        "{left:?}"
+    );
+
+    // Each part of a sweep fails once, and the others are done. First the subjects.
+    ended(db, again, 91).await;
+    ended(db, spare, 91).await;
+    sql(db, aged, young).await;
+    due(db, young).await;
+    refuse(db, "update on ledger for each row").await;
+    let round = sweep(&db.store, RetentionSettings::default()).await;
+    assert!(round.is_err(), "{round:?}");
+    assert_eq!(secrets(db, young).await, "0");
+    assert_eq!(rows(db, again, "ledger").await, "0");
+    assert_eq!(rows(db, spare, "ledger").await, "0");
+    allow(db, "ledger").await;
+
+    // Then the secrets.
+    due(db, young).await;
+    refuse(db, "delete on credentials for each row").await;
+    assert_ne!(ask(db, subjects, young).await, "0");
+    let round = sweep(&db.store, RetentionSettings::default()).await;
+    assert!(round.is_err(), "{round:?}");
+    assert_eq!(ask(db, subjects, young).await, "0");
 }
 
 #[tokio::test]
@@ -339,6 +507,22 @@ async fn g97_purge_works_on_a_job_made_by_the_shipped_functions() {
     assert_eq!(secrets(&db, job).await, "3");
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     assert_eq!(secrets(&db, job).await, "0");
+
+    // The end of the first mailbox is not the end of the job.
+    let two = with_scope(&db, &[A, B], |scope| scope.keep_secrets_until = None).await;
+    let claim = async || {
+        let claimed = queue::claim(db.store.pool(), "w", LEASE, Some(two)).await;
+        claimed.unwrap().unwrap()
+    };
+    let (first, second) = (claim().await, claim().await);
+    control::end_mailbox(&db.store, &first, End::Done)
+        .await
+        .unwrap();
+    assert_eq!(secrets(&db, two).await, "3");
+    control::end_mailbox(&db.store, &second, End::Done)
+        .await
+        .unwrap();
+    assert_eq!(secrets(&db, two).await, "0");
 
     let cancelled = with_scope(&db, &[C, D], |scope| scope.keep_secrets_until = None).await;
     assert_eq!(secrets(&db, cancelled).await, "3");
@@ -356,13 +540,14 @@ async fn g97_purge_works_on_a_job_made_by_the_shipped_functions() {
 
 #[tokio::test]
 async fn ops_new_15_one_job_command_changes_no_old_row() {
-    let (db, fake) = (db().await, mail(&[A.0, B.0]));
+    let (db, fake) = (db().await, mail(&[A.0, B.0, C.0]));
     let old = with_scope(&db, &[A], |scope| scope.store_subjects = true).await;
     assert_eq!(run_to_end(&db, &fake, old).await, JobStatus::Completed);
     ended(&db, old, 91).await;
     let aged =
         "update ledger set updated_at = now() - interval '91 days' where $1::uuid is not null";
     sql(&db, aged, old).await;
+    due(&db, old).await;
     let before = ledger_of(&db, old).await;
     assert_ne!(before, "");
 
@@ -370,7 +555,7 @@ async fn ops_new_15_one_job_command_changes_no_old_row() {
     let store = store(&db.pool).await;
     store.migrate().await.unwrap();
     store.ready().await.unwrap();
-    let second = approved(&db, &[B]).await;
+    let second = with_scope(&db, &[B], |scope| scope.store_subjects = true).await;
     store.job(db.me, second).await.unwrap();
     store
         .jobs(db.me, None, None, Page::default())
@@ -380,8 +565,49 @@ async fn ops_new_15_one_job_command_changes_no_old_row() {
     let run = engine(&db, &fake).run_job(second, CancellationToken::new());
     assert_eq!(run.await.unwrap(), JobStatus::Completed);
     assert_eq!(ledger_of(&db, old).await, before);
+    // Its secrets are due, and no loop runs for the command line.
+    assert_eq!(secrets(&db, old).await, "0");
 
-    // `run` does sweep, and `stop` ends a sweep that waits.
+    // A command goes on when that fails.
+    due(&db, old).await;
+    refuse(&db, "delete on credentials for each row").await;
+    let third = approved(&db, &[C]).await;
+    let log = Log::default();
+    {
+        let _guard = log.catch();
+        let run = engine(&db, &fake).run_job(third, CancellationToken::new());
+        assert_eq!(run.await.unwrap(), JobStatus::Completed);
+    }
+    let log = log.text();
+    let warned = log.lines().filter(|line| line.contains("secrets stay"));
+    let warned: Vec<_> = warned.collect();
+    assert!(
+        warned.len() == 1 && warned[0].contains("WARN"),
+        "{warned:?}"
+    );
+    allow(&db, "credentials").await;
+
+    // `run` sweeps with the days of its settings, and `stop` ends a sweep that waits.
+    let configured = || {
+        let days = RetentionSettings {
+            log_days: 5,
+            ledger_days: 10,
+        };
+        let (engine, url) = (EngineSettings::default(), "http://localhost:8080".into());
+        Engine::with_timing(
+            db.store.clone(),
+            fake.clone(),
+            None,
+            engine,
+            days,
+            url,
+            FAST,
+        )
+    };
+    ended(&db, old, 11).await;
+    let aged = "update ledger set updated_at = now() - interval '6 days'
+        where mailbox_id in (select id from mailboxes where job_id = $1)";
+    sql(&db, aged, second).await;
     let mut holder = db.pool.begin().await.unwrap();
     sqlx::query("select id from jobs where id = $1 for update")
         .bind(old)
@@ -389,7 +615,7 @@ async fn ops_new_15_one_job_command_changes_no_old_row() {
         .await
         .unwrap();
     let stop = CancellationToken::new();
-    let run = tokio::spawn(engine(&db, &fake).run(stop.clone()));
+    let run = tokio::spawn(configured().run(stop.clone()));
     waits_for_a_lock(&db).await;
     stop.cancel();
     let ended = timeout(Duration::from_secs(5), run).await;
@@ -397,7 +623,7 @@ async fn ops_new_15_one_job_command_changes_no_old_row() {
     holder.rollback().await.unwrap();
 
     let stop = CancellationToken::new();
-    let run = tokio::spawn(engine(&db, &fake).run(stop.clone()));
+    let run = tokio::spawn(configured().run(stop.clone()));
     let swept = async {
         while rows(&db, old, "ledger").await != "0" {
             sleep(Duration::from_millis(10)).await;
@@ -407,6 +633,10 @@ async fn ops_new_15_one_job_command_changes_no_old_row() {
     swept.expect("`run` never swept");
     stop.cancel();
     run.await.unwrap().unwrap();
+    assert_eq!(rows(&db, second, "ledger").await, "2");
+    let subjects = "select count(l.subject) from ledger l join mailboxes m on m.id = l.mailbox_id
+        where m.job_id = $1";
+    assert_eq!(ask(&db, subjects, second).await, "0");
 }
 
 #[tokio::test]
@@ -466,7 +696,7 @@ async fn mails(db: &Db, job: Uuid) -> (String, String) {
 
 #[tokio::test]
 async fn each_run_queues_one_finish_mail() {
-    let (db, fake) = (db().await, mail(&[A.0]));
+    let (db, fake) = (db().await, mail(&[A.0, B.0]));
     let job = approved(&db, &[A]).await;
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     assert_eq!(mails(&db, job).await, ("1 Completed".into(), "1".into()));
@@ -475,9 +705,32 @@ async fn each_run_queues_one_finish_mail() {
     let both = "1 Completed, 2 Completed";
     assert_eq!(mails(&db, job).await, (both.into(), "2".into()));
 
-    let never = ready(&db, &[B]).await;
-    awaiting(&db, never, vec![]).await;
-    db.store.cancel(db.me, never).await.unwrap();
-    assert_eq!(status(&db, never).await, JobStatus::Cancelled);
-    assert_eq!(mails(&db, never).await, (String::new(), "0".into()));
+    // Never ran: a keep date is of no use to it, and there is no mail.
+    for (pair, scanned) in [(B, true), (C, false)] {
+        let never = ready(&db, &[pair]).await;
+        if scanned {
+            awaiting(&db, never, vec![]).await;
+        } else {
+            db.store.start_preflight(db.me, never).await.unwrap();
+        }
+        assert_eq!(secrets(&db, never).await, "2");
+        db.store.cancel(db.me, never).await.unwrap();
+        assert_eq!(status(&db, never).await, JobStatus::Cancelled);
+        assert_eq!(secrets(&db, never).await, "0");
+        assert_eq!(mails(&db, never).await, (String::new(), "0".into()));
+    }
+
+    // A run that is cancelled: the mail says so, and the keep date holds.
+    let stopped = approved(&db, &[D]).await;
+    db.store.cancel(db.me, stopped).await.unwrap();
+    assert_eq!(status(&db, stopped).await, JobStatus::Cancelled);
+    assert_eq!(secrets(&db, stopped).await, "2");
+    let cancelled = ("1 Cancelled".into(), "1".into());
+    assert_eq!(mails(&db, stopped).await, cancelled);
+
+    fake.fail("source b@old.example.com", usize::MAX, refused());
+    let failed = with_scope(&db, &[B], |scope| scope.keep_secrets_until = None).await;
+    assert_eq!(run_to_end(&db, &fake, failed).await, JobStatus::Failed);
+    assert_eq!(secrets(&db, failed).await, "0");
+    assert_eq!(mails(&db, failed).await, ("1 Failed".into(), "1".into()));
 }

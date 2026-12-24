@@ -13,7 +13,7 @@ use crate::{
     Job, Store, StoreError,
     control::{begin, commit, lowercase, ring, stop},
     jobs::word,
-    secrets::{column, keeps_secret, put_credential},
+    secrets::{column, keeps_secret, missing, put_credential},
     store::decode,
 };
 
@@ -140,8 +140,13 @@ impl Store {
         let kept = old
             .as_ref()
             .is_some_and(|(old, method)| keeps_secret((old, *method), (&spec, auth)));
-        if secret.is_none() && !kept {
-            return Err(REFUSED);
+        if secret.is_none() {
+            // The sweep takes the secret of a Draft of 30 days. Then there is nothing to keep.
+            let all = missing(&mut tx, job).await?;
+            let gone = all.iter().any(|m| m.side == side && m.mailbox.is_none());
+            if !kept || gone {
+                return Err(REFUSED);
+            }
         }
         // Unchanged: the result of its test stays.
         if secret.is_some() || old.is_none_or(|old| old != (spec.clone(), auth)) {
