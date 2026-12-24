@@ -548,6 +548,10 @@ fn router(shared: Arc<Shared>) -> Router {
             post(permanent_delete),
         )
         .route(
+            &at("/mailFolders/{folder}/messages/{id}/permanentDelete"),
+            post(permanent_delete_in),
+        )
+        .route(
             &at("/messages/{id}/attachments"),
             get(list_attachments).post(add_attachment),
         )
@@ -1016,11 +1020,37 @@ async fn permanent_delete(
     body: Bytes,
 ) -> Reply {
     // learn.microsoft.com/graph/api/message-permanentdelete: no request body.
+    purge(&shared, &user, None, &id, &headers, &body)
+}
+
+async fn permanent_delete_in(
+    State(shared): State<Arc<Shared>>,
+    Path((user, folder, id)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    purge(&shared, &user, Some(&folder), &id, &headers, &body)
+}
+
+fn purge(
+    shared: &Shared,
+    user: &str,
+    folder: Option<&str>,
+    id: &str,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Reply {
     if !body.is_empty() {
         return Err(bad("this call takes no body"));
     }
-    shared.with(&user, |mailbox| {
-        let at = mailbox.position(&id, immutable(&headers))?;
+    shared.with(user, |mailbox| {
+        let at = mailbox.position(id, immutable(headers))?;
+        // Assumed: the page lists this address, and does not say that the folder is checked.
+        if let Some(folder) = folder
+            && mailbox.folder(folder)?.id != mailbox.messages[at].folder
+        {
+            return Err(missing("the message"));
+        }
         // The page: "places it in the purges folder". No page says that its id is unknown then.
         PURGES.clone_into(&mut mailbox.messages[at].folder);
         Ok(done(204))

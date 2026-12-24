@@ -782,6 +782,22 @@ async fn delete_moves_to_deleted_items_and_permanent_delete_hides() {
 }
 
 #[tokio::test]
+async fn a_removal_that_names_a_folder_finds_only_what_is_there() {
+    let graph = start().await;
+    let id = graph.draft().await;
+    let remove = |folder| {
+        let url = format!("/mailFolders/{folder}/messages/{id}/permanentDelete");
+        let request = graph.call(Method::POST, &url);
+        read(request.header(IMMUTABLE.0, IMMUTABLE.1))
+    };
+    let (status, body) = remove("inbox").await;
+    assert_eq!((status, code(&body)), (404, "ErrorItemNotFound"));
+    assert_eq!(graph.fake.folder(USER, &["Drafts"]).len(), 1);
+    assert_eq!(remove("drafts").await.0, 204);
+    assert_eq!(graph.fake.folder(USER, &["Drafts"]).len(), 0);
+}
+
+#[tokio::test]
 async fn one_secret_gets_a_token_and_a_call_needs_it() {
     let graph = start().await;
     let reply = token(&graph.http, &graph.base, "wrong").await;

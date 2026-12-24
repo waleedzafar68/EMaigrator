@@ -380,9 +380,10 @@ impl GraphMailbox {
         error
     }
 
-    /// Not DELETE: that would put half a message into Deleted Items.
+    /// Not DELETE: that would put half a message into Deleted Items. The address names Drafts, so
+    /// that a removal that comes late does not find a message that was moved since.
     async fn remove(&self, id: &str) -> Result<(), MailError> {
-        let path = format!("{}/permanentDelete", message(id));
+        let path = format!("/mailFolders/drafts{}/permanentDelete", message(id));
         let first = self.drafts().leaving.insert(id.to_owned());
         match self.call(Method::POST, &path, Body::Empty).await {
             Ok(_) => {
@@ -392,8 +393,9 @@ impl GraphMailbox {
                 Ok(())
             }
             Err(error) => not_there(error).inspect_err(|error| {
-                // A refusal is about its own request. An earlier one can still come.
-                if first && !matches!(error.class, ErrorClass::Transient { .. }) {
+                // A refusal is about its own request. An earlier one can still come, and so can one
+                // that was only put off.
+                if first && matches!(error.class, ErrorClass::Rejected | ErrorClass::Fatal) {
                     self.drafts().leaving.remove(id);
                 }
             }),

@@ -948,6 +948,70 @@ async fn a_draft_whose_removal_can_still_come_is_not_done() {
 }
 
 #[tokio::test]
+async fn a_removal_that_was_put_off_can_still_come() {
+    const REMOVE: &str = "POST /permanentDelete";
+    let mail = Mail::small();
+    let retry_after = Some(Duration::ZERO);
+    for fault in [
+        Fault::ApplyThenStatus(503, "0".into()),
+        Fault::StatusWithRetryAfter(503, "0".into()),
+    ] {
+        let done_at_once = matches!(fault, Fault::ApplyThenStatus(..));
+        let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+        // Here a late removal finds the message also after it is finished.
+        let to = drafts_of(&setup).await;
+        let late = Fault::Delay(Duration::from_millis(1200));
+        setup.fake.fault(PATCH, 1, late);
+        setup.fake.fault(REMOVE, 1, fault);
+        let done = write(&setup.mailbox, &to, &mail, Attempt::First, &notes).await;
+        assert_error(done, "graph:timeout", TRANSIENT);
+        let first = notes.last().unwrap();
+        let done = write(&setup.mailbox, &to, &mail, notes.repeat(), &notes).await;
+        let class = ErrorClass::Throttled { retry_after };
+        assert_error(done, "graph:503:ServiceUnavailable", class);
+        // The late PATCH gives the draft our key, when it is still there.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let keyed = setup.drafts().iter().any(|m| m.migration_key.is_some());
+        assert_eq!(keyed, !done_at_once);
+
+        let done = write(&setup.mailbox, &to, &mail, notes.repeat(), &notes).await;
+        // Now the server does the removal that it had put off.
+        if setup.drafts().iter().any(|m| m.id == first.0) {
+            setup.fake.remove(USER, &["Drafts"], &first.0);
+        }
+        let there = setup.drafts();
+        assert_eq!(there.len(), 1, "at once: {done_at_once}");
+        assert_eq!(there[0].migration_key, Some(mail.key.to_hex()));
+        assert_eq!(there[0].id, created(done).0);
+        setup.assert_nothing_deleted();
+    }
+}
+
+#[tokio::test]
+async fn a_removal_from_an_earlier_run_does_not_reach_a_moved_message() {
+    let late = |millis| Fault::Delay(Duration::from_millis(millis));
+    let mail = Mail::small();
+    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+    setup.fake.fault(PATCH, 1, late(1200));
+    setup.fake.fault("POST /permanentDelete", 1, late(2000));
+    let done = setup.write(&mail, Attempt::First, &notes).await;
+    assert_error(done, "graph:timeout", TRANSIENT);
+    let done = setup.write(&mail, notes.repeat(), &notes).await;
+    assert_error(done, "graph:timeout", TRANSIENT);
+    while setup.drafts()[0].migration_key.is_none() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The next run knows nothing of the removal.
+    let next = open(&setup.fake.urls(), SHORT);
+    let id = notes.last().unwrap();
+    let done = write(&next, &setup.to, &mail, notes.repeat(), &notes).await;
+    assert_eq!(done, Ok(Written::AlreadyThere(id)));
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    setup.assert_clean(1);
+}
+
+#[tokio::test]
 async fn an_empty_id_cannot_be_read() {
     for at in ["/messages", "/move"] {
         let (urls, seen) = scripted(move |method, path| match method.as_str() {
@@ -1444,7 +1508,7 @@ async fn a_repeat_asks_by_encoded_ids() {
     assert!(seen[0].contains("/mailFolders/F%2F1%3D/messages?"));
     assert!(seen[1].contains("/mailFolders/drafts/messages?"));
     assert!(seen[2].contains("/messages/a%2Fb%2Bc%3D?"));
-    assert!(seen[4].ends_with("/messages/a%2Fb%2Bc%3D/permanentDelete"));
+    assert!(seen[4].ends_with("/mailFolders/drafts/messages/a%2Fb%2Bc%3D/permanentDelete"));
 }
 
 #[tokio::test]
