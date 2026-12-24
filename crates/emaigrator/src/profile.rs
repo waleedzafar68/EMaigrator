@@ -1,0 +1,302 @@
+//! The profile of one migration, a JSON file. No error repeats a value of it: a secret may stand in the wrong place.
+
+use std::{collections::BTreeMap, io::ErrorKind, path::Path};
+
+use emaigrator_connectors::{ConnectionSpec, providers};
+use emaigrator_core::{Account, AuthMethod, FolderPath, ProviderId, Side};
+use emaigrator_engine::{Pair, Scope};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use time::{
+    Date, OffsetDateTime,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
+
+use crate::cli::Failure;
+
+const SECRET_WORDS: [&str; 6] = ["password", "secret", "token", "apikey", "key", "credential"];
+
+/// One side, checked. Without its secret.
+#[derive(Clone, Debug)]
+pub struct Connection {
+    pub side: Side,
+    pub auth: AuthMethod,
+    pub spec: ConnectionSpec,
+    pub account: Account,
+}
+
+/// The file, read but not checked: `connect test` needs only one side of it.
+#[derive(Debug)]
+pub struct Profile(Map<String, Value>);
+
+#[derive(Deserialize)]
+#[serde(expecting = "an object")]
+struct RawConnection {
+    provider: String,
+    auth: String,
+    #[serde(default)]
+    settings: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "an object")]
+struct RawScope {
+    #[serde(default)]
+    isbatch: bool,
+    #[serde(default)]
+    pairs: Vec<RawPair>,
+    includefolders: Option<Vec<RawPath>>,
+    excludefolders: Option<Vec<RawPath>>,
+    since: Option<String>,
+    before: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "an object")]
+struct RawPair {
+    sourcemailbox: String,
+    destmailbox: String,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a list of folder names, or a text such as Projects/2024"
+)]
+enum RawPath {
+    List(Vec<String>),
+    Text(String),
+}
+
+impl Profile {
+    pub fn read(file: Option<&Path>) -> Result<Self, Failure> {
+        let file =
+            file.ok_or_else(|| Failure::config("No --profile specified. Pass --profile <path>."))?;
+        let shown = full(file);
+        let text = std::fs::read_to_string(file).map_err(|error| {
+            Failure::config(match error.kind() {
+                ErrorKind::NotFound => format!("Profile file not found: {shown}"),
+                _ => format!("Profile file cannot be read: {shown}: {error}"),
+            })
+        })?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, Failure> {
+        // These errors name a place in the file and quote nothing of it.
+        let value = serde_json::from_str(text).map_err(|error| invalid(&error.to_string()))?;
+        let top = match lowered(value) {
+            Value::Object(top) => top,
+            Value::Null => return Err(Failure::config("Profile file deserialized to null.")),
+            _ => return Err(invalid("expected an object")),
+        };
+        for side in ["from", "to"] {
+            let settings = top.get(side).and_then(|side| side.get("settings"));
+            for key in settings
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(Map::keys)
+            {
+                let lower = key.to_lowercase();
+                if SECRET_WORDS.iter().any(|word| lower.contains(word)) {
+                    return Err(Failure::config(format!(
+                        "Profile setting '{key}' looks like a secret. Secrets must NOT be stored in the profile file. \
+                         Pass them via an environment variable (EMAIGRATOR_SECRET_FROM / _TO) or the secure interactive \
+                         prompt instead."
+                    )));
+                }
+            }
+        }
+        Ok(Self(top))
+    }
+
+    pub fn connection(&self, side: Side) -> Result<Connection, Failure> {
+        let name = match side {
+            Side::From => "from",
+            Side::To => "to",
+        };
+        let raw: RawConnection = self.part(name)?;
+        let id = &raw.provider;
+        let known = ProviderId::deserialize(Value::from(id.to_lowercase())).ok();
+        let info = known.and_then(|id| providers().iter().find(|info| info.id == id));
+        let Some(info) = info else {
+            return Err(Failure::config(format!(
+                "No connector plugin registered for provider '{id}'."
+            )));
+        };
+        let fits = match side {
+            Side::From => info.can_be_source,
+            Side::To => info.can_be_destination,
+        };
+        if !fits {
+            return Err(wrong(
+                name,
+                &format!("provider: {id} does not work on this side yet"),
+            ));
+        }
+        let methods = info.supported_auth.iter().copied();
+        let named = |auth: &AuthMethod| format!("{auth:?}").eq_ignore_ascii_case(&raw.auth);
+        let Some(auth) = methods.clone().find(named) else {
+            let works: Vec<_> = methods.map(|auth| format!("{auth:?}")).collect();
+            let works = works.join(" or ");
+            return Err(wrong(
+                name,
+                &format!("auth: this sign-in method does not work here, use {works}"),
+            ));
+        };
+        let spec = ConnectionSpec::parse(info.id, auth, &raw.settings).map_err(|fields| {
+            let problems = fields
+                .iter()
+                .map(|(field, texts)| format!("{field}: {}", texts.join(" ")));
+            wrong(name, &problems.collect::<Vec<_>>().join(" "))
+        })?;
+        let account = spec.default_account().cloned().ok_or_else(|| {
+            wrong(
+                name,
+                "accountEmail: Missing required setting 'accountEmail'.",
+            )
+        })?;
+        Ok(Connection {
+            side,
+            auth,
+            spec,
+            account,
+        })
+    }
+
+    /// Exactly one pair, the two accounts of the connections. 08.1 takes more.
+    pub fn scope(&self, from: &Connection, to: &Connection) -> Result<Scope, Failure> {
+        let raw: RawScope = self.part("scope")?;
+        let [pair] = &raw.pairs[..] else {
+            let count = raw.pairs.len();
+            return Err(wrong(
+                "scope",
+                &format!("pairs: exactly one pair of mailboxes is needed, here are {count}"),
+            ));
+        };
+        for (name, address, connection) in [
+            ("sourceMailbox", &pair.sourcemailbox, from),
+            ("destMailbox", &pair.destmailbox, to),
+        ] {
+            if !connection
+                .account
+                .as_str()
+                .eq_ignore_ascii_case(address.trim())
+            {
+                let side = if connection.side == Side::From {
+                    "from"
+                } else {
+                    "to"
+                };
+                let problem =
+                    format!("pairs: {name} must be the accountEmail of the settings in {side}");
+                return Err(wrong("scope", &problem));
+            }
+        }
+        let (since, before) = (moment("since", raw.since)?, moment("before", raw.before)?);
+        if since
+            .zip(before)
+            .is_some_and(|(since, before)| since >= before)
+        {
+            return Err(wrong("scope", "since: must be earlier than before"));
+        }
+        let store_subjects = match self.0.get("storesubjects") {
+            None => false,
+            Some(_) => self.part("storesubjects")?,
+        };
+        Ok(Scope {
+            is_batch: raw.isbatch,
+            pairs: vec![Pair {
+                source: from.account.clone(),
+                dest: to.account.clone(),
+                source_secret: None,
+            }],
+            include: paths("includeFolders", raw.includefolders)?,
+            exclude: paths("excludeFolders", raw.excludefolders)?,
+            since,
+            before,
+            store_subjects,
+            keep_secrets_until: None,
+            typed_for: None,
+        })
+    }
+
+    fn part<T: DeserializeOwned>(&self, name: &str) -> Result<T, Failure> {
+        let value = self.0.get(name).cloned();
+        let value = value.ok_or_else(|| invalid(&format!("missing field `{name}`")))?;
+        T::deserialize(value).map_err(|error| {
+            // `invalid type: string "hunter2", expected a boolean`: only the end holds no value.
+            let text = error.to_string();
+            let safe = match text.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("expected {expected}"),
+                None => text,
+            };
+            invalid(&format!("{name}: {safe}"))
+        })
+    }
+}
+
+/// For a person who looks for the file.
+pub(crate) fn full(file: &Path) -> String {
+    let full = std::path::absolute(file);
+    full.unwrap_or_else(|_| file.to_owned())
+        .display()
+        .to_string()
+}
+
+fn invalid(problem: &str) -> Failure {
+    Failure::config(format!("Profile file is not valid JSON: {problem}"))
+}
+
+fn wrong(part: &str, problem: &str) -> Failure {
+    let problem = problem.trim_end_matches('.');
+    Failure::config(format!("Profile: {part}.{problem}."))
+}
+
+/// Names match in any letter case, except those of `settings`: the connectors know only one spelling.
+fn lowered(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields.into_iter().map(|(key, value)| {
+                let key = key.to_lowercase();
+                let value = if key == "settings" {
+                    value
+                } else {
+                    lowered(value)
+                };
+                (key, value)
+            });
+            Value::Object(fields.collect())
+        }
+        Value::Array(items) => items.into_iter().map(lowered).collect(),
+        other => other,
+    }
+}
+
+/// A day begins at midnight UTC.
+fn moment(name: &str, text: Option<String>) -> Result<Option<OffsetDateTime>, Failure> {
+    let Some(text) = text else { return Ok(None) };
+    let day = || Date::parse(&text, &Iso8601::DATE).map(|day| day.midnight().assume_utc());
+    let moment = OffsetDateTime::parse(&text, &Rfc3339).or_else(|_| day());
+    let problem = "use a date such as 2026-01-31 or a time such as 2026-01-31T08:00:00Z";
+    moment
+        .map(Some)
+        .map_err(|_| wrong("scope", &format!("{name}: {problem}")))
+}
+
+fn paths(name: &str, given: Option<Vec<RawPath>>) -> Result<Vec<FolderPath>, Failure> {
+    let paths = given.unwrap_or_default().into_iter().map(|path| {
+        let names = match path {
+            RawPath::List(names) => names,
+            RawPath::Text(text) => text.split('/').map(str::to_owned).collect(),
+        };
+        if names.is_empty() || names.iter().any(String::is_empty) {
+            return Err(wrong(
+                "scope",
+                &format!("{name}: a folder has an empty name"),
+            ));
+        }
+        Ok(FolderPath(names))
+    });
+    paths.collect()
+}
