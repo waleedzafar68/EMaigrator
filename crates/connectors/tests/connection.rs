@@ -1,6 +1,8 @@
 //! The settings parser, the factory and the connection test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod log;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -20,8 +22,12 @@ use emaigrator_core::{
     MigrationKey, Probe, ProviderId, RawMessage, Side, SourceRef, WriteJournal, WriteRequest,
 };
 use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
+use log::Log;
 use secrecy::SecretString;
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{
+    net::TcpListener,
+    time::{Instant, timeout},
+};
 
 const OLD: &str = "user@old.example.com";
 const NEW: &str = "user@new.example.com";
@@ -91,14 +97,21 @@ fn mail_new_5_a_workmail_host_sent_as_custom_becomes_the_preset() {
         ]);
         assert_eq!(spec, Ok(workmail("eu-west-1", None)));
     }
-    // Only the whole name of one of the three regions.
+    // Under `awsapps.com` only the three hosts are anything.
     for host in [
         "imap.mail.mars-east-9.awsapps.com",
-        "imap.mail.us-east-1.awsapps.com.example.org",
+        "imap.mail.eu-central-1.awsapps.com.",
+        "Mail.AwsApps.com",
     ] {
-        let spec = imap_spec(&[("host", host)]);
-        assert_eq!(spec, Ok(custom(host, 993, ImapTls::Implicit)));
+        let errors = imap_spec(&[("host", host), ("region", "us-east-1")]).unwrap_err();
+        assert_eq!(errors.keys().collect::<Vec<_>>(), ["host"], "{host}");
+        for region in REGIONS {
+            assert!(errors["host"][0].contains(region), "{errors:?}");
+        }
     }
+    let other = "imap.mail.us-east-1.awsapps.com.example.org";
+    let spec = imap_spec(&[("host", other)]);
+    assert_eq!(spec, Ok(custom(other, 993, ImapTls::Implicit)));
 }
 
 #[test]
@@ -123,6 +136,13 @@ fn presets_follow_the_table() {
     }
     assert!(!format!("{errors:?}").contains("secret/abc"), "{errors:?}");
     assert_eq!(wrong(imap_spec(&[("preset", "workmail")])), ["region"]);
+    let long = "r".repeat(41);
+    for text in [long.as_str(), "a\nb", "a\u{1b}[2J", "z\u{fc}rich", "a b"] {
+        let errors = imap_spec(&[("preset", "workmail"), ("region", text)]).unwrap_err();
+        let problem = errors["region"].join(" ");
+        assert!(!problem.contains(text), "{problem}");
+        assert!(problem.contains("us-east-1"), "{problem}");
+    }
 
     let zoho = imap_spec(&[("preset", "custom"), ("host", "imap.zoho.com")]);
     assert_eq!(zoho, Ok(custom("imap.zoho.com", 993, ImapTls::Implicit)));
@@ -166,6 +186,50 @@ fn presets_follow_the_table() {
 }
 
 #[test]
+fn a_host_and_a_client_id_must_look_like_one() {
+    for bad in [
+        "imap.zoho.com/evil",
+        "a b",
+        "[mail.example.org]",
+        "a..b",
+        "a.example..",
+        "imap.mail.us-east-1.awsapps.com;",
+        "\"mail.example.org\"",
+        "<b>.invalid",
+        "a!b.invalid",
+        "-a.invalid",
+        "a.-b.invalid",
+        "m\u{fc}nchen.invalid",
+        "mail.example.org\u{fe0f}",
+        "127.1",
+        "2130706433",
+        "127.0.0.0x1",
+        "mail.0X7F",
+    ] {
+        assert_eq!(wrong(imap_spec(&[("host", bad)])), ["host"], "{bad}");
+    }
+    for good in [
+        "mail.example.org.",
+        "xn--mnchen-3ya.de",
+        "my_server",
+        "a-.example",
+        "10.0.0.1",
+        "3com.example",
+    ] {
+        assert!(imap_spec(&[("host", good)]).is_ok(), "{good}");
+    }
+    let long = "c".repeat(3_000_000);
+    for client in ["c", "a\nb", long.as_str()] {
+        let spec = graph_spec(&[("tenantId", FakeGraph::TENANT), ("clientId", client)]);
+        let errors = spec.unwrap_err();
+        assert_eq!(
+            errors["clientId"],
+            ["Use the application (client) id, a GUID."]
+        );
+    }
+}
+
+#[test]
 fn unknown_or_missing_keys_are_named() {
     let host = ("host", "mail.example.org");
     assert_eq!(wrong(imap_spec(&[host, ("useSsl", "false")])), ["useSsl"]);
@@ -184,7 +248,7 @@ fn unknown_or_missing_keys_are_named() {
         "common",
         "11111111-2222-3333-4444-55555555555g",
     ] {
-        let spec = graph_spec(&[("tenantId", tenant), ("clientId", "c")]);
+        let spec = graph_spec(&[("tenantId", tenant), ("clientId", FakeGraph::CLIENT)]);
         assert_eq!(wrong(spec), ["tenantId"], "{tenant}");
     }
     for tenant in [FakeGraph::TENANT, "contoso.onmicrosoft.com", "Contoso.COM"] {
@@ -224,9 +288,13 @@ fn unknown_or_missing_keys_are_named() {
         let spec = imap_spec(&[host, ("port", port)]);
         assert_eq!(wrong(spec), ["port"], "{port}");
     }
-    for bad in ["imap.zoho.com/evil", "a b", "[mail.example.org]", "a..b"] {
-        assert_eq!(wrong(imap_spec(&[("host", bad)])), ["host"], "{bad}");
-    }
+    // A wrong sign-in method does not hide what else is wrong.
+    let both = ConnectionSpec::parse(
+        ProviderId::Imap,
+        AuthMethod::GraphAppOAuth,
+        &map(&[("port", "x")]),
+    );
+    assert_eq!(wrong(both), ["auth", "host", "port"]);
     assert_eq!(wrong(imap_spec(&[])), ["host"]);
     assert!(imap_spec(&[("host", "[2606:4700:4700::1111]")]).is_ok());
 
@@ -341,29 +409,38 @@ async fn graph_new_13_a_read_only_app_fails_the_test_and_a_wrong_secret_is_named
     assert!(!fake.requests().iter().any(changed));
 }
 
-/// Graph refuses a folder without a name. A server that makes one all the same gets it removed.
-#[tokio::test]
-async fn a_folder_that_the_test_made_is_removed() {
+/// A Microsoft 365 that answers the write check as told. Its mailbox has the folder `listed-1`,
+/// and every folder with a fixed name is `std-1`.
+async fn write_check(
+    status: u16,
+    body: &'static str,
+    removal: u16,
+) -> (Result<Probe, MailError>, Vec<String>, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
-    let server = Router::new().fallback(move |method: Method, uri: Uri| async move {
-        let path = uri.path().to_owned();
-        log.lock().unwrap().push(format!("{method} {path}"));
-        let (status, body) = if path.ends_with("/token") {
-            (200, r#"{"access_token":"t","expires_in":3599}"#)
-        } else if method == Method::POST {
-            (201, r#"{"id":"made/1="}"#)
-        } else if method == Method::DELETE {
-            (204, "")
-        } else if path.ends_with("/mailFolders") {
-            (200, r#"{"value":[]}"#)
-        } else {
-            // A folder that every mailbox has, asked for by its fixed name.
-            (200, r#"{"id":"standard","childFolderCount":0}"#)
-        };
-        (axum::http::StatusCode::from_u16(status).unwrap(), body)
+    let kept = seen.clone();
+    let server = Router::new().fallback(move |method: Method, uri: Uri| {
+        let kept = kept.clone();
+        async move {
+            let path = uri.path().to_owned();
+            kept.lock().unwrap().push(format!("{method} {path}"));
+            let (status, body) = if path.ends_with("/token") {
+                (200, r#"{"access_token":"t","expires_in":3599}"#)
+            } else if method == Method::POST {
+                (status, body)
+            } else if method == Method::DELETE {
+                (removal, "")
+            } else if path.ends_with("/mailFolders") {
+                (
+                    200,
+                    r#"{"value":[{"id":"listed-1","displayName":"A","childFolderCount":0}]}"#,
+                )
+            } else {
+                (200, r#"{"id":"std-1","childFolderCount":0}"#)
+            };
+            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+        }
     });
     tokio::spawn(async move { axum::serve(listener, server).await });
     let urls = BaseUrls {
@@ -373,16 +450,221 @@ async fn a_folder_that_the_test_made_is_removed() {
         google_token: base,
     };
     let connectors = connectors(ImapSettings::default(), LimitSettings::default(), urls);
-    let at = graph_at(NEW, "any");
-    connectors.probe(Side::To, &at).await.unwrap();
-    let last = seen.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(
-        last,
-        format!(
-            "DELETE /v1.0/users/{}/mailFolders/made%2F1%3D",
-            "user%40new.example.com"
-        )
-    );
+    let (log, _guard) = Log::start();
+    let probe = connectors.probe(Side::To, &graph_at(NEW, "any")).await;
+    let removed = seen.lock().unwrap().clone();
+    let removed = removed
+        .iter()
+        .filter_map(|line| line.strip_prefix("DELETE /v1.0/users/user%40new.example.com/"))
+        .map(str::to_owned)
+        .collect();
+    let warnings = log.text().lines().filter(|l| l.contains("WARN")).collect();
+    (probe, removed, warnings)
+}
+
+/// Graph refuses a folder without a name. A server that makes one all the same gets it removed,
+/// but only what is surely new.
+#[tokio::test]
+async fn the_test_removes_only_a_folder_that_it_surely_made() {
+    let left = "graph:test-folder-left";
+    let (probe, removed, warnings) = write_check(201, r#"{"id":"made/1="}"#, 204).await;
+    assert!(probe.is_ok(), "{probe:?}");
+    assert_eq!(removed, ["mailFolders/made%2F1%3D"]);
+    assert_eq!(warnings, "");
+
+    let (probe, removed, warnings) = write_check(201, r#"{"id":"made-1"}"#, 500).await;
+    assert!(probe.is_ok(), "{probe:?}");
+    assert_eq!(removed.len(), 1);
+    assert!(warnings.contains(left), "{warnings}");
+
+    for (status, body) in [
+        (200, r#"{"id":"made-1"}"#),
+        (204, ""),
+        (201, ""),
+        (201, "<html>"),
+        (201, r#"{"id":""}"#),
+        (201, r#"{"id":"."}"#),
+        (201, r#"{"id":".."}"#),
+        // In the list that was just read.
+        (201, r#"{"id":"listed-1"}"#),
+        (201, r#"{"id":"std-1"}"#),
+        // The fixed name of a folder, which no id is.
+        (201, r#"{"id":"inbox"}"#),
+        (201, r#"{"id":"DeletedItems"}"#),
+    ] {
+        let (probe, removed, warnings) = write_check(status, body, 204).await;
+        assert!(probe.is_ok(), "{status} {body}: {probe:?}");
+        assert_eq!(removed, [""; 0], "{status} {body}");
+        assert_eq!(
+            warnings.matches(left).count(),
+            1,
+            "{status} {body}: {warnings}"
+        );
+    }
+}
+
+/// Only a refusal of the empty name says that the right to write is there.
+#[tokio::test]
+async fn a_400_passes_only_when_graph_says_what_it_refused() {
+    let (probe, removed, _) =
+        write_check(400, r#"{"error":{"code":"ErrorInvalidRequest"}}"#, 204).await;
+    assert!(probe.is_ok(), "{probe:?}");
+    assert_eq!(removed, [""; 0]);
+    for code in [
+        "ErrorAccessDenied",
+        "Authorization_RequestDenied",
+        "ErrorInvalidUser",
+        "ErrorNonExistentMailbox",
+        "MailboxNotEnabledForRESTAPI",
+        "mailboxnotsupportedforrestapi",
+    ] {
+        let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#).leak();
+        let (probe, _, _) = write_check(400, body, 204).await;
+        assert_eq!(
+            probe.unwrap_err().code.as_str(),
+            format!("graph:400:{code}")
+        );
+    }
+    for body in [
+        "",
+        "<html>Bad Request</html>",
+        r#"{"error":{"code":"a b"}}"#,
+    ] {
+        let (probe, _, _) = write_check(400, body, 204).await;
+        check(&probe.unwrap_err(), "graph:400", ErrorClass::Rejected);
+    }
+}
+
+/// Waits until the server has the request. From then on only the clock of the test runs, so a
+/// wait of minutes costs nothing.
+async fn until(seen: impl Fn() -> bool) {
+    while !seen() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::pause();
+}
+
+/// Runs a test of the connection against a server that stops answering at the request that `seen`
+/// waits for.
+async fn timed(
+    connectors: &Arc<Connectors>,
+    side: Side,
+    at: Endpoint,
+    seen: impl Fn() -> bool,
+) -> (Result<Probe, MailError>, u64) {
+    let connectors = Arc::clone(connectors);
+    let start = Instant::now();
+    let probe = tokio::spawn(async move { connectors.probe(side, &at).await });
+    until(seen).await;
+    let probe = probe.await.unwrap();
+    let took = start.elapsed().as_secs();
+    tokio::time::resume();
+    (probe, took)
+}
+
+const TRANSIENT: ErrorClass = ErrorClass::Transient { retry_after: None };
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[tokio::test]
+async fn an_imap_test_ends_in_time_and_frees_its_slot() {
+    let fake = FakeImap::start('/').await;
+    fake.add_user(OLD, PASSWORD);
+    fake.add_folder(OLD, "a", "");
+    let limits = LimitSettings {
+        imap_connections: 1,
+        ..LimitSettings::default()
+    };
+    let connectors = connectors(imap_settings(&fake), limits, BaseUrls::default());
+    let asked = |name: &str| fake.commands().iter().any(|line| line.starts_with(name));
+
+    // A count that never comes is no reason to refuse the mailbox.
+    fake.fault("STATUS", 1, Fault::Delay(HOUR));
+    let (probe, took) = timed(&connectors, Side::From, imap_at(&fake, OLD), || {
+        asked("STATUS")
+    })
+    .await;
+    let expected = Probe {
+        folders: 2,
+        messages: None,
+    };
+    assert_eq!(probe, Ok(expected));
+    assert!((19..=21).contains(&took), "{took}");
+
+    let lists = || {
+        fake.commands()
+            .iter()
+            .filter(|l| l.starts_with("LIST"))
+            .count()
+    };
+    let before = lists();
+    fake.fault("LIST", 1, Fault::Delay(HOUR));
+    let (probe, took) = timed(&connectors, Side::From, imap_at(&fake, OLD), || {
+        lists() > before
+    })
+    .await;
+    check(&probe.unwrap_err(), "imap:timeout", TRANSIENT);
+    assert!((59..=61).contains(&took), "{took}");
+
+    let at = imap_at(&fake, OLD);
+    let next = timeout(Duration::from_secs(10), connectors.probe(Side::From, &at)).await;
+    assert!(next.expect("the slot is still taken").is_ok());
+}
+
+#[tokio::test]
+async fn a_graph_test_ends_in_time() {
+    let fake = FakeGraph::start().await;
+    fake.add_mailbox(NEW);
+    let connectors = graph_connectors(&fake);
+    let at = graph_at(NEW, FakeGraph::SECRET);
+    let inbox = || {
+        fake.requests()
+            .iter()
+            .any(|line| line.contains("/mailFolders/inbox"))
+    };
+
+    fake.fault("GET /mailFolders/inbox", 1, Fault::Delay(HOUR));
+    let (probe, took) = timed(&connectors, Side::To, at.clone(), inbox).await;
+    check(&probe.unwrap_err(), "graph:timeout", TRANSIENT);
+    assert!((59..=61).contains(&took), "{took}");
+    assert!(connectors.probe(Side::To, &at).await.is_ok());
+
+    // Microsoft asks for an hour. The next test must not sit that hour out.
+    let after = Fault::StatusWithRetryAfter(429, "3600".into());
+    fake.fault("GET /mailFolders/inbox", 1, after);
+    let error = connectors.probe(Side::To, &at).await.unwrap_err();
+    assert_eq!(error.code.as_str(), "graph:429:throttled");
+    tokio::time::pause();
+    let start = Instant::now();
+    let error = connectors.probe(Side::To, &at).await.unwrap_err();
+    check(&error, "graph:timeout", TRANSIENT);
+    assert_eq!(start.elapsed().as_secs(), 60);
+}
+
+/// The same address at another server is another mailbox.
+#[tokio::test]
+async fn the_same_address_at_another_server_waits_for_nobody() {
+    let (one, other) = (FakeImap::start('/').await, FakeImap::start('/').await);
+    one.add_user(OLD, PASSWORD);
+    other.add_user(OLD, PASSWORD);
+    // One file with the authorities of both servers.
+    let both = std::env::temp_dir().join(format!("emaigrator-both-{}.pem", one.port()));
+    let authorities = [one.ca_file(), other.ca_file()].map(|file| std::fs::read(file).unwrap());
+    std::fs::write(&both, authorities.concat()).unwrap();
+    let settings = ImapSettings {
+        allowed_private_hosts: vec!["localhost".into()],
+        allowed_ports: vec![one.port(), other.port()],
+        extra_ca_file: Some(both.clone()),
+    };
+    let limits = LimitSettings {
+        imap_connections: 1,
+        ..LimitSettings::default()
+    };
+    let connectors = connectors(settings, limits, BaseUrls::default());
+    let _held = connectors.source(&imap_at(&one, OLD)).await.unwrap();
+    let at = imap_at(&other, OLD);
+    let second = timeout(Duration::from_secs(10), connectors.source(&at)).await;
+    std::fs::remove_file(both).unwrap();
+    assert!(second.expect("it waited for another server").is_ok());
 }
 
 #[tokio::test]

@@ -10,13 +10,32 @@ use emaigrator_core::{AuthMethod, ErrorClass, ImapSettings, MailError, MailSourc
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub(crate) use client::trust;
+pub(crate) use client::{Server, trust};
 
 use self::{
-    client::{Server, dialer, error},
+    client::{dialer, error},
     source::ImapSource,
 };
 use crate::{ConnectionSpec, Endpoint, ImapTls, Pacer};
+
+/// The server of an IMAP connection. `None` for another provider.
+pub(crate) fn server(spec: &ConnectionSpec) -> Option<Server> {
+    match spec {
+        ConnectionSpec::WorkMail { region, .. } => Some(Server {
+            host: format!("imap.mail.{region}.awsapps.com"),
+            port: 993,
+            tls: ImapTls::Implicit,
+        }),
+        ConnectionSpec::Imap {
+            host, port, tls, ..
+        } => Some(Server {
+            host: host.clone(),
+            port: *port,
+            tls: *tls,
+        }),
+        ConnectionSpec::Graph { .. } | ConnectionSpec::Gmail { .. } => None,
+    }
+}
 
 /// Signs in once, and waits for a permit of the pacer first. The source holds one session and one
 /// permit for as long as it is open.
@@ -25,26 +44,21 @@ pub async fn open(
     settings: &ImapSettings,
     pacer: Arc<Pacer>,
 ) -> Result<Box<dyn MailSource>, MailError> {
+    open_with(at, settings, pacer, Limits::default()).await
+}
+
+/// [`open`] with other limits.
+pub(crate) async fn open_with(
+    at: &Endpoint,
+    settings: &ImapSettings,
+    pacer: Arc<Pacer>,
+    limits: Limits,
+) -> Result<Box<dyn MailSource>, MailError> {
     let config = || error(ErrorClass::Fatal, "imap:config");
     if at.credential.auth != AuthMethod::ImapBasic {
         return Err(config());
     }
-    let server = match &at.spec {
-        ConnectionSpec::WorkMail { region, .. } => Server {
-            host: format!("imap.mail.{region}.awsapps.com"),
-            port: 993,
-            tls: ImapTls::Implicit,
-        },
-        ConnectionSpec::Imap {
-            host, port, tls, ..
-        } => Server {
-            host: host.clone(),
-            port: *port,
-            tls: *tls,
-        },
-        ConnectionSpec::Graph { .. } | ConnectionSpec::Gmail { .. } => return Err(config()),
-    };
-    let limits = Limits::default();
+    let server = server(&at.spec).ok_or_else(config)?;
     let label = server.to_string();
     let dial = dialer(server, settings, limits.idle)?;
     let account = at.mailbox.as_str().to_owned();
@@ -63,6 +77,8 @@ pub struct Limits {
     pub line: u32,
     /// Largest answer in bytes. `open` reads a body as one answer.
     pub response: u32,
+    /// How long a listing of the folders may count their mail. `None`: until all are counted.
+    pub counting: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -71,6 +87,7 @@ impl Default for Limits {
             idle: Duration::from_secs(120),
             line: 8 * 1024 * 1024,
             response: 200 * 1024 * 1024,
+            counting: None,
         }
     }
 }

@@ -40,6 +40,7 @@ const LIMITS: Limits = Limits {
     idle: Duration::from_secs(120),
     line: 8 * 1024 * 1024,
     response: 200 * 1024 * 1024,
+    counting: None,
 };
 const THROTTLED: ErrorClass = ErrorClass::Throttled { retry_after: None };
 const TRANSIENT: ErrorClass = ErrorClass::Transient { retry_after: None };
@@ -507,7 +508,11 @@ async fn an_answer_that_is_too_large_costs_no_new_session() {
     let servers = Servers::new(vec![steps]);
     let source = servers.open().await.unwrap();
     let too_big = |error: &MailError| check(error, "imap:too-big", ErrorClass::Rejected);
-    too_big(&source.list_folders().await.unwrap_err());
+    check(
+        &source.list_folders().await.unwrap_err(),
+        "imap:folder-list-too-big",
+        ErrorClass::Fatal,
+    );
     let found = list(&*source).await;
     assert_eq!(found.len(), 1);
     too_big(found[0].as_ref().unwrap_err());
@@ -1733,17 +1738,19 @@ async fn a_folder_list_is_whole_or_an_error() {
     );
 }
 
+/// The folders of a `LIST` answer with these lines, none of them counted.
+async fn listed(mut answer: Vec<u8>) -> Result<Vec<Folder>, MailError> {
+    answer.extend_from_slice(b"{tag} OK done\r\n");
+    let steps = signed_in([Step::Cmd("LIST", answer)]);
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    source.list_folders().await
+}
+
 /// Every scan and every test begins with this list, so a hostile server must not fill the memory
 /// with it.
 #[tokio::test(start_paused = true)]
 async fn a_folder_list_has_its_own_limit() {
-    let done = b"{tag} OK done\r\n";
-    let listed = async |mut answer: Vec<u8>| {
-        answer.extend_from_slice(done);
-        let steps = signed_in([Step::Cmd("LIST", answer)]);
-        let source = Servers::new(vec![steps]).open().await.unwrap();
-        source.list_folders().await
-    };
+    let too_big = |error: MailError| check(&error, "imap:folder-list-too-big", ErrorClass::Fatal);
     // Long lines, so that only their size is over a limit, and not their number. No folder of
     // these holds mail, so none is counted.
     let name = "n".repeat(1_000);
@@ -1753,11 +1760,13 @@ async fn a_folder_list_has_its_own_limit() {
         long.extend_from_slice(line.as_bytes());
     }
     assert!(long.len() > 5 * 1024 * 1024);
-    check(
-        &listed(long).await.unwrap_err(),
-        "imap:too-big",
-        ErrorClass::Rejected,
-    );
+    too_big(listed(long).await.unwrap_err());
+    let text = "n".repeat(5 * 1024 * 1024);
+    let one = format!("* LIST (\\Noselect) \"/\" {text}\r\n");
+    too_big(listed(one.into_bytes()).await.unwrap_err());
+    // A line over the limit is never parsed: this one would end the session.
+    let bye = format!("* BYE {text}\r\n* LIST (\\Noselect) \"/\" a\r\n");
+    too_big(listed(bye.into_bytes()).await.unwrap_err());
 
     let mut many = Vec::new();
     for number in 0..20_000 {
@@ -1786,4 +1795,135 @@ async fn a_folder_list_has_its_own_limit() {
         assert_ne!(one.native, other.native);
         assert_ne!(one.path, other.path);
     }
+}
+
+/// The count of a folder is one short line, so its answer may hold far less than a list.
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_a_count_is_small_or_refused() {
+    let status = "* STATUS x (MESSAGES 1)\r\n{tag} OK done\r\n";
+    let text = "x".repeat(1024 * 1024);
+    let lines = format!("* OK {}\r\n", "x".repeat(100)).repeat(11_000);
+    for before in [
+        format!("* OK {text}\r\n"),
+        lines,
+        format!("* BYE {text}\r\n"),
+    ] {
+        let steps = signed_in([
+            cmd("LIST", "* LIST () \"/\" INBOX\r\n{tag} OK done\r\n"),
+            cmd("STATUS", &(before + status)),
+            examine(0),
+            search(""),
+        ]);
+        let servers = Servers::new(vec![steps]);
+        let source = servers.open().await.unwrap();
+        let folders = source.list_folders().await.unwrap();
+        assert_eq!(folders[0].count, None);
+        assert_eq!(list(&*source).await.len(), 0);
+        assert_eq!(servers.dials(), 1);
+    }
+}
+
+/// A test of a connection stops counting, and takes what it has. A run counts every folder.
+#[tokio::test(start_paused = true)]
+async fn only_a_connection_test_stops_counting() {
+    let counted = async |folders: usize, counting| {
+        let list = (0..folders).map(|number| format!("* LIST () \"/\" f{number}\r\n"));
+        let list = list.collect::<Vec<_>>().concat();
+        let mut steps = signed_in([cmd("LIST", &(list + "{tag} OK done\r\n"))]);
+        for _ in 0..folders {
+            steps.push(Step::Wait(Duration::from_secs(1)));
+            steps.push(cmd(
+                "STATUS",
+                "* STATUS x (MESSAGES 1)\r\n{tag} OK done\r\n",
+            ));
+        }
+        let limits = Limits { counting, ..LIMITS };
+        let source = Servers::new(vec![steps])
+            .open_with(pacer(), limits)
+            .await
+            .unwrap();
+        let start = Instant::now();
+        let found = source.list_folders().await.unwrap();
+        let counted = found.iter().filter(|folder| folder.count.is_some());
+        (found.len(), counted.count(), start.elapsed().as_secs())
+    };
+    let (found, counted_of_them, took) = counted(1_000, Some(Duration::from_secs(20))).await;
+    assert_eq!((found, took), (1_000, 20));
+    assert!(
+        (18..=20).contains(&counted_of_them),
+        "{counted_of_them} were counted"
+    );
+    assert_eq!(counted(100, None).await, (100, 100, 100));
+}
+
+/// What a path weighs in the index of the database: its bytes and 8 for each segment.
+fn weight(folder: &Folder) -> usize {
+    folder.path.0.iter().map(|segment| segment.len() + 8).sum()
+}
+
+/// Ends in `#` and 8 characters of a hash.
+fn is_cut(folder: &Folder) -> bool {
+    let end = folder.path.name().rsplit_once('#').map(|(_, hash)| hash);
+    end.is_some_and(|hash| hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// One folder must never stop a mailbox, because its path does not fit into the database.
+#[tokio::test(start_paused = true)]
+async fn a_long_path_is_cut_and_its_folder_stays_readable() {
+    let long = "n".repeat(3_000);
+    let deep = "s/".repeat(100_000);
+    let slashes = "/".repeat(3_000);
+    let parent = "p".repeat(1_990);
+    let mut answer = Vec::new();
+    for name in [
+        format!("{long}1"),
+        format!("{long}2"),
+        format!("{deep}end"),
+        slashes,
+        format!("{parent}/child"),
+    ] {
+        answer.extend_from_slice(format!("* LIST () \"/\" {name}\r\n").as_bytes());
+    }
+    // Two damaged lines with one long guess, and one whose guess takes three bytes for one.
+    for rest in ["b", "c"] {
+        let line = format!("* LIST () \"/\" \"{long}\" {rest}\"\r\n");
+        answer.extend_from_slice(line.as_bytes());
+    }
+    answer.extend_from_slice(b"* LIST () \"/\" \"");
+    answer.extend(std::iter::repeat_n(0xfc, 3_000));
+    answer.extend_from_slice(b"\" d\"\r\n{tag} OK done\r\n");
+
+    let mut steps = signed_in([Step::Cmd("LIST", answer)]);
+    steps.extend((0..5).map(|_| cmd("STATUS", "* STATUS x (MESSAGES 1)\r\n{tag} OK done\r\n")));
+    let examine: &'static str = Box::leak(format!("EXAMINE {long}1\r").into_boxed_str());
+    steps.extend([
+        cmd(
+            examine,
+            "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n{tag} OK done\r\n",
+        ),
+        search(" 5"),
+        cmd("UID FETCH 5 ", &(line(1, 5) + "{tag} OK done\r\n")),
+    ]);
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    let folders = source.list_folders().await.unwrap();
+    assert_eq!(folders.len(), 8);
+    let mut paths = std::collections::HashSet::new();
+    for folder in &folders {
+        assert!(weight(folder) <= 2_000, "{}", weight(folder));
+        assert!(paths.insert(&folder.path), "two folders have one path");
+    }
+    for folder in &folders[..3] {
+        assert!(weight(folder) > 1_900, "{}", weight(folder));
+        assert!(is_cut(folder), "{}", folder.path);
+    }
+    // Whole segments from the start.
+    let segments = folders[2].path.segments();
+    assert!(segments.len() > 100);
+    assert!(segments[..segments.len() - 1].iter().all(|s| s == "s"));
+
+    // The name that goes back to the server is whole.
+    let good = &folders[0];
+    assert_eq!(good.native, format!("{long}1"));
+    let found: Vec<_> = source.list_messages(good, LIST).collect().await;
+    assert_eq!(meta(&found[0]).at, at(5));
 }

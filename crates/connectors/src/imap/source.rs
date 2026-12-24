@@ -28,7 +28,10 @@ use io_imap::types::{
 };
 use secrecy::SecretString;
 use time::{Date, OffsetDateTime, UtcOffset};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::{
+    sync::{Mutex, MutexGuard},
+    time::{Instant, timeout_at},
+};
 
 use super::{
     Dialer, Limits,
@@ -592,7 +595,7 @@ async fn count(session: &mut Session, native: &str) -> Result<Option<u64>, MailE
         mailbox,
         item_names: vec![StatusDataItemName::Messages].into(),
     };
-    let out = session.exchange(Stage::Other, command).await?;
+    let out = session.exchange(Stage::Count, command).await?;
     Ok(out.data.iter().find_map(|data| match data {
         Data::Status { items, .. } => items.iter().find_map(|item| match item {
             StatusDataItem::Messages(count) => Some(u64::from(*count)),
@@ -656,7 +659,7 @@ impl MailSource for ImapSource {
             reference,
             mailbox_wildcard: ListMailbox::String(all),
         };
-        let out = session.exchange(Stage::Other, command).await?;
+        let out = session.exchange(Stage::List, command).await?;
         let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
         let mut folders = folders(out).ok_or_else(unreadable)?;
         let odd = folders.iter().filter(|f| is_unreadable(&f.native)).count();
@@ -664,12 +667,22 @@ impl MailSource for ImapSource {
             tracing::warn!(folders = odd, "folders with a name that cannot be read");
         }
         let mut lost = false;
+        let end = self.limits.counting.map(|time| Instant::now() + time);
         for folder in &mut folders {
             if !folder.selectable || is_unreadable(&folder.native) {
                 continue;
             }
             let session = slot.session().await?;
-            match count(session, &folder.native).await {
+            let counted = count(session, &folder.native);
+            let counted = match end {
+                // The folders that are left stay without a count.
+                Some(end) => match timeout_at(end, counted).await {
+                    Ok(counted) => counted,
+                    Err(_) => break,
+                },
+                None => counted.await,
+            };
+            match counted {
                 Ok(count) => folder.count = count,
                 // The count is only a hint. A folder that says no, or that once ends the session,
                 // does not stop the others.

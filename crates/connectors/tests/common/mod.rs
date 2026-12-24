@@ -11,6 +11,8 @@ pub enum Step {
     Cmd(&'static str, Vec<u8>),
     /// Say nothing and keep the connection open.
     Hang,
+    /// Take that long before the next command is read.
+    Wait(std::time::Duration),
 }
 
 /// The connection closes after the last step.
@@ -36,6 +38,10 @@ pub fn scripted(
                     reply
                 }
                 Step::Hang => std::future::pending().await,
+                Step::Wait(time) => {
+                    tokio::time::sleep(time).await;
+                    continue;
+                }
             };
             let mut out = Vec::new();
             let mut rest = &reply[..];

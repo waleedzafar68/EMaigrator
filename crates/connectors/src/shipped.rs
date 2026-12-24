@@ -11,9 +11,10 @@ use emaigrator_core::{
     ErrorClass, ErrorCode, GraphImport, GraphSettings, ImapSettings, LimitSettings,
     MailDestination, MailError, MailSource, Probe, ProviderId, Side,
 };
+use tokio::time::timeout;
 
 use crate::{
-    BaseUrls, ConnectorFactory, Endpoint, Pacer, Rates, StartError,
+    BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError,
     graph::{GraphMailbox, Tokens},
     http::Http,
     imap,
@@ -21,8 +22,13 @@ use crate::{
 
 /// One request to Microsoft 365 with its whole answer.
 const REQUEST: Duration = Duration::from_secs(120);
+/// A test of a connection answers within this.
+const TEST: Duration = Duration::from_secs(60);
+/// And it stops counting after this: a mailbox with thousands of folders must pass, or its owner
+/// can never start.
+const COUNTING: Duration = Duration::from_secs(20);
 
-/// The shipped factory. Owns one HTTP client, one token cache and one pacer per (provider, mailbox).
+/// The shipped factory. Owns one HTTP client, one token cache and one pacer per mailbox and server.
 pub struct Connectors {
     imap: ImapSettings,
     limits: LimitSettings,
@@ -30,7 +36,7 @@ pub struct Connectors {
     http: Arc<Http>,
     tokens: Arc<Tokens>,
     // shortcut: a pacer stays until the program ends; remove idle ones when a server sees very many mailboxes.
-    pacers: Mutex<HashMap<(ProviderId, String), Arc<Pacer>>>,
+    pacers: Mutex<HashMap<Key, Arc<Pacer>>>,
 }
 
 impl Connectors {
@@ -61,11 +67,45 @@ impl Connectors {
         }))
     }
 
-    /// One for each mailbox, however its address is written.
     fn pacer(&self, at: &Endpoint, rates: Rates) -> Arc<Pacer> {
-        let key = (at.spec.provider(), at.mailbox.as_str().to_lowercase());
         let mut pacers = self.pacers.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(pacers.entry(key).or_insert_with(|| Pacer::new(rates)))
+        Arc::clone(pacers.entry(key(at)).or_insert_with(|| Pacer::new(rates)))
+    }
+
+    async fn open(
+        &self,
+        at: &Endpoint,
+        limits: imap::Limits,
+    ) -> Result<Box<dyn MailSource>, MailError> {
+        if at.spec.provider() != ProviderId::Imap {
+            return Err(unfit(at));
+        }
+        let pacer = self.pacer(at, Rates::imap(&self.limits));
+        imap::open_with(at, &self.imap, pacer, limits).await
+    }
+
+    async fn test(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {
+        let folders = match side {
+            Side::From => {
+                let limits = imap::Limits {
+                    counting: Some(COUNTING),
+                    ..imap::Limits::default()
+                };
+                self.open(at, limits).await?.list_folders().await?
+            }
+            Side::To => {
+                let mailbox = self.graph(at)?;
+                let folders = mailbox.list_folders().await?;
+                mailbox.may_write(&folders).await?;
+                folders
+            }
+        };
+        // Unknown as soon as one folder with mail gave no count: a smaller total would be wrong.
+        let with_mail = folders.iter().filter(|folder| folder.selectable);
+        Ok(Probe {
+            folders: folders.len() as u64,
+            messages: with_mail.map(|folder| folder.count).sum(),
+        })
     }
 
     fn graph(&self, at: &Endpoint) -> Result<GraphMailbox, MailError> {
@@ -78,27 +118,43 @@ impl Connectors {
     }
 }
 
-/// The provider cannot serve this side.
-fn unfit(at: &Endpoint) -> MailError {
-    let code = match at.spec.provider() {
-        ProviderId::Imap => "imap:config",
-        ProviderId::Graph => "graph:config",
-        ProviderId::Gmail => "gmail:config",
+/// Which mailbox at which server: the same address at another server is another mailbox.
+type Key = (ProviderId, String, String);
+
+fn key(at: &Endpoint) -> Key {
+    let server = match &at.spec {
+        ConnectionSpec::Graph { client_id, .. } => client_id.to_ascii_lowercase(),
+        spec => imap::server(spec).map_or_else(String::new, |server| {
+            let host = server.host.strip_suffix('.').unwrap_or(&server.host);
+            format!("{}:{}", host.to_ascii_lowercase(), server.port)
+        }),
+    };
+    let mailbox = at.mailbox.as_str().to_ascii_lowercase();
+    (at.spec.provider(), server, mailbox)
+}
+
+/// `<provider>:<what>`.
+fn error(at: &Endpoint, class: ErrorClass, what: &str) -> MailError {
+    let provider = match at.spec.provider() {
+        ProviderId::Imap => "imap",
+        ProviderId::Graph => "graph",
+        ProviderId::Gmail => "gmail",
     };
     MailError {
-        class: ErrorClass::Fatal,
-        code: ErrorCode::new(code),
+        class,
+        code: ErrorCode::new(&format!("{provider}:{what}")),
     }
+}
+
+/// The provider cannot serve this side.
+fn unfit(at: &Endpoint) -> MailError {
+    error(at, ErrorClass::Fatal, "config")
 }
 
 #[async_trait]
 impl ConnectorFactory for Connectors {
     async fn source(&self, at: &Endpoint) -> Result<Box<dyn MailSource>, MailError> {
-        if at.spec.provider() != ProviderId::Imap {
-            return Err(unfit(at));
-        }
-        let pacer = self.pacer(at, Rates::imap(&self.limits));
-        imap::open(at, &self.imap, pacer).await
+        self.open(at, imap::Limits::default()).await
     }
 
     async fn destination(&self, at: &Endpoint) -> Result<Box<dyn MailDestination>, MailError> {
@@ -106,20 +162,83 @@ impl ConnectorFactory for Connectors {
     }
 
     async fn probe(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {
-        let folders = match side {
-            Side::From => self.source(at).await?.list_folders().await?,
-            Side::To => {
-                let mailbox = self.graph(at)?;
-                let folders = mailbox.list_folders().await?;
-                mailbox.may_write().await?;
-                folders
-            }
+        let late = |_| {
+            let class = ErrorClass::Transient { retry_after: None };
+            Err(error(at, class, "timeout"))
         };
-        // Unknown as soon as one folder with mail gave no count: a smaller total would be wrong.
-        let with_mail = folders.iter().filter(|folder| folder.selectable);
-        Ok(Probe {
-            folders: folders.len() as u64,
-            messages: with_mail.map(|folder| folder.count).sum(),
-        })
+        timeout(TEST, self.test(side, at))
+            .await
+            .unwrap_or_else(late)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use emaigrator_core::{Account, AuthMethod};
+
+    use super::*;
+    use crate::{ConnectionSpec, Credential, ImapTls};
+
+    fn at(spec: ConnectionSpec, mailbox: &str) -> Endpoint {
+        Endpoint {
+            spec,
+            credential: Credential {
+                auth: AuthMethod::ImapBasic,
+                secret: "s".to_owned().into(),
+            },
+            mailbox: Account::parse(mailbox).unwrap(),
+        }
+    }
+
+    fn imap(host: &str, port: u16) -> ConnectionSpec {
+        ConnectionSpec::Imap {
+            host: host.into(),
+            port,
+            tls: ImapTls::Implicit,
+            account: None,
+        }
+    }
+
+    fn graph(client_id: &str) -> ConnectionSpec {
+        ConnectionSpec::Graph {
+            tenant_id: "contoso.com".into(),
+            client_id: client_id.into(),
+            account: None,
+        }
+    }
+
+    #[test]
+    fn a_pacer_belongs_to_one_mailbox_at_one_server() {
+        let user = "user@example.com";
+        let workmail = ConnectionSpec::WorkMail {
+            region: "eu-west-1".into(),
+            account: None,
+        };
+        let host = "imap.mail.eu-west-1.awsapps.com";
+        for (one, other) in [
+            (at(workmail, user), at(imap(host, 993), "User@Example.COM")),
+            (
+                at(imap("Mail.Example.org.", 993), user),
+                at(imap("mail.example.org", 993), user),
+            ),
+            (at(graph("ab-1"), user), at(graph("AB-1"), user)),
+        ] {
+            assert_eq!(key(&one), key(&other));
+        }
+        for (one, other) in [
+            (at(imap(host, 993), user), at(imap(host, 143), user)),
+            (
+                at(imap("a.example", 993), user),
+                at(imap("b.example", 993), user),
+            ),
+            (at(graph("one"), user), at(graph("two"), user)),
+            // Two addresses: only the case of A to Z folds.
+            (
+                at(imap(host, 993), "\u{c9}@example.com"),
+                at(imap(host, 993), "\u{e9}@example.com"),
+            ),
+        ] {
+            assert_ne!(key(&one), key(&other));
+        }
     }
 }

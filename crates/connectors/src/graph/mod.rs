@@ -153,28 +153,76 @@ impl GraphMailbox {
 
 impl GraphMailbox {
     /// Asks whether the app may write, without writing: Graph cannot create a folder without a
-    /// name. It answers 403 without the right and 400 with it.
-    pub(crate) async fn may_write(&self) -> Result<(), MailError> {
+    /// name. It answers 403 without the right and 400 with it. `read_before` are the folders that
+    /// the mailbox has.
+    pub(crate) async fn may_write(&self, read_before: &[Folder]) -> Result<(), MailError> {
+        let body = Body::Json(json!({ "displayName": "" }));
+        match self.call(Method::POST, "/mailFolders", body).await {
+            // Not expected. The right is there all the same.
+            Ok(reply) => {
+                self.remove_made(&reply, read_before).await;
+                Ok(())
+            }
+            // Only a 400 that says what it refused, and that is not the right or the mailbox.
+            // When fact M15 is known, exactly one code is left here.
+            Err(error) => match error.code.as_str().strip_prefix("graph:400:") {
+                Some("unknown") => Err(mail_error(ErrorClass::Rejected, "graph:400")),
+                Some(code) if !refuses_the_right(code) => Ok(()),
+                _ => Err(error),
+            },
+        }
+    }
+
+    /// Removes what the write check made, but only what is surely new: deleting a folder of the
+    /// user would be far worse than leaving an empty one.
+    async fn remove_made(&self, reply: &Reply, read_before: &[Folder]) {
         #[derive(Deserialize)]
         struct Made {
             id: String,
         }
-        let body = Body::Json(json!({ "displayName": "" }));
-        match self.call(Method::POST, "/mailFolders", body).await {
-            // Not expected. What was made goes again, and the right is there all the same.
-            Ok(reply) => {
-                if let Ok(made) = read::<Made>(&reply) {
-                    let path = format!("/mailFolders/{}", encode(&made.id));
-                    if let Err(error) = self.call(Method::DELETE, &path, Body::Empty).await {
-                        tracing::warn!(code = %error.code, "the folder of the test stays");
-                    }
-                }
-                Ok(())
-            }
-            Err(error) if error.code.as_str().starts_with("graph:400:") => Ok(()),
-            Err(error) => Err(error),
+        let mut left = Left(true);
+        let made = (reply.status == 201).then(|| read::<Made>(reply).ok());
+        // A word of letters is the fixed name of a folder, as `inbox`, and no id.
+        let new = made.flatten().map(|made| made.id).filter(|id| {
+            !id.bytes().all(|b| b.is_ascii_alphabetic())
+                && !matches!(id.as_str(), "." | "..")
+                && !read_before.iter().any(|folder| folder.native == *id)
+        });
+        let Some(id) = new else {
+            return;
+        };
+        let path = format!("/mailFolders/{}", encode(&id));
+        left.0 = self.call(Method::DELETE, &path, Body::Empty).await.is_err();
+    }
+}
+
+/// Warns when it goes while the folder of the test may still be there, also when the caller gives
+/// up in the middle.
+struct Left(bool);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        if self.0 {
+            tracing::warn!(
+                code = "graph:test-folder-left",
+                "an empty folder may be left in the mailbox"
+            );
         }
     }
+}
+
+/// Error codes that speak of the mailbox, not of one request.
+const OF_THE_MAILBOX: [&str; 4] = [
+    "ErrorInvalidUser",
+    "ErrorNonExistentMailbox",
+    "MailboxNotEnabledForRESTAPI",
+    "MailboxNotSupportedForRESTAPI",
+];
+
+fn refuses_the_right(code: &str) -> bool {
+    let denied = ["ErrorAccessDenied", "Authorization_RequestDenied"];
+    let mut refusals = denied.into_iter().chain(OF_THE_MAILBOX);
+    refusals.any(|refusal| refusal.eq_ignore_ascii_case(code))
 }
 
 #[async_trait]
@@ -272,12 +320,6 @@ fn failure(status: u16, code: Option<&str>, retry_after: Option<Duration>) -> Ma
             && code.starts_with(|c: char| c.is_ascii_alphabetic())
             && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     });
-    let of_the_mailbox = [
-        "ErrorInvalidUser",
-        "ErrorNonExistentMailbox",
-        "MailboxNotEnabledForRESTAPI",
-        "MailboxNotSupportedForRESTAPI",
-    ];
     let default = match status {
         503 | 504 => "serviceUnavailable",
         _ => "unknown",
@@ -294,7 +336,7 @@ fn failure(status: u16, code: Option<&str>, retry_after: Option<Duration>) -> Ma
         }
         408 | 500.. => mail_error(transient, &named),
         401 | 403 => mail_error(ErrorClass::Fatal, &named),
-        404 if code.is_some_and(|code| of_the_mailbox.contains(&code)) => {
+        404 if code.is_some_and(|code| OF_THE_MAILBOX.contains(&code)) => {
             mail_error(ErrorClass::Fatal, &named)
         }
         // Graph sends nobody elsewhere, but a proxy does. No redirect is followed.

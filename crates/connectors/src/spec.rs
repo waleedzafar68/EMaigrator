@@ -1,11 +1,11 @@
 //! A connection as the user saved it.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::IpAddr};
 
 use emaigrator_core::{Account, AuthMethod, ProviderId};
 use serde::{Deserialize, Serialize};
 
-use crate::{hostguard::is_well_formed, providers};
+use crate::providers;
 
 /// The only `WorkMail` regions.
 const REGIONS: [&str; 3] = ["us-east-1", "us-west-2", "eu-west-1"];
@@ -21,6 +21,7 @@ const KEYS: [&str; 8] = [
 ];
 
 /// Checked connection, without a secret. Stored as JSON in `connections.settings`.
+/// Only `parse` makes one from outside input: `Deserialize` is for what the database gives back.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ConnectionSpec {
@@ -93,6 +94,34 @@ fn workmail_host(host: &str) -> Option<&'static str> {
     region_of(region)
 }
 
+fn is_under_workmail(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    host.ends_with(".awsapps.com")
+}
+
+/// An IP address, or a host name in ASCII. A name in other letters has its `xn--` form.
+fn is_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let label = |label: &str| {
+        let mut bytes = label.bytes();
+        !label.is_empty()
+            && !label.starts_with('-')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    // System resolvers read `127.1` and `0x7f000001` as addresses.
+    let number = |last: &str| {
+        last.bytes().all(|b| b.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x")
+    };
+    name.len() <= 253 && name.split('.').all(label) && !name.rsplit('.').next().is_some_and(number)
+}
+
 /// A preset fixes host, port and TLS. A `WorkMail` host that is sent without the preset gets it too,
 /// so that the region and the host always agree.
 fn imap(
@@ -115,8 +144,17 @@ fn imap(
             ),
             (Some(asked), None) => {
                 let known = REGIONS.join(", ");
+                // Only what looks like a region is repeated.
+                let letters = asked
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                let shown = if asked.len() <= 40 && letters {
+                    format!(" '{asked}'")
+                } else {
+                    String::new()
+                };
                 let problem =
-                    format!("Unknown WorkMail region '{asked}'. Supported regions: {known}.");
+                    format!("Unknown WorkMail region{shown}. Supported regions: {known}.");
                 add(errors, "region", problem);
             }
             _ if named.is_some() && region != named => {
@@ -134,7 +172,11 @@ fn imap(
             "host",
             "Custom IMAP server requires a 'host' setting.",
         );
-    } else if !host.is_some_and(is_well_formed) {
+    } else if host.is_some_and(is_under_workmail) {
+        let known = REGIONS.join(", ");
+        let problem = format!("Not a WorkMail host. Supported regions: {known}.");
+        add(errors, "host", problem);
+    } else if !host.is_some_and(is_host) {
         add(errors, "host", "Not a host name or an IP address.");
     }
     let tls = match value(settings, "security").map(str::to_ascii_lowercase) {
@@ -166,13 +208,16 @@ fn imap(
     })
 }
 
-/// A GUID or a domain name. It becomes a part of the path of the token address, so nothing else.
-fn is_tenant(text: &str) -> bool {
-    let guid = text.len() == 36
+fn is_guid(text: &str) -> bool {
+    text.len() == 36
         && text.bytes().enumerate().all(|(at, b)| match at {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_hexdigit(),
-        });
+        })
+}
+
+/// A GUID or a domain name. It becomes a part of the path of the token address, so nothing else.
+fn is_tenant(text: &str) -> bool {
     let label = |label: &str| {
         !label.is_empty()
             && !label.starts_with('-')
@@ -181,7 +226,7 @@ fn is_tenant(text: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
-    guid || text.len() <= 253 && text.contains('.') && text.split('.').all(label)
+    is_guid(text) || text.len() <= 253 && text.contains('.') && text.split('.').all(label)
 }
 
 fn graph(
@@ -198,6 +243,13 @@ fn graph(
         );
     }
     let client = required(settings, "clientId", errors);
+    if client.is_some_and(|client| !is_guid(client)) {
+        add(
+            errors,
+            "clientId",
+            "Use the application (client) id, a GUID.",
+        );
+    }
     Some(ConnectionSpec::Graph {
         tenant_id: tenant?.to_owned(),
         client_id: client?.to_owned(),
@@ -231,12 +283,11 @@ impl ConnectionSpec {
             account.ok()
         });
         let offered = providers().iter().find(|info| info.id == provider);
+        if offered.is_some_and(|info| !info.supported_auth.contains(&auth)) {
+            let problem = format!("The sign-in method {auth:?} is not supported here.");
+            add(&mut errors, "auth", problem);
+        }
         let spec = match (offered, provider) {
-            (Some(info), _) if !info.supported_auth.contains(&auth) => {
-                let problem = format!("The sign-in method {auth:?} is not supported here.");
-                add(&mut errors, "auth", problem);
-                None
-            }
             (Some(_), ProviderId::Imap) => imap(settings, account, &mut errors),
             (Some(_), ProviderId::Graph) => graph(settings, account, &mut errors),
             _ => {

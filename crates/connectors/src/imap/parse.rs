@@ -235,24 +235,50 @@ fn unreadable(name: &[u8]) -> String {
     format!("{UNREADABLE}{shown}")
 }
 
-/// Never empty, and without an empty segment.
+/// What a path may weigh in the index of the database, which takes about 2,700 bytes: its bytes
+/// and 8 for each segment.
+const PATH: usize = 2_000;
+const SEGMENT: usize = 8;
+/// Left for the ` (2)` of equal paths.
+const NUMBER: usize = 16;
+
+/// Never empty, without an empty segment, and never too heavy.
 fn path_of(name: &[u8], separator: Option<char>) -> FolderPath {
-    let name = String::from_utf8_lossy(name);
-    let mut path: Vec<String> = match separator {
-        Some(separator) => name
-            .split(separator)
-            .filter(|segment| !segment.is_empty())
-            .map(decoded)
-            .collect(),
-        None => vec![decoded(&name)],
-    };
-    if path.is_empty() {
-        path.push(decoded(&name));
+    let text = String::from_utf8_lossy(name);
+    let segments = text.split(|c| Some(c) == separator);
+    let mut segments = segments.filter(|segment| !segment.is_empty()).peekable();
+    // A name of nothing but separators is one segment as it stands.
+    let whole = segments.peek().is_none().then_some(&*text);
+    let mut path: Vec<String> = Vec::new();
+    let mut weight = 0;
+    for segment in whole.into_iter().chain(segments).map(decoded) {
+        weight += segment.len() + SEGMENT;
+        path.push(segment);
+        if weight > PATH - NUMBER {
+            cut(&mut path, weight, name);
+            break;
+        }
     }
     if path == [""] {
         path = vec![UNREADABLE.into()];
     }
     FolderPath(path)
+}
+
+/// Keeps whole segments from the start and cuts the last kept one. A hash of the whole name ends
+/// it, so that two names with one beginning stay two folders.
+fn cut(path: &mut Vec<String>, mut weight: usize, name: &[u8]) {
+    let [a, b, c, d, ..] = <[u8; 32]>::from(Sha256::digest(name));
+    let mark = format!("#{:08x}", u32::from_be_bytes([a, b, c, d]));
+    let most = PATH - NUMBER - mark.len();
+    while let Some(mut last) = path.pop() {
+        weight -= last.len() + SEGMENT;
+        if let Some(room) = most.checked_sub(weight + SEGMENT) {
+            last.truncate(last.floor_char_boundary(room));
+            path.push(last + &mark);
+            return;
+        }
+    }
 }
 
 /// `a//b` and `a/b` read the same, and so do two names with different lost letters. The inbox keeps

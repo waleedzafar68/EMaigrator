@@ -14,6 +14,7 @@ IMAP_MAILBOX_FULL: imap:over-quota
 IMAP_MESSAGE_TOO_LARGE: imap:too-big
 IMAP_FOLDER_NOT_FOUND: imap:folder-not-found
 IMAP_FOLDER_LIST_UNREADABLE: imap:folder-list-unreadable
+IMAP_FOLDER_LIST_TOO_BIG: imap:folder-list-too-big
 IMAP_FOLDER_RENUMBERED: imap:uidvalidity-changed
 IMAP_UNAVAILABLE: imap:unavailable imap:connection-lost imap:connect-failed imap:not-connected imap:timeout imap:protocol-error imap:short-listing
 IMAP_COMMAND_REFUSED: imap:command-no imap:command-bad imap:command-ok

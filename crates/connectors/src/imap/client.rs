@@ -66,7 +66,9 @@ const LINES: ImapSendBudget = ImapSendBudget {
 };
 /// What a folder list may hold in all. Every scan and every test begins with one, so a hostile
 /// server must not cost much memory there.
-const FOLDER_LIST: usize = 4 * 1024 * 1024;
+const FOLDER_LIST: u32 = 4 * 1024 * 1024;
+/// And the count of one folder, which is one short line.
+const COUNT: u32 = 64 * 1024;
 /// What the sign-in, or the answer with a body, may hold in lines. Small, because a line that is
 /// all short words takes about 40 times its size in memory. A literal takes only its size.
 const WORDS: u32 = 1024 * 1024;
@@ -89,6 +91,10 @@ fn untrusted() -> MailError {
 pub enum Stage {
     SignIn,
     Examine,
+    /// The folder list.
+    List,
+    /// The count of one folder.
+    Count,
     Other,
     /// Many messages, without their bodies.
     Fetch,
@@ -136,6 +142,9 @@ fn explain(stage: Stage, failed: &ImapClientError) -> (MailError, bool) {
         | ImapClientError::AuthPlain(ImapAuthPlainError::Bye(_))
         | ImapClientError::StartTls(ImapStartTlsError::Bye(_)) => "imap:unavailable",
         _ if failed.is_connection_lost() => "imap:connection-lost",
+        _ if stage == Stage::List && is_too_long(failed) => {
+            return (error(Fatal, "imap:folder-list-too-big"), true);
+        }
         _ if !signing_in && is_too_long(failed) => {
             return (error(Rejected, "imap:too-big"), true);
         }
@@ -455,18 +464,25 @@ impl Session {
         stage: Stage,
         command: CommandBody<'static>,
     ) -> Result<ImapSendOutput, MailError> {
-        let listing = matches!(command, CommandBody::List { .. });
         let mut send = ImapSend::command(command);
         send.budget = LINES;
-        if listing {
-            send.budget.octets = FOLDER_LIST;
-        }
         let Limits { line, response, .. } = self.limits;
+        // These answers need less in all. No line of them may be longer than that, so that a
+        // longer one is refused before it is parsed.
+        let most = match stage {
+            Stage::List => Some(FOLDER_LIST),
+            Stage::Count => Some(COUNT),
+            _ => None,
+        };
+        if let Some(most) = most {
+            send.budget.octets = most as usize;
+        }
         if stage == Stage::Body {
             send.budget.octets += response as usize;
             self.imap.begin(response, WORDS);
         } else {
-            self.imap.begin(line, u32::MAX);
+            self.imap
+                .begin(most.map_or(line, |most| most.min(line)), u32::MAX);
         }
         let too_long = None;
         let run = self.imap.run(Exchange { send, too_long });
@@ -493,7 +509,7 @@ async fn call<T>(
     *broken = true;
     let longest = match stage {
         Stage::Fetch | Stage::Body => LONGEST_FETCH,
-        Stage::SignIn | Stage::Examine | Stage::Other => LONGEST_CALL,
+        Stage::SignIn | Stage::Examine | Stage::List | Stage::Count | Stage::Other => LONGEST_CALL,
     };
     let result = timeout(longest, run).await;
     let failed = match result {
