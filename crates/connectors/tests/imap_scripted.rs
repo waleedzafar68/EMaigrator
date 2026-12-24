@@ -928,6 +928,29 @@ async fn login_is_used_where_plain_is_not_offered() {
     assert_eq!(folders[0].count, Some(4));
 }
 
+/// PostgreSQL refuses U+0000. The server still gets the name that it sent.
+#[tokio::test(start_paused = true)]
+async fn a_nul_in_a_folder_name_is_replaced_in_the_path_only() {
+    let steps = signed_in([
+        cmd(
+            "LIST",
+            "* LIST () \"/\" \"a&AAA-b/x&AAAA5A-\"\r\n{tag} OK done\r\n",
+        ),
+        cmd("STATUS a&AAA-b/x&AAAA5A- ", "{tag} NO x\r\n"),
+        cmd("EXAMINE a&AAA-b/x&AAAA5A-\r", "{tag} NO [NOPERM] x\r\n"),
+    ]);
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    let folders = source.list_folders().await.unwrap();
+    assert_eq!(folders[0].path.0, ["a\u{fffd}b", "x\u{fffd}ä"]);
+    assert_eq!(folders[0].native, "a&AAA-b/x&AAAA5A-");
+    let found: Vec<_> = source.list_messages(&folders[0], LIST).collect().await;
+    check(
+        found[0].as_ref().unwrap_err(),
+        "imap:command-no",
+        ErrorClass::Rejected,
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_folder_list_is_whole_or_an_error() {
     let answer = |lines: &str| cmd("LIST", &format!("{lines}{{tag}} OK done\r\n"));

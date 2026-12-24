@@ -70,7 +70,8 @@ fn decoded(name: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    // PostgreSQL refuses U+0000.
+    out.replace('\0', "\u{fffd}")
 }
 
 /// The folders of a `LIST` answer, INBOX first. `native` is the name as the server wrote it, so
