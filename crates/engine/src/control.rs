@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     Counts, Job, Store, StoreError,
+    finish::close_job,
     jobs::{read_job, word},
     ledger,
     queue::{self, Dead, Given, Kind, Leased, Wish},
@@ -225,7 +226,7 @@ pub(crate) fn lowercase(variant: impl Debug) -> String {
 }
 
 /// `lock_job`: what the user wants now, and the number of the run.
-async fn lock(conn: &mut PgConnection, job: Uuid) -> R<Option<(Wish, i32)>> {
+pub(crate) async fn lock(conn: &mut PgConnection, job: Uuid) -> R<Option<(Wish, i32)>> {
     let row = sqlx::query_file!("src/sql/lock_job.sql", job)
         .fetch_optional(conn)
         .await?;
@@ -334,20 +335,6 @@ pub(crate) async fn stop(conn: &mut PgConnection, found: &Job) -> R<()> {
         close_job(conn, job).await?;
     }
     Ok(())
-}
-
-/// `finish_job`, unless the user paused the job. Called after `lock_job`.
-async fn close_job(conn: &mut PgConnection, job: Uuid) -> R<Option<(JobStatus, i32)>> {
-    // Read again: `resume` and `cancel` changed the wish since the lock.
-    let wish = lock(conn, job).await?.map(|(wish, _)| wish);
-    if wish.is_none_or(|wish| wish == Wish::Pause) {
-        return Ok(None);
-    }
-    let row = sqlx::query_file!("src/sql/finish_job.sql", job)
-        .fetch_optional(conn)
-        .await?;
-    let Some(row) = row else { return Ok(None) };
-    Ok(Some((word(row.status)?, row.run_no)))
 }
 
 impl Store {

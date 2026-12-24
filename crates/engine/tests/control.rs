@@ -72,6 +72,12 @@ async fn mailboxes(db: &Db, job: Uuid) -> Vec<MailboxStatus> {
 }
 
 async fn claim_for(db: &Db, job: Option<Uuid>, lease: Duration) -> Option<Leased> {
+    // A claim takes a finish mail first. The runner only completes it, until 06.5 sends it.
+    sql(
+        db,
+        "update work set state = 'done' where kind = 'email' and state = 'ready'",
+    )
+    .await;
     let claimed = queue::claim(db.store.pool(), "w", lease, job)
         .await
         .unwrap()?;
@@ -295,7 +301,8 @@ async fn finish(db: &Db, job: Uuid, how: End<'_>) -> Ended {
     end(db, &lease, how).await
 }
 
-const OPEN_WORK: &str = "select count(*) from work where state in ('ready', 'held', 'leased')";
+const OPEN_WORK: &str =
+    "select count(*) from work where kind <> 'email' and state in ('ready', 'held', 'leased')";
 const WISH: &str = "select status, desired_state from jobs";
 
 #[tokio::test]

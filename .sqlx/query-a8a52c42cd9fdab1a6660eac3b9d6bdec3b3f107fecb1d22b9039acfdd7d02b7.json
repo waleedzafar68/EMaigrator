@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare old_subjects(int)\nupdate ledger set subject = null where subject is not null and updated_at < now() - make_interval(days => $1)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8a52c42cd9fdab1a6660eac3b9d6bdec3b3f107fecb1d22b9039acfdd7d02b7"
+}

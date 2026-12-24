@@ -26,6 +26,7 @@ use crate::{
     Mailer, SecretError, Store, StoreError, control,
     draft::stored,
     queue::{self, Kind, Leased},
+    retention,
     secrets::credential_for,
 };
 
@@ -50,7 +51,6 @@ pub struct Engine {
     #[expect(dead_code, reason = "06.5 sends the mail")]
     mailer: Option<Arc<dyn Mailer>>,
     settings: EngineSettings,
-    #[expect(dead_code, reason = "03.7 deletes old rows")]
     retention: RetentionSettings,
     #[expect(dead_code, reason = "06.5 writes it into the mail")]
     public_url: String,
@@ -107,7 +107,10 @@ impl Engine {
     /// Claims work until `stop`. Then finishes the message in progress, releases every lease and returns within 25 s.
     /// `Err`: no round has worked for ten leases. The process must start again.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) -> R<()> {
-        let ended = self.in_time(&stop, self.work(None, &stop)).await;
+        let work = self.in_time(&stop, self.work(None, &stop));
+        // Only here: a command for one job deletes nothing that is old (OPS-NEW-15).
+        let old = retention::keep(&self.store, self.retention, &stop);
+        let (ended, ()) = tokio::join!(work, old);
         ended.map_or(Ok(()), |ended| ended.map(drop))
     }
 
@@ -360,7 +363,7 @@ impl Engine {
     }
 }
 
-async fn within<T>(limit: Duration, query: impl Future<Output = R<T>>) -> R<T> {
+pub(crate) async fn within<T>(limit: Duration, query: impl Future<Output = R<T>>) -> R<T> {
     let late = |_| Err(sqlx::Error::Io(ErrorKind::TimedOut.into()).into());
     timeout(limit, query).await.unwrap_or_else(late)
 }
@@ -407,7 +410,7 @@ fn note(ended: Result<(), JoinError>) {
 }
 
 /// The five characters of PostgreSQL. No other part of a database error may reach a log.
-fn sql_state(error: &StoreError) -> Option<String> {
+pub(crate) fn sql_state(error: &StoreError) -> Option<String> {
     match error {
         StoreError::Database(error) => Some(error.as_database_error()?.code()?.into_owned()),
         _ => None,

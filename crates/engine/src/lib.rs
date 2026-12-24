@@ -3,12 +3,14 @@
 #[doc(hidden)]
 pub mod control;
 mod draft;
+mod finish;
 mod jobs;
 #[doc(hidden)]
 pub mod ledger;
 mod mail;
 #[doc(hidden)]
 pub mod queue;
+mod retention;
 mod runner;
 #[doc(hidden)]
 pub mod secrets;
@@ -20,6 +22,8 @@ pub use control::{BadAnswers, Resolution, check_answers};
 pub use draft::{NewConnection, Pair, Scope};
 pub use jobs::{Counts, Job, Mailbox};
 pub use mail::{Mail, Mailer};
+#[doc(hidden)]
+pub use retention::sweep;
 pub use runner::Engine;
 #[doc(hidden)]
 pub use runner::{LeaseGuard, Rate, Timing, elapsed};
