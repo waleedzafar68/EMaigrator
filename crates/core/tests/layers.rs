@@ -33,9 +33,19 @@ const LAYERS: [(&str, &[&str]); 6] = [
     ),
 ];
 
-/// `core` does no I/O, so it has none of these as a normal dependency.
-const IO_CRATES: [&str; 8] = [
-    "tokio", "reqwest", "sqlx", "hyper", "axum", "rustls", "socket2", "mio",
+/// The only external crates `core` may use outside its tests, so that it stays free of I/O.
+const CORE_CRATES: [&str; 11] = [
+    "async-trait",
+    "bytes",
+    "futures-core",
+    "mail-parser",
+    "regex",
+    "secrecy",
+    "serde",
+    "sha2",
+    "thiserror",
+    "time",
+    "uuid",
 ];
 
 #[test]
@@ -82,9 +92,9 @@ fn only_the_allowed_layers_are_used() {
                     "{name} may not depend on {used}"
                 );
             }
-            if name == "emaigrator-core" && kind.is_none() {
+            if name == "emaigrator-core" && kind != Some("dev") {
                 assert!(
-                    !IO_CRATES.contains(&used),
+                    CORE_CRATES.contains(&used),
                     "{name} may not depend on {used}"
                 );
             }
