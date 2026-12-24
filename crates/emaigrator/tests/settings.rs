@@ -1,0 +1,384 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers, not reached by allow-unwrap-in-tests"
+)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use emaigrator::settings::load_from;
+use emaigrator_core::Settings;
+use secrecy::ExposeSecret;
+
+const BASE: &str =
+    "[database]\nurl = \"postgres://localhost/e\"\n[secrets]\nmaster_key = \"QUJD\"\n";
+/// Stands for a password or a key that somebody put in the wrong place.
+const SECRET: &str = "sup3rs3cret";
+
+fn settings_file(text: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "settings-{}-{}.toml",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&path, text).unwrap();
+    path
+}
+
+fn load(file: &str, env: &[(&str, &str)]) -> Result<Settings, Vec<String>> {
+    let env = env
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+    load_from(Some(&settings_file(file)), env)
+        .map_err(|errors| errors.iter().map(ToString::to_string).collect())
+}
+
+fn loads(file: &str, env: &[(&str, &str)]) -> Settings {
+    load(file, env).unwrap()
+}
+
+/// The errors of a start that fails. None of them may show the secret.
+fn refused(file: &str, env: &[(&str, &str)]) -> Vec<String> {
+    let errors = load(file, env).unwrap_err();
+    for error in &errors {
+        assert!(!error.contains("s3cret"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+    errors
+}
+
+#[test]
+fn g46_an_unknown_key_stops_the_start() {
+    assert_eq!(
+        refused(&format!("max_mailboxes = 3\n{BASE}"), &[]),
+        ["max_mailboxes: is not a setting"]
+    );
+    assert_eq!(
+        refused(BASE, &[("EMAIGRATOR_ENGINE__MAX_MAILBOXS", "3")]),
+        ["engine.max_mailboxs: is not a setting"]
+    );
+    assert_eq!(
+        refused(BASE, &[("EMAIGRATOR_DATABASE_URL", "x")]),
+        ["database_url: is not a setting"]
+    );
+    loads(
+        BASE,
+        &[
+            ("EMAIGRATOR_CONFIG", "x"),
+            ("EMAIGRATOR_SECRET_FROM", "x"),
+            ("EMAIGRATOR_SECRET_TO", "x"),
+            ("EMAIGRATOR_IMAGE", "x"),
+            ("EMAIGRATOR_VERSION", "x"),
+            ("PATH", "x"),
+        ],
+    );
+}
+
+/// Every `.rs` file under `folder`, without the files named `settings.rs` and without comments.
+fn code(folder: &Path) -> String {
+    let mut text = String::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            text += &code(&path);
+        } else if path.extension().is_some_and(|end| end == "rs")
+            && path.file_name().is_some_and(|name| name != "settings.rs")
+        {
+            for line in fs::read_to_string(path).unwrap().lines() {
+                text += line.split("//").next().unwrap_or_default();
+                text += "\n";
+            }
+        }
+    }
+    text
+}
+
+/// The fields of the settings types, without the sections, the keys of `[smtp]` and `public_url`.
+fn setting_names(source: &str) -> Vec<&str> {
+    let types = source.split("SettingsError").next().unwrap();
+    types
+        .split("pub struct ")
+        .filter(|block| !block.starts_with("SmtpSettings"))
+        .flat_map(|block| block.split("pub ").skip(1))
+        .filter_map(|field| field.split_once(':'))
+        .filter(|(name, rest)| {
+            let kind = rest.split([',', '\n', '}']).next().unwrap_or_default();
+            name.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && !kind.trim().ends_with("Settings")
+                && *name != "public_url"
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+#[test]
+fn g46_every_setting_has_a_reader_or_a_task() {
+    // The task that first reads a setting deletes its name here.
+    let not_read_yet: Vec<&str> = "
+        url password max_connections
+        mode master_key previous_keys
+        max_mailboxes copies_per_mailbox memory_budget_mb
+        log_days ledger_days
+        json_logs otlp_endpoint metrics_listen
+        graph_requests_per_10_min graph_open_requests graph_upload_mb_per_5_min imap_connections allowed_private_hosts allowed_ports
+        extra_ca_file
+        import_mode
+        listen
+        allow_insecure_http trusted_proxies
+        smtp
+        gmail_imports_per_second
+        key_url
+    "
+    .split_whitespace()
+    .collect();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let source = fs::read_to_string(crates.join("core/src/settings.rs")).unwrap();
+    let names = setting_names(&source);
+    assert_eq!(names.len(), 28, "{names:?}");
+    for listed in &not_read_yet {
+        assert!(names.contains(listed), "{listed} is not a setting");
+    }
+    let code: String = ["connectors", "engine", "server", "emaigrator"]
+        .iter()
+        .map(|name| code(&crates.join(name).join("src")))
+        .collect();
+    for name in names {
+        let read = code.match_indices(&format!(".{name}")).any(|(at, found)| {
+            !code[at + found.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        });
+        let listed = not_read_yet.contains(&name);
+        assert!(
+            read != listed,
+            "{name}: read in the code {read}, listed as not read yet {listed}"
+        );
+    }
+}
+
+#[test]
+fn core_new_15_days_below_one_stop_the_start() {
+    assert_eq!(
+        refused(BASE, &[("EMAIGRATOR_RETENTION__LOG_DAYS", "-1")]),
+        ["retention.log_days: must be an integer"]
+    );
+    assert_eq!(
+        refused(
+            &format!("{BASE}[retention]\nlog_days = 0\n"),
+            &[("EMAIGRATOR_LIMITS__GRAPH_OPEN_REQUESTS", "0")]
+        ),
+        [
+            "limits.graph_open_requests: must be 1 or more",
+            "retention.log_days: must be 1 or more"
+        ]
+    );
+    // Every number, and the address check in the same answer.
+    let numbers = [
+        "engine.max_mailboxes",
+        "engine.copies_per_mailbox",
+        "engine.memory_budget_mb",
+        "limits.graph_requests_per_10_min",
+        "limits.graph_open_requests",
+        "limits.graph_upload_mb_per_5_min",
+        "limits.gmail_imports_per_second",
+        "limits.imap_connections",
+        "retention.log_days",
+        "retention.ledger_days",
+        "database.max_connections",
+    ];
+    let mut env: Vec<(String, &str)> = numbers
+        .iter()
+        .map(|key| {
+            let name = key.replace('.', "__").to_uppercase();
+            (format!("EMAIGRATOR_{name}"), "0")
+        })
+        .collect();
+    env.push(("EMAIGRATOR_PUBLIC_URL".to_owned(), "ftp://localhost"));
+    let env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let mut expected: Vec<String> = numbers
+        .iter()
+        .map(|key| format!("{key}: must be 1 or more"))
+        .collect();
+    expected.push("public_url: must begin with https:// or http://".to_owned());
+    assert_eq!(refused(BASE, &env), expected);
+}
+
+#[test]
+fn wrk_new_20_a_setting_has_one_place() {
+    assert_eq!(
+        refused(&format!("{BASE}[orchestration]\nmax_mailboxes = 3\n"), &[]),
+        ["orchestration: is not a setting"]
+    );
+    let file = format!("{BASE}[engine]\nmax_mailboxes = 3\n");
+    assert_eq!(loads(&file, &[]).engine.max_mailboxes, 3);
+    let env = [("EMAIGRATOR_ENGINE__MAX_MAILBOXES", "5")];
+    assert_eq!(loads(&file, &env).engine.max_mailboxes, 5);
+}
+
+#[test]
+fn ops_new_9_a_limit_for_one_account_is_refused_not_ignored() {
+    assert_eq!(
+        refused(&format!("{BASE}[limits]\n\"graph:contoso\" = 5\n"), &[]),
+        ["limits.graph:contoso: is not a setting"]
+    );
+    assert_eq!(
+        refused(BASE, &[("EMAIGRATOR_LIMITS__GRAPH:CONTOSO", SECRET)]),
+        ["limits.graph:contoso: is not a setting"]
+    );
+}
+
+#[test]
+fn plain_http_needs_this_computer_or_the_switch() {
+    let url = |value| [("EMAIGRATOR_PUBLIC_URL", value)];
+    for value in [
+        "https://mail.example.com",
+        "http://localhost:8080",
+        "http://127.0.0.1:3000",
+        "http://[::1]:8080",
+    ] {
+        loads(BASE, &url(value));
+    }
+    for value in [
+        "http://mail.example.com",
+        "http://192.168.1.10:8080",
+        "http://localhost.example.com",
+        "http://localhost@example.com",
+    ] {
+        assert_eq!(
+            refused(BASE, &url(value)),
+            ["public_url: must begin with https://, or set allow_insecure_http to true"],
+            "{value}"
+        );
+        loads(
+            BASE,
+            &[url(value)[0], ("EMAIGRATOR_ALLOW_INSECURE_HTTP", "true")],
+        );
+    }
+    for value in ["mail.example.com", "localhost:8080", "ftp://localhost"] {
+        assert_eq!(
+            refused(BASE, &url(value)),
+            ["public_url: must begin with https:// or http://"],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn texts_and_lists_arrive_as_written() {
+    for password in ["00123", "true", "1e5", "p@ss:w/rd#,x"] {
+        let settings = loads(BASE, &[("EMAIGRATOR_DATABASE__PASSWORD", password)]);
+        assert_eq!(
+            settings.database.password.unwrap().expose_secret(),
+            password
+        );
+    }
+    let settings = loads(
+        BASE,
+        &[
+            ("EMAIGRATOR_IMAP__ALLOWED_PORTS", "1143"),
+            ("EMAIGRATOR_IMAP__ALLOWED_PRIVATE_HOSTS", "a.lan, b.lan"),
+            ("EMAIGRATOR_TRUSTED_PROXIES", "10.0.0.0/8"),
+            ("EMAIGRATOR_SECRETS__PREVIOUS_KEYS", "QUJD,REVG"),
+            ("EMAIGRATOR_SECRETS__MASTER_KEY", ""),
+        ],
+    );
+    assert_eq!(settings.imap.allowed_ports, [1143]);
+    assert_eq!(settings.imap.allowed_private_hosts, ["a.lan", "b.lan"]);
+    assert_eq!(settings.trusted_proxies, ["10.0.0.0/8"]);
+    let previous: Vec<&str> = settings
+        .secrets
+        .previous_keys
+        .iter()
+        .map(ExposeSecret::expose_secret)
+        .collect();
+    assert_eq!(previous, ["QUJD", "REVG"]);
+    assert_eq!(settings.secrets.master_key.unwrap().expose_secret(), "QUJD");
+}
+
+#[test]
+fn an_error_names_the_key_and_hides_the_value() {
+    for (name, expected) in [
+        (
+            "ENGINE__MAX_MAILBOXES",
+            "engine.max_mailboxes: must be an integer",
+        ),
+        (
+            "ALLOW_INSECURE_HTTP",
+            "allow_insecure_http: must be true or false",
+        ),
+        (
+            "SECRETS__MODE",
+            "secrets.mode: has a value that is not allowed",
+        ),
+        (
+            "GRAPH__IMPORT_MODE",
+            "graph.import_mode: has a value that is not allowed",
+        ),
+        ("LISTEN", "listen: has a value that is not allowed"),
+        ("DATABASE", "database: has a value that is not allowed"),
+        (
+            "IMAP__ALLOWED_PORTS",
+            "imap.allowed_ports[0]: must be an integer",
+        ),
+        ("SECRETS__MASTERKEY", "secrets.masterkey: is not a setting"),
+    ] {
+        let name = format!("EMAIGRATOR_{name}");
+        assert_eq!(refused(BASE, &[(&name, SECRET)]), [expected]);
+    }
+    assert_eq!(
+        refused(BASE, &[("EMAIGRATOR_SECRETS__MODE", "AwsKms")]),
+        ["secrets.mode: has a value that is not allowed"]
+    );
+    assert_eq!(
+        refused(BASE, &[("EMAIGRATOR_IMAP__ALLOWED_PORTS", "99999")]),
+        ["imap.allowed_ports[0]: must be an integer"]
+    );
+    for (line, expected) in [
+        (
+            format!("previous_keys = \"{SECRET}\""),
+            "secrets.previous_keys: has a value that is not allowed",
+        ),
+        (
+            format!("previous_keys = [[\"{SECRET}\"]]"),
+            "secrets.previous_keys[0]: has the wrong type",
+        ),
+        (
+            format!("key_url = {{ a = \"{SECRET}\" }}"),
+            "secrets.key_url: has the wrong type",
+        ),
+        (
+            format!("pasword = \"{SECRET}\""),
+            "secrets.pasword: is not a setting",
+        ),
+    ] {
+        assert_eq!(refused(&format!("{BASE}{line}\n"), &[]), [expected]);
+    }
+    for url in [
+        format!("http://user:{SECRET}@mail.example.com"),
+        format!("ftp://{SECRET}"),
+    ] {
+        let errors = refused(BASE, &[("EMAIGRATOR_PUBLIC_URL", &url)]);
+        assert!(errors[0].starts_with("public_url: must begin with"));
+    }
+    assert_eq!(
+        refused("[secrets]\nmaster_key = \"sup3rs3cret\"\n", &[]),
+        ["database: is missing"]
+    );
+    assert_eq!(
+        refused(&format!("[database]\npassword = \"{SECRET}\"\n"), &[]),
+        ["database.url: is missing"]
+    );
+    assert_eq!(
+        refused("[database\nurl = \"hunter2\"\n", &[]),
+        ["settings file: TOML parse error at line 1, column 10"]
+    );
+    let unquoted = refused(&format!("master_key = {SECRET}\n"), &[]);
+    assert!(unquoted[0].starts_with("settings file: TOML parse error at line 1, column "));
+    let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-such-settings");
+    let errors = load_from(Some(&missing), []).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].to_string(), "settings file: cannot be read");
+}

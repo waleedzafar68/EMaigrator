@@ -1,4 +1,7 @@
 //! Mail provider connectors.
 
-// Named so Cargo counts it as used while this crate is empty.
-use emaigrator_core as _;
+mod factory;
+mod spec;
+
+pub use factory::{BaseUrls, ConnectorFactory, Credential, Endpoint, StartError};
+pub use spec::{ConnectionSpec, FieldErrors, ImapTls};

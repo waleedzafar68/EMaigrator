@@ -1,6 +1,7 @@
 //! Migration domain types and rules. No I/O.
 
 mod catalog;
+mod connector;
 mod error;
 mod fixes;
 mod folder;
@@ -9,9 +10,15 @@ mod limits;
 mod message;
 pub mod mime;
 mod preflight;
+mod settings;
+mod state;
 mod who;
 
 pub use catalog::{ERROR_RULES, explain};
+pub use connector::{
+    Attempt, DestEntry, ListItem, ListQuery, MailDestination, MailSource, Probe, SourceCaps,
+    Window, WriteJournal, WriteRequest, Written,
+};
 pub use error::{ErrorClass, ErrorCode, ErrorRule, MailError, RemediationAction, Severity};
 pub use fixes::{FolderFix, resolve_destinations};
 pub use folder::{Folder, FolderPath, FolderRole, in_scope, known_role, standard_folder};
@@ -22,6 +29,12 @@ pub use message::{
     SourceRef, missing_attachments,
 };
 pub use preflight::{Estimate, Issue, IssueType, Plan, ScannedFolder, ScannedMailbox, analyze};
+pub use settings::{
+    DatabaseSettings, EngineSettings, GraphImport, GraphSettings, ImapSettings, LimitSettings,
+    RetentionSettings, SecretMode, SecretSettings, Settings, SettingsError, SmtpSettings, SmtpTls,
+    TelemetrySettings,
+};
+pub use state::{Action, JobStatus, MailboxStatus, Mode, allowed_from};
 pub use who::{Access, Account, AuthMethod, InvalidAccount, ProviderId, Side, TenantId};
 
 /// The lower case of every comparison here: one character for one, so `Σ` never becomes `ς` and

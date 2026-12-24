@@ -1,0 +1,142 @@
+//! What a mail provider connector does.
+
+use async_trait::async_trait;
+use futures_core::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::{
+    Attachments, DestId, Folder, FolderPath, MailError, MessageMeta, MigrationKey, Opened, Part,
+    RawMessage, SourceRef,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SourceCaps {
+    pub flags: bool,
+    pub received_date: bool,
+    pub date_filter: bool,
+    pub counts: bool,
+    pub attachments: bool,
+}
+
+/// `since` is included, `before` is not. Compared with the received date in UTC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Window {
+    pub since: Option<OffsetDateTime>,
+    pub before: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ListQuery {
+    pub window: Window,
+    /// Ask for attachment names too (reconcile).
+    pub attachments: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ListItem {
+    Message(Box<MessageMeta>),
+    /// One bad message. The stream goes on (MAIL-S15).
+    Unreadable {
+        at: SourceRef,
+        error: MailError,
+    },
+}
+
+/// One open source mailbox. Never changes it.
+#[async_trait]
+pub trait MailSource: Send + Sync {
+    fn caps(&self) -> SourceCaps;
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError>;
+    /// No bodies, except to build an `h2:` key. Always from the first message, in a stable order.
+    /// An `Err` item ends the stream: a failed command is never an empty result (MAIL-S16). `Gone`: the folder vanished.
+    /// `Rejected`: this one folder cannot be read, the runner leaves it out and says so.
+    fn list_messages<'a>(
+        &'a self,
+        folder: &'a Folder,
+        query: ListQuery,
+    ) -> BoxStream<'a, Result<ListItem, MailError>>;
+    /// Body, flags and labels as they are now. `Gone` only when the server says that the message is not there.
+    async fn open(&self, folder: &Folder, at: &SourceRef) -> Result<Opened, MailError>;
+}
+
+/// Lets the destination save the id of a half-written message before it goes on.
+#[async_trait]
+pub trait WriteJournal: Send + Sync {
+    async fn draft_created(&self, id: &DestId) -> Result<(), MailError>;
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Attempt {
+    First,
+    /// Look at the destination before writing.
+    Repeat {
+        draft: Option<DestId>,
+    },
+}
+
+/// `meta` is built from the ledger row and `Opened`. `meta.subject` is `None` when the job stores no subjects: read it from `raw`.
+/// The runner never has two writes with one identity key open in one mailbox, so what a `Repeat` finds can only be ours.
+#[derive(Debug)]
+pub struct WriteRequest<'a> {
+    pub meta: &'a MessageMeta,
+    pub raw: RawMessage,
+    pub key: MigrationKey,
+    pub attempt: Attempt,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Written {
+    Created(DestId),
+    AlreadyThere(DestId),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DestEntry {
+    pub id: DestId,
+    pub message_id: Option<String>,
+    pub key: Option<MigrationKey>,
+    pub attachments: Attachments,
+}
+
+/// One open destination mailbox.
+#[async_trait]
+pub trait MailDestination: Send + Sync {
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError>;
+    /// Finds or makes the folder and its parents. Asking twice gives the same id. One resolver for all calls (G-14).
+    async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError>;
+    /// `Ok` only when the message is complete and in its folder (G-31).
+    async fn write(
+        &self,
+        to: &Folder,
+        request: WriteRequest<'_>,
+        journal: &dyn WriteJournal,
+    ) -> Result<Written, MailError>;
+    /// Every message of the folder. An `Err` item ends the stream.
+    fn list_entries<'a>(
+        &'a self,
+        folder: &'a Folder,
+        attachments: bool,
+    ) -> BoxStream<'a, Result<DestEntry, MailError>>;
+    async fn add_attachments(
+        &self,
+        folder: &Folder,
+        at: &DestId,
+        parts: Vec<Part>,
+    ) -> Result<(), MailError>;
+    /// The attachments of one message as they are now. The repair asks before it repeats `add_attachments`, or a lost answer doubles a file.
+    async fn attachments_of(
+        &self,
+        _folder: &Folder,
+        _at: &DestId,
+    ) -> Result<Attachments, MailError> {
+        Ok(Attachments::Unknown)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Probe {
+    pub folders: u64,
+    pub messages: Option<u64>,
+}

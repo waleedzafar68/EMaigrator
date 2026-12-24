@@ -1,0 +1,211 @@
+//! Loads the settings: the defaults, then the file, then the environment.
+
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+use config::{Config, ConfigError, File, FileFormat, Value};
+use emaigrator_core::{Settings, SettingsError};
+
+const PREFIX: &str = "EMAIGRATOR_";
+/// Variables with the prefix that are not settings (CONTRACTS section 8).
+const NOT_SETTINGS: [&str; 5] = ["CONFIG", "SECRET_FROM", "SECRET_TO", "IMAGE", "VERSION"];
+const LISTS: [&str; 4] = [
+    "trusted_proxies",
+    "secrets.previous_keys",
+    "imap.allowed_private_hosts",
+    "imap.allowed_ports",
+];
+
+/// Reads `file`, if one is given, and the environment. Names the key in every error, never the value.
+#[allow(clippy::needless_pass_by_value)]
+pub fn load(file: Option<PathBuf>) -> Result<Settings, Vec<SettingsError>> {
+    load_from(file.as_deref(), text_env(std::env::vars_os())?)
+}
+
+/// `std::env::vars` panics on a value that is not text, and prints it.
+fn text_env(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<Vec<(String, String)>, Vec<SettingsError>> {
+    let mut text = Vec::new();
+    for (name, value) in vars {
+        let name = name.to_string_lossy().into_owned();
+        match value.into_string() {
+            Ok(value) => text.push((name, value)),
+            Err(_) if name.starts_with(PREFIX) => {
+                return Err(vec![error(name, "is not valid text")]);
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(text)
+}
+
+/// `load` with the environment as an argument, for tests.
+pub fn load_from(
+    file: Option<&Path>,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<Settings, Vec<SettingsError>> {
+    let mut builder = Config::builder();
+    if let Some(path) = file {
+        // Read here, so that the library never looks for other names like the one given.
+        let text = std::fs::read_to_string(path)
+            .map_err(|_| vec![error("settings file", "cannot be read")])?;
+        builder = builder.add_source(File::from_str(&text, FileFormat::Toml));
+    }
+    // Not `config::Environment`: it turns the password `00123` into a number.
+    for (name, value) in env {
+        let Some(name) = name.strip_prefix(PREFIX) else {
+            continue;
+        };
+        if value.is_empty() || NOT_SETTINGS.contains(&name) {
+            continue;
+        }
+        let key = name.to_lowercase().replace("__", ".");
+        let value = if LISTS.contains(&key.as_str()) {
+            let items = value.split(',').map(str::trim);
+            Value::from(items.filter(|item| !item.is_empty()).collect::<Vec<_>>())
+        } else {
+            Value::from(value)
+        };
+        builder = builder
+            .set_override(&key, value)
+            .map_err(|_| vec![error(key, "is not a setting")])?;
+    }
+    let settings: Settings = builder
+        .build()
+        .and_then(Config::try_deserialize)
+        .map_err(|e| vec![describe(e)])?;
+    let errors = check(&settings);
+    if errors.is_empty() {
+        Ok(settings)
+    } else {
+        Err(errors)
+    }
+}
+
+fn error(key: impl Into<String>, problem: impl Into<String>) -> SettingsError {
+    SettingsError {
+        key: key.into(),
+        problem: problem.into(),
+    }
+}
+
+/// Built from the kind of the error. The text of a `ConfigError` repeats the value.
+fn describe(from: ConfigError) -> SettingsError {
+    match from {
+        // The first line of a TOML error names the place; the lines after it quote the file.
+        ConfigError::FileParse { cause, .. } => error(
+            "settings file",
+            cause.to_string().lines().next().unwrap_or("cannot be read"),
+        ),
+        ConfigError::NotFound(key) => error(key, "is missing"),
+        ConfigError::Type { key, expected, .. } => error(
+            key.unwrap_or_default(),
+            if expected.contains("integer") {
+                "must be an integer"
+            } else if expected == "a boolean" {
+                "must be true or false"
+            } else {
+                "has the wrong type"
+            },
+        ),
+        ConfigError::At {
+            error: cause, key, ..
+        } => {
+            let inner = describe(*cause);
+            let mut path = key.unwrap_or_default();
+            if !path.is_empty() && !inner.key.is_empty() {
+                path.push('.');
+            }
+            path.push_str(&inner.key);
+            error(path, inner.problem)
+        }
+        ConfigError::Message(text) => match text
+            .strip_prefix("unknown field `")
+            .and_then(|rest| rest.split_once("`, "))
+        {
+            Some((field, _)) => error(field, "is not a setting"),
+            None => error("", "has a value that is not allowed"),
+        },
+        _ => error("settings", "cannot be read"),
+    }
+}
+
+/// What the types cannot say: numbers of 1 or more, and an address that is safe to use.
+fn check(settings: &Settings) -> Vec<SettingsError> {
+    let Settings {
+        engine,
+        limits,
+        retention,
+        database,
+        ..
+    } = settings;
+    let mut errors: Vec<SettingsError> = [
+        ("engine.max_mailboxes", engine.max_mailboxes == 0),
+        ("engine.copies_per_mailbox", engine.copies_per_mailbox == 0),
+        ("engine.memory_budget_mb", engine.memory_budget_mb == 0),
+        (
+            "limits.graph_requests_per_10_min",
+            limits.graph_requests_per_10_min == 0,
+        ),
+        (
+            "limits.graph_open_requests",
+            limits.graph_open_requests == 0,
+        ),
+        (
+            "limits.graph_upload_mb_per_5_min",
+            limits.graph_upload_mb_per_5_min == 0,
+        ),
+        (
+            "limits.gmail_imports_per_second",
+            limits.gmail_imports_per_second == 0,
+        ),
+        ("limits.imap_connections", limits.imap_connections == 0),
+        ("retention.log_days", retention.log_days == 0),
+        ("retention.ledger_days", retention.ledger_days == 0),
+        ("database.max_connections", database.max_connections == 0),
+    ]
+    .into_iter()
+    .filter(|(_, zero)| *zero)
+    .map(|(key, _)| error(key, "must be 1 or more"))
+    .collect();
+
+    let url = url::Url::parse(&settings.public_url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"));
+    let problem = match url {
+        None => Some("must begin with https:// or http://"),
+        Some(url)
+            if url.scheme() == "http"
+                && !settings.allow_insecure_http
+                && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) =>
+        {
+            Some("must begin with https://, or set allow_insecure_http to true")
+        }
+        Some(_) => None,
+    };
+    errors.extend(problem.map(|problem| error("public_url", problem)));
+    errors
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn a_value_that_is_not_text_is_an_error_without_the_value() {
+        let broken = OsString::from_vec(b"hunter2\xff".to_vec());
+        let vars = [("EMAIGRATOR_DATABASE__PASSWORD".into(), broken.clone())];
+        let errors = text_env(vars.into_iter()).unwrap_err();
+        assert_eq!(
+            errors[0].to_string(),
+            "EMAIGRATOR_DATABASE__PASSWORD: is not valid text"
+        );
+        let other = [("OTHER".into(), broken)];
+        assert_eq!(text_env(other.into_iter()).unwrap().len(), 0);
+    }
+}
