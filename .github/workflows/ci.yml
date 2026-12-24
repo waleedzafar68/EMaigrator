@@ -1,31 +1,10 @@
 name: CI
 
+# No path filter: a job that is required to merge must run for every change.
 on:
   push:
-    branches: [main]
-    # Docs/markdown/asset-only commits can't affect the build or tests — skip the
-    # suite so they don't burn Actions minutes.
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - "LICENSE"
-      - ".gitignore"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/PULL_REQUEST_TEMPLATE.md"
-      - "**/*.png"
-      - "**/*.svg"
-      - "**/*.jpg"
+    branches: [main, rust]
   pull_request:
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - "LICENSE"
-      - ".gitignore"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/PULL_REQUEST_TEMPLATE.md"
-      - "**/*.png"
-      - "**/*.svg"
-      - "**/*.jpg"
 
 permissions:
   contents: read
@@ -35,56 +14,79 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_BUILD_WARNINGS: deny
+  SQLX_OFFLINE: "true"
+
 jobs:
-  # Fast, hermetic .NET tests — the unit/architecture/WireMock suites that need no Docker.
-  # The Docker-backed suites (EMaigrator.Api.Tests + the four *.IntegrationTests projects) are a
-  # local/self-host gate run with Docker Desktop up; they are intentionally NOT run here because
-  # spinning Testcontainers on the hosted runner without a guard previously hung the job to the 6h cap.
-  dotnet-unit:
-    runs-on: ubuntu-latest
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: "10.0.x"
-      - name: Restore
-        run: dotnet restore src/EMaigrator.sln
-      - name: Build (whole solution — verifies everything compiles)
-        run: dotnet build src/EMaigrator.sln -c Release --no-restore
-      - name: Unit tests (Docker-free projects) with coverage
-        run: |
-          set -e
-          for proj in \
-            src/EMaigrator.Core.Tests \
-            src/EMaigrator.Infrastructure.Tests \
-            src/EMaigrator.Connectors.Imap.Tests \
-            src/EMaigrator.Connectors.Gmail.Tests \
-            src/EMaigrator.Connectors.Graph.Tests \
-            src/EMaigrator.Workers.Tests \
-            src/EMaigrator.Cli.Tests ; do
-            echo "::group::test $proj"
-            dotnet test "$proj" -c Release --no-build \
-              --collect:"XPlat Code Coverage" --results-directory ./TestResults
-            echo "::endgroup::"
-          done
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --locked
 
-  # Supply-chain gate in its own job so it always runs (previously it was ordered after the test
-  # step and never executed once tests failed).
-  audit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.12-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # -h: the server that sets up the database listens on the socket only, and is not ready yet.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          dotnet-version: "10.0.x"
-      - name: NuGet vulnerability audit (fails on any finding)
-        shell: pwsh
-        run: ./scripts/check-vulnerable.ps1
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --locked
+      - run: scripts/findings-check.sh
+
+  contract-sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.12-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/contract-sql.sh
 
   web:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -97,6 +99,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+      - run: npm run lint
       - name: Build
         run: npm run build
       - name: Bundle secret-scan (security gate)
@@ -107,3 +110,77 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: E2E (Playwright vs MSW mock)
         run: npm run e2e
+
+  openapi-drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # Task 05.1 replaces this step with the comparison of openapi.json and the program.
+      - name: Not switched on yet
+        run: |
+          if [ -e crates/server/src/openapi.rs ]; then
+            echo "::error::crates/server/src/openapi.rs exists: give this job its real steps"
+            exit 1
+          fi
+          echo "::warning::openapi-drift checks nothing until crates/server/src/openapi.rs exists"
+
+  licences:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny
+      - run: cargo deny --all-features --locked check bans licenses sources
+
+  secrets-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --config /repo/.gitleaks.toml --redact --no-banner
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # Task 07.1 replaces this step with the build of the image.
+      - name: Not switched on yet
+        run: |
+          if [ -e deploy/Dockerfile ]; then
+            echo "::error::deploy/Dockerfile exists: give this job its real steps"
+            exit 1
+          fi
+          echo "::warning::image checks nothing until deploy/Dockerfile exists"
+
+  docs-words:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: The plan folder is not tracked
+        run: test -z "$(git ls-files plans)"
+      # Task 07.4 replaces this step: then no document may name the old stack.
+      - name: No further document names the old stack
+        run: |
+          git grep -liE '\.NET|dotnet|rabbitmq|redis([^t]|$)|signalr|masstransit|ef core|nginx|serilog|nuget|ASPNETCORE|questpdf' -- '*.md' > now.txt || true
+          cat > known.txt <<'LIST'
+          .github/ISSUE_TEMPLATE/bug_report.md
+          .github/PULL_REQUEST_TEMPLATE.md
+          ARCHITECTURE.md
+          CLAUDE.md
+          DESIGN.md
+          FRONTEND-DESIGN.md
+          README.md
+          docs/CONTRIBUTING.md
+          docs/KNOWN-ISSUES.md
+          docs/connectors/gmail-testing.md
+          src/EMaigrator.Connectors.Graph/README.md
+          LIST
+          ! grep -vxFf known.txt now.txt

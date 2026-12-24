@@ -1,0 +1,204 @@
+-- Run on an empty database:  psql -v ON_ERROR_STOP=1 -q -f contract_test.sql
+\set ON_ERROR_STOP 1
+\ir schema.sql
+\ir statements.sql
+create function pg_temp.ok(boolean, text) returns void language plpgsql as
+$$ begin if $1 is not true then raise exception 'FAILED: %', $2; end if; raise notice 'ok  %', $2; end $$;
+\t on
+\pset format unaligned
+\set T '''11111111-1111-4111-8111-111111111111'''
+\set J '''22222222-2222-4222-8222-222222222222'''
+\set M1 '''33333333-3333-4333-8333-333333333331'''
+\set M2 '''33333333-3333-4333-8333-333333333332'''
+\set A '''aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'''
+\set B '''bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1'''
+insert into tenants (id, name) values (:T, 't');
+insert into jobs (id, tenant_id, from_provider, to_provider, status) values (:J, :T, 'imap', 'graph', 'AwaitingApproval');
+insert into mailboxes (id, job_id, position, source_account, dest_account) values
+  (:M1, :J, 1, 'a@old.example', 'X@new.example'), (:M2, :J, 2, 'b@old.example', 'x@NEW.example');
+insert into credentials (id, job_id, side, sealed) values (gen_random_uuid(), :J, 'from', '\x01'), (gen_random_uuid(), :J, 'to', '\x01');
+
+-- secrets a run still needs
+insert into connections (job_id, side, provider, auth, settings) values
+  (:J, 'from', 'imap', 'ImapBasic', '{"kind":"workMail","region":"us-east-1","account":"A@old.example"}'),
+  (:J, 'to', 'graph', 'GraphAppOAuth', '{"kind":"graph"}');
+execute missing_secrets(:J, '{ImapBasic}') \gset q_
+select pg_temp.ok(:'q_side' = 'from' and :'q_mailbox' = 'b@old.example', 'only the second mailbox needs its own password');
+execute credential_for(:J, 'from', :M2, false);
+select pg_temp.ok(:ROW_COUNT = 0, 'a password of another mailbox is not lent');
+execute credential_for(:J, 'to', :M2, true);
+select pg_temp.ok(:ROW_COUNT = 1, 'one app secret opens every mailbox');
+insert into credentials (id, job_id, side, mailbox_id, sealed) values (gen_random_uuid(), :J, 'from', :M2, '\x02');
+execute missing_secrets(:J, '{ImapBasic}');
+select pg_temp.ok(:ROW_COUNT = 0, 'nothing is missing once each mailbox has its password');
+
+-- start: only from an allowed status
+begin; execute start_run(:J, 'migrate', '{Draft}'); rollback;
+begin; execute start_run(:J, 'migrate', '{AwaitingApproval}') \gset r_
+execute reset_mailboxes(:J); execute enqueue_run(:J, :r_run_no); commit;
+select pg_temp.ok((select status = 'Running' and run_no = 1 from jobs), 'start_run starts once');
+select pg_temp.ok((select count(distinct lane) = 1 from work), 'two pairs with one destination share a lane, letter case ignored');
+
+-- claim: one per lane, fenced
+execute claim(:A, 'w1', 60, null) \gset c_
+select pg_temp.ok(:'c_kind' = 'mailbox', 'claim returns a mailbox');
+execute claim(:B, 'w2', 60, null);
+select pg_temp.ok((select count(*) = 1 from work where state = 'leased'), 'second item of the lane is not claimable');
+execute fence(:'c_id', :A) \gset f_
+select pg_temp.ok(:f_held = 1, 'fence holds for the owner');
+update work set lease_until = now() - interval '1 second' where id = :'c_id';
+update work set state = 'held' where id <> :'c_id';
+execute claim(:B, 'w2', 60, null) \gset d_
+select pg_temp.ok(:'d_id' = :'c_id' and :d_attempt = 2, 'expired lease is claimed again and counts an attempt');
+execute heartbeat(:'c_id', :A, 60);
+select pg_temp.ok((select lease_token = :B from work where id = :'c_id'), 'old token cannot renew');
+execute made_progress(:'c_id', :B);
+select pg_temp.ok((select attempt = 0 from work where id = :'c_id'), 'progress resets the attempts');
+
+-- ledger
+insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["INBOX","A/B"]', 'INBOX.A/B', '["Inbox","A_B"]');
+select id as fid from folders \gset
+execute seed(:'d_mailbox_id', :fid, 1, '{mid:1,mid:1,mid:2}', '{1,2,1}', '{9:1,9:2,9:3}', '{<1>,<1>,<2>}', '{10,10,20}', '{now,now,now}', '{null,null,null}');
+execute seed(:'d_mailbox_id', :fid, 1, '{mid:1,mid:1,mid:2}', '{1,2,1}', '{9:1,9:2,9:3}', '{<1>,<1>,<2>}', '{10,10,20}', '{now,now,now}', '{null,null,null}');
+select pg_temp.ok((select count(*) = 3 from ledger), 'two messages with one Message-ID in one folder keep two rows, seeding twice adds none');
+select min(id) as l1, min(id)+1 as l2, max(id) as l3 from ledger \gset
+execute begin_write(:l1) \gset w_
+select pg_temp.ok(:w_attempts = 1, 'first write is not a repeat');
+execute note_draft(:l1, 'draft-1');
+execute begin_write(:l1) \gset w_
+select pg_temp.ok(:w_attempts = 2 and :'w_dest_id' = 'draft-1', 'a row left in Writing is a repeat and knows its draft');
+execute finish_row(:l1, 'Migrated', 'dest-1', null, 1);
+execute finish_row(:l1, 'Failed', null, 'x', 1);
+select pg_temp.ok((select status = 'Migrated' and dest_id = 'dest-1' from ledger where id = :l1), 'a done row never changes');
+execute finish_row(:l2, 'Failed', null, 'graph:413', 1);
+execute counts(:'d_mailbox_id', 1) \gset n_
+select pg_temp.ok(:n_total = 3 and :n_migrated = 1 and :n_failed = 1, 'counts of run 1');
+execute seed(:'d_mailbox_id', :fid, 2, '{mid:1,mid:1}', '{1,2}', '{9:1,9:2}', '{<1>,<1>}', '{10,10}', '{now,now}', '{null,null}');
+execute close_gone(:fid, 2);
+execute counts(:'d_mailbox_id', 2) \gset n_
+select pg_temp.ok(:n_migrated = 0 and :n_skipped = 2 and :n_failed = 0, 'run 2: old success is skipped, failed row is open again, vanished row is skipped');
+select pg_temp.ok((select status = 'Pending' from ledger where id = :l2), 'failed row is pending in run 2');
+execute seed(:'d_mailbox_id', :fid, 3, '{mid:2}', '{1}', '{9:7}', '{<2>}', '{20}', '{now}', '{null}');
+select pg_temp.ok((select status = 'Pending' and run_no = 3 from ledger where id = :l3), 'a vanished message that comes back is copied');
+
+-- numbers of equal messages (CONTRACTS section 3): 9:4 and 9:5 are copied, 9:4 leaves the source, 9:6 is new
+insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["Twins"]', 'Twins', '["Twins"]');
+select id as tid from folders where native = 'Twins' \gset
+execute seed(:'d_mailbox_id', :tid, 1, '{mid:t,mid:t}', '{1,2}', '{9:4,9:5}', '{<t>,<t>}', '{10,10}', '{now,now}', '{null,null}');
+update ledger set status = 'Migrated', dest_id = 'dest-' || occurrence where folder_id = :tid;
+begin; execute seed(:'d_mailbox_id', :tid, 2, '{mid:t,mid:t}', '{1,2}', '{9:5,9:6}', '{<t>,<t>}', '{10,99}', '{now,now}', '{null,null}');
+select pg_temp.ok((select count(*) = 0 from ledger where folder_id = :tid and status = 'Pending'), 'numbers counted anew hide the new message: the caller must not do it'); rollback;
+execute seed(:'d_mailbox_id', :tid, 2, '{mid:t,mid:t}', '{2,3}', '{9:5,9:6}', '{<t>,<t>}', '{10,99}', '{now,now}', '{null,null}');
+select pg_temp.ok((select count(*) = 1 and min(source_ref) = '9:6' from ledger where folder_id = :tid and status = 'Pending'), 'a number that stays with its message leaves the new one open');
+
+-- reopen: only a row that is not open
+select id as o1 from ledger where folder_id = :tid and status = 'Pending' \gset
+execute begin_write(:o1); execute note_draft(:o1, 'draft-9'); execute reopen_row(:o1, 2);
+select pg_temp.ok((select status = 'Writing' and dest_id = 'draft-9' from ledger where id = :o1), 'reopening an open row does not forget its draft');
+select id as o2 from ledger where folder_id = :tid and occurrence = 2 \gset
+execute reopen_row(:o2, 2);
+select pg_temp.ok((select status = 'Pending' and dest_id is null from ledger where id = :o2), 'a done row can be reopened');
+delete from folders where id = :tid;
+
+-- pause, release, resume
+begin; execute lock_job(:J); execute pause(:J); execute hold(:J); commit;
+execute release(:'d_id', :B);
+select pg_temp.ok((select state = 'held' and attempt = 0 from work where id = :'d_id'), 'release after pause parks the item');
+execute claim(:A, 'w1', 60, null);
+select pg_temp.ok((select count(*) = 0 from work where state = 'leased'), 'nothing is claimable while paused');
+begin; execute lock_job(:J); execute resume(:J); execute unhold(:J); commit;
+execute claim(:A, 'w1', 60, null) \gset e_
+select pg_temp.ok(:'e_kind' = 'mailbox', 'resume makes it claimable');
+
+-- finish: job ends with the last mailbox, secrets go in the same transaction, one mail per run
+begin; execute lock_job(:J); execute fence(:'e_id', :A); execute finish_mailbox(:'e_mailbox_id', 'Completed', null); execute complete(:'e_id', :A); execute finish_job(:J); commit;
+select pg_temp.ok((select status = 'Running' from jobs), 'job stays open while a mailbox is open');
+execute claim(:B, 'w2', 60, null) \gset g_
+begin; execute lock_job(:J); execute finish_mailbox(:'g_mailbox_id', 'Failed', 'imap:auth-failed'); execute complete(:'g_id', :B);
+execute finish_job(:J) \gset h_
+execute drop_secrets(:J); execute finish_email(:J, 1, :'h_status'); execute finish_email(:J, 1, :'h_status'); commit;
+select pg_temp.ok((select status = 'Partial' and finished_at is not null from jobs), 'one failed of two is Partial');
+select pg_temp.ok((select count(*) = 0 from credentials), 'secrets are gone with the end of the job');
+select pg_temp.ok((select count(*) = 1 from work where kind = 'email' and priority = -10), 'one mail for one run');
+insert into work (id, kind, lane, job_id, mailbox_id, run_no, max_attempts, priority) values (gen_random_uuid(), 'mailbox', 'probe', :J, :M1, 1, 300, -99);
+execute claim_small(:A, 'w1', 60) \gset m_
+select pg_temp.ok(:'m_kind' = 'email', 'claim_small takes the mail and leaves the mailbox');
+execute claim_small(:B, 'w1', 60);
+select pg_temp.ok(:ROW_COUNT = 0, 'claim_small never takes a mailbox');
+delete from work where lane = 'probe';
+
+-- a renewed secret of a finished job: kept for a day
+insert into credentials (id, job_id, side, sealed, created_at) values (gen_random_uuid(), :J, 'from', '\x03', now() + interval '1 second');
+execute old_secrets;
+select pg_temp.ok((select count(*) = 1 from credentials), 'a renewed secret waits for its run');
+update jobs set finished_at = now() - interval '3 days'; update credentials set created_at = now() - interval '2 days';
+execute old_secrets;
+select pg_temp.ok((select count(*) = 0 from credentials), 'a renewed secret that no run used is deleted after a day');
+execute complete(:'m_id', :A);
+
+-- secrets of a job that was left alone
+insert into jobs (id, tenant_id, status) values ('22222222-2222-4222-8222-222222222223', :T, 'Draft'), ('22222222-2222-4222-8222-222222222224', :T, 'Paused'), ('22222222-2222-4222-8222-222222222225', :T, 'Paused');
+update jobs set paused_at = now() - interval '31 days' where id = '22222222-2222-4222-8222-222222222224';
+update jobs set paused_at = now() - interval '1 day' where id = '22222222-2222-4222-8222-222222222225';
+insert into credentials (id, job_id, side, sealed, created_at) select gen_random_uuid(), id, 'from', '\x04', now() - interval '31 days' from jobs where status in ('Draft','Paused');
+execute old_secrets;
+select pg_temp.ok((select count(*) = 1 and min(job_id::text) like '%225' from credentials), 'a draft and a job paused for 30 days lose their secrets, a job paused yesterday keeps them');
+delete from jobs where status in ('Draft','Paused');
+
+-- re-run, then cancel with one leased and one idle mailbox
+begin; execute start_run(:J, 'migrate', '{Completed,Partial,Failed,Cancelled}') \gset r_
+execute reset_mailboxes(:J); execute enqueue_run(:J, :r_run_no); commit;
+execute claim(:A, 'w1', 60, :J) \gset k_
+begin; execute lock_job(:J); execute cancel(:J); execute cancel_idle(:J); execute finish_job(:J); commit;
+execute heartbeat(:'k_id', :A, 60) \gset k_
+select pg_temp.ok(:'k_desired_state' = 'cancel', 'the heartbeat tells the worker about the cancel');
+select pg_temp.ok((select status = 'Running' and desired_state = 'cancel' from jobs), 'cancel waits for the leased mailbox');
+begin; execute lock_job(:J); execute finish_mailbox(:'k_mailbox_id', 'Cancelled', null); execute complete(:'k_id', :A); execute finish_job(:J); commit;
+select pg_temp.ok((select status = 'Cancelled' from jobs), 'the leased mailbox closes the cancelled job');
+
+-- a run on the command line must not wait for the dead run of another job
+insert into jobs (id, tenant_id, to_provider, status) values ('22222222-2222-4222-8222-222222222226', :T, 'graph', 'Running');
+insert into mailboxes (id, job_id, position, source_account, dest_account) values ('33333333-3333-4333-8333-333333333336', '22222222-2222-4222-8222-222222222226', 1, 'c@old.example', 'x@new.example');
+insert into work (id, kind, lane, job_id, mailbox_id, run_no, max_attempts, state, lease_token, lease_until)
+select gen_random_uuid(), 'mailbox', 'one-lane', '22222222-2222-4222-8222-222222222226', '33333333-3333-4333-8333-333333333336', 1, 300, 'leased', gen_random_uuid(), now() - interval '1 hour';
+insert into work (id, kind, lane, job_id, mailbox_id, run_no, max_attempts) values (gen_random_uuid(), 'mailbox', 'one-lane', :J, :M1, 1, 300);
+execute claim(:A, 'w1', 60, :J);
+select pg_temp.ok(:ROW_COUNT = 0, 'an expired item of another job blocks the lane');
+execute free_lane(:J); execute claim(:A, 'w1', 60, :J);
+select pg_temp.ok(:ROW_COUNT = 1, 'free_lane opens it');
+delete from work where lane = 'one-lane'; delete from jobs where id = '22222222-2222-4222-8222-222222222226';
+
+-- worker that dies for good
+begin; execute start_run(:J, 'migrate', '{Cancelled}') \gset r_
+execute reset_mailboxes(:J); execute enqueue_run(:J, :r_run_no); commit;
+update work set attempt = 299 where state = 'ready' and kind = 'mailbox';
+execute claim(:A, 'w1', 60, null);
+update work set lease_until = now() - interval '1 second' where state = 'leased';
+execute claim(:B, 'w2', 60, null);
+select pg_temp.ok((select count(*) = 0 from work where lease_token = :B), 'the lane of a worker that died on its last attempt is blocked until bury runs');
+execute bury;
+execute claim(:B, 'w2', 60, null) \gset z_
+select pg_temp.ok(:'z_kind' = 'mailbox', 'bury frees the lane');
+select pg_temp.ok((select count(*) = 1 from work where state = 'dead'), 'an item that used all attempts is buried');
+
+-- delete my data
+update mailboxes set status = 'Failed', finished_at = now() where job_id = :J;
+execute finish_job(:J);
+update jobs set include_folders = '[["Secret project"]]';
+execute delete_data(:J);
+select pg_temp.ok((select (select count(*) from ledger) + (select count(*) from folders) = 0 and (select count(*) from mailboxes) = 2 and (select include_folders = '[]' from jobs)), 'delete data removes the ledger and the folder names, and keeps the counts');
+execute start_run(:J, 'migrate', '{Completed,Partial,Failed,Cancelled}');
+select pg_temp.ok((select status = 'Failed' from jobs), 'a job without its ledger can never run again');
+
+-- cancelled before the first run
+update jobs set status = 'AwaitingApproval', run_no = 0, data_deleted_at = null, desired_state = 'run'; update mailboxes set status = 'Pending', finished_at = null;
+begin; execute lock_job(:J); execute cancel(:J); execute cancel_unstarted(:J); commit;
+select pg_temp.ok((select status = 'Cancelled' from jobs) and (select count(*) = 2 from mailboxes where status = 'Cancelled'), 'a cancel before the approval closes every mailbox');
+execute start_run(:J, 'migrate', '{Completed,Partial,Failed,Cancelled}');
+select pg_temp.ok((select status = 'Cancelled' from jobs), 'a job that was never approved cannot be run again');
+
+-- constraints
+do $$ begin insert into tenants values ('00000000-0000-0000-0000-000000000000','x'); raise exception 'nil tenant accepted'; exception when check_violation then raise notice 'ok  nil tenant is refused'; end $$;
+do $$ begin insert into mailboxes (id, job_id, position, source_account, dest_account) select gen_random_uuid(), id, 9, 'A@OLD.example', 'z' from jobs; raise exception 'double source accepted'; exception when unique_violation then raise notice 'ok  one source twice in a job is refused'; end $$;
+delete from jobs;
+select pg_temp.ok((select (select count(*) from ledger) + (select count(*) from work) + (select count(*) from mailboxes) + (select count(*) from folders) = 0), 'deleting a job leaves nothing behind');
