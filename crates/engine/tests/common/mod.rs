@@ -894,6 +894,6 @@ pub async fn run_to_end(db: &Db, fake: &Arc<Fake>, job: Uuid) -> JobStatus {
     let run = tokio::spawn(engine(db, fake).run(stop.clone()));
     let status = finished(db, job).await;
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
     status
 }

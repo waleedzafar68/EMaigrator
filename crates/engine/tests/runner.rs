@@ -15,7 +15,7 @@ use emaigrator_core::{
     EngineSettings, ErrorClass, ErrorCode, Flags, FolderPath, Issue, IssueType, ItemKind,
     JobStatus, MailError, MailboxStatus, RemediationAction, Severity,
 };
-use emaigrator_engine::{Counts, Engine, Mailbox, Rate, Resolution, Timing, queue};
+use emaigrator_engine::{Counts, Engine, Mailbox, Rate, Resolution, StoreError, Timing, queue};
 use sqlx::AssertSqlSafe;
 use tokio::{
     task::JoinHandle,
@@ -86,7 +86,7 @@ async fn one_job(numbers: impl IntoIterator<Item = u32>) -> (Db, Arc<Fake>, Uuid
 /// An engine at work until `stop`.
 struct Running {
     stop: CancellationToken,
-    run: JoinHandle<()>,
+    run: JoinHandle<Result<(), StoreError>>,
 }
 
 fn start(engine: Arc<Engine>) -> Running {
@@ -98,7 +98,7 @@ fn start(engine: Arc<Engine>) -> Running {
 impl Running {
     async fn stop(self) {
         self.stop.cancel();
-        self.run.await.unwrap();
+        self.run.await.unwrap().unwrap();
     }
 
     /// Waits for a finished status, then stops.

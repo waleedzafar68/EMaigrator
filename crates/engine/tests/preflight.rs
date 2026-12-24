@@ -16,7 +16,9 @@ use emaigrator_core::{
     ImapSettings, IssueType, ItemKind, JobStatus, LimitSettings, MailError, ProviderId,
     RetentionSettings, Side, destination_limits,
 };
-use emaigrator_engine::{Engine, Job, NewConnection, Resolution, Scope, Timing, control};
+use emaigrator_engine::{
+    Engine, Job, NewConnection, Resolution, Scope, StoreError, Timing, control,
+};
 use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
 use sqlx::AssertSqlSafe;
 use time::macros::datetime;
@@ -160,7 +162,7 @@ impl World {
 
 struct Running {
     stop: CancellationToken,
-    run: JoinHandle<()>,
+    run: JoinHandle<Result<(), StoreError>>,
 }
 
 fn start(engine: Arc<Engine>) -> Running {
@@ -172,7 +174,7 @@ fn start(engine: Arc<Engine>) -> Running {
 impl Running {
     async fn stop(self) {
         self.stop.cancel();
-        self.run.await.unwrap();
+        self.run.await.unwrap().unwrap();
     }
 }
 

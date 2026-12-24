@@ -39,6 +39,9 @@ const LAST_WORDS: Duration = Duration::from_secs(4);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// A server that asks for more waits no longer than this.
 const LONGEST_WAIT: Duration = Duration::from_hours(24);
+/// So many leases without a round that worked end the engine: silent connections can keep every place in
+/// the pool, and only a new process gets them back.
+const LEASES_WITHOUT_QUEUE: u32 = 10;
 const MINUTE: Duration = Duration::from_secs(60);
 
 pub struct Engine {
@@ -102,16 +105,17 @@ impl Engine {
     }
 
     /// Claims work until `stop`. Then finishes the message in progress, releases every lease and returns within 25 s.
-    pub async fn run(self: Arc<Self>, stop: CancellationToken) {
-        // Without a job of its own the loop ends only with `stop`.
-        _ = self.in_time(&stop, self.work(None, &stop)).await;
+    /// `Err`: no round has worked for ten leases. The process must start again.
+    pub async fn run(self: Arc<Self>, stop: CancellationToken) -> R<()> {
+        let ended = self.in_time(&stop, self.work(None, &stop)).await;
+        ended.map_or(Ok(()), |ended| ended.map(drop))
     }
 
     /// The command line: works only on this job. Returns when the job is not in `PreFlight` or `Running` any more and none of its
-    /// items is leased, or when `stop` fires.
+    /// items is leased, or when `stop` fires. `Err` as in `run`.
     pub async fn run_job(self: Arc<Self>, job: Uuid, stop: CancellationToken) -> R<JobStatus> {
         let work = async {
-            let status = self.status(job).await?;
+            let status = self.in_lease(self.status(job)).await?;
             if !is_active(status) {
                 return Err(StoreError::InvalidState(status));
             }
@@ -154,7 +158,7 @@ impl Engine {
         within(self.timing.lease, Box::pin(query))
     }
 
-    /// The loop. `Some`: the job `only` has ended.
+    /// The loop. `Some`: the job `only` has ended. `Err`: work in progress is dropped, as after a crash.
     async fn work(
         self: &Arc<Self>,
         only: Option<Uuid>,
@@ -163,15 +167,26 @@ impl Engine {
         let (mut mailboxes, mut small) = (JoinSet::new(), JoinSet::new());
         let mut bell = None;
         let mut failing = false;
+        let mut worked = Instant::now();
         while !stop.is_cancelled() {
             if bell.is_none() {
                 bell = self.in_lease(self.bell()).await.ok();
             }
             let round = self.round(only, &mut mailboxes, &mut small, stop);
             match self.in_lease(round).await {
-                Ok(None) => failing = false,
+                Ok(None) => (failing, worked) = (false, Instant::now()),
                 Err(StoreError::NotFound) if only.is_some() => return Err(StoreError::NotFound),
                 Err(error) => {
+                    let away = worked.elapsed();
+                    if away >= self.timing.lease * LEASES_WITHOUT_QUEUE {
+                        let (code, seconds) = (sql_state(&error), away.as_secs());
+                        tracing::error!(
+                            code,
+                            seconds,
+                            "the engine ends, the queue was out of reach for too long: {error}"
+                        );
+                        return Err(error);
+                    }
                     if !failing {
                         tracing::error!(
                             code = sql_state(&error),

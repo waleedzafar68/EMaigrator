@@ -135,7 +135,7 @@ async fn a_worker_without_its_lease_writes_nothing_more() {
     assert_eq!(rows(&db, job).await, ["Migrated", "Writing", "Pending"]);
     assert_eq!(item(&db, job).await, "leased");
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
 
     let expire = "update work set lease_until = now() where job_id = $1 and state = 'leased'";
     sqlx::query(expire)
@@ -235,7 +235,7 @@ async fn a_pause_lets_every_message_in_progress_finish() {
     assert_eq!(rows(&db, job).await, expected);
     assert_eq!(writes(&fake), ["write 1", "write 2"]);
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
 }
 
 #[tokio::test]

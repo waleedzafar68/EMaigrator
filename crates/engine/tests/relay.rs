@@ -18,7 +18,7 @@ use common::{
 };
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{EngineSettings, JobStatus, Side};
-use emaigrator_engine::Store;
+use emaigrator_engine::{Store, StoreError, Timing};
 use sqlx::ConnectOptions;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, sink},
@@ -165,7 +165,7 @@ async fn copied(statement: &str, times: usize, then: Fate) -> String {
         "{statement}"
     );
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
     drop(guard);
     assert_eq!(fake.mail_in(A.1, INBOX).len(), 3, "{statement}");
     assert_eq!(relay.met(), times, "{statement}");
@@ -227,7 +227,7 @@ async fn a_progress_that_is_not_saved_stops_nothing() {
     drop(block);
     assert_eq!(finished(&db, job).await, JobStatus::Completed);
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
     drop(guard);
     let log = log.text();
     assert_eq!(log.matches("the progress is not saved").count(), 1, "{log}");
@@ -278,7 +278,7 @@ async fn a_silent_connection_does_not_hold_a_scan() {
         let ended = timeout(ms(15_000), wait).await;
         assert!(ended.is_ok(), "{statement}: the scan hangs");
         stop.cancel();
-        run.await.unwrap();
+        run.await.unwrap().unwrap();
         assert_eq!(relay.met(), times, "{statement}");
         let status = db.store.job(db.me, job).await.unwrap().status;
         let expected = if out_of_date {
@@ -292,8 +292,8 @@ async fn a_silent_connection_does_not_hold_a_scan() {
 
 #[tokio::test]
 async fn silent_connections_give_their_places_in_the_pool_back() {
-    // More than the pool has.
-    copied("bury", 6, Fate::Lost).await;
+    // The pool has 5, and the listener keeps one.
+    copied("bury", 5, Fate::Lost).await;
 }
 
 #[tokio::test]
@@ -316,6 +316,69 @@ async fn run_job_returns_in_time_without_a_database() {
     assert!(ended.is_err());
     let took = stopped.elapsed();
     assert!(took < FAST.shutdown + ms(5_500), "{took:?}");
+}
+
+#[tokio::test]
+async fn an_engine_without_a_database_ends_after_ten_leases() {
+    let short = Timing {
+        lease: ms(500),
+        heartbeat: ms(100),
+        give_up: ms(350),
+        ..FAST
+    };
+    let ends = async |only_job| {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(A.0, INBOX, vec![msg(1)]);
+        let job = approved(&db, &[A]).await;
+        let (relay, store) = Relay::store(&db).await;
+        // A message is in progress, and never let go.
+        let block = fake.block("write 1");
+        let engine = engine_on(&store, &fake, EngineSettings::default(), short);
+        let stop = CancellationToken::new();
+        let run = async {
+            if only_job {
+                engine.run_job(job, stop).await.map(drop)
+            } else {
+                engine.run(stop).await
+            }
+        };
+        let silence = async {
+            block.reached().await;
+            // The ten leases count from the last good round, not from the start.
+            sleep(short.lease * 5).await;
+            relay.away.cancel();
+            Instant::now()
+        };
+        let both = async {
+            let (ended, since) = tokio::join!(run, silence);
+            (ended, since.elapsed())
+        };
+        let (ended, took) = timeout(ms(20_000), both).await.unwrap();
+        assert!(matches!(ended, Err(StoreError::Database(_))), "{ended:?}");
+        // The last good round was a `poll` before the silence. The end is seen after a round and a listen.
+        assert!(
+            took > short.lease * 9 && took < short.lease * 14,
+            "{took:?}"
+        );
+    };
+    let log = Log::default();
+    let guard = log.catch();
+    tokio::join!(ends(false), ends(true));
+    drop(guard);
+    let log = log.text();
+    assert_eq!(log.matches("the engine ends").count(), 2, "{log}");
+}
+
+#[tokio::test]
+async fn run_job_ends_when_its_first_query_gets_no_answer() {
+    let (db, fake) = (db().await, Fake::new());
+    let job = approved(&db, &[A]).await;
+    let (relay, store) = Relay::store(&db).await;
+    relay.set("job_get", 1, Fate::Lost);
+    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let run = engine.run_job(job, CancellationToken::new());
+    let ended = timeout(ms(10_000), run).await.unwrap();
+    assert!(matches!(ended, Err(StoreError::Database(_))), "{ended:?}");
 }
 
 #[tokio::test]

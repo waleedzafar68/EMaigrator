@@ -111,7 +111,7 @@ async fn ends_at_once(what: &str, call: &str, prepare: impl Fn(&Fake)) {
         })
         .await;
         stop.cancel();
-        timeout(ms(2_000), run).await.unwrap().unwrap();
+        timeout(ms(2_000), run).await.unwrap().unwrap().unwrap();
     }
 }
 
@@ -197,7 +197,7 @@ async fn the_time_that_a_server_names_is_respected_and_shown() {
         assert_eq!(finished(&db, job).await, JobStatus::Completed);
         assert_eq!(until_when().await, None);
         stop.cancel();
-        run.await.unwrap();
+        run.await.unwrap().unwrap();
     }
 }
 
@@ -232,7 +232,7 @@ async fn a_throttled_message_leaves_the_memory_to_others() {
     .await;
     assert_eq!(rows(&db, job, "l.status = 'Pending'").await, 1);
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -396,7 +396,7 @@ async fn a_key_service_that_is_away_fails_no_mailbox() {
     let run = tokio::spawn(engine.run(stop.clone()));
     assert_eq!(finished(&db, job).await, JobStatus::Completed);
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
     assert_eq!(away.times.load(Ordering::SeqCst), 0);
     assert_eq!(fake.sign_ins().len(), 1);
 }
@@ -435,7 +435,7 @@ async fn a_large_folder_is_paused_between_two_chunks_and_copied_once() {
     })
     .await;
     stop.cancel();
-    run.await.unwrap();
+    run.await.unwrap().unwrap();
     assert_eq!(rows(&db, job, "l.status = 'Migrated'").await, 2_100);
     let sorted = |account| {
         let mut ids = fake.mail_in(account, INBOX);

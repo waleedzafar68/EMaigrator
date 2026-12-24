@@ -70,7 +70,9 @@ impl Store {
         let pool = PgPoolOptions::new()
             .max_connections(db.max_connections)
             // `sqlx` asks a connection whether it is alive before it goes back, without a limit: one that went
-            // silent within a query would keep its place in the pool. An error closes it.
+            // silent within a query would keep its place in the pool. An error here closes it. Not covered:
+            // `sqlx` asks again after this, still without a limit, so one that goes silent just then keeps its
+            // place. The engine ends when no round has worked for ten leases.
             .after_release(|connection, _| {
                 Box::pin(async move {
                     let late = |_| Err(sqlx::Error::Io(ErrorKind::TimedOut.into()));
