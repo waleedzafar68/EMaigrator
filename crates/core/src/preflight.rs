@@ -28,6 +28,7 @@ pub enum IssueType {
     MissingCapability,
     SlowRun,
     ScopeNotFound,
+    FolderNotRead,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -79,6 +80,7 @@ pub(crate) fn number(issues: &mut [Issue]) {
     }
 }
 
+/// `refused`: the source did not list its messages. The plan names it, because its mail may stay behind.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ScannedFolder {
     pub folder: Folder,
@@ -86,6 +88,7 @@ pub struct ScannedFolder {
     pub bytes: u64,
     pub too_large: u64,
     pub large: u64,
+    pub refused: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -215,6 +218,16 @@ fn all_folder_issues(limits: &Limits, folders: &[ScannedFolder]) -> Vec<Issue> {
         issues.extend(found);
         if owners[index] != index {
             issues.push(collision(path, paths[owners[index]]));
+        }
+        if scanned.refused {
+            let text = "The mail server did not open this folder. Its mail is not copied unless \
+                        that changes.";
+            issues.push(Issue::new(
+                IssueType::FolderNotRead,
+                path,
+                &[],
+                text.to_owned(),
+            ));
         }
         if scanned.too_large > 0 {
             let text = format!(

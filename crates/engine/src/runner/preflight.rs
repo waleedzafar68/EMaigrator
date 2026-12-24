@@ -26,8 +26,9 @@ use crate::{
     secrets::credential_for,
 };
 
-/// Counted for a message without a size.
-const UNKNOWN_SIZE: u64 = 75_000;
+/// What the estimate counts for a message without a size. It is a usual message, not the largest one:
+/// that one is the guess of the memory budget of a run.
+const ESTIMATED_SIZE: u64 = 75_000;
 
 /// Any database error: the scan is tried again.
 fn database(error: impl Into<StoreError>) -> MailError {
@@ -46,6 +47,10 @@ impl Engine {
             let (pool, lease) = (pool.clone(), renewed.clone());
             async move { queue::heartbeat(&pool, &lease, timing.lease).await }
         });
+        // An order that was taken back before this claim opens no server.
+        if self.is_out_of_date(lease).await {
+            return self.finish_item(lease).await;
+        }
         let scanned = tokio::select! {
             biased;
             () = guard.lost() => {
@@ -55,30 +60,36 @@ impl Engine {
             // A scan only reads, so the next one can begin again.
             () = stop.cancelled() => return self.give_back(lease).await,
             // The scan and its source are dropped: nobody reads for an order that was taken back.
-            () = self.out_of_date(lease) => {
-                queue::complete(&mut *self.store.pool().acquire().await?, lease).await?;
-                return Ok(());
-            }
+            () = self.out_of_date(lease) => return self.finish_item(lease).await,
             scanned = scan(self, lease) => scanned,
         };
         self.end_scan(lease, scanned).await
     }
 
-    /// Ends when the job is not in `PreFlight` with the number of this scan any more. Looks every
-    /// `poll`. After a database error the next look asks again.
+    /// The job is not in `PreFlight` with the number of this scan any more. `false` after a database
+    /// error: the next look asks again.
+    async fn is_out_of_date(&self, lease: &Leased) -> bool {
+        let job = sqlx::query_file!("src/sql/job_get.sql", lease.job, None::<Uuid>)
+            .fetch_optional(self.store.pool())
+            .await;
+        job.is_ok_and(|job| {
+            job.is_none_or(|job| job.status != "PreFlight" || job.preflight_no != lease.run_no)
+        })
+    }
+
+    /// Looks every `poll`, ends when the scan is out of date.
     async fn out_of_date(&self, lease: &Leased) {
         loop {
             sleep(self.timing.poll).await;
-            let job = sqlx::query_file!("src/sql/job_get.sql", lease.job, None::<Uuid>)
-                .fetch_optional(self.store.pool())
-                .await;
-            if let Ok(job) = job
-                && job
-                    .is_none_or(|job| job.status != "PreFlight" || job.preflight_no != lease.run_no)
-            {
+            if self.is_out_of_date(lease).await {
                 return;
             }
         }
+    }
+
+    async fn finish_item(&self, lease: &Leased) -> R<()> {
+        queue::complete(&mut *self.store.pool().acquire().await?, lease).await?;
+        Ok(())
     }
 
     /// One transaction: the end of the scan in the job, and the end of its work item. Without the
@@ -140,7 +151,14 @@ pub(crate) async fn scan(engine: &Engine, lease: &Leased) -> Result<Plan, MailEr
     let limits = destination_limits(to);
     let mut scanned = Vec::new();
     for mailbox in mailboxes.map_err(database)? {
-        scanned.push(scan_mailbox(engine, &job, &limits, mailbox).await?);
+        let id = mailbox.id;
+        let found = scan_mailbox(engine, &job, &limits, mailbox).await;
+        // The job gets the code only: this line says which pair it was.
+        let found = found.inspect_err(|error| {
+            let (job, code) = (lease.job, &error.code);
+            tracing::warn!(%job, mailbox = %id, %code, "a mailbox ends the scan");
+        });
+        scanned.push(found?);
     }
     Ok(analyze(to, &scanned))
 }
@@ -180,15 +198,20 @@ async fn scan_mailbox(
         if found.folder.selectable
             && let Err(error) = count(&*source, &mut found, window, limits).await
         {
-            if !matches!(error.class, ErrorClass::Gone | ErrorClass::Rejected) {
-                return Err(error);
+            match error.class {
+                // It vanished: an empty folder (CONTRACTS section 6).
+                ErrorClass::Gone => found = empty(found.folder),
+                ErrorClass::Rejected => {
+                    let (job, mailbox, code) = (job.id, mailbox.id, &error.code);
+                    tracing::warn!(%job, %mailbox, %code, "a folder is left out of the scan");
+                    found = empty(Folder {
+                        selectable: false,
+                        ..found.folder
+                    });
+                    found.refused = true;
+                }
+                _ => return Err(error),
             }
-            let (job, mailbox, code) = (job.id, mailbox.id, &error.code);
-            tracing::warn!(%job, %mailbox, %code, "a folder is left out of the scan");
-            found = empty(Folder {
-                selectable: false,
-                ..found.folder
-            });
         }
         folders.push(found);
     }
@@ -230,6 +253,7 @@ fn empty(folder: Folder) -> ScannedFolder {
         bytes: 0,
         too_large: 0,
         large: 0,
+        refused: false,
     }
 }
 
@@ -252,7 +276,7 @@ async fn count(
             ListItem::Message(_) => continue,
             ListItem::Unreadable { .. } => None,
         };
-        let size = size.unwrap_or(UNKNOWN_SIZE);
+        let size = size.unwrap_or(ESTIMATED_SIZE);
         found.messages += 1;
         found.bytes += size;
         match limits.size_issue(size) {

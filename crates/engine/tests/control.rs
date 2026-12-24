@@ -1543,6 +1543,7 @@ fn scanned_folder(path: &[&str]) -> ScannedFolder {
         bytes: 0,
         too_large: 0,
         large: 0,
+        refused: false,
     }
 }
 

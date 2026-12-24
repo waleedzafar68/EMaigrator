@@ -498,6 +498,7 @@ mod tests {
             bytes,
             too_large: 0,
             large: 0,
+            refused: false,
         }
     }
 
@@ -778,6 +779,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_folder_that_was_not_read_is_named_in_the_plan() {
+        let mut closed = scanned("Inbox", 0, 0);
+        closed.folder.selectable = false;
+        closed.refused = true;
+        let plan = analyze(ProviderId::Graph, &[mailbox(1, vec![closed])]);
+        assert_eq!(types(&plan.issues), [IssueType::FolderNotRead]);
+        let issue = &plan.issues[0];
+        assert_eq!(issue.severity, Severity::Warning);
+        assert_eq!(issue.path, path("Inbox"));
+        assert_eq!((issue.count, &issue.options[..]), (None, &[][..]));
+        let text =
+            "The mail server did not open this folder. Its mail is not copied unless that changes.";
+        assert_eq!(issue.description, text);
+        assert_eq!(plan.estimate.folder_count, 0);
     }
 
     #[test]
