@@ -1,0 +1,133 @@
+//! Folder paths, folder roles and the one scope filter.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::lower;
+
+/// Ordered segments. Stored and sent as a JSON list, never as joined text (CORE-NEW-8).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FolderPath(pub Vec<String>);
+impl FolderPath {
+    pub fn segments(&self) -> &[String] {
+        &self.0
+    }
+    pub fn name(&self) -> &str {
+        self.0.last().map_or("", String::as_str)
+    }
+    pub fn depth(&self) -> usize {
+        self.0.len()
+    }
+}
+/// Joined with `/`, for people and logs only.
+impl fmt::Display for FolderPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.join("/"))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderRole {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    Outbox,
+    All,
+    Flagged,
+    Important,
+    None,
+}
+
+/// The one table of known folder names in any language, any letter case. For a server that gives no role.
+pub fn known_role(name: &str) -> FolderRole {
+    match lower(name.trim()).as_str() {
+        "inbox"
+        | "posteingang"
+        | "boîte de réception"
+        | "bandeja de entrada"
+        | "posta in arrivo"
+        | "caixa de entrada"
+        | "postvak in" => FolderRole::Inbox,
+        "sent"
+        | "sent items"
+        | "sent mail"
+        | "sent messages"
+        | "gesendet"
+        | "gesendete elemente"
+        | "envoyés"
+        | "éléments envoyés"
+        | "enviados"
+        | "elementos enviados"
+        | "posta inviata"
+        | "itens enviados"
+        | "verzonden"
+        | "verzonden items" => FolderRole::Sent,
+        "draft" | "drafts" | "entwürfe" | "brouillons" | "borradores" | "bozze" | "rascunhos"
+        | "concepten" => FolderRole::Drafts,
+        "trash"
+        | "bin"
+        | "deleted"
+        | "deleted items"
+        | "deleted messages"
+        | "gelöscht"
+        | "gelöschte elemente"
+        | "papierkorb"
+        | "corbeille"
+        | "éléments supprimés"
+        | "papelera"
+        | "elementos eliminados"
+        | "cestino"
+        | "elementi eliminati"
+        | "lixeira"
+        | "itens excluídos"
+        | "prullenbak"
+        | "verwijderde items" => FolderRole::Trash,
+        "junk"
+        | "junk email"
+        | "junk e-mail"
+        | "junk-e-mail"
+        | "spam"
+        | "courrier indésirable"
+        | "pourriels"
+        | "correo electrónico no deseado"
+        | "posta indesiderata"
+        | "lixo eletrônico"
+        | "ongewenste e-mail" => FolderRole::Junk,
+        "archive" | "archivio" => FolderRole::Archive,
+        "outbox" => FolderRole::Outbox,
+        _ => FolderRole::None,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Folder {
+    pub path: FolderPath,
+    /// The server's own name or id. Only the connector that made it reads it.
+    pub native: String,
+    pub role: FolderRole,
+    pub selectable: bool,
+    pub hidden: bool,
+    pub count: Option<u64>,
+}
+
+/// Exact path, any letter case, include first, then exclude. An empty list means no filter (CORE-25).
+/// The only scope filter: pre-flight, copy, reconcile and verify all call it (G-21).
+pub fn in_scope(path: &FolderPath, include: &[FolderPath], exclude: &[FolderPath]) -> bool {
+    let listed = |list: &[FolderPath]| {
+        list.iter().any(|entry| {
+            entry.depth() == path.depth()
+                && entry
+                    .segments()
+                    .iter()
+                    .zip(path.segments())
+                    .all(|(a, b)| lower(a) == lower(b))
+        })
+    };
+    (include.is_empty() || listed(include)) && !listed(exclude)
+}
