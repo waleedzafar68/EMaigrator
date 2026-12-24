@@ -139,6 +139,16 @@ fn upload_failed() -> MailError {
     mail_error(ErrorClass::Rejected, "graph:attachment-upload-failed")
 }
 
+/// `Ok` when Graph says that it knows no such message. A 404 without a code, as from a proxy, says
+/// nothing about the message.
+fn not_there(error: MailError) -> Result<(), MailError> {
+    match error.code.as_str() {
+        "graph:404:ErrorItemNotFound" | "graph:400:ErrorInvalidIdMalformed" => Ok(()),
+        "graph:404:unknown" => Err(no_answer(NoAnswer::Lost)),
+        _ => Err(error),
+    }
+}
+
 impl GraphMailbox {
     pub(super) async fn write(
         &self,
@@ -212,13 +222,7 @@ impl GraphMailbox {
         );
         let item: Item = match self.call(Method::GET, &path, Body::Empty).await {
             Ok(reply) => read(&reply)?,
-            Err(error)
-                if is_lost(&error)
-                    || error.code.as_str() == "graph:400:ErrorInvalidIdMalformed" =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+            Err(error) => return not_there(error).map(|()| None),
         };
         if item.key().is_some_and(|has| has != key) {
             // Of another row.
@@ -380,16 +384,12 @@ impl GraphMailbox {
                 drafts.leaving.remove(id);
                 Ok(())
             }
-            Err(error) if error.code.as_str() == "graph:404:ErrorItemNotFound" => Ok(()),
-            // The draft was there a moment ago, so a 404 without a code proves nothing.
-            Err(error) if is_lost(&error) => Err(no_answer(NoAnswer::Lost)),
-            Err(error) => {
+            Err(error) => not_there(error).inspect_err(|error| {
                 // A refusal is about its own request. An earlier one can still come.
                 if first && !matches!(error.class, ErrorClass::Transient { .. }) {
                     self.drafts().leaving.remove(id);
                 }
-                Err(error)
-            }
+            }),
         }
     }
 

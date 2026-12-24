@@ -623,7 +623,6 @@ async fn our_key_and_not_the_folder_says_what_a_saved_message_is() {
             new(),
             &write,
         ),
-        ("unknown, cut", (404, json!({})), new(), &write),
         (
             "no id",
             (400, refusal("ErrorInvalidIdMalformed")),
@@ -641,21 +640,87 @@ async fn our_key_and_not_the_folder_says_what_a_saved_message_is() {
     let (done, changes) = with_saved(answer, (204, json!({}))).await;
     assert_error(done, refused, ErrorClass::Rejected);
     assert_eq!(changes.len(), 0);
-    // It does not say where the message is.
-    let answer = (200, json!({"id": "saved"}));
-    let (done, changes) = with_saved(answer, (204, json!({}))).await;
-    assert_error(done, "graph:connection-lost", TRANSIENT);
-    assert_eq!(changes.len(), 0);
+    // One does not say where the message is. The other is a 404 without a code, as from a proxy or
+    // with a cut body, and says nothing about the message.
+    for answer in [(200, json!({"id": "saved"})), (404, json!({}))] {
+        let (done, changes) = with_saved(answer, (204, json!({}))).await;
+        assert_error(done, "graph:connection-lost", TRANSIENT);
+        assert_eq!(changes.len(), 0);
+    }
 
-    // The removal of a half draft. The user was faster, or a 404 with a cut body: the draft was
-    // there a moment ago, so that one proves nothing, and the next try asks again.
+    // The user was faster than the removal of a half draft.
     let gone = (404, refusal("ErrorItemNotFound"));
     let (done, changes) = with_saved(saved("Drafts", None), gone).await;
     assert_eq!(done, new());
     assert_eq!(changes, again);
-    let (done, changes) = with_saved(saved("Drafts", None), (404, json!({}))).await;
-    assert_error(done, "graph:connection-lost", TRANSIENT);
-    assert_eq!(changes, ["POST permanentDelete"]);
+}
+
+#[tokio::test]
+async fn a_404_without_a_code_proves_no_removal() {
+    for (native, role) in [("Mine", FolderRole::None), ("Drafts", FolderRole::Drafts)] {
+        // Id, folder and whether it has our key. A half draft is there.
+        let mails = Arc::new(Mutex::new(vec![("half".to_owned(), "Drafts", false)]));
+        let (state, refused) = (Arc::clone(&mails), Arc::new(Mutex::new(false)));
+        let key = Mail::small().key.to_hex();
+        let (urls, seen) = scripted(move |method, path| {
+            let mut mails = state.lock().unwrap();
+            let id = path.split("/messages/").nth(1).unwrap_or_default();
+            let id = id.split('/').next().unwrap();
+            let at = mails.iter().position(|mail| mail.0 == id);
+            match (method.as_str(), at) {
+                ("GET", None) if path.ends_with("/messages") => {
+                    let folder = path.rsplit('/').nth(1).unwrap();
+                    let found = mails
+                        .iter()
+                        .filter(|mail| mail.2 && mail.1.eq_ignore_ascii_case(folder));
+                    let found: Vec<_> = found.map(|mail| json!({"id": mail.0})).collect();
+                    (200, json!({ "value": found }))
+                }
+                ("GET", None) if path.ends_with("/drafts") => (200, json!({"id": "Drafts"})),
+                ("GET", Some(at)) => {
+                    let (id, folder, ours) = &mails[at];
+                    let mut shown = json!({"id": id, "parentFolderId": folder});
+                    if *ours {
+                        shown["singleValueExtendedProperties"] = json!([{"id": KEY, "value": key}]);
+                    }
+                    (200, shown)
+                }
+                ("POST", None) if path.ends_with("/messages") => {
+                    mails.push(("new".into(), "Drafts", false));
+                    (201, json!({"id": "new"}))
+                }
+                ("PATCH", Some(at)) => {
+                    mails[at].2 = true;
+                    (200, json!({}))
+                }
+                ("POST", Some(at)) if path.ends_with("/move") => {
+                    mails[at].1 = "Mine";
+                    (201, json!({"id": id}))
+                }
+                ("POST", Some(_)) if !std::mem::replace(&mut *refused.lock().unwrap(), true) => {
+                    (404, json!({}))
+                }
+                ("POST", Some(at)) => {
+                    mails.remove(at);
+                    (204, json!({}))
+                }
+                _ => (404, refusal("ErrorItemNotFound")),
+            }
+        })
+        .await;
+        let mailbox = open(&urls, Duration::from_secs(30));
+        let to = folder(native, role);
+        let notes = Notes::default();
+        *notes.last.lock().unwrap() = Some(DestId("half".into()));
+
+        let done = write(&mailbox, &to, &Mail::small(), notes.repeat(), &notes).await;
+        assert_error(done, "graph:connection-lost", TRANSIENT);
+        assert_eq!(count(&seen.lock().unwrap(), "POST "), 1, "{native}");
+        assert_eq!(mails.lock().unwrap().len(), 1, "{native}");
+
+        created(write(&mailbox, &to, &Mail::small(), notes.repeat(), &notes).await);
+        assert_eq!(*mails.lock().unwrap(), [("new".to_owned(), native, true)]);
+    }
 }
 
 #[tokio::test]
