@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use config::{Config, ConfigError, File, FileFormat, Value};
+use config::{Config, ConfigError, File, FileFormat, Source, Value};
 use emaigrator_core::{Settings, SettingsError};
 
 const PREFIX: &str = "EMAIGRATOR_";
@@ -52,32 +52,48 @@ pub fn load_from(
         // Read here, so that the library never looks for other names like the one given.
         let text = std::fs::read_to_string(path)
             .map_err(|_| vec![error("settings file", "cannot be read")])?;
-        builder = builder.add_source(File::from_str(&text, FileFormat::Toml));
+        let source = File::from_str(&text, FileFormat::Toml);
+        // `config` reads such a key at the top of the file as a path: a second place for a setting.
+        let paths: Vec<SettingsError> = source
+            .collect()
+            .map_err(|e| vec![describe(e)])?
+            .into_keys()
+            .filter(|key| key.contains(['.', '[']))
+            .map(|key| error(key, "is not a setting"))
+            .collect();
+        if !paths.is_empty() {
+            return Err(paths);
+        }
+        builder = builder.add_source(source);
     }
     // Not `config::Environment`: it turns the password `00123` into a number.
-    for (name, value) in env {
-        let Some(name) = name.strip_prefix(PREFIX) else {
+    for (variable, value) in env {
+        let Some(name) = variable.strip_prefix(PREFIX) else {
             continue;
         };
         if value.is_empty() || NOT_SETTINGS.contains(&name) {
             continue;
         }
-        let key = name.to_lowercase().replace("__", ".");
+        let unknown = || vec![error(variable.clone(), "is not a setting")];
+        // One spelling for each setting, or the later of two variables wins without a word.
+        let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+        if name.is_empty() || !name.chars().all(plain) {
+            return Err(unknown());
+        }
+        let key = name.to_ascii_lowercase().replace("__", ".");
         let value = if LISTS.contains(&key.as_str()) {
             let items = value.split(',').map(str::trim);
             Value::from(items.filter(|item| !item.is_empty()).collect::<Vec<_>>())
         } else {
             Value::from(value)
         };
-        builder = builder
-            .set_override(&key, value)
-            .map_err(|_| vec![error(key, "is not a setting")])?;
+        builder = builder.set_override(&key, value).map_err(|_| unknown())?;
     }
-    let settings: Settings = builder
+    let mut settings: Settings = builder
         .build()
         .and_then(Config::try_deserialize)
         .map_err(|e| vec![describe(e)])?;
-    let errors = check(&settings);
+    let errors = check(&mut settings);
     if errors.is_empty() {
         Ok(settings)
     } else {
@@ -134,7 +150,7 @@ fn describe(from: ConfigError) -> SettingsError {
 }
 
 /// What the types cannot say: numbers of 1 or more, and an address that is safe to use.
-fn check(settings: &Settings) -> Vec<SettingsError> {
+fn check(settings: &mut Settings) -> Vec<SettingsError> {
     let Settings {
         engine,
         limits,
@@ -172,22 +188,39 @@ fn check(settings: &Settings) -> Vec<SettingsError> {
     .map(|(key, _)| error(key, "must be 1 or more"))
     .collect();
 
-    let url = url::Url::parse(&settings.public_url)
-        .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https"));
-    let problem = match url {
-        None => Some("must begin with https:// or http://"),
-        Some(url)
-            if url.scheme() == "http"
-                && !settings.allow_insecure_http
-                && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) =>
-        {
-            Some("must begin with https://, or set allow_insecure_http to true")
-        }
-        Some(_) => None,
-    };
-    errors.extend(problem.map(|problem| error("public_url", problem)));
+    match origin(&settings.public_url, settings.allow_insecure_http) {
+        Ok(origin) => settings.public_url = origin,
+        Err(problem) => errors.push(error("public_url", problem)),
+    }
     errors
+}
+
+/// The origin of the address. The parser repairs its input, and later code builds links and cookie
+/// rules on the text, so this is what `load` hands on.
+fn origin(text: &str, allow_insecure_http: bool) -> Result<String, &'static str> {
+    const SCHEME: &str = "must begin with https:// or http://";
+    let url = match url::Url::parse(text) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => url,
+        Ok(_) => return Err(SCHEME),
+        Err(_) => {
+            let text = text.trim_start().to_ascii_lowercase();
+            return Err(if text.starts_with("http:") || text.starts_with("https:") {
+                "is not a valid address"
+            } else {
+                SCHEME
+            });
+        }
+    };
+    let origin = url.origin().ascii_serialization();
+    // A user, a path, a query or a fragment each make the whole address longer than this.
+    if url.as_str() != format!("{origin}/") {
+        return Err("must be only the address of the server, such as https://mail.example.com");
+    }
+    let this_computer = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() == "http" && !allow_insecure_http && !this_computer {
+        return Err("must begin with https://, or set allow_insecure_http to true");
+    }
+    Ok(origin)
 }
 
 #[cfg(all(test, unix))]

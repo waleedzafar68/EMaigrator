@@ -10,6 +10,7 @@ use serde::Deserialize;
 pub struct Settings {
     #[serde(default = "d::listen")]
     pub listen: SocketAddr,
+    /// After `load`: an origin such as `https://mail.example.com`, without a slash at the end.
     #[serde(default = "d::public_url")]
     pub public_url: String,
     /// Only way to run on plain http with a host other than localhost.

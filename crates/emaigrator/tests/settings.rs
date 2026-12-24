@@ -17,6 +17,8 @@ const BASE: &str =
     "[database]\nurl = \"postgres://localhost/e\"\n[secrets]\nmaster_key = \"QUJD\"\n";
 /// Stands for a password or a key that somebody put in the wrong place.
 const SECRET: &str = "sup3rs3cret";
+const NOT_AN_ORIGIN: &str =
+    "public_url: must be only the address of the server, such as https://mail.example.com";
 
 fn settings_file(text: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -33,8 +35,10 @@ fn load(file: &str, env: &[(&str, &str)]) -> Result<Settings, Vec<String>> {
     let env = env
         .iter()
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
-    load_from(Some(&settings_file(file)), env)
-        .map_err(|errors| errors.iter().map(ToString::to_string).collect())
+    let path = settings_file(file);
+    let result = load_from(Some(&path), env);
+    fs::remove_file(path).unwrap();
+    result.map_err(|errors| errors.iter().map(ToString::to_string).collect())
 }
 
 fn loads(file: &str, env: &[(&str, &str)]) -> Settings {
@@ -216,6 +220,33 @@ fn wrk_new_20_a_setting_has_one_place() {
     assert_eq!(loads(&file, &[]).engine.max_mailboxes, 3);
     let env = [("EMAIGRATOR_ENGINE__MAX_MAILBOXES", "5")];
     assert_eq!(loads(&file, &env).engine.max_mailboxes, 5);
+
+    let quoted = "\"engine.max_mailboxes\" = 3\n";
+    for file in [format!("{quoted}{BASE}"), format!("{quoted}{file}")] {
+        // Which of the two places won changed from one load to the next.
+        for _ in 0..20 {
+            assert_eq!(
+                refused(&file, &[]),
+                ["engine.max_mailboxes: is not a setting"]
+            );
+        }
+    }
+    assert_eq!(
+        refused(&format!("\"trusted_proxies[0]\" = \"a\"\n{BASE}"), &[]),
+        ["trusted_proxies[0]: is not a setting"]
+    );
+    for name in [
+        "EMAIGRATOR_ENGINE.MAX_MAILBOXES",
+        "EMAIGRATOR_IMAP__ALLOWED_PORTS[0]",
+        "EMAIGRATOR_ENGINE__max_mailboxes",
+        "EMAIGRATOR_",
+        "EMAIGRATOR___LISTEN",
+    ] {
+        assert_eq!(
+            refused(BASE, &[(name, "3")]),
+            [format!("{name}: is not a setting")]
+        );
+    }
 }
 
 #[test]
@@ -226,7 +257,7 @@ fn ops_new_9_a_limit_for_one_account_is_refused_not_ignored() {
     );
     assert_eq!(
         refused(BASE, &[("EMAIGRATOR_LIMITS__GRAPH:CONTOSO", SECRET)]),
-        ["limits.graph:contoso: is not a setting"]
+        ["EMAIGRATOR_LIMITS__GRAPH:CONTOSO: is not a setting"]
     );
 }
 
@@ -245,7 +276,6 @@ fn plain_http_needs_this_computer_or_the_switch() {
         "http://mail.example.com",
         "http://192.168.1.10:8080",
         "http://localhost.example.com",
-        "http://localhost@example.com",
     ] {
         assert_eq!(
             refused(BASE, &url(value)),
@@ -257,12 +287,52 @@ fn plain_http_needs_this_computer_or_the_switch() {
             &[url(value)[0], ("EMAIGRATOR_ALLOW_INSECURE_HTTP", "true")],
         );
     }
-    for value in ["mail.example.com", "localhost:8080", "ftp://localhost"] {
+    for value in [
+        "mail.example.com",
+        "localhost:8080",
+        "ftp://localhost",
+        "ftp://ex ample.com",
+    ] {
         assert_eq!(
             refused(BASE, &url(value)),
             ["public_url: must begin with https:// or http://"],
             "{value}"
         );
+    }
+    for value in ["https://", "https://ex ample.com", "http://localhost:99999"] {
+        assert_eq!(
+            refused(BASE, &url(value)),
+            ["public_url: is not a valid address"],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn the_public_url_is_stored_as_an_origin() {
+    for value in [
+        "HTTPS://Mail.Example.com/",
+        " HTTPS://Mail.Example.com/",
+        "https://mail.example.com:443",
+    ] {
+        let settings = loads(BASE, &[("EMAIGRATOR_PUBLIC_URL", value)]);
+        assert_eq!(settings.public_url, "https://mail.example.com", "{value}");
+    }
+    assert_eq!(loads(BASE, &[]).public_url, "http://localhost:8080");
+    for value in [
+        "https://mail.example.com/app",
+        "https://mail.example.com?a",
+        "https://mail.example.com#b",
+        "https://user:hunter2@mail.example.com",
+        "http://localhost@example.com",
+    ] {
+        for switch in ["false", "true"] {
+            let env = [
+                ("EMAIGRATOR_PUBLIC_URL", value),
+                ("EMAIGRATOR_ALLOW_INSECURE_HTTP", switch),
+            ];
+            assert_eq!(refused(BASE, &env), [NOT_AN_ORIGIN], "{value} {switch}");
+        }
     }
 }
 
@@ -356,12 +426,20 @@ fn an_error_names_the_key_and_hides_the_value() {
     ] {
         assert_eq!(refused(&format!("{BASE}{line}\n"), &[]), [expected]);
     }
-    for url in [
-        format!("http://user:{SECRET}@mail.example.com"),
-        format!("ftp://{SECRET}"),
+    for (url, expected) in [
+        (
+            format!("http://user:{SECRET}@mail.example.com"),
+            NOT_AN_ORIGIN,
+        ),
+        (
+            format!("ftp://{SECRET}"),
+            "public_url: must begin with https:// or http://",
+        ),
     ] {
-        let errors = refused(BASE, &[("EMAIGRATOR_PUBLIC_URL", &url)]);
-        assert!(errors[0].starts_with("public_url: must begin with"));
+        assert_eq!(
+            refused(BASE, &[("EMAIGRATOR_PUBLIC_URL", &url)]),
+            [expected]
+        );
     }
     assert_eq!(
         refused("[secrets]\nmaster_key = \"sup3rs3cret\"\n", &[]),
