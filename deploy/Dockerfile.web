@@ -2,7 +2,7 @@
 
 # ── Build the SPA (production: mocks are tree-shaken out — VITE_USE_MOCKS is never set) ──
 # The bundle is arch-independent; build on the native platform so multi-arch pushes never emulate node.
-FROM --platform=$BUILDPLATFORM node:22-alpine AS build
+FROM --platform=$BUILDPLATFORM node:24-alpine AS build
 WORKDIR /app
 COPY web/ ./
 # npm ci wipes and reinstalls node_modules for linux even if the host's were copied in, so the build

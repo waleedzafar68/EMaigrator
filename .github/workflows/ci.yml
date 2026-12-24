@@ -93,12 +93,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: "24.x"
+          node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
-      # NOTE: `npm run lint` is intentionally not wired here — eslint is not yet a dependency of the web
-      # project (the `lint` script is a stub). Add eslint + a flat config, then re-enable this gate.
       - name: Build
         run: npm run build
       - name: Bundle secret-scan (security gate)

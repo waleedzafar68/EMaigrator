@@ -18,6 +18,20 @@ updates:
         patterns: ["*"]
         update-types: [major]
 
+  # Rust (the Cargo workspace at the repository root)
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      cargo-major:
+        patterns: ["*"]
+        update-types: [major]
+
   # Frontend (npm)
   - package-ecosystem: npm
     directory: /web

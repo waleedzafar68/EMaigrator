@@ -1,14 +1,17 @@
 # ---- .NET ----
-bin/
-obj/
+src/**/bin/
+src/**/obj/
 *.user
 *.suo
 .vs/
-[Dd]ebug/
-[Rr]elease/
+src/**/[Dd]ebug/
+src/**/[Rr]elease/
 artifacts/
 *.nupkg
 project.lock.json
+
+# ---- Rust ----
+target/
 
 # ---- Node / Vite / React (web) ----
 node_modules/
@@ -49,6 +52,9 @@ playwright-report/
 deploy/docker-compose.local.yml
 
 .superpowers/
+
+# ---- Local planning notes (not shared) ----
+plans/
 
 # ---- Brand-source kit (not shipped in the repo) ----
 logo_kit/
