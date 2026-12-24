@@ -77,12 +77,12 @@ fn every_job_of_the_contract_exists() {
             assert!(runs(&text, command), "job {name} does not run {command}");
         }
     }
-    // GitHub reports a skipped job as a success.
+    // GitHub reports a skipped job as a success, and a skipped step leaves its job green.
     assert!(
         !workflow("ci.yml")
             .lines()
-            .any(|line| line.starts_with("    if:")),
-        "ci.yml has a condition on a job"
+            .any(|line| line.trim().trim_start_matches("- ").starts_with("if:")),
+        "ci.yml has a condition on a job or a step"
     );
 }
 
