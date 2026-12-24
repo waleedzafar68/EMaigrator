@@ -1,7 +1,7 @@
 //! The mailbox: folders, the listing and one message.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     num::NonZeroU32,
     sync::Arc,
     time::Duration,
@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use emaigrator_core::{
     Attachments, ErrorClass, Flags, Folder, IdentityKey, ItemKind, ListItem, ListQuery, MailError,
-    MailSource, MessageMeta, Opened, RawMessage, SourceCaps, SourceRef, Window, mime,
+    MailSource, MessageMeta, Opened, RawMessage, SourceCaps, SourceRef, Window,
 };
 use futures_core::stream::BoxStream;
 use futures_util::stream;
@@ -33,7 +33,10 @@ use tokio::sync::{Mutex, MutexGuard};
 use super::{
     Dialer, Limits,
     client::{Selected, Session, Stage, TRANSIENT, error},
-    parse::{Record, content_key, folders, head, lost_a_line, records},
+    parse::{
+        Record, Records, content_key, files_of, folders, head, is_unreadable, lost_a_search,
+        records,
+    },
 };
 use crate::Pacer;
 
@@ -62,14 +65,20 @@ struct Slot<'a> {
 /// Also when the caller gives up in the middle of a command.
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        if self.session.as_ref().is_some_and(|session| session.broken) {
-            *self.session = None;
-        }
+        self.clear();
     }
 }
 
 impl Slot<'_> {
+    /// Gives up a session that must not be used again, and its permit.
+    fn clear(&mut self) {
+        if self.session.as_ref().is_some_and(|session| session.broken) {
+            *self.session = None;
+        }
+    }
+
     async fn session(&mut self) -> Result<&mut Session, MailError> {
+        self.clear();
         let source = self.source;
         match &mut *self.session {
             Some(session) => Ok(session),
@@ -106,8 +115,7 @@ fn incomplete() -> MailError {
 /// `EXAMINE`, never `SELECT`: the server itself refuses every change.
 async fn examine(session: &mut Session, native: &str) -> Result<Selected, MailError> {
     let refused = || error(ErrorClass::Rejected, "imap:command-no");
-    // The name was no text, so it cannot be sent back. The server would call the folder missing.
-    if native.contains(char::REPLACEMENT_CHARACTER) {
+    if is_unreadable(native) {
         return Err(refused());
     }
     let mailbox = Mailbox::try_from(native.to_owned()).map_err(|_| refused())?;
@@ -164,20 +172,31 @@ fn set_of(uids: &[NonZeroU32]) -> Option<SequenceSet> {
 
 async fn fetch(
     session: &mut Session,
+    stage: Stage,
     uids: &[NonZeroU32],
     items: Vec<MessageDataItemName<'static>>,
-) -> Result<BTreeMap<NonZeroU32, Record>, MailError> {
-    let Some(sequence_set) = set_of(uids) else {
-        return Ok(BTreeMap::new());
-    };
+) -> Result<Records, MailError> {
+    let sequence_set = set_of(uids).ok_or_else(incomplete)?;
     let command = CommandBody::Fetch {
         sequence_set,
         macro_or_item_names: items.into(),
         uid: true,
         modifiers: Vec::new(),
     };
-    let out = session.exchange(Stage::Other, command).await?;
+    let out = session.exchange(stage, command).await?;
     Ok(records(out))
+}
+
+/// One message. `Gone` only when the server had nothing to say about it.
+async fn fetch_one(
+    session: &mut Session,
+    stage: Stage,
+    uid: NonZeroU32,
+    items: Vec<MessageDataItemName<'static>>,
+) -> Result<Record, MailError> {
+    let mut answer = fetch(session, stage, &[uid], items).await?;
+    let missing = || if answer.unread { incomplete() } else { gone() };
+    answer.found.remove(&uid).ok_or_else(missing)
 }
 
 fn body(section: Option<Section<'static>>) -> MessageDataItemName<'static> {
@@ -192,17 +211,10 @@ fn body(section: Option<Section<'static>>) -> MessageDataItemName<'static> {
 async fn read(session: &mut Session, uid: NonZeroU32) -> Result<(Flags, Bytes), MailError> {
     use MessageDataItemName::{Flags, Uid};
 
-    let mut found = fetch(session, &[uid], vec![Uid, Flags, body(None)]).await?;
-    let record = found.remove(&uid).ok_or_else(gone)?;
+    let items = vec![Uid, Flags, body(None)];
+    let record = fetch_one(session, Stage::Body, uid, items).await?;
     let flags = record.flags.ok_or_else(incomplete)?;
-    let bytes = match record.body {
-        Some(bytes) => bytes,
-        None if record.body_unreadable => session.stream_body(uid).await?.into(),
-        None => return Err(incomplete()),
-    };
-    if bytes.is_empty() && record.body_unreadable {
-        return Err(gone());
-    }
+    let bytes = record.body.ok_or_else(incomplete)?;
     Ok((flags, bytes))
 }
 
@@ -225,7 +237,7 @@ async fn search(
         uid: true,
     };
     let out = session.exchange(Stage::Other, command).await?;
-    if lost_a_line(&out, "SEARCH") {
+    if lost_a_search(&out) {
         return Err(session.nonsense());
     }
     let mut found = Searched {
@@ -247,6 +259,29 @@ async fn search(
     found.uids.sort_unstable();
     found.uids.dedup();
     Ok(found)
+}
+
+/// Those of the messages that are not in the folder any more. Only an answer with its line can say
+/// that; without one, all are there.
+async fn vanished(
+    session: &mut Session,
+    uids: &[NonZeroU32],
+) -> Result<HashSet<NonZeroU32>, MailError> {
+    let Some(set) = set_of(uids) else {
+        return Ok(HashSet::new());
+    };
+    let there = match search(session, vec![SearchKey::Uid(set)]).await {
+        Ok(found) if found.answered => found.uids,
+        Err(error) if must_end(session, &error) => return Err(error),
+        Ok(_) | Err(_) => return Ok(HashSet::new()),
+    };
+    let is_gone = |uid: &NonZeroU32| there.binary_search(uid).is_err();
+    Ok(uids.iter().copied().filter(is_gone).collect())
+}
+
+/// The error is about the session and not about the message that was asked for.
+fn must_end(session: &Session, error: &MailError) -> bool {
+    session.broken || error.class == ErrorClass::Unavailable
 }
 
 /// The server compares days in a time zone of its own, so the search is a day wider at each end.
@@ -285,13 +320,52 @@ fn is_passing(error: &MailError) -> bool {
         .contains(&error.code.as_str())
 }
 
+/// What a listing still has to do.
+struct Left {
+    uidvalidity: u32,
+    uids: VecDeque<NonZeroU32>,
+    /// How many of the UIDs go into the next set, and into the ones after it. The last comes first.
+    sets: Vec<usize>,
+    /// The server gave at least one set.
+    answered: bool,
+    /// Messages that the server refused, while it had given none.
+    refused: VecDeque<Result<ListItem, MailError>>,
+}
+
+impl Left {
+    fn next_set(&mut self) -> Vec<NonZeroU32> {
+        if self.sets.is_empty() {
+            self.sets.push(self.uids.len().min(SET));
+        }
+        let count = self.sets.last().copied().unwrap_or_default();
+        self.uids.iter().take(count).copied().collect()
+    }
+
+    /// One bad message makes a server refuse the whole set. The halves show which one it is.
+    fn split_set(&mut self) {
+        if let Some(count) = self.sets.pop() {
+            self.sets.extend([count / 2, count.div_ceil(2)]);
+        }
+    }
+
+    fn took_one(&mut self) {
+        self.uids.pop_front();
+        if let Some(count) = self.sets.last_mut() {
+            *count = count.saturating_sub(1);
+        }
+        self.sets.pop_if(|count| *count == 0);
+    }
+}
+
 struct Listing<'a> {
     source: &'a ImapSource,
     folder: &'a Folder,
     query: ListQuery,
-    /// UIDVALIDITY and the UIDs that are still to come. `None` before the search.
-    left: Option<(u32, VecDeque<NonZeroU32>)>,
+    /// `None` before the search.
+    left: Option<Left>,
     ready: VecDeque<Result<ListItem, MailError>>,
+    /// Messages that were deleted since the search.
+    gone: usize,
     reopened: u32,
     done: bool,
 }
@@ -303,6 +377,9 @@ impl Listing<'_> {
                 return Some(item);
             }
             if self.done {
+                if self.gone > 0 {
+                    tracing::info!(gone = self.gone, "messages were deleted during the listing");
+                }
                 return None;
             }
             match self.advance().await {
@@ -323,17 +400,16 @@ impl Listing<'_> {
     async fn advance(&mut self) -> Result<(), MailError> {
         let mut slot = self.source.slot().await;
         let session = slot.session().await?;
-        let Some((uidvalidity, left)) = &mut self.left else {
+        let Some(left) = &mut self.left else {
             self.left = Some(find(session, &self.folder.native, self.query.window).await?);
             return Ok(());
         };
-        let uidvalidity = *uidvalidity;
-        let set: Vec<NonZeroU32> = left.iter().take(SET).copied().collect();
+        let set = left.next_set();
         if set.is_empty() {
             self.done = true;
             return Ok(());
         }
-        let entered = enter(session, &self.folder.native, uidvalidity).await;
+        let entered = enter(session, &self.folder.native, left.uidvalidity).await;
         entered.map_err(|mut error| {
             // The listing is void, but a new one can work.
             if error.code.as_str() == "imap:uidvalidity-changed" {
@@ -341,45 +417,71 @@ impl Listing<'_> {
             }
             error
         })?;
-        let mut found = {
-            use MessageDataItemName::{
-                BodyStructure, Envelope, Flags, InternalDate, Rfc822Size, Uid,
-            };
-            let mut items = vec![Uid, Flags, InternalDate, Rfc822Size, Envelope];
-            if self.query.attachments {
-                items.push(BodyStructure);
-            }
-            fetch(session, &set, items).await?
+        let mut items = {
+            use MessageDataItemName::{Envelope, Flags, InternalDate, Rfc822Size, Uid};
+            vec![Uid, Flags, InternalDate, Rfc822Size, Envelope]
         };
-        // The server left some out. Those it still has are asked for one by one.
+        if self.query.attachments {
+            items.push(MessageDataItemName::BodyStructure);
+        }
+        let mut found = match fetch(session, Stage::Fetch, &set, items).await {
+            Ok(answer) => answer.found,
+            Err(error) if error.class != ErrorClass::Rejected => return Err(error),
+            Err(error) => {
+                let [uid] = set[..] else {
+                    left.split_set();
+                    return Ok(());
+                };
+                let at = reference(left.uidvalidity, uid);
+                left.took_one();
+                // A whole set, one by one, and not one message: no right to read this folder.
+                if !left.answered && left.sets.is_empty() {
+                    return Err(error);
+                }
+                left.refused
+                    .push_back(Ok(ListItem::Unreadable { at, error }));
+                if left.answered {
+                    self.ready.append(&mut left.refused);
+                }
+                return Ok(());
+            }
+        };
+        left.answered = true;
+        self.ready.append(&mut left.refused);
+        // The server left some out, or their line cannot be read. Those are asked for one by one.
         let silent: Vec<_> = set
             .iter()
             .filter(|uid| !found.contains_key(uid))
             .copied()
             .collect();
-        let mut there = HashSet::new();
-        if let Some(uids) = set_of(&silent) {
-            there.extend(search(session, vec![SearchKey::Uid(uids)]).await?.uids);
-            let gone = silent.iter().filter(|uid| !there.contains(uid)).count();
-            tracing::debug!(gone, "messages vanished during the listing");
-        }
+        let gone = vanished(session, &silent).await?;
         for uid in set {
-            let record = found.remove(&uid);
-            if record.is_some() || there.contains(&uid) {
-                let at = reference(uidvalidity, uid);
-                let record = record.unwrap_or_default();
-                match message(session, uid, record, self.query, at.clone()).await {
-                    Ok(Some(meta)) => {
-                        self.ready.push_back(Ok(ListItem::Message(Box::new(meta))));
-                    }
-                    Ok(None) => {}
-                    Err(error) if session.broken || error.class == ErrorClass::Unavailable => {
-                        return Err(error);
-                    }
-                    Err(error) => self.ready.push_back(Ok(ListItem::Unreadable { at, error })),
-                }
+            if gone.contains(&uid) {
+                self.gone += 1;
+                left.took_one();
+                continue;
             }
-            left.pop_front();
+            let at = reference(left.uidvalidity, uid);
+            let record = found.remove(&uid).unwrap_or_default();
+            let mut item = message(session, uid, record, self.query, at.clone()).await;
+            if item.as_ref().is_err_and(|e| e.class == ErrorClass::Gone) {
+                // The search had named it. So it was deleted a moment ago, or something is wrong.
+                item = if vanished(session, &[uid]).await?.is_empty() {
+                    Err(incomplete())
+                } else {
+                    self.gone += 1;
+                    Ok(None)
+                };
+            }
+            match item {
+                Ok(Some(meta)) => {
+                    self.ready.push_back(Ok(ListItem::Message(Box::new(meta))));
+                }
+                Ok(None) => {}
+                Err(error) if must_end(session, &error) => return Err(error),
+                Err(error) => self.ready.push_back(Ok(ListItem::Unreadable { at, error })),
+            }
+            left.took_one();
         }
         Ok(())
     }
@@ -387,11 +489,7 @@ impl Listing<'_> {
 
 /// `EXAMINE` and the search. Without dates the search must show at least the messages that the
 /// folder says it has (MAIL-S16).
-async fn find(
-    session: &mut Session,
-    native: &str,
-    window: Window,
-) -> Result<(u32, VecDeque<NonZeroU32>), MailError> {
+async fn find(session: &mut Session, native: &str, window: Window) -> Result<Left, MailError> {
     let folder = examine(session, native).await?;
     let mut exists = folder.exists as usize;
     for _ in 0..2 {
@@ -405,7 +503,13 @@ async fn find(
             found.answered || exists == 0
         };
         if whole {
-            return Ok((folder.uidvalidity, found.uids.into()));
+            return Ok(Left {
+                uidvalidity: folder.uidvalidity,
+                uids: found.uids.into(),
+                sets: Vec::new(),
+                answered: false,
+                refused: VecDeque::new(),
+            });
         }
     }
     Err(error(TRANSIENT, "imap:short-listing"))
@@ -426,8 +530,7 @@ async fn message(
         use MessageDataItemName::{Flags, InternalDate, Rfc822Size, Uid};
         let header = body(Some(Section::Header(None)));
         let items = vec![Uid, Flags, InternalDate, Rfc822Size, header];
-        let mut found = fetch(session, &[uid], items).await?;
-        record.merge(found.remove(&uid).ok_or_else(gone)?);
+        record.merge(fetch_one(session, Stage::Fetch, uid, items).await?);
         if is_outside(query.window, record.received_at) {
             return Ok(None);
         }
@@ -464,9 +567,7 @@ async fn message(
                     Err(_) => {}
                 }
             }
-            raw.map_or(Attachments::Unknown, |raw| {
-                Attachments::Known(mime::attachments(&raw))
-            })
+            raw.as_ref().map_or(Attachments::Unknown, files_of)
         }
     };
     Ok(Some(MessageMeta {
@@ -480,6 +581,24 @@ async fn message(
         size: record.size,
         attachments,
         kind: ItemKind::Mail,
+    }))
+}
+
+async fn count(session: &mut Session, native: &str) -> Result<Option<u64>, MailError> {
+    let Ok(mailbox) = Mailbox::try_from(native.to_owned()) else {
+        return Ok(None);
+    };
+    let command = CommandBody::Status {
+        mailbox,
+        item_names: vec![StatusDataItemName::Messages].into(),
+    };
+    let out = session.exchange(Stage::Other, command).await?;
+    Ok(out.data.iter().find_map(|data| match data {
+        Data::Status { items, .. } => items.iter().find_map(|item| match item {
+            StatusDataItem::Messages(count) => Some(u64::from(*count)),
+            _ => None,
+        }),
+        _ => None,
     }))
 }
 
@@ -538,34 +657,30 @@ impl MailSource for ImapSource {
             mailbox_wildcard: ListMailbox::String(all),
         };
         let out = session.exchange(Stage::Other, command).await?;
-        // A folder nobody would hear of. The next answer would be the same.
-        if lost_a_line(&out, "LIST") {
-            return Err(error(ErrorClass::Fatal, "imap:protocol-error"));
+        let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
+        let mut folders = folders(out).ok_or_else(unreadable)?;
+        let odd = folders.iter().filter(|f| is_unreadable(&f.native)).count();
+        if odd > 0 {
+            tracing::warn!(folders = odd, "folders with a name that cannot be read");
         }
-        let mut folders = folders(out);
-        for folder in folders.iter_mut().filter(|folder| folder.selectable) {
-            let Ok(mailbox) = Mailbox::try_from(folder.native.clone()) else {
+        let mut lost = false;
+        for folder in &mut folders {
+            if !folder.selectable || is_unreadable(&folder.native) {
                 continue;
-            };
-            let command = CommandBody::Status {
-                mailbox,
-                item_names: vec![StatusDataItemName::Messages].into(),
-            };
-            folder.count = match session.exchange(Stage::Other, command).await {
-                Ok(out) => out.data.iter().find_map(|data| match data {
-                    Data::Status { items, .. } => items.iter().find_map(|item| match item {
-                        StatusDataItem::Messages(count) => Some(u64::from(*count)),
-                        _ => None,
-                    }),
-                    _ => None,
-                }),
-                Err(error) if session.broken => return Err(error),
-                // One folder that says no does not stop the others.
+            }
+            let session = slot.session().await?;
+            match count(session, &folder.native).await {
+                Ok(count) => folder.count = count,
+                // The count is only a hint. A folder that says no, or that once ends the session,
+                // does not stop the others.
                 Err(error) => {
-                    tracing::debug!(code = error.code.as_str(), "a folder gave no count");
-                    None
+                    if session.broken && (lost || !is_passing(&error)) {
+                        return Err(error);
+                    }
+                    lost |= session.broken;
+                    tracing::warn!(code = error.code.as_str(), "a folder gave no count");
                 }
-            };
+            }
         }
         Ok(folders)
     }
@@ -581,6 +696,7 @@ impl MailSource for ImapSource {
             query,
             left: None,
             ready: VecDeque::new(),
+            gone: 0,
             reopened: 0,
             done: false,
         };

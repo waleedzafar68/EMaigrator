@@ -1,11 +1,9 @@
 //! The IMAP source against the fake server, over real TLS.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::{
-    fmt::Write as _,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+mod log;
+
+use std::{fmt::Write as _, sync::Arc, time::Duration};
 
 use emaigrator_connectors::{ConnectionSpec, Credential, Endpoint, ImapTls, Pacer, Rates, imap};
 use emaigrator_core::{
@@ -15,6 +13,7 @@ use emaigrator_core::{
 };
 use emaigrator_testkit::{FakeImap, Fault, message};
 use futures_util::StreamExt as _;
+use log::Log;
 use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
 use time::{OffsetDateTime, macros::datetime};
@@ -555,30 +554,9 @@ async fn one_wrong_password_is_one_sign_in() {
     assert_eq!(mailbox.fake.commands(), ["AUTHENTICATE PLAIN"]);
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn the_log_has_every_sign_in_and_nothing_of_the_mailbox() {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (log, _guard) = Log::start();
 
     let mailbox = start().await;
     mailbox.add("INBOX", "", DATE, "in@example.com");
@@ -594,7 +572,7 @@ async fn the_log_has_every_sign_in_and_nothing_of_the_mailbox() {
     let found = list(&*source, &inbox, ALL).await;
     source.open(&inbox, &found[0].at).await.unwrap();
 
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let log = log.text();
     let server = format!("localhost:{} (Implicit)", mailbox.fake.port());
     let sign_ins: Vec<_> = log.lines().filter(|line| line.contains(&server)).collect();
     assert_eq!(sign_ins.len(), 2, "{log}");
@@ -776,4 +754,76 @@ async fn a_listing_goes_on_while_another_folder_is_read() {
     }
     let expected: Vec<_> = (0..401).map(|n| format!("{n}@example.com")).collect();
     assert_eq!(seen, expected);
+}
+
+/// Plans `NO` for each set that holds the message, down to the message alone.
+fn refuse(fake: &FakeImap, uid: u32, (mut from, mut to): (u32, u32)) {
+    while from < to {
+        fake.answer(
+            &format!("UID FETCH {from}:{to}"),
+            1,
+            "NO [SERVERBUG] hunter2",
+        );
+        let middle = from + (to - from + 1).div_ceil(2);
+        if uid < middle {
+            to = middle - 1;
+        } else {
+            from = middle;
+        }
+    }
+    fake.answer(&format!("UID FETCH {uid}"), 1, "NO [SERVERBUG] hunter2");
+}
+
+#[tokio::test]
+async fn one_message_that_the_server_refuses_costs_only_itself() {
+    let mailbox = start().await;
+    for n in 101..=300 {
+        mailbox.add("INBOX", "", DATE, &format!("{n}@example.com"));
+    }
+    let source = mailbox.open().await;
+    let inbox = folder(&*source, "INBOX").await;
+    for bad in [101, 187, 300] {
+        refuse(&mailbox.fake, bad, (101, 300));
+        let before = mailbox.fake.commands().len();
+        let found = items(&*source, &inbox, ALL).await;
+        assert!(mailbox.fake.commands().len() - before < 20);
+        assert_eq!(found.len(), 200);
+        for (uid, item) in (101..).zip(&found) {
+            match item {
+                Ok(ListItem::Message(meta)) => {
+                    assert_eq!(meta.message_id, Some(format!("{uid}@example.com")));
+                    assert_ne!(uid, bad);
+                }
+                Ok(ListItem::Unreadable { at, error }) => {
+                    assert!(at.0.ends_with(&format!(":{bad}")));
+                    assert_eq!(
+                        parts(error),
+                        self::error("imap:command-no", ErrorClass::Rejected)
+                    );
+                    assert_eq!(uid, bad);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_refuses_every_message_is_one_error() {
+    let mailbox = start().await;
+    for n in 0..450 {
+        mailbox.add("INBOX", "", DATE, &format!("{n}@example.com"));
+    }
+    let source = mailbox.open().await;
+    let inbox = folder(&*source, "INBOX").await;
+    mailbox
+        .fake
+        .answer("UID FETCH", 10_000, "NO [NOPERM] hunter2");
+    let found = items(&*source, &inbox, ALL).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        parts(found[0].as_ref().unwrap_err()),
+        error("imap:command-no", ErrorClass::Rejected)
+    );
+    assert!(mailbox.fake.commands().len() < 450);
 }

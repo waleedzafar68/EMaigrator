@@ -4,7 +4,6 @@
 use std::{
     fmt, io,
     net::SocketAddr,
-    num::NonZeroU32,
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -15,17 +14,16 @@ use std::{
 use emaigrator_core::{ErrorClass, ErrorCode, ImapSettings, MailError};
 use io_imap::{
     client::{ImapClientAsync, ImapClientError},
-    codec::{CommandCodec, fragmentizer::Fragmentizer},
+    codec::{
+        CommandCodec,
+        fragmentizer::{FragmentInfo, Fragmentizer},
+    },
     coroutine::{ImapCoroutine, ImapCoroutineState as St, ImapYield},
-    has_imap_capability, imap_try,
+    has_imap_capability,
     rfc3501::{
         append::{ImapMessageAppendOptions, ImapMessageAppendOutput},
         append_stream::{ImapMessageAppendStream, ImapMessageAppendStreamYield as Ay},
         fetch::ImapMessageFetchError,
-        fetch_stream::{
-            ImapMessageFetchStream, ImapMessageFetchStreamOptions,
-            ImapMessageFetchStreamYield as Fy,
-        },
         greeting::ImapGreetingGetError,
         login::{ImapLoginError, ImapLoginOptions},
         starttls::ImapStartTlsError,
@@ -57,15 +55,18 @@ use super::{Dialed, Dialer, Limits, Stream};
 use crate::{ImapTls, Pacer, Permit, hostguard};
 
 const CONNECT: Duration = Duration::from_secs(30);
-/// For a server that sends one byte a minute. Long enough for the largest body on a slow line.
-const LONGEST_CALL: Duration = Duration::from_hours(1);
+/// For a server that sends one byte a minute. The hour is enough for the largest body on a slow
+/// line.
+const LONGEST_FETCH: Duration = Duration::from_hours(1);
+const LONGEST_CALL: Duration = Duration::from_mins(5);
 /// What an answer may hold besides one body.
 const LINES: ImapSendBudget = ImapSendBudget {
     responses: 100_000,
     octets: 32 * 1024 * 1024,
 };
-/// Longest line before the sign-in.
-const PLAIN_LINE: u32 = 64 * 1024;
+/// What the sign-in, or the answer with a body, may hold in lines. Small, because a line that is
+/// all short words takes about 40 times its size in memory. A literal takes only its size.
+const WORDS: u32 = 1024 * 1024;
 
 pub fn error(class: ErrorClass, code: &str) -> MailError {
     MailError {
@@ -86,6 +87,10 @@ pub enum Stage {
     SignIn,
     Examine,
     Other,
+    /// Many messages, without their bodies.
+    Fetch,
+    /// One message with its body.
+    Body,
 }
 
 /// The error, and whether the session can go on.
@@ -122,18 +127,21 @@ fn explain(stage: Stage, failed: &ImapClientError) -> (MailError, bool) {
             return (error(Fatal, "imap:auth-failed"), false);
         }
         ImapClientError::Io(io) if io.kind() == io::ErrorKind::TimedOut => "imap:timeout",
+        ImapClientError::Io(io) if io.kind() == io::ErrorKind::InvalidData => "imap:protocol-error",
         ImapClientError::Greeting(ImapGreetingGetError::Bye(_))
         | ImapClientError::Login(ImapLoginError::Bye(_))
         | ImapClientError::AuthPlain(ImapAuthPlainError::Bye(_))
         | ImapClientError::StartTls(ImapStartTlsError::Bye(_)) => "imap:unavailable",
         _ if failed.is_connection_lost() => "imap:connection-lost",
-        _ if is_too_long(failed) => return (error(Rejected, "imap:too-big"), true),
+        _ if !signing_in && is_too_long(failed) => {
+            return (error(Rejected, "imap:too-big"), true);
+        }
         _ => "imap:protocol-error",
     };
     (error(passing, code), false)
 }
 
-/// One line of the server is over the limit. The library skips the rest of it.
+/// One line of the server is over the limit. [`Exchange`] has read the answer to its end.
 fn is_too_long(failed: &ImapClientError) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(failed);
     while let Some(cause) = source {
@@ -312,7 +320,7 @@ async fn connect(addresses: &[SocketAddr]) -> Result<TcpStream, MailError> {
 
 /// Never goes on without TLS. Bytes that came before the handshake could be anybody's.
 async fn start_tls(tcp: TcpStream, idle: Duration) -> Result<TcpStream, MailError> {
-    let mut imap = Imap::new(Idle::new(tcp, idle), PLAIN_LINE);
+    let mut imap = Imap::new(Idle::new(tcp, idle), WORDS);
     match timeout(LONGEST_CALL, imap.starttls()).await {
         Ok(Ok(early)) if early.is_empty() => Ok(imap.io.io),
         Ok(
@@ -326,7 +334,10 @@ async fn start_tls(tcp: TcpStream, idle: Duration) -> Result<TcpStream, MailErro
 
 /// One command with all lines of its answer. The commands of the library would keep only the last
 /// `SEARCH` line, decode folder names for good, and hold up to 1 GiB of lines.
-struct Exchange(ImapSend<CommandCodec>);
+struct Exchange {
+    send: ImapSend<CommandCodec>,
+    too_long: Option<ImapSendError>,
+}
 
 impl ImapCoroutine for Exchange {
     type Yield = ImapYield;
@@ -335,14 +346,22 @@ impl ImapCoroutine for Exchange {
     fn resume(
         &mut self,
         fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
+        mut arg: Option<&[u8]>,
     ) -> St<Self::Yield, Self::Return> {
-        let mut out = imap_try!(&mut self.0, fragmentizer, arg);
+        let mut out = loop {
+            match ImapCoroutine::resume(&mut self.send, fragmentizer, arg.take()) {
+                St::Yielded(wish) => return St::Yielded(wish),
+                // The rest of the answer still comes. The next command must not take it for its own.
+                St::Complete(Err(e @ ImapSendError::MessageTooLong(_))) => self.too_long = Some(e),
+                St::Complete(Err(e)) => return St::Complete(Err(e.into())),
+                St::Complete(Ok(out)) => break out,
+            }
+        };
         St::Complete(match (out.bye.take(), out.tagged.take()) {
             (Some(bye), _) => Err(ImapMessageFetchError::Bye(bye.text.to_string())),
             (None, None) => Err(ImapMessageFetchError::MissingTagged),
             (None, Some(tagged)) => match tagged.body.kind {
-                StatusKind::Ok => Ok(out),
+                StatusKind::Ok => self.too_long.take().map_or(Ok(out), |e| Err(e.into())),
                 StatusKind::No => Err(ImapMessageFetchError::No(tagged.body.into())),
                 StatusKind::Bad => Err(ImapMessageFetchError::Bad(tagged.body.into())),
             },
@@ -361,7 +380,7 @@ pub struct Selected {
 /// Holds one permit of the pacer for as long as it lives.
 pub struct Session {
     imap: Imap<Idle<Box<dyn Stream>>>,
-    response: u32,
+    limits: Limits,
     pacer: Arc<Pacer>,
     /// A call began and did not end well. The socket may hold the rest of an old answer, so the
     /// session must not be used again.
@@ -380,10 +399,23 @@ impl Session {
         limits: Limits,
     ) -> Result<Self, MailError> {
         let permit = pacer.acquire(1, 0).await;
+        let sign_in = Self::sign_in(dial, account, password, pacer, limits, permit);
+        let late = |_| Err(error(ErrorClass::Unavailable, "imap:timeout"));
+        timeout(LONGEST_CALL, sign_in).await.unwrap_or_else(late)
+    }
+
+    async fn sign_in(
+        dial: &Dialer,
+        account: &str,
+        password: &SecretString,
+        pacer: &Arc<Pacer>,
+        limits: Limits,
+        permit: Permit,
+    ) -> Result<Self, MailError> {
         let Dialed { io, greets } = dial().await?;
         let mut session = Self {
-            imap: Imap::new(Idle::new(io, limits.idle), limits.response),
-            response: limits.response,
+            imap: Imap::new(Idle::new(io, limits.idle), WORDS),
+            limits,
             pacer: pacer.clone(),
             broken: false,
             selected: None,
@@ -418,17 +450,19 @@ impl Session {
     ) -> Result<ImapSendOutput, MailError> {
         let mut send = ImapSend::command(command);
         send.budget = LINES;
-        send.budget.octets += self.response as usize;
-        let run = self.imap.run(Exchange(send));
-        call(&mut self.broken, &self.pacer, stage, run).await
-    }
-
-    /// The bytes of a body that no line can hold, because it has a NUL byte.
-    pub async fn stream_body(&mut self, uid: NonZeroU32) -> Result<Vec<u8>, MailError> {
-        let mut body = Vec::new();
-        let run = self.imap.fetch_body(uid, self.response, &mut body);
-        call(&mut self.broken, &self.pacer, Stage::Other, run).await?;
-        Ok(body)
+        let Limits { line, response, .. } = self.limits;
+        if stage == Stage::Body {
+            send.budget.octets += response as usize;
+            self.imap.begin(response, WORDS);
+        } else {
+            self.imap.begin(line, u32::MAX);
+        }
+        let too_long = None;
+        let run = self.imap.run(Exchange { send, too_long });
+        let result = call(&mut self.broken, &self.pacer, stage, run).await;
+        // Gives the memory of the largest body back.
+        self.imap.begin(line, u32::MAX);
+        result
     }
 
     /// For an answer that makes no sense. The next command gets a new session.
@@ -446,7 +480,11 @@ async fn call<T>(
 ) -> Result<T, MailError> {
     // Stays so when this future is dropped.
     *broken = true;
-    let result = timeout(LONGEST_CALL, run).await;
+    let longest = match stage {
+        Stage::Fetch | Stage::Body => LONGEST_FETCH,
+        Stage::SignIn | Stage::Examine | Stage::Other => LONGEST_CALL,
+    };
+    let result = timeout(longest, run).await;
     let failed = match result {
         Ok(Ok(value)) => {
             *broken = false;
@@ -463,14 +501,18 @@ async fn call<T>(
     Err(error)
 }
 
-// The driver of the trial, as it was tested there: one struct, three pumps (command, streamed
-// FETCH, streamed APPEND).
+// The driver of the trial, as it was tested there: one struct and two pumps (command, streamed
+// APPEND). New are the limits for each command.
 
 pub struct Imap<S> {
     io: S,
     frag: Fragmentizer,
     tags: TagGenerator,
     buf: Vec<u8>,
+    /// Follows the stream without keeping it, to tell lines from literals.
+    shape: Fragmentizer,
+    /// How many bytes may still come outside of literals.
+    words: i64,
 }
 
 fn eof() -> io::Error {
@@ -488,55 +530,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Imap<S> {
             frag: Fragmentizer::new(max_response),
             tags: TagGenerator::new(),
             buf: vec![0; 64 * 1024],
+            shape: Fragmentizer::new(0),
+            words: WORDS.into(),
         }
+    }
+
+    /// Sets the longest message, and the most bytes outside of literals, for the next command.
+    fn begin(&mut self, max_response: u32, words: u32) {
+        let mut next = Fragmentizer::new(max_response);
+        // What came after the end of the last answer. It is less than one read.
+        while self.frag.progress().is_some() {
+            if self.frag.is_message_complete() {
+                next.enqueue_bytes(self.frag.message_bytes());
+            }
+        }
+        if !self.frag.is_message_complete() {
+            next.enqueue_bytes(self.frag.message_bytes());
+        }
+        self.frag = next;
+        self.words = words.into();
     }
 
     async fn fill(&mut self) -> io::Result<usize> {
         match self.io.read(&mut self.buf).await? {
             0 => Err(eof()),
-            n => Ok(n),
+            n => {
+                self.count(n);
+                if self.words < 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(n)
+            }
         }
     }
 
-    /// UID FETCH BODY.PEEK[] straight into `sink`. Returns the octets written.
-    /// 0 means the server has no such UID: treat as "message gone", never as "copied".
-    pub async fn fetch_body(
-        &mut self,
-        uid: NonZeroU32,
-        max: u32,
-        sink: &mut (impl AsyncWrite + Unpin + Send),
-    ) -> Result<u64, ImapClientError> {
-        let opts = ImapMessageFetchStreamOptions {
-            uid: true,
-            max_literal_len: max,
-            size: None,
-        };
-        let mut co = ImapMessageFetchStream::new(uid, opts);
-        let (mut written, mut got, mut tag) = (0u64, None::<usize>, None);
-        let mut short = false;
-        loop {
-            let arg: Option<&[u8]> = match (tag.as_ref(), got.take()) {
-                (_, Some(n)) => Some(&self.buf[..n]),
-                (Some(t), None) => Some(AsRef::<str>::as_ref(t).as_bytes()),
-                _ if short => Some(&[]),
-                _ => None,
-            };
-            let step = co.resume(&mut self.frag, arg);
-            tag = None;
-            match step {
-                St::Complete(r) => return Ok(r.map(|()| written)?),
-                St::Yielded(Fy::WantsTag) => tag = Some(self.tags.generate()),
-                St::Yielded(Fy::WantsRead) => got = Some(self.fill().await?),
-                St::Yielded(Fy::WantsWrite(b)) => self.io.write_all(&b).await?,
-                St::Yielded(Fy::BodyChunk(b)) => {
-                    written += b.len() as u64;
-                    sink.write_all(&b).await?;
-                }
-                St::Yielded(Fy::WantsStream { len }) => {
-                    let n = tokio::io::copy(&mut (&mut self.io).take(len.into()), sink).await?;
-                    written += n;
-                    short = n < len.into();
-                }
+    fn count(&mut self, n: usize) {
+        self.words -= i64::try_from(n).unwrap_or(i64::MAX);
+        self.shape.enqueue_bytes(&self.buf[..n]);
+        while let Some(fragment) = self.shape.progress() {
+            if let FragmentInfo::Line {
+                announcement: Some(literal),
+                ..
+            } = fragment
+            {
+                self.words += i64::from(literal.length);
             }
         }
     }

@@ -1,7 +1,7 @@
 //! What the lines of the server mean. All of it is untrusted.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU32,
 };
 
@@ -12,8 +12,8 @@ use base64::{
 };
 use bytes::Bytes;
 use emaigrator_core::{
-    AttachmentMeta, Flags, Folder, FolderPath, FolderRole, IdentityFields, IdentityKey, RawMessage,
-    bracketed_message_id, known_role, mime, standard_folder,
+    AttachmentMeta, Attachments, Flags, Folder, FolderPath, FolderRole, IdentityFields,
+    IdentityKey, RawMessage, bracketed_message_id, known_role, mime, standard_folder,
 };
 use io_imap::{
     send::ImapSendOutput,
@@ -30,12 +30,45 @@ use io_imap::{
 use mail_parser::{AddressList, MessageParser};
 use time::{OffsetDateTime, UtcOffset};
 
-/// Whether the library left out a line of this kind because it could not read it.
-pub fn lost_a_line(out: &ImapSendOutput, kind: &str) -> bool {
-    out.skipped.iter().any(|line| {
-        let line = line.declassify().get(2..2 + kind.len());
-        line.is_some_and(|word| word.eq_ignore_ascii_case(kind.as_bytes()))
-    })
+/// What a line may begin with that has nothing to do with the command. Most of them also begin with
+/// a number.
+const OTHERS: [&str; 15] = [
+    "OK",
+    "NO",
+    "BAD",
+    "BYE",
+    "PREAUTH",
+    "CAPABILITY",
+    "ENABLED",
+    "FLAGS",
+    "ID",
+    "LIST",
+    "LSUB",
+    "NAMESPACE",
+    "SEARCH",
+    "STATUS",
+    "VANISHED",
+];
+
+/// The line that the library could not read may be one of these. The word itself may be damaged, so
+/// only a line that is clearly another one is not.
+fn may_be(wanted: &str, word: &[u8]) -> bool {
+    let is = |other: &str| word.eq_ignore_ascii_case(other.as_bytes());
+    let is_number = !word.is_empty() && word.iter().all(u8::is_ascii_digit);
+    is(wanted) || !(is_number || OTHERS.into_iter().any(is))
+}
+
+/// Whether the library left out a `SEARCH` line because it could not read it.
+pub fn lost_a_search(out: &ImapSendOutput) -> bool {
+    let mut lines = out.skipped.iter();
+    lines.any(|line| may_be("SEARCH", first_word(line.declassify()).0))
+}
+
+/// The word after `* `, and what follows it.
+fn first_word(line: &[u8]) -> (&[u8], &[u8]) {
+    let line = line.strip_prefix(b"* ").unwrap_or(line);
+    let end = line.iter().position(|b| b" (\r\n".contains(b));
+    line.split_at(end.unwrap_or(line.len()))
 }
 
 /// Modified UTF-7. A part that is none stays as it is.
@@ -74,11 +107,37 @@ fn decoded(name: &str) -> String {
     out.replace('\0', "\u{fffd}")
 }
 
+/// Begins the `native` of a folder whose name cannot be sent back: the server would call the
+/// folder missing, and that reads as "empty". The bytes follow, so that it is still one of a kind.
+const UNREADABLE: char = char::REPLACEMENT_CHARACTER;
+
+pub fn is_unreadable(native: &str) -> bool {
+    native.starts_with(UNREADABLE)
+}
+
 /// The folders of a `LIST` answer, INBOX first. `native` is the name as the server wrote it, so
-/// that it goes back unchanged.
-pub fn folders(out: ImapSendOutput) -> Vec<Folder> {
-    let mut seen = HashSet::new();
-    let mut found = Vec::new();
+/// that it goes back unchanged. A line that the library cannot read is a folder that cannot be
+/// read. `None` when not even its name is known.
+pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
+    // The bytes of a name decide which folder it is.
+    let mut found: Vec<(Vec<u8>, Folder)> = Vec::new();
+    let mut known: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut add = |name: Vec<u8>, folder: Folder| {
+        // Two lines in one, and the second folder would be missing.
+        if name.iter().any(|b| b"\r\n".contains(b)) {
+            return None;
+        }
+        if let Some((_, there)) = known.get(&name).and_then(|at| found.get_mut(*at)) {
+            there.selectable |= folder.selectable;
+            if there.role == FolderRole::None {
+                there.role = folder.role;
+            }
+            return Some(());
+        }
+        known.insert(name.clone(), found.len());
+        found.push((name, folder));
+        Some(())
+    };
     for data in out.data {
         let Data::List {
             items,
@@ -88,57 +147,178 @@ pub fn folders(out: ImapSendOutput) -> Vec<Folder> {
         else {
             continue;
         };
-        let native = match &mailbox {
-            Mailbox::Inbox => "INBOX".to_owned(),
-            Mailbox::Other(name) => String::from_utf8_lossy(name.inner().as_ref()).into_owned(),
+        let name = match &mailbox {
+            Mailbox::Inbox => b"INBOX".to_vec(),
+            Mailbox::Other(name) => name.inner().as_ref().to_vec(),
         };
-        if !seen.insert(native.clone()) {
-            continue;
-        }
-        let mut path: Vec<String> = match delimiter {
-            Some(separator) => native
-                .split(separator.inner())
-                .filter(|segment| !segment.is_empty())
-                .map(decoded)
-                .collect(),
-            None => vec![decoded(&native)],
-        };
-        if path.is_empty() {
-            path.push(native.clone());
-        }
+        let native = String::from_utf8(name.clone()).ok();
+        let native = native.filter(|name| !is_unreadable(name));
         let hidden = |item: &FlagNameAttribute<'_>| {
             matches!(item, FlagNameAttribute::Noselect)
                 || item.to_string().eq_ignore_ascii_case("\\NonExistent")
         };
-        let role = if native == "INBOX" {
+        let role = if name == b"INBOX" {
             FolderRole::Inbox
         } else {
-            let roles = items.iter().map(|item| special_use(&item.to_string()));
-            roles
-                .into_iter()
-                .find(|role| *role != FolderRole::None)
-                .unwrap_or(FolderRole::None)
+            let mut roles = items.iter().map(|item| special_use(&item.to_string()));
+            let role = roles.find(|role| *role != FolderRole::None);
+            role.unwrap_or(FolderRole::None)
         };
-        found.push(Folder {
-            path: FolderPath(path),
-            native,
+        let folder = Folder {
+            path: path_of(&name, delimiter.map(|separator| separator.inner())),
+            native: native.unwrap_or_else(|| unreadable(&name)),
             role,
             selectable: !items.iter().any(hidden),
             hidden: false,
             count: None,
-        });
+        };
+        add(name, folder)?;
     }
+    for line in &out.skipped {
+        let (word, rest) = first_word(line.declassify());
+        if !may_be("LIST", word) {
+            continue;
+        }
+        let (separator, name) = name_in(rest)?;
+        let folder = Folder {
+            path: path_of(&name, separator),
+            native: unreadable(&name),
+            role: FolderRole::None,
+            selectable: true,
+            hidden: false,
+            count: None,
+        };
+        add(name, folder)?;
+    }
+
+    // A name without mail makes room for the folder that has its path.
+    let with_mail = found.iter().filter(|(_, folder)| folder.selectable);
+    let with_mail: HashSet<FolderPath> = with_mail.map(|(_, f)| f.path.clone()).collect();
+    found.retain(|(_, folder)| folder.selectable || !with_mail.contains(&folder.path));
+
     // Stable: the rest keeps the order of the server.
-    found.sort_by_key(|folder| folder.role != FolderRole::Inbox);
-    let named: HashSet<FolderRole> = found.iter().map(|folder| folder.role).collect();
-    for folder in found.iter_mut().filter(|f| f.role == FolderRole::None) {
+    found.sort_by_key(|(_, folder)| folder.role != FolderRole::Inbox);
+    let named: HashSet<FolderRole> = found.iter().map(|(_, folder)| folder.role).collect();
+    for (_, folder) in &mut found {
+        if folder.role != FolderRole::None || is_unreadable(&folder.native) {
+            continue;
+        }
         let role = role_of_the_name(&folder.path);
         // Where the server itself names the folder for sent mail, no other one is it.
         if role != FolderRole::Inbox && !named.contains(&role) {
             folder.role = role;
         }
     }
-    found
+    part_equal_paths(&mut found);
+    Some(found.into_iter().map(|(_, folder)| folder).collect())
+}
+
+fn unreadable(name: &[u8]) -> String {
+    format!("{UNREADABLE}{}", name.escape_ascii())
+}
+
+/// Never empty, and without an empty segment.
+fn path_of(name: &[u8], separator: Option<char>) -> FolderPath {
+    let name = String::from_utf8_lossy(name);
+    let mut path: Vec<String> = match separator {
+        Some(separator) => name
+            .split(separator)
+            .filter(|segment| !segment.is_empty())
+            .map(decoded)
+            .collect(),
+        None => vec![decoded(&name)],
+    };
+    if path.is_empty() {
+        path.push(decoded(&name));
+    }
+    if path == [""] {
+        path = vec![UNREADABLE.into()];
+    }
+    FolderPath(path)
+}
+
+/// `a//b` and `a/b` read the same, and so do two names with different lost letters. The first in
+/// the order of the bytes keeps the path, the next ones get ` (2)`, ` (3)`. So the result does not
+/// depend on the order of the server.
+fn part_equal_paths(found: &mut [(Vec<u8>, Folder)]) {
+    let mut taken: HashSet<FolderPath> = found.iter().map(|(_, f)| f.path.clone()).collect();
+    let mut last: HashMap<FolderPath, u32> = HashMap::new();
+    let mut order: Vec<&mut (Vec<u8>, Folder)> = found.iter_mut().collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, folder) in order {
+        let number = last.entry(folder.path.clone()).or_default();
+        *number += 1;
+        while *number > 1 {
+            let mut path = folder.path.clone();
+            if let Some(segment) = path.0.last_mut() {
+                *segment = format!("{segment} ({number})");
+            }
+            if taken.insert(path.clone()) {
+                folder.path = path;
+                break;
+            }
+            *number += 1;
+        }
+    }
+}
+
+/// Separator and name of ` (…) "/" name`, as far as they can be told.
+fn name_in(rest: &[u8]) -> Option<(Option<char>, Vec<u8>)> {
+    let end = rest.iter().position(|&b| b == b')')?;
+    let rest = rest.get(end + 1..)?.trim_ascii_start();
+    let (separator, rest) = match rest {
+        [b'"', b'\\', one, b'"', rest @ ..] | [b'"', one, b'"', rest @ ..] => {
+            (Some(char::from(*one)), rest)
+        }
+        [b'"', rest @ ..] => {
+            let end = rest.iter().position(|&b| b == b'"')?;
+            (None, rest.get(end + 1..)?)
+        }
+        _ => {
+            let end = rest.iter().position(|&b| b == b' ')?;
+            (None, rest.get(end..)?)
+        }
+    };
+    let rest = rest.trim_ascii();
+    let name = if let Some((name, _)) = literal(rest) {
+        name.to_vec()
+    } else if let Some(quoted) = rest.strip_prefix(b"\"") {
+        unquoted(quoted)
+    } else {
+        rest.to_vec()
+    };
+    (!name.is_empty()).then_some((separator, name))
+}
+
+/// Up to the closing quote. A server may forget to escape a backslash, so one before the last
+/// quote is a letter.
+fn unquoted(text: &[u8]) -> Vec<u8> {
+    let mut name = Vec::new();
+    let mut rest = text;
+    loop {
+        rest = match rest {
+            [] | [b'"'] | [b'\\', b'"'] | [b'"', b' ', ..] => {
+                if rest.starts_with(b"\\") {
+                    name.push(b'\\');
+                }
+                return name;
+            }
+            [b'\\', b @ (b'\\' | b'"'), rest @ ..] | [b, rest @ ..] => {
+                name.push(*b);
+                rest
+            }
+        };
+    }
+}
+
+/// The bytes of `{5}\r\nhello`, and what follows them.
+fn literal(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let text = text.strip_prefix(b"{")?;
+    let end = text.iter().position(|&b| b == b'}')?;
+    let (length, rest) = text.split_at_checked(end)?;
+    let length = str::from_utf8(length).ok()?.trim_end_matches('+');
+    let rest = rest.strip_prefix(b"}\r\n").or(rest.strip_prefix(b"}\n"))?;
+    rest.split_at_checked(length.parse().ok()?)
 }
 
 fn special_use(attribute: &str) -> FolderRole {
@@ -177,13 +357,18 @@ pub struct Record {
     pub header: Option<Vec<u8>>,
     pub attachments: Option<Vec<AttachmentMeta>>,
     pub body: Option<Bytes>,
-    /// The body came, but with a byte that the line may not hold.
-    pub body_unreadable: bool,
 }
 
-/// By UID. A line without a UID is about a message that nobody asked for.
-pub fn records(out: ImapSendOutput) -> BTreeMap<NonZeroU32, Record> {
+pub struct Records {
+    pub found: BTreeMap<NonZeroU32, Record>,
+    /// Something came that cannot be read. So nobody knows whether a message without a record is
+    /// there.
+    pub unread: bool,
+}
+
+pub fn records(out: ImapSendOutput) -> Records {
     let mut found: BTreeMap<NonZeroU32, Record> = BTreeMap::new();
+    let mut unread = !out.skipped.is_empty();
     for data in out.data {
         let Data::Fetch { items, .. } = data else {
             continue;
@@ -195,15 +380,27 @@ pub fn records(out: ImapSendOutput) -> BTreeMap<NonZeroU32, Record> {
         if let Some(uid) = uid {
             let record = found.entry(uid).or_default();
             items.into_iter().for_each(|item| record.add(item));
+        } else {
+            // Only new flags come without being asked for, and without a UID.
+            let only_flags = |item: &MessageDataItem<'_>| matches!(item, MessageDataItem::Flags(_));
+            unread |= !items.as_ref().iter().all(only_flags);
         }
     }
     for partial in out.partial {
         let Some(record) = partial.uid.and_then(|uid| found.get_mut(&uid)) else {
+            unread = true;
             continue;
         };
         for item in partial.failed {
+            // The library refuses a literal with a NUL byte. The bytes are all there.
+            let value = item.raw.declassify().get(item.name.len() + 1..);
+            let whole = value
+                .and_then(literal)
+                .filter(|(_, rest)| rest.trim_ascii().is_empty());
             if item.name.eq_ignore_ascii_case("BODY[]") {
-                record.body_unreadable = true;
+                record.body = whole.map(|(bytes, _)| Bytes::copy_from_slice(bytes));
+            } else if item.name.eq_ignore_ascii_case("BODY[HEADER]") {
+                record.header = whole.map(|(bytes, _)| bytes.to_vec());
             } else if item.name.eq_ignore_ascii_case("FLAGS") {
                 // A keyword that breaks the rules must not hide that a message was read.
                 let raw = String::from_utf8_lossy(item.raw.declassify()).into_owned();
@@ -211,7 +408,7 @@ pub fn records(out: ImapSendOutput) -> BTreeMap<NonZeroU32, Record> {
             }
         }
     }
-    found
+    Records { found, unread }
 }
 
 fn flags<'a>(words: impl Iterator<Item = &'a str>) -> Flags {
@@ -339,6 +536,14 @@ pub fn content_key(raw: &RawMessage, date: Option<OffsetDateTime>) -> IdentityKe
         date,
         body: &mime::body_text(raw),
     })
+}
+
+/// The files of a whole message. When nobody can parse it, that is not the same as "none".
+pub fn files_of(raw: &RawMessage) -> Attachments {
+    if MessageParser::new().parse(&raw.0[..]).is_none() {
+        return Attachments::Unknown;
+    }
+    Attachments::Known(mime::attachments(raw))
 }
 
 /// `"Name" <address>`, or only the address, joined by a comma and a space (MAIL-I46).

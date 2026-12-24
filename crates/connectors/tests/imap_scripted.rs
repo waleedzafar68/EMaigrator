@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+mod log;
 
 use std::{
     collections::VecDeque,
@@ -26,6 +27,7 @@ use emaigrator_core::{
 };
 use emaigrator_testkit::FakeImap;
 use futures_util::StreamExt as _;
+use log::Log;
 use secrecy::SecretString;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -36,6 +38,7 @@ use tokio::{
 const GREETING: &str = "* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\n";
 const LIMITS: Limits = Limits {
     idle: Duration::from_secs(120),
+    line: 16 * 1024 * 1024,
     response: 200 * 1024 * 1024,
 };
 const THROTTLED: ErrorClass = ErrorClass::Throttled { retry_after: None };
@@ -395,6 +398,75 @@ async fn a_body_over_the_limit_is_too_big_and_the_next_one_works() {
     assert_eq!(servers.dials(), 1);
 }
 
+/// The rest of an answer with a line that is too long belongs to that answer, and not to the next.
+#[tokio::test(start_paused = true)]
+async fn a_line_over_the_limit_costs_only_its_message() {
+    let long = line(2, 6).replace("\"s\"", &format!("\"{}\"", "s".repeat(3_000)));
+    let answer = |lines: &[&str]| lines.concat() + "{tag} OK done\r\n";
+    let (five, nine) = (line(1, 5), line(3, 9));
+    let servers = Servers::new(vec![signed_in([
+        examine(3),
+        search(" 5 6 9"),
+        cmd("UID FETCH 5:6,9 ", &answer(&[&five, &long, &long, &nine])),
+        cmd("UID FETCH 5:6 ", &answer(&[&five, &long])),
+        cmd("UID FETCH 5 ", &answer(&[&five])),
+        cmd("UID FETCH 6 ", &answer(&[&long])),
+        cmd("UID FETCH 9 ", &answer(&[&nine])),
+    ])]);
+    let limits = Limits {
+        line: 2_000,
+        ..LIMITS
+    };
+    let source = servers.open_with(pacer(), limits).await.unwrap();
+    let found = list(&*source).await;
+    assert_eq!(found.len(), 3);
+    assert_eq!(meta(&found[0]).at, at(5));
+    let Ok(ListItem::Unreadable { at: which, error }) = &found[1] else {
+        panic!("{:?}", found[1])
+    };
+    assert_eq!(which, &at(6));
+    check(error, "imap:too-big", ErrorClass::Rejected);
+    assert_eq!(meta(&found[2]).at, at(9));
+    assert_eq!(servers.dials(), 1);
+}
+
+/// Many short words take far more memory than they are long, so only a literal may be large.
+#[tokio::test]
+async fn only_the_body_itself_may_be_large() {
+    let words = "a ".repeat(600_000);
+    let flags = format!("* FLAGS ({words}a)\r\n");
+    check(
+        &sign_in(&format!("{flags}{{tag}} OK done\r\n")).await,
+        "imap:protocol-error",
+        ErrorClass::Unavailable,
+    );
+    for lines in [
+        flags.clone(),
+        format!("* 1 FETCH (UID 5 FLAGS ({words}a) BODY[] {{2}}\r\nhi)\r\n"),
+        // Behind a literal, and in many lines.
+        format!("* 1 FETCH (UID 5 BODY[] {{2}}\r\nhi FLAGS ({words}a))\r\n"),
+        "* OK a a a a a a a a\r\n".repeat(60_000),
+    ] {
+        let error = fetch(&format!("{lines}{{tag}} OK done\r\n")).await;
+        check(&error, "imap:protocol-error", TRANSIENT);
+    }
+
+    let body = "x {9}\r\n".repeat(300_000);
+    let answer = format!(
+        "* 1 FETCH (UID 5 FLAGS () BODY[] {{{}}}\r\n{body})\r\n{{tag}} OK done\r\n",
+        body.len()
+    );
+    let steps = signed_in([
+        examine(1),
+        cmd("UID FETCH 5 ", &answer),
+        cmd("UID FETCH 5 ", &answer),
+    ]);
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(read(&*source, 5).await.unwrap().raw.0.len(), body.len());
+    }
+}
+
 fn endpoint(port: u16, tls: ImapTls) -> Endpoint {
     Endpoint {
         spec: ConnectionSpec::Imap {
@@ -720,7 +792,11 @@ async fn a_broken_envelope_gives_one_item_and_the_stream_goes_on() {
     for (answer, code) in [
         ("{tag} NO hunter2\r\n", "imap:command-no"),
         ("{tag} BAD hunter2\r\n", "imap:command-bad"),
-        ("{tag} OK done\r\n", "imap:message-gone"),
+        // The line came, but it has two blanks.
+        (
+            "* 2 FETCH (UID 6  FLAGS ())\r\n{tag} OK done\r\n",
+            "imap:protocol-error",
+        ),
     ] {
         let steps = signed_in([
             examine(3),
@@ -741,6 +817,461 @@ async fn a_broken_envelope_gives_one_item_and_the_stream_goes_on() {
         assert_eq!(error.code.as_str(), code);
         assert_eq!(meta(&found[2]).at, at(9));
     }
+}
+
+const ALONE: &str = "UID FETCH 6 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])";
+
+/// Asked for alone, the message has no line. Only the search can say that it was deleted.
+#[tokio::test(start_paused = true)]
+async fn a_message_is_left_out_only_when_the_search_says_so() {
+    let set = [line(1, 5), broken(2, 6), line(3, 9)].concat() + "{tag} OK done\r\n";
+    for (answer, there) in [
+        ("* SEARCH 6\r\n{tag} OK done\r\n", true),
+        ("{tag} OK done\r\n", true),
+        ("{tag} NO hunter2\r\n", true),
+        ("* SEARCH\r\n{tag} OK done\r\n", false),
+    ] {
+        let (log, _guard) = Log::start();
+        let steps = signed_in([
+            examine(3),
+            search(" 5 6 9"),
+            cmd("UID FETCH 5:6,9 ", &set),
+            cmd(ALONE, "{tag} OK done\r\n"),
+            cmd("UID SEARCH UID 6\r", answer),
+        ]);
+        let source = Servers::new(vec![steps]).open().await.unwrap();
+        let mut found = list(&*source).await;
+        if there {
+            assert_eq!(found.len(), 3, "{answer}");
+            unreadable(&found.remove(1), 6);
+        }
+        let refs: Vec<_> = found.iter().map(|item| meta(item).at.clone()).collect();
+        assert_eq!(refs, [at(5), at(9)]);
+        let vanished = log
+            .text()
+            .lines()
+            .any(|l| l.contains("INFO") && l.contains("gone=1"));
+        assert_eq!(vanished, !there);
+    }
+}
+
+/// The line of UID 6 cannot be read, and the search says only `OK`.
+#[tokio::test(start_paused = true)]
+async fn a_search_without_its_line_makes_no_message_vanish() {
+    let odd = line(2, 6).replace("FLAGS", " FLAGS");
+    let set = [line(1, 5), odd.clone(), line(3, 9)].concat() + "{tag} OK done\r\n";
+    for answer in ["{tag} OK done\r\n", "{tag} NO x\r\n", "{tag} BAD x\r\n"] {
+        let steps = signed_in([
+            examine(3),
+            search(" 5 6 9"),
+            cmd("UID FETCH 5:6,9 ", &set),
+            cmd("UID SEARCH UID 6\r", answer),
+            cmd(ALONE, &format!("{odd}{{tag}} OK done\r\n")),
+        ]);
+        let source = Servers::new(vec![steps]).open().await.unwrap();
+        let found = list(&*source).await;
+        assert_eq!(found.len(), 3, "{answer}");
+        assert_eq!(meta(&found[0]).at, at(5));
+        unreadable(&found[1], 6);
+        assert_eq!(meta(&found[2]).at, at(9));
+    }
+}
+
+/// The message is there, and nobody knows what is wrong with it.
+#[track_caller]
+fn unreadable(item: &Result<ListItem, MailError>, uid: u32) {
+    let Ok(ListItem::Unreadable { at: which, error }) = item else {
+        panic!("{item:?}")
+    };
+    assert_eq!(which, &at(uid));
+    check(error, "imap:protocol-error", TRANSIENT);
+}
+
+/// A line with a damaged word may be the one that names the message.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_search_line_makes_no_message_vanish() {
+    let begin = |answer: &str| [examine(2), cmd("UID FETCH 5:6 ", &(line(1, 5) + answer))];
+    for word in ["SE?RCH", "SEA RCH", "SEARC", "?"] {
+        let mut first = signed_in(begin("{tag} OK done\r\n"));
+        first.insert(2, search(" 5 6"));
+        let half = format!("* SEARCH\r\n* {word} 6\r\n{{tag}} OK done\r\n");
+        first.push(cmd("UID SEARCH UID 6\r", &half));
+        let whole = line(2, 6) + "{tag} OK done\r\n";
+        let servers = Servers::new(vec![first, signed_in(begin(&whole))]);
+        let found = list(&*servers.open().await.unwrap()).await;
+        let refs: Vec<_> = found.iter().map(|item| meta(item).at.clone()).collect();
+        assert_eq!(refs, [at(5), at(6)], "{word}");
+    }
+}
+
+/// A name that holds no mail takes no path away from a folder that does.
+#[tokio::test(start_paused = true)]
+async fn a_folder_with_mail_goes_before_a_name_without() {
+    let lines: [&[u8]; 8] = [
+        b"* LIST () \"/\" INBOX",
+        // One name, and one of its lines says that it can be opened.
+        b"* LIST (\\Noselect) \"/\" A",
+        b"* LIST () \"/\" A",
+        // `/b` comes first in the order of the bytes.
+        b"* LIST (\\Noselect \\Sent) \"/\" /b",
+        b"* LIST () \"/\" b",
+        // Two names without mail, and no other folder has their path.
+        b"* LIST (\\Noselect) \"/\" c/",
+        b"* LIST (\\Noselect) \"/\" c",
+        b"* LIST () \"/\" Sent",
+    ];
+    let mut backwards = lines;
+    backwards.reverse();
+    for lines in [lines, backwards] {
+        let folders = folders(&lines, 4).await;
+        let mut found: Vec<_> = folders
+            .iter()
+            .map(|f| (f.path.0.join("|"), f.native.as_str(), f.selectable, f.role))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let none = FolderRole::None;
+        assert_eq!(
+            found,
+            [
+                ("A".to_owned(), "A", true, none),
+                ("INBOX".to_owned(), "INBOX", true, FolderRole::Inbox),
+                ("Sent".to_owned(), "Sent", true, FolderRole::Sent),
+                ("b".to_owned(), "b", true, none),
+                ("c".to_owned(), "c", false, none),
+                ("c (2)".to_owned(), "c/", false, none),
+            ]
+        );
+    }
+}
+
+/// It cannot be read either, but it is clearly about something else.
+#[tokio::test(start_paused = true)]
+async fn an_odd_line_of_another_kind_disturbs_nothing() {
+    let odd = "* 1 FETCH (X-A foo)\r\n* STATUS x (X-A foo)\r\n* flags x\r\n";
+    let done = "{tag} OK done\r\n";
+    let steps = signed_in([
+        cmd("LIST", &format!("{odd}* LIST () \"/\" INBOX\r\n{done}")),
+        cmd(
+            "STATUS INBOX ",
+            &format!("* STATUS INBOX (MESSAGES 1)\r\n{done}"),
+        ),
+        examine(1),
+        cmd("UID SEARCH ALL", &format!("{odd}* SEARCH 5\r\n{done}")),
+        cmd("UID FETCH 5 ", &format!("{}{done}", line(1, 5))),
+    ]);
+    let servers = Servers::new(vec![steps]);
+    let source = servers.open().await.unwrap();
+    assert_eq!(source.list_folders().await.unwrap().len(), 1);
+    assert_eq!(meta(&list(&*source).await[0]).at, at(5));
+    assert_eq!(servers.dials(), 1);
+}
+
+/// A server may say something between two commands, and the read of the last answer brings it.
+#[tokio::test(start_paused = true)]
+async fn what_came_too_early_is_read_with_the_next_answer() {
+    let steps = signed_in([
+        examine(1),
+        cmd(
+            "UID SEARCH ALL",
+            "* SEARCH 5\r\n{tag} OK done\r\n* OK still here\r\n* 1 EXI",
+        ),
+        cmd(
+            "UID FETCH 5 ",
+            &format!("STS\r\n{}{{tag}} OK done\r\n", line(1, 5)),
+        ),
+    ]);
+    let servers = Servers::new(vec![steps]);
+    let found = list(&*servers.open().await.unwrap()).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(meta(&found[0]).at, at(5));
+    assert_eq!(servers.dials(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_cannot_be_read_is_never_gone() {
+    for line in [
+        // A length that is one too small or one too large.
+        "* 1 FETCH (UID 5 FLAGS () BODY[] {1}\r\nhi)",
+        "* 1 FETCH (UID 5 FLAGS () BODY[] {3}\r\nhi)",
+        // Blanks where none belong.
+        "* 1 FETCH (UID 5  FLAGS () BODY[] {2}\r\nhi)",
+        "* 1 FETCH (UID 5 FLAGS () BODY[] {2}\r\nhi )",
+        "* 1 FETCH (UID 5 FLAGS () BODY[] {2}\r\nhi) ",
+        // Items that nobody knows.
+        "* 1 FETCH (UID 5 FLAGS () X-A foo BODY[] {2}\r\nhi)",
+        "* 1 FETCH (UID 5 FLAGS () X-A -1 BODY[] {2}\r\nhi)",
+        // No word that says whose line it is.
+        "* 1 FETCH (UI? 5 FLAGS () BODY[] {2}\r\nhi)",
+        "* 1 FETCH (UID x FLAGS () BODY[] {2}\r\nhi)",
+        "* 1 FETCH (FLAGS () BODY[] {2}\r\nhi)",
+        "* 1 FETCH (UID x FLAGS () BODY[] {3}\r\na\0b)",
+        "* 1 FE?CH (UID 5 FLAGS () BODY[] {2}\r\nhi)",
+        // A NUL byte where the length is no use.
+        "* 1 FETCH (UID 5 FLAGS () BODY[] {2}\r\na\0b)",
+        "* 1 FETCH (UID 5 FLAGS () BODY[] \"a\0b\")",
+    ] {
+        let error = fetch(&format!("{line}\r\n{{tag}} OK done\r\n")).await;
+        check(&error, "imap:protocol-error", TRANSIENT);
+    }
+}
+
+/// The bytes are in the first answer. A second one could be about another message.
+#[tokio::test(start_paused = true)]
+async fn a_body_with_a_nul_byte_is_read_with_one_command() {
+    let answer = "* 2 FETCH (UID 9 FLAGS () X-GM-LABELS ({3}\r\nx\0y))\r\n\
+                  * 1 FETCH (UID 5 FLAGS (\\Seen) BODY[] {5}\r\na\0)\r\n)\r\n{tag} OK done\r\n";
+    let steps = signed_in([
+        examine(2),
+        cmd("UID FETCH 5 (UID FLAGS BODY.PEEK[])", answer),
+    ]);
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    let opened = read(&*source, 5).await.unwrap();
+    assert_eq!(&opened.raw.0[..], b"a\0)\r\n");
+    assert!(opened.flags.seen);
+}
+
+/// A body that nobody can parse has no known list of files, not an empty one.
+#[tokio::test(start_paused = true)]
+async fn the_files_of_a_body_that_cannot_be_parsed_are_unknown() {
+    let set = line(1, 5) + "{tag} OK done\r\n";
+    let empty = "* 1 FETCH (UID 5 FLAGS () BODY[] {0}\r\n)\r\n{tag} OK done\r\n";
+    let steps = signed_in([
+        examine(1),
+        search(" 5"),
+        cmd("BODYSTRUCTURE)", &set),
+        cmd("UID FETCH 5 (UID FLAGS BODY.PEEK[])", empty),
+    ]);
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    let query = ListQuery {
+        attachments: true,
+        ..LIST
+    };
+    let folder = inbox();
+    let found: Vec<_> = source.list_messages(&folder, query).collect().await;
+    assert_eq!(meta(&found[0]).attachments, Attachments::Unknown);
+}
+
+/// One line a minute is no answer. A body may take an hour, a sign-in and a search may not.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_trickles_holds_nobody_for_hours() {
+    let trickle = |pause: u64, lines: usize| {
+        let (client, mut server) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let mut io = tokio::io::BufReader::new(&mut server);
+            for word in GREETING.split_inclusive(' ') {
+                tokio::time::sleep(Duration::from_secs(pause)).await;
+                io.write_all(word.as_bytes()).await.unwrap();
+            }
+            for answer in ["{tag} OK in\r\n"; 9].iter().take(lines) {
+                let mut line = String::new();
+                tokio::io::AsyncBufReadExt::read_line(&mut io, &mut line)
+                    .await
+                    .unwrap();
+                let answer = answer.replace("{tag}", line.split(' ').next().unwrap());
+                io.write_all(answer.as_bytes()).await.unwrap();
+            }
+            while io.write_all(b"* OK wait\r\n").await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+        client
+    };
+    // The greeting alone takes 280 seconds. The five minutes are for the whole sign-in.
+    for pause in [0, 40] {
+        let start = Instant::now();
+        let error = Servers::over([trickle(pause, 0)].into()).open().await;
+        check(
+            &error.err().unwrap(),
+            "imap:timeout",
+            ErrorClass::Unavailable,
+        );
+        assert!((300..310).contains(&start.elapsed().as_secs()));
+    }
+
+    let source = Servers::over([trickle(0, 1)].into()).open().await.unwrap();
+    let start = Instant::now();
+    check(
+        &source.list_folders().await.unwrap_err(),
+        "imap:timeout",
+        TRANSIENT,
+    );
+    assert!((300..310).contains(&start.elapsed().as_secs()));
+}
+
+/// The count is only a hint, so one lost session costs only the count of that folder.
+#[tokio::test(start_paused = true)]
+async fn a_status_that_ends_the_connection_costs_one_count() {
+    let names = "* LIST () \"/\" INBOX\r\n* LIST () \"/\" a\r\n* LIST () \"/\" b\r\n* LIST () \"/\" c\r\n{tag} OK done\r\n";
+    let count = |want| cmd(want, "* STATUS x (MESSAGES 1)\r\n{tag} OK done\r\n");
+    let first = || {
+        signed_in([
+            cmd("LIST", names),
+            count("STATUS INBOX "),
+            cmd("STATUS a ", ""),
+        ])
+    };
+
+    let (log, _guard) = Log::start();
+    let refused = cmd("STATUS b ", "{tag} NO [NOPERM] hunter2\r\n");
+    let servers = Servers::new(vec![first(), signed_in([refused, count("STATUS c ")])]);
+    let folders = servers.open().await.unwrap().list_folders().await.unwrap();
+    let counts: Vec<_> = folders.iter().map(|folder| folder.count).collect();
+    assert_eq!(counts, [Some(1), None, None, Some(1)]);
+    assert_eq!(servers.dials(), 2);
+    let log = log.text();
+    let warned = |code| log.lines().any(|l| l.contains("WARN") && l.contains(code));
+    assert!(
+        warned("imap:connection-lost") && warned("imap:command-no"),
+        "{log}"
+    );
+    assert!(!log.contains("hunter2"));
+
+    let servers = Servers::new(vec![first(), signed_in([cmd("STATUS b ", "")])]);
+    let error = servers.open().await.unwrap().list_folders().await;
+    check(&error.unwrap_err(), "imap:connection-lost", TRANSIENT);
+    assert_eq!(servers.dials(), 2);
+}
+
+/// What `LIST` answers with these lines, with a count of 1 for each folder that is asked for.
+async fn folders(lines: &[&[u8]], asked: usize) -> Vec<Folder> {
+    let mut answer = lines.join(&b"\r\n"[..]);
+    answer.extend_from_slice(b"\r\n{tag} OK done\r\n");
+    let mut steps = signed_in([Step::Cmd("LIST", answer)]);
+    steps.extend((0..asked).map(|_| cmd("STATUS", "* STATUS x (MESSAGES 1)\r\n{tag} OK done\r\n")));
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    source.list_folders().await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_folder_line_that_cannot_be_read_is_a_folder_that_cannot_be_read() {
+    for (line, path) in [
+        (&b"* LIST () \"/\" \"a\\b\""[..], &["a\\b"][..]),
+        (b"* LIST () \"\" a/b", &["a/b"]),
+        (b"* LIST () / a/b", &["a/b"]),
+        (
+            b"* LIST (\\HasNoChildren) \"/\" \"a/b\" (\"X\" (\"y\"))",
+            &["a", "b"],
+        ),
+        (b"* LIST () \"/\" a//b ", &["a", "b"]),
+        (
+            b"* LIST () \"\\\\\" \"a\\\\Gr\xfcn\"",
+            &["a", "Gr\u{fffd}n"],
+        ),
+        (b"* LIST () \".\" \"Gr&APw-n.x\" ", &["Gr\u{fc}n", "x"]),
+        (b"* LIST () \"/\" {4}\r\nGr\xfcn ", &["Gr\u{fffd}n"]),
+        (b"* LIST () \"/\" \"a\0b\"", &["a\u{fffd}b"]),
+        (b"* LIST () \"/\" / ", &["/"]),
+        (b"* LI?T () \"/\" Sent", &["Sent"]),
+        (b"* LIST() \"/\" Sent", &["Sent"]),
+        (b"* LI ST () \"/\" Sent", &["Sent"]),
+        (b"*  LIST () \"/\" Sent", &["Sent"]),
+    ] {
+        let (log, _guard) = Log::start();
+        let lines = [b"* LIST () \"/\" INBOX", line, b"* LIST () \"/\" z"];
+        let mut answer = lines.join(&b"\r\n"[..]);
+        answer.extend_from_slice(b"\r\n{tag} OK done\r\n");
+        let count = || cmd("STATUS", "* STATUS x (MESSAGES 1)\r\n{tag} OK done\r\n");
+        // Two counts, and no EXAMINE: the server would call the folder missing.
+        let steps = signed_in([Step::Cmd("LIST", answer), count(), count()]);
+        let source = Servers::new(vec![steps]).open().await.unwrap();
+        let folders = source.list_folders().await.unwrap();
+        assert_eq!(folders.len(), 3);
+        let odd = folders.iter().find(|f| f.count.is_none()).unwrap();
+        assert_eq!(odd.path.0, path);
+        assert!(odd.selectable && odd.role == FolderRole::None);
+        let found: Vec<_> = source.list_messages(odd, LIST).collect().await;
+        assert_eq!(found.len(), 1);
+        check(
+            found[0].as_ref().unwrap_err(),
+            "imap:command-no",
+            ErrorClass::Rejected,
+        );
+        let log = log.text();
+        let warned: Vec<_> = log.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("folders=1"), "{log}");
+    }
+
+    // Not even a name. Two lines in one are two folders, and one of them would be missing.
+    for line in [
+        &b"* LIST () \"/\""[..],
+        b"* LIST () \"/\" \"\" ",
+        b"* LIST ( \"/\" a",
+        b"* ?",
+        b"* LIST () \"/\" a\r* LIST () \"/\" b",
+        b"* LIST () \"/\" {28}\r\na\r\n* LIST () \"/\" longer-name",
+    ] {
+        let mut answer = line.to_vec();
+        answer.extend_from_slice(b"\r\n{tag} OK done\r\n");
+        let source = Servers::new(vec![signed_in([Step::Cmd("LIST", answer)])]);
+        let error = source.open().await.unwrap().list_folders().await;
+        check(
+            &error.unwrap_err(),
+            "imap:folder-list-unreadable",
+            ErrorClass::Fatal,
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_folders_never_have_one_path_and_none_is_lost() {
+    let lines: [&[u8]; 8] = [
+        b"* LIST () \"/\" INBOX",
+        b"* LIST () \"/\" {8}\r\nEntw\xfcrfe",
+        b"* LIST () \"/\" {8}\r\nEntw\xe4rfe",
+        b"* LIST () \"/\" a//b",
+        b"* LIST () \"/\" a/b",
+        b"* LIST () \"/\" \"a/b (2)\"",
+        b"* LIST () \"/\" a/b/",
+        b"* LIST () \"/\" z",
+    ];
+    let mut backwards = lines;
+    backwards.reverse();
+    for lines in [lines, backwards] {
+        let folders = folders(&lines, 6).await;
+        let mut paths: Vec<_> = folders
+            .iter()
+            .filter(|f| !f.native.starts_with('\u{fffd}'))
+            .map(|f| (f.native.as_str(), f.path.0.join("|")))
+            .collect();
+        paths.sort_unstable();
+        let expected = [
+            ("INBOX", "INBOX"),
+            ("a//b", "a|b"),
+            ("a/b", "a|b (3)"),
+            ("a/b (2)", "a|b (2)"),
+            ("a/b/", "a|b (4)"),
+            ("z", "z"),
+        ];
+        assert_eq!(
+            paths,
+            expected.map(|(native, path)| (native, path.to_owned()))
+        );
+        let mut odd: Vec<_> = folders
+            .iter()
+            .filter(|f| f.native.starts_with('\u{fffd}'))
+            .map(|f| (f.path.0.join("|"), f.native.contains("xe4")))
+            .collect();
+        odd.sort_unstable();
+        let name = "Entw\u{fffd}rfe";
+        assert_eq!(
+            odd,
+            [(name.to_owned(), true), (format!("{name} (2)"), false)]
+        );
+    }
+
+    // One folder in two lines. What one of them allows counts.
+    let folders = folders(
+        &[
+            b"* LIST (\\Noselect) \"/\" A",
+            b"* LIST (\\Sent) \"/\" A",
+            b"* LIST () \"/\" A",
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(folders.len(), 1);
+    assert!(folders[0].selectable && folders[0].role == FolderRole::Sent);
 }
 
 /// The first message of the set is not listed twice, and the others are not lost.
@@ -978,12 +1509,7 @@ async fn a_folder_list_is_whole_or_an_error() {
 
     // A name that is no text cannot be sent back. That is no empty folder.
     let latin = b"* LIST () \"/\" INBOX\r\n* LIST () \"/\" {4}\r\nGr\xfcn\r\n{tag} OK done\r\n";
-    let steps = signed_in([
-        Step::Cmd("LIST", latin.to_vec()),
-        status("STATUS INBOX "),
-        cmd("STATUS", "{tag} NO [NONEXISTENT] x\r\n"),
-        cmd("EXAMINE", "{tag} NO [NONEXISTENT] x\r\n"),
-    ]);
+    let steps = signed_in([Step::Cmd("LIST", latin.to_vec()), status("STATUS INBOX ")]);
     let source = Servers::new(vec![steps]).open().await.unwrap();
     let folders = source.list_folders().await.unwrap();
     let found: Vec<_> = source.list_messages(&folders[1], LIST).collect().await;
@@ -993,24 +1519,13 @@ async fn a_folder_list_is_whole_or_an_error() {
         ErrorClass::Rejected,
     );
 
-    // A line that cannot be read is a folder that would be missing. The next answer is the same.
-    for odd in [&b"* LIST () / Projects"[..], b"* LIST () \"/\" \"Gr\xfcn\""] {
-        let lines = [b"* LIST () \"/\" INBOX\r\n", odd, b"\r\n{tag} OK done\r\n"].concat();
-        let source = Servers::new(vec![signed_in([Step::Cmd("LIST", lines)])]);
-        let source = source.open().await.unwrap();
-        check(
-            &source.list_folders().await.unwrap_err(),
-            "imap:protocol-error",
-            ErrorClass::Fatal,
-        );
-    }
-
-    // A lost session in the middle is no shorter list.
-    let steps = signed_in([answer("* LIST () \"/\" INBOX\r\n"), cmd("STATUS", "")]);
+    // A session that is lost twice is no shorter list.
+    let lines = "* LIST () \"/\" INBOX\r\n* LIST () \"/\" a\r\n";
+    let steps = signed_in([answer(lines), cmd("STATUS", "")]);
     let source = Servers::new(vec![steps]).open().await.unwrap();
     check(
         &source.list_folders().await.unwrap_err(),
-        "imap:connection-lost",
-        TRANSIENT,
+        "imap:connect-failed",
+        ErrorClass::Unavailable,
     );
 }

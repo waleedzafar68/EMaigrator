@@ -52,10 +52,13 @@ pub async fn open(
     Ok(Box::new(source))
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Longest time without a byte in either direction.
     pub idle: Duration,
+    /// Longest answer line in bytes. A line with a body has the limit `response`.
+    pub line: u32,
     /// Largest answer in bytes. `open` reads a body as one answer.
     pub response: u32,
 }
@@ -64,21 +67,25 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             idle: Duration::from_secs(120),
+            line: 16 * 1024 * 1024,
             response: 200 * 1024 * 1024,
         }
     }
 }
 
+#[doc(hidden)]
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// A connection with its TLS done.
+#[doc(hidden)]
 pub struct Dialed {
     pub io: Box<dyn Stream>,
     /// `false` after STARTTLS: the server has greeted before.
     pub greets: bool,
 }
 
+#[doc(hidden)]
 pub type Dialer =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Dialed, MailError>> + Send>> + Send + Sync>;
 
