@@ -72,13 +72,17 @@ fn g22_every_known_code_has_a_rule() {
         "graph:4290",
         "ximap:auth-failed",
         "graph:200",
+        "imap:limit-x",
     ] {
         assert_eq!(public(code), None, "{code}");
     }
-    // A rule without a code here has a pattern that never matches, or nothing sends it.
-    for rule in ERROR_RULES {
-        let code = rule.public_code;
-        assert!(known.iter().any(|(listed, _)| *listed == code), "{code}");
+    // A rule that wins no code here has a dead pattern, or nothing sends its code.
+    for wanted in ERROR_RULES {
+        let wins = known
+            .iter()
+            .flat_map(|(_, codes)| codes.split(' '))
+            .any(|code| rule(code).is_some_and(|found| std::ptr::eq(found, wanted)));
+        assert!(wins, "{}", wanted.pattern);
     }
 }
 
@@ -220,5 +224,6 @@ fn code_vectors() {
     let code = ErrorCode::new("graph:413:too big é");
     assert_eq!(code.as_str(), "graph:413:too_big__");
     assert_eq!(code.to_string(), "graph:413:too_big__");
+    assert_eq!(ErrorCode::new("a.b-c_d").as_str(), "a.b-c_d");
     assert_eq!(ErrorCode::new(&"é".repeat(200)).as_str(), "_".repeat(96));
 }

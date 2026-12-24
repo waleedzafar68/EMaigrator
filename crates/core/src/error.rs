@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 /// `provider:detail` or `provider:status:detail`. Only `A-Z a-z 0-9 : _ . -`, at most 96 bytes.
 /// Never holds server text, an address or a secret, so it may be stored, logged and shown.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+/// No `Deserialize`: `new` is the only way in, also for a code read from the database.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize)]
 pub struct ErrorCode(String);
 
 impl ErrorCode {
