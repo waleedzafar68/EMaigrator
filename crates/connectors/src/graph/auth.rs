@@ -150,16 +150,20 @@ impl SignIn {
             400..500 => {
                 let refused = serde_json::from_slice::<Refused>(&reply.body);
                 let error = refused.map_or_default(|refused| refused.error);
-                let known = [
-                    "invalid_client",
-                    "unauthorized_client",
-                    "invalid_request",
-                    "invalid_grant",
-                    "invalid_scope",
-                ];
-                let known = known.into_iter().find(|known| *known == error);
-                let code = format!("graph:token:{}", known.unwrap_or("refused"));
-                mail_error(ErrorClass::Fatal, &code)
+                if error == "temporarily_unavailable" {
+                    unavailable()
+                } else {
+                    let known = [
+                        "invalid_client",
+                        "unauthorized_client",
+                        "invalid_request",
+                        "invalid_grant",
+                        "invalid_scope",
+                    ];
+                    let known = known.into_iter().find(|known| *known == error);
+                    let code = format!("graph:token:{}", known.unwrap_or("refused"));
+                    mail_error(ErrorClass::Fatal, &code)
+                }
             }
             _ => unavailable(),
         };

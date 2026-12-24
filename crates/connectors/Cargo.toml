@@ -24,6 +24,7 @@ thiserror = "2.0.24"
 time = "0.3.55"
 tokio = { version = "1", features = ["net", "sync", "time"] }
 tracing = "0.1.45"
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }

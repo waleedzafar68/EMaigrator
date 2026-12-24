@@ -22,7 +22,10 @@ use emaigrator_connectors::{
 use emaigrator_core::{Account, AuthMethod, ErrorClass, Folder, FolderPath, FolderRole, MailError};
 use emaigrator_testkit::{FakeGraph, Fault};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 const USER: &str = "user@new.example.com";
 const TOP: &str = "/v1.0/users/user@new.example.com/mailFolders";
@@ -743,11 +746,12 @@ async fn a_name_with_a_zero_character_is_shown_and_found_without_it() {
     assert_eq!(count(&server.requests(), "POST "), 0);
 }
 
-/// Exchange may keep a name in another form than it was sent.
-#[tokio::test]
-async fn a_name_that_the_server_trims_is_found_again() {
-    let made = Arc::new(Mutex::new(Vec::<String>::new()));
-    let server = scripted(move |ask| {
+/// Keeps the folders made at its top without the spaces around the name. Two names with one `form`
+/// are one name. `there` are the first folders.
+async fn keeping(there: &[&str], form: fn(&str) -> String) -> Scripted {
+    let made: Vec<_> = there.iter().map(|name| (*name).to_owned()).collect();
+    let made = Mutex::new(made);
+    scripted(move |ask| {
         let mut made = made.lock().unwrap();
         let item = |name: &String| json!({"id": format!("id-{name}"), "displayName": name});
         if is_top_list(ask) {
@@ -757,13 +761,19 @@ async fn a_name_that_the_server_trims_is_found_again() {
             ));
         }
         let name = ask.body["displayName"].as_str()?.trim().to_owned();
-        if made.contains(&name) {
+        if made.iter().any(|has| form(has) == form(&name)) {
             return Some((409, json!({"error": {"code": "ErrorFolderExists"}})));
         }
         made.push(name.clone());
         Some((201, item(&name)))
     })
-    .await;
+    .await
+}
+
+/// Exchange may keep a name in another form than it was sent.
+#[tokio::test]
+async fn a_name_that_the_server_trims_is_found_again() {
+    let server = keeping(&[], str::to_owned).await;
     let client = server.client();
     let posts = || count(&server.requests(), "POST ");
     let mailbox = client.open();
@@ -776,6 +786,188 @@ async fn a_name_that_the_server_trims_is_found_again() {
         assert_eq!(id(&mailbox, &["Notes "]).await, "id-Notes");
     }
     assert_eq!(posts(), 2);
+}
+
+/// Names that differ for `lower` and are one name for the server.
+#[tokio::test]
+async fn a_name_the_server_holds_for_equal_is_found() {
+    let form = |name: &str| name.to_lowercase().replace("e\u{301}", "\u{e9}");
+    let (composed, decomposed) = ("Caf\u{e9}", "Cafe\u{301}");
+    for (has, asked) in [
+        (composed, decomposed),
+        (decomposed, composed),
+        (composed, " CAFE\u{301} "),
+        ("ΣΑΣ", "σας"),
+        ("σας", "ΣΑΣ"),
+    ] {
+        let server = keeping(&[], form).await;
+        let same = server.client().open();
+        let made = id(&same, &[has]).await;
+        for mailbox in [same, server.client().open()] {
+            for name in [asked, asked, &format!("{asked}  ")] {
+                assert_eq!(id(&mailbox, &[name]).await, made, "{has} {name}");
+            }
+        }
+        // One made it. Each mailbox asked once for each new spelling, and then knew it.
+        assert_eq!(count(&server.requests(), "POST "), 5, "{has} {asked}");
+    }
+
+    // One of the same name in another place does not count.
+    let (fake, client) = start().await;
+    let mailbox = client.open();
+    fake.add_folder(USER, &["Other", "ΣΑΣ"]);
+    let top = fake.add_folder(USER, &["ΣΑΣ"]);
+    ensure(&mailbox, &["Other"]).await;
+    assert_eq!(id(&mailbox, &["σας"]).await, top);
+
+    // Two of them fit, so neither is taken.
+    let server = keeping(&[composed, decomposed], form).await;
+    let mailbox = server.client().open();
+    assert_error(
+        mailbox.ensure_folder(&path(&["Caf\u{e9} "])).await,
+        "graph:409:ErrorFolderExists",
+        ErrorClass::Rejected,
+    );
+    // Before the server says that a name is taken, only the plain comparison counts.
+    assert_eq!(id(&mailbox, &[composed]).await, format!("id-{composed}"));
+    let other = id(&mailbox, &[decomposed]).await;
+    assert_eq!(other, format!("id-{decomposed}"));
+}
+
+/// Microsoft gives one folder for both names when a mailbox has its archive in the inbox.
+#[tokio::test]
+async fn an_inbox_that_is_also_the_archive_stays_the_inbox() {
+    let server = scripted(|ask| {
+        let one = json!({"id": "one", "displayName": "Eingang"});
+        if ask.line.contains("/inbox?") || ask.line.contains("/archive?") {
+            return Some((200, one));
+        }
+        if is_top_list(ask) {
+            return Some((200, json!({"value": [one]})));
+        }
+        let made = json!({"id": "made", "displayName": "Projects"});
+        ask.line.starts_with("POST /v1.0/").then_some((201, made))
+    })
+    .await;
+    let mailbox = server.client().open();
+    let inbox = ensure(&mailbox, &["INBOX"]).await;
+    assert_eq!(
+        (inbox.native.as_str(), inbox.role),
+        ("one", FolderRole::Inbox)
+    );
+    assert_eq!(id(&mailbox, &["INBOX", "Projects"]).await, "made");
+    let requests = server.requests();
+    assert_eq!(count(&requests, "POST "), 1);
+    assert!(requests.last().unwrap().ends_with("/one/childFolders"));
+}
+
+#[tokio::test]
+async fn a_clash_reads_also_what_is_below() {
+    let (fake, client) = start().await;
+    let mailbox = client.open();
+    mailbox.list_folders().await.unwrap();
+    fake.add_folder(USER, &["Zebra", "Sub", "Deep"]);
+    // A walk that fails leaves nothing half read.
+    fake.fault("GET /mailFolders/*/childFolders", 1, Fault::Status(502));
+    assert_error(
+        mailbox.ensure_folder(&path(&["zebra"])).await,
+        "graph:502:BadGateway",
+        TRANSIENT,
+    );
+    ensure(&mailbox, &["zebra"]).await;
+    let walks = count(&fake.requests(), &format!("GET {TOP}/inbox?"));
+    assert_eq!(walks, 1, "the rest of the tree is not read again");
+    let sorted = async |mailbox: &GraphMailbox| {
+        let mut all = mailbox.list_folders().await.unwrap();
+        all.sort_by_key(|folder| folder.path.to_string());
+        all
+    };
+    let all = sorted(&mailbox).await;
+    assert!(
+        all.iter()
+            .any(|f| f.path == path(&["Zebra", "Sub", "Deep"]))
+    );
+    assert_eq!(all, sorted(&client.open()).await);
+}
+
+/// Like the default of `scripted`, but the first answer for the inbox has this status, promises 10
+/// bytes and sends 2.
+async fn cut(status: u16) -> Scripted {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut text = Vec::new();
+            // The form of the token request ends with these words, any other request with its head.
+            while !text.ends_with(b"\r\n\r\n") && !text.ends_with(b"client_credentials") {
+                if socket.read_buf(&mut text).await.unwrap() == 0 {
+                    break;
+                }
+            }
+            let text = String::from_utf8(text).unwrap();
+            let line = text.split(" HTTP/").next().unwrap().to_owned();
+            let (tokens, again) = {
+                let mut seen = seen.lock().unwrap();
+                let again = seen.contains(&line);
+                seen.push(line.clone());
+                (tokens(&seen), again)
+            };
+            let (status, body, more) = if line.ends_with("/token") {
+                let token = format!("t{tokens}");
+                let body = json!({"access_token": token, "expires_in": 3599});
+                (200, body.to_string(), 0)
+            } else if line.contains("/inbox?") && !again {
+                (status, "no".to_owned(), 8)
+            } else if line.contains("/inbox?") && text.contains("Bearer t2") {
+                let inbox = json!({"id": "inbox-id", "displayName": "Inbox"});
+                (200, inbox.to_string(), 0)
+            } else if line.contains("?includeHiddenFolders=") {
+                (200, json!({"value": []}).to_string(), 0)
+            } else {
+                let error = json!({"error": {"code": "ErrorItemNotFound"}});
+                (404, error.to_string(), 0)
+            };
+            let length = body.len() + more;
+            let answer = format!(
+                "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    Scripted { base, log }
+}
+
+#[tokio::test]
+async fn a_status_counts_when_its_body_breaks_off() {
+    let server = cut(401).await;
+    let folders = server.client().open().list_folders().await.unwrap();
+    assert_eq!(folders[0].native, "inbox-id");
+    assert_eq!(tokens(&server.requests()), 2);
+    for (status, code) in [(403, "graph:403:unknown"), (507, "graph:over-quota")] {
+        let server = cut(status).await;
+        let result = server.client().open().list_folders().await;
+        assert_error(result, code, ErrorClass::Fatal);
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_busy_sign_in_host_is_no_refusal() {
+    for status in [400, 401] {
+        let server = scripted(move |ask| {
+            let body = json!({"error": "temporarily_unavailable"});
+            ask.line.ends_with("/token").then_some((status, body))
+        })
+        .await;
+        assert_error(
+            server.client().open().list_folders().await,
+            "graph:token:unavailable",
+            ErrorClass::Unavailable,
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

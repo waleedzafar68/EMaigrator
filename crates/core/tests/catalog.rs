@@ -18,7 +18,7 @@ IMAP_UNAVAILABLE: imap:unavailable imap:connection-lost imap:connect-failed imap
 IMAP_COMMAND_REFUSED: imap:command-no imap:command-bad imap:command-ok
 GRAPH_THROTTLED: graph:429:throttled graph:509
 GRAPH_MAILBOX_FULL: graph:over-quota graph:507
-GRAPH_TEMPORARY_FAULT: graph:408 graph:500 graph:502 graph:503:serviceUnavailable graph:504 graph:timeout graph:connect-failed graph:connection-lost graph:token:unavailable
+GRAPH_TEMPORARY_FAULT: graph:408 graph:500 graph:502 graph:503:serviceUnavailable graph:504 graph:520:unknown graph:timeout graph:connect-failed graph:connection-lost graph:token:unavailable
 GRAPH_SIGN_IN_REFUSED: graph:401:InvalidAuthenticationToken graph:token:invalid_client
 GRAPH_ACCESS_DENIED: graph:403:ErrorAccessDenied
 GRAPH_ATTACHMENT_FAILED: graph:attachment-upload-failed graph:attachment-not-found-in-source

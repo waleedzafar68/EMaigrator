@@ -8,6 +8,7 @@ use emaigrator_core::{
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
+use unicode_normalization::UnicodeNormalization as _;
 
 use super::{Body, GraphMailbox, encode, no_answer, read};
 use crate::http::NoAnswer;
@@ -113,14 +114,25 @@ impl Tree {
         self.by_name.get(&(parent, lower(name))).copied()
     }
 
-    /// For a name the server says is taken: it may keep a name without the spaces around it.
-    fn trimmed_child(&self, parent: usize, name: &str) -> Option<usize> {
-        let name = lower(name.trim());
-        self.by_name
+    /// For a name the server says is taken, and only then: the one child that it may hold for equal.
+    fn similar_child(&self, parent: usize, name: &str) -> Option<usize> {
+        let name = loose(name);
+        let mut fitting = self
+            .by_name
             .iter()
-            .filter(|((above, has), _)| *above == parent && has.trim() == name)
+            .filter(|((above, _), _)| *above == parent)
             .map(|(_, &at)| at)
-            .min()
+            .filter(|&at| loose(self.nodes[at].folder.path.name()) == name);
+        let one = fitting.next()?;
+        // One folder can stand there under several names.
+        fitting.all(|at| at == one).then_some(one)
+    }
+
+    /// Takes back all that was added from `first` on.
+    fn forget_from(&mut self, first: usize) {
+        self.nodes.truncate(first);
+        self.by_id.retain(|_, at| *at < first);
+        self.by_name.retain(|_, at| *at < first);
     }
 
     /// Where a path begins: the mailbox's own folder of that role and the segments it takes, or the root.
@@ -141,6 +153,12 @@ impl Tree {
             })
             .unwrap_or((0, 0))
     }
+}
+
+/// Composed and decomposed accents are one, and `Σ` at the end of a word is `ς`. The server may
+/// also keep a name without the spaces around it.
+fn loose(name: &str) -> String {
+    name.trim().nfc().collect::<String>().to_lowercase()
 }
 
 /// The address of the folders directly below one folder.
@@ -229,7 +247,11 @@ impl GraphMailbox {
         for (role, item) in standard {
             // Added at the top when no list showed it: without it a second inbox would be made.
             let at = tree.add(0, item);
-            tree.nodes[at].folder.role = role;
+            let has = &mut tree.nodes[at].folder.role;
+            // One folder can have two of the names. The inbox comes first and stays the inbox.
+            if *has == FolderRole::None {
+                *has = role;
+            }
         }
         self.read_below(&mut tree, &mut next).await?;
         Ok(tree)
@@ -270,6 +292,21 @@ impl GraphMailbox {
         Err(no_answer(NoAnswer::Lost))
     }
 
+    /// Reads the children of a known folder again, and all that is below the new ones. After an
+    /// error the tree is as before, because a new folder without its children would stay so.
+    async fn read_new_children(&self, tree: &mut Tree, parent: usize) -> Result<(), MailError> {
+        let first = tree.nodes.len();
+        let mut next = first;
+        let mut done = self.read_children(tree, parent).await;
+        if done.is_ok() {
+            done = self.read_below(tree, &mut next).await;
+        }
+        if done.is_err() {
+            tree.forget_from(first);
+        }
+        done
+    }
+
     async fn ensure_in(&self, tree: &mut Tree, path: &FolderPath) -> Result<Folder, MailError> {
         let (mut at, length) = tree.start(path);
         for name in &path.segments()[length..] {
@@ -287,9 +324,9 @@ impl GraphMailbox {
         let at = match self.call(Method::POST, &path, body).await {
             Ok(reply) => tree.add(parent, read(&reply)?),
             Err(error) if is_clash(&error) => {
-                self.read_children(tree, parent).await?;
+                self.read_new_children(tree, parent).await?;
                 let found = tree.child(parent, name);
-                let found = found.or_else(|| tree.trimmed_child(parent, name));
+                let found = found.or_else(|| tree.similar_child(parent, name));
                 found.ok_or(error)?
             }
             Err(error) => return Err(error),

@@ -256,13 +256,16 @@ async fn no_answer_says_what_happened() {
     assert_eq!(answer.err(), Some(NoAnswer::Connect));
 }
 
-/// A throttle costs a message none of its tries, so it must not look like a lost connection.
+/// A throttle costs a message none of its tries, so it must not look like a lost connection. The
+/// other refusals say enough without their body too.
 #[tokio::test]
-async fn a_throttle_with_a_cut_body_is_still_a_throttle() {
+async fn a_refusal_with_a_cut_body_keeps_its_status() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    // Answers with the status line and headers in the path, promises 10 bytes and sends 2.
+    // Answers with the status line and headers in the path, promises 10 bytes and sends 2. After a
+    // status of 418 or 206 it never ends.
     tokio::spawn(async move {
+        let mut open = Vec::new();
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut text = [0; 4096];
@@ -277,10 +280,22 @@ async fn a_throttle_with_a_cut_body_is_still_a_throttle() {
             };
             let answer = format!("HTTP/1.1 {status} X\r\n{wait}content-length: 10\r\n\r\nno");
             socket.write_all(answer.as_bytes()).await.unwrap();
+            if ["418", "206"].contains(&status) {
+                open.push(socket);
+            }
         }
     });
     let http = client(&base, SHORT);
-    for (path, status) in [("429/", 429), ("429/7", 429), ("509/", 509), ("503/7", 503)] {
+    for (path, status, throttled) in [
+        ("429/", 429, true),
+        ("429/7", 429, true),
+        ("509/", 509, true),
+        ("503/7", 503, true),
+        ("503/", 503, false),
+        ("500/7", 500, false),
+        ("404/", 404, false),
+        ("302/", 302, false),
+    ] {
         let pacer = graph_pacer();
         let get = request(Method::GET, &format!("{base}/{path}"));
         let reply = http
@@ -290,13 +305,23 @@ async fn a_throttle_with_a_cut_body_is_still_a_throttle() {
         let wait = path.ends_with('7').then_some(Duration::from_secs(7));
         assert_eq!((reply.status, reply.retry_after), (status, wait), "{path}");
         assert_eq!(reply.body, Bytes::new(), "{path}");
-        assert!(pacer.blocked_until().is_some(), "{path}");
+        assert_eq!(pacer.blocked_until().is_some(), throttled, "{path}");
     }
-    for path in ["200/", "500/7", "503/"] {
+    for path in ["200/", "201/7"] {
         let get = request(Method::GET, &format!("{base}/{path}"));
         let answer = http.send(&graph_pacer(), get).await;
         assert_eq!(answer.err(), Some(NoAnswer::Lost), "{path}");
     }
+    // Enough for the status to arrive on a busy computer. Both wait at the same time.
+    let http = client(&base, Duration::from_secs(3));
+    let endless = async |path: &str| {
+        let get = request(Method::GET, &format!("{base}/{path}"));
+        http.send(&graph_pacer(), get).await
+    };
+    let (refused, granted) = tokio::join!(endless("418/"), endless("206/"));
+    let refused = refused.unwrap();
+    assert_eq!((refused.status, refused.body), (418, Bytes::new()));
+    assert_eq!(granted.err(), Some(NoAnswer::Timeout));
 }
 
 #[tokio::test]

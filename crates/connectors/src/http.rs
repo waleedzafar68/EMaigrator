@@ -121,7 +121,7 @@ impl Http {
             .acquire(1, body.map_or(0, |body| body.len() as u64))
             .await;
         let response = self.client.execute(request).await.map_err(no_answer)?;
-        let status = response.status().as_u16();
+        let (status, success) = (response.status().as_u16(), response.status().is_success());
         let headers = response.headers().clone();
         let retry_after = headers
             .get(RETRY_AFTER)
@@ -132,8 +132,8 @@ impl Http {
         }
         let body = match response.bytes().await {
             Ok(body) => body,
-            // The status says enough, and a throttle must not count as a lost connection.
-            Err(_) if throttled => Bytes::new(),
+            // The status says enough: a throttle or a refusal must not count as a lost connection.
+            Err(_) if !success => Bytes::new(),
             Err(error) => return Err(no_answer(error)),
         };
         Ok(Reply {
