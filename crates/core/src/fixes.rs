@@ -220,26 +220,21 @@ pub(crate) fn folder_issues<'a>(
         if let Some(at) = issues[index].iter().position(hopeless)
             && let Some(level) = crowded_parent(path, limits)
         {
-            crowded.push((index, at, &source.segments()[..=level]));
+            issues[index].remove(at);
+            crowded.push((index, &source.segments()[..=level]));
         }
     }
     if crowded.is_empty() {
         return issues;
     }
-    let listed: HashMap<_, _> = folders
+    let mut places: HashMap<_, _> = folders
         .iter()
         .enumerate()
         .map(|(index, (source, ..))| (source.segments(), index))
         .collect();
-    crowded.retain(|(index, at, parent)| {
-        let known = listed.contains_key(parent);
-        if known {
-            issues[*index].remove(*at);
-        }
-        known
-    });
-    for (_, _, parent) in crowded {
-        let issues = &mut issues[listed[parent]];
+    for (child, parent) in crowded {
+        // A parent that is not in the list has its issue at the place of its first child.
+        let issues = &mut issues[*places.entry(parent).or_insert(child)];
         let text = format!(
             "The folders below have no room: the destination allows {} characters for a path. \
              Give this folder a shorter name.",
@@ -247,7 +242,7 @@ pub(crate) fn folder_issues<'a>(
         );
         let parent = FolderPath(parent.to_vec());
         let issue = Issue::new(IssueType::FolderPathTooLong, &parent, &[RenameFolder], text);
-        issues.retain(|own| own.issue_type != IssueType::FolderPathTooLong);
+        issues.retain(|own| own.issue_type != issue.issue_type || own.path != parent);
         let before = |own: &Issue| {
             matches!(
                 own.issue_type,
@@ -929,6 +924,25 @@ mod tests {
             );
         }
 
+        // A parent that is not in the list, at the place of its first child.
+        let parent = "p".repeat(224);
+        let names = ["a:b/", &format!("{parent}/c"), &format!("{parent}/d")];
+        let issues = planned(ProviderId::Gmail, &names);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].0, IssueType::IllegalFolderName);
+        assert_eq!(
+            issues[1],
+            (
+                IssueType::FolderPathTooLong,
+                parent.clone(),
+                vec![RenameFolder]
+            )
+        );
+        assert_eq!(
+            resolved(&gmail, &names[1..], &[rename(&parent, "P")]),
+            Ok(paths(&["P/c", "P/d"]))
+        );
+
         // Two children that will share a name are a collision, also while the parent leaves no room.
         let parent = "p".repeat(230);
         let blank = format!("{parent}/ ");
@@ -1094,16 +1108,9 @@ mod tests {
         for (limits, name, issue_type, options, length) in [
             (
                 small(),
-                "AAAAAAAAAA/BBBBBBBBBB",
-                IssueType::FolderPathTooLong,
-                &[RenameFolder][..],
-                "Folder path length 21 exceeds destination maximum of 10.",
-            ),
-            (
-                small(),
                 "AAAA/BBBBBBBB",
                 IssueType::FolderPathTooLong,
-                &[SanitizeFolderName, RenameFolder],
+                &[SanitizeFolderName, RenameFolder][..],
                 "Folder path length 13 exceeds destination maximum of 10.",
             ),
             (
@@ -1131,6 +1138,17 @@ mod tests {
             assert_eq!(issue.path, path(name));
             assert_eq!(issues.len(), if name == "Archive/x" { 2 } else { 1 });
         }
+
+        let alone = named(&["AAAAAAAAAA/BBBBBBBBBB"]);
+        let issues = analyze_with(&small(), ProviderId::Graph, &[alone]).issues;
+        assert_eq!(types(&issues), [IssueType::FolderPathTooLong]);
+        assert_eq!(issues[0].path, path("AAAAAAAAAA"));
+        assert_eq!(issues[0].options, [RenameFolder]);
+        assert_eq!(
+            issues[0].description,
+            "The folders below have no room: the destination allows 10 characters for a path. \
+             Give this folder a shorter name."
+        );
 
         rename_is_offered_only_where_it_helps();
 
