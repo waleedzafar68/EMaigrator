@@ -8,7 +8,7 @@ use emaigrator_core::{
     ScannedFolder, ScannedMailbox, Side, SourceCaps, Window, analyze, destination_limits, in_scope,
 };
 use futures_util::StreamExt;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -61,9 +61,14 @@ impl Engine {
             scanned = scan(self, lease) => scanned,
         };
         // A long scan is not thrown away for one lost connection. Without the lease the end writes nothing.
+        // An error that outlasts a lease costs an attempt: the lease runs out, as after a crash.
+        let mut failing_since = None;
         while let Err(error) = self.in_lease(self.end_scan(lease, &scanned)).await {
             let code = sql_state(&error);
             tracing::warn!(job = %lease.job, code, "the end of a scan is not stored: {error}");
+            if failing_since.get_or_insert_with(Instant::now).elapsed() >= self.timing.lease {
+                break;
+            }
             tokio::select! {
                 biased;
                 () = guard.lost() => break,

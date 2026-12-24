@@ -1025,6 +1025,23 @@ async fn a_scan_is_not_thrown_away_when_the_database_is_away_at_its_end() {
     assert_eq!(called(&fake, "list_messages Inbox"), 1);
 }
 
+#[tokio::test]
+async fn an_end_that_never_passes_uses_the_attempts_up() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, &["Inbox"], vec![msg(1)]);
+    let job = ready(&db, &[A]).await;
+    // Only the write of a plan: the job can still go back to `Draft`.
+    refuse_writes(&db, "jobs", "new.status = 'AwaitingApproval'").await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::Draft);
+    assert_eq!(code(&found), Some("engine:worker-gave-up"));
+    assert_eq!(items(&db, job).await, "dead 3");
+    assert_eq!(called(&fake, "list_messages Inbox"), 3);
+}
+
 /// The heartbeat fails too, so the lease is given up and the end is not tried again.
 #[tokio::test]
 async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
@@ -1035,7 +1052,13 @@ async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
     let block = fake.block("list_messages Inbox");
     let log = Log::default();
     let guard = log.catch();
-    let running = start(engine(&db, &fake));
+    // A long lease: only the lost one can end the tries here.
+    let timing = Timing {
+        lease: Duration::from_secs(60),
+        ..FAST
+    };
+    let settings = EngineSettings::default();
+    let running = start(engine_on(&db.store, &fake, settings, timing));
     block.reached().await;
     refuse_writes(&db, "work", "true").await;
     drop(block);
