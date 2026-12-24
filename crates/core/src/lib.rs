@@ -1,10 +1,14 @@
 //! Migration domain types and rules. No I/O.
 
+mod catalog;
+mod error;
 mod folder;
 mod identity;
 mod message;
 mod who;
 
+pub use catalog::{ERROR_RULES, explain};
+pub use error::{ErrorClass, ErrorCode, ErrorRule, MailError, RemediationAction, Severity};
 pub use folder::{Folder, FolderPath, FolderRole, in_scope, known_role};
 pub use identity::{IdentityFields, IdentityKey, MigrationKey, bracketed_message_id};
 pub use message::{

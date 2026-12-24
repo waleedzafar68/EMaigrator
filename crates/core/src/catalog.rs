@@ -1,0 +1,97 @@
+//! What each error code means to the user, and the way out.
+
+use std::sync::LazyLock;
+
+use regex::{RegexSet, RegexSetBuilder};
+
+use crate::{ErrorCode, ErrorRule, RemediationAction, Severity};
+
+use RemediationAction::{None as Nothing, RetryWithBackoff as Retry, SkipMessage as Skip};
+use Severity::{Blocker, Info, Warning};
+
+const WORKMAIL: &str = "/docs/connectors/workmail-imap/";
+const M365: &str = "/docs/connectors/microsoft-365/";
+const GOOGLE: &str = "/docs/connectors/google-workspace/";
+const RATE: &str = "/docs/running-migrations/rate-limits/";
+const AGAIN: &str = "/docs/running-migrations/pause-resume-retry/";
+const RECONCILE: &str = "/docs/running-migrations/reconcile/";
+const PREFLIGHT: &str = "/docs/running-migrations/preflight/";
+const NOT_MOVED: &str = "/docs/introduction/what-is-not-migrated/";
+const CONFIG: &str = "/docs/self-hosting/configuration/";
+const SECRETS: &str = "/docs/security/credentials/";
+const ISSUES: &str = "/docs/troubleshooting/known-issues/";
+
+const fn rule(
+    pattern: &'static str,
+    public_code: &'static str,
+    diagnosis: &'static str,
+    suggestion: &'static str,
+    action: RemediationAction,
+    severity: Severity,
+    help: &'static str,
+) -> ErrorRule {
+    ErrorRule {
+        pattern,
+        public_code,
+        diagnosis,
+        suggestion,
+        action,
+        severity,
+        help: Some(help),
+    }
+}
+
+/// The order matters: a special rule stands before the general one that would also match it.
+#[rustfmt::skip]
+pub static ERROR_RULES: &[ErrorRule] = &[
+    rule(r"^imap:(auth-failed|not-authenticated)$", "IMAP_AUTH_FAILED", "The mail server refused the sign-in.", "Check the user name and the password. WorkMail needs the full email address as the user name.", Nothing, Blocker, WORKMAIL),
+    rule(r"^imap:tls-handshake-failed$", "IMAP_TLS_FAILED", "A secure connection to the mail server could not be set up.", "Check the host name and the port. For a private certificate authority, set imap.extra_ca_file.", Nothing, Blocker, WORKMAIL),
+    rule(r"^imap:host-blocked$", "IMAP_HOST_BLOCKED", "This server address is not allowed.", "Use a public host name. For a server in your own network, add its name to imap.allowed_private_hosts.", Nothing, Blocker, CONFIG),
+    rule(r"^imap:config$", "IMAP_SETTINGS_INVALID", "The connection settings are not complete.", "Open the connection step, complete every field and test again.", Nothing, Blocker, WORKMAIL),
+    rule(r"^imap:throttled$", "IMAP_THROTTLED", "The mail server asked us to slow down.", "Nothing to do. The run waits and goes on by itself.", Retry, Info, RATE),
+    rule(r"^imap:limit$", "IMAP_LIMIT_REACHED", "The mail server reached one of its fixed limits.", "Ask the mail provider which limit applies, then run again.", Nothing, Warning, RATE),
+    rule(r"^imap:over-quota$", "IMAP_MAILBOX_FULL", "The destination mailbox is full.", "Free some space or raise the quota, then run again.", Nothing, Blocker, AGAIN),
+    rule(r"^imap:too-big$", "IMAP_MESSAGE_TOO_LARGE", "The message is larger than the mail server or this program accepts.", "Save this message as a file, or ask the mail provider to raise the limit.", Skip, Warning, NOT_MOVED),
+    rule(r"^imap:folder-not-found$", "IMAP_FOLDER_NOT_FOUND", "The folder is not on the mail server any more.", "Check whether the folder was renamed or deleted, then run again.", Nothing, Warning, AGAIN),
+    rule(r"^imap:uidvalidity-changed$", "IMAP_FOLDER_RENUMBERED", "The mail server renumbered this folder during the run.", "Run again. Mail that has arrived is not copied twice.", Retry, Warning, AGAIN),
+    rule(r"^imap:(unavailable|connection-lost|connect-failed|not-connected|timeout|protocol-error)$", "IMAP_UNAVAILABLE", "The mail server could not be reached or did not answer correctly.", "Nothing to do at first: the run tries again. If it goes on, check the host name, the port and the firewall.", Retry, Warning, WORKMAIL),
+    rule(r"^imap:command-(no|bad|ok)$", "IMAP_COMMAND_REFUSED", "The mail server refused a command.", "Run again. If the same message fails again, copy it by hand.", Skip, Warning, ISSUES),
+    rule(r"^graph:(429|509)(:|$)", "GRAPH_THROTTLED", "Microsoft 365 asked us to slow down.", "Nothing to do. The run waits and goes on by itself.", Retry, Info, RATE),
+    rule(r"^graph:(over-quota|507)(:|$)", "GRAPH_MAILBOX_FULL", "The Microsoft 365 mailbox is full.", "Free space or assign a larger plan, then run again. Mail that has arrived is not copied twice.", Nothing, Blocker, AGAIN),
+    rule(r"^graph:((408|50\d)(:|$)|(timeout|connect-failed|connection-lost|token:unavailable)$)", "GRAPH_TEMPORARY_FAULT", "Microsoft 365 had a temporary fault.", "Nothing to do at first: the run tries again. If it goes on, look at the service health page of Microsoft 365.", Retry, Warning, AGAIN),
+    rule(r"^graph:(401(:|$)|token:)", "GRAPH_SIGN_IN_REFUSED", "Microsoft 365 refused the sign-in of the app.", "Check the tenant id, the client id and the client secret. A client secret expires.", Nothing, Blocker, M365),
+    rule(r"^graph:403(:|$)", "GRAPH_ACCESS_DENIED", "The app has no permission for this mailbox.", "Give the app the role Application Mail.ReadWrite for this mailbox. A change can take 30 minutes to 2 hours.", Nothing, Blocker, M365),
+    rule(r"^graph:attachment-(upload-failed|not-found-in-source)$", "GRAPH_ATTACHMENT_FAILED", "An attachment could not be added to the message.", "Use Check and repair (reconcile). It adds only what is missing.", Retry, Warning, RECONCILE),
+    rule(r"^graph:(413:)?too[-_]large[-_]signed$", "GRAPH_SIGNED_MESSAGE_TOO_LARGE", "The message is signed or encrypted, and too large to send in one piece.", "Save it as a file. Sending it in parts would break the signature.", Skip, Warning, NOT_MOVED),
+    rule(r"^graph:(413(:|$)|too-large$)", "GRAPH_MESSAGE_TOO_LARGE", "The message is larger than Microsoft 365 accepts.", "Save this message as a file, or leave it out.", Skip, Warning, NOT_MOVED),
+    rule(r"^graph:404(:|$)", "GRAPH_NOT_FOUND", "The mailbox or the folder was not found in Microsoft 365.", "Check the address. The user needs a licence with a mailbox.", Nothing, Blocker, M365),
+    rule(r"^graph:4\d\d(:|$)", "GRAPH_REQUEST_REFUSED", "Microsoft 365 refused this message.", "Run again. If the same message fails again, copy it by hand.", Skip, Warning, ISSUES),
+    rule(r"^gmail:403:(dailyLimitExceeded|quotaExceeded)$", "GMAIL_DAILY_LIMIT", "The daily limit of this Google account is used up.", "Nothing to do. The run waits and goes on by itself.", Retry, Info, RATE),
+    rule(r"^gmail:(429(:|$)|403:(user)?rateLimitExceeded$)", "GMAIL_THROTTLED", "Google asked us to slow down.", "Nothing to do. The run waits and goes on by itself.", Retry, Info, RATE),
+    rule(r"^gmail:((408|5\d\d)(:|$)|(timeout|connect-failed|connection-lost|token:unavailable)$)", "GMAIL_TEMPORARY_FAULT", "Google had a temporary fault.", "Nothing to do at first: the run tries again. If it goes on, look at the status page of Google Workspace.", Retry, Warning, AGAIN),
+    rule(r"^gmail:token:", "GMAIL_ACCESS_NOT_GRANTED", "Google did not accept the service account for this mailbox.", "Check the key file. Check that domain-wide delegation lists its client id with the scopes of the guide.", Nothing, Blocker, GOOGLE),
+    rule(r"^gmail:(401|403)(:|$)", "GMAIL_ACCESS_DENIED", "Google refused access to this mailbox.", "Check that the mailbox exists and that the scopes of the guide are granted.", Nothing, Blocker, GOOGLE),
+    rule(r"^gmail:(404(:|$)|label-not-found$)", "GMAIL_NOT_FOUND", "The mailbox, the message or the label was not found in Gmail.", "Check whether it was renamed or deleted, then run again.", Nothing, Warning, GOOGLE),
+    rule(r"^gmail:(413(:|$)|too-large$)", "GMAIL_MESSAGE_TOO_LARGE", "The message is larger than Gmail accepts.", "Save this message as a file, or leave it out.", Skip, Warning, NOT_MOVED),
+    rule(r"^gmail:4\d\d(:|$)", "GMAIL_REQUEST_REFUSED", "Google refused this message.", "Run again. If the same message fails again, copy it by hand.", Skip, Warning, ISSUES),
+    rule(r"^engine:source-gone$", "SOURCE_MESSAGE_GONE", "The message was moved or deleted at the source during the run.", "Nothing to do. Run again to copy it from its new folder.", Nothing, Info, AGAIN),
+    rule(r"^engine:missing-at-destination$", "MISSING_AT_DESTINATION", "Some copied messages were not found at the destination when the run ended.", "Use Check and repair (reconcile). It copies only what is missing.", Retry, Warning, RECONCILE),
+    rule(r"^engine:worker-gave-up$", "MAILBOX_GAVE_UP", "The program stopped several times while it worked on this mailbox.", "Run again. If it happens again, look at the log of the program.", Retry, Blocker, ISSUES),
+    rule(r"^engine:unreachable$", "SERVER_UNREACHABLE", "A mail server could not be reached for a whole day.", "Check the network and the server, then run again.", Retry, Blocker, AGAIN),
+    rule(r"^engine:folder-plan-failed$", "FOLDER_PLAN_FAILED", "A folder name still breaks a rule of the destination.", "Run the pre-flight check again and choose another name for the folder.", Nothing, Blocker, PREFLIGHT),
+    rule(r"^engine:secret-unreadable$", "SECRET_UNREADABLE", "The stored password could not be opened.", "Enter the password again. After a change of the master key, add the old key to secrets.previous_keys.", Nothing, Blocker, SECRETS),
+    rule(r"^engine:message-crashed$", "MESSAGE_CRASHED", "The program made an error while it worked on this message.", "Run again. If the same message fails again, copy it by hand and report the problem.", Skip, Warning, ISSUES),
+];
+
+/// `None`: the caller shows `UNKNOWN_ERROR`.
+pub fn explain(code: &ErrorCode) -> Option<&'static ErrorRule> {
+    // One set in linear time. The first index is the first rule in list order.
+    static SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
+        RegexSetBuilder::new(ERROR_RULES.iter().map(|rule| rule.pattern))
+            .case_insensitive(true)
+            .build()
+            .ok()
+    });
+    let first = SET.as_ref()?.matches(code.as_str()).into_iter().next()?;
+    ERROR_RULES.get(first)
+}
