@@ -4,13 +4,14 @@ use std::{io, net::SocketAddr, time::Duration};
 
 use axum::{Extension, Router, extract::ConnectInfo, serve::Listener};
 use emaigrator_engine::StoreError;
-use emaigrator_server::{AppState, router};
+use emaigrator_server::{AppState, router, trusted_proxies};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::GracefulShutdown,
     service::TowerToHyperService,
 };
+use secrecy::ExposeSecret;
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +34,12 @@ pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
 
 async fn start(context: Context<'_, '_>) -> Result<Exit, Failure> {
     let (settings, _telemetry) = context.settings_with(|_| {})?;
+    trusted_proxies(&settings).map_err(Failure::config)?;
+    if settings.allow_insecure_http {
+        tracing::warn!(
+            "allow_insecure_http is on: without https, others on the way can read passwords and cookies"
+        );
+    }
     let address = settings.listen;
     let taken = |error| Failure::config(format!("listen: {address} cannot be used: {error}"));
     // Before the database: a second server on this port changes nothing.
@@ -40,10 +47,15 @@ async fn start(context: Context<'_, '_>) -> Result<Exit, Failure> {
     let address = listener.local_addr().map_err(taken)?;
     let state = context.build(settings).await?;
     let prepared = async { prepare(&state).await.map_err(migrate::refused) };
-    unless(&context.stop, prepared).await?;
+    let setup_link = unless(&context.stop, prepared).await?;
     context
         .console
         .note(&format!("The server listens on {address}."));
+    if let Some(link) = setup_link {
+        // On standard error and never in a span, so no trace export has it. Whoever collects the output of the
+        // container gets it too.
+        context.console.note(&format!("Setup link: {link}"));
+    }
     let ended = serve(state, listener, context.stop).await;
     ended.map_err(engine_ended)?;
     Ok(Exit::Success)
@@ -54,10 +66,12 @@ fn engine_ended(error: io::Error) -> Failure {
     Failure::new(Exit::Connection, error.to_string())
 }
 
-/// Migrates under the lock. From 05.2 on it also returns the setup link when no user exists.
+/// Migrates under the lock. Returns the setup link when no user exists.
 pub async fn prepare(state: &AppState) -> Result<Option<String>, StoreError> {
     state.store.migrate().await?;
-    Ok(None)
+    let code = state.store.setup_code().await?;
+    let page = format!("{}/register#setup=", state.settings.public_url);
+    Ok(code.map(|code| page + code.expose_secret()))
 }
 
 /// Runs the web server and the engine until `stop`: at most 5 s more for open requests, and 25 s for the engine.

@@ -48,7 +48,18 @@ pub async fn sweep(store: &Store, settings: RetentionSettings) -> R<()> {
     let secrets = old_secrets(store).await;
     let subjects = old_subjects(store, settings.log_days).await;
     let ledgers = old_ledgers(store, settings.ledger_days).await;
-    secrets.and(subjects).and(ledgers)
+    let sessions = sqlx::query_file!("src/sql/old_sessions.sql")
+        .execute(store.pool())
+        .await;
+    let attempts = sqlx::query_file!("src/sql/old_attempts.sql")
+        .execute(store.pool())
+        .await;
+    let codes = sqlx::query_file!("src/sql/old_codes.sql")
+        .execute(store.pool())
+        .await;
+    secrets.and(subjects).and(ledgers)?;
+    sessions.and(attempts).and(codes)?;
+    Ok(())
 }
 
 /// The secrets that are due. Waits for no row. `run_job` calls it too.

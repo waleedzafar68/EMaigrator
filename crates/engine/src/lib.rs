@@ -9,6 +9,7 @@ mod jobs;
 pub mod ledger;
 mod mail;
 mod metrics;
+mod people;
 #[doc(hidden)]
 pub mod queue;
 mod results;
@@ -24,6 +25,7 @@ pub use control::{BadAnswers, Resolution, check_answers};
 pub use draft::{NewConnection, Pair, Scope};
 pub use jobs::{Counts, Job, Mailbox};
 pub use mail::{Mail, Mailer};
+pub use people::{LoginError, SessionToken, User, password_problem};
 pub use results::{AuditFilter, AuditRow};
 #[doc(hidden)]
 pub use retention::sweep;

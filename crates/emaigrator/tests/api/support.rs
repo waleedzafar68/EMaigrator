@@ -12,17 +12,23 @@ use emaigrator::{
 use emaigrator_core::Settings;
 use emaigrator_server::AppState;
 use emaigrator_testkit::{FakeGraph, FakeImap, database};
+use serde_json::json;
 use sqlx::{ConnectOptions, PgPool};
 use tokio::net::TcpListener;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::common::TEST_KEY;
 
+pub const ADMIN: &str = "admin@example.com";
+pub const PASSWORD: &str = "correct horse battery staple";
+
 pub struct TestApp {
     /// Always this computer, whatever `public_url` says.
     pub url: String,
     pub state: AppState,
     pub pool: PgPool,
+    /// What `prepare` returned.
+    pub setup_link: Option<String>,
     pub graph: FakeGraph,
     #[expect(dead_code, reason = "05.3 is the first to copy mail")]
     pub imap: FakeImap,
@@ -59,24 +65,40 @@ impl TestApp {
         let mut settings = load_from(None, env).unwrap();
         change(&mut settings);
         let state = build(settings, graph.urls()).await.unwrap();
-        prepare(&state).await.unwrap();
+        let setup_link = prepare(&state).await.unwrap();
         let stop = CancellationToken::new();
         tokio::spawn(serve(state.clone(), listener, stop.clone()));
         Self {
             url,
             state,
             pool,
+            setup_link,
             graph,
             imap,
             _stop: stop.drop_guard(),
         }
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "05.2 gives it what a browser would have"
-    )]
+    /// Keeps cookies.
+    #[expect(clippy::unused_self, reason = "every test calls it like `admin`")]
     pub fn client(&self) -> reqwest::Client {
-        reqwest::Client::builder().no_proxy().build().unwrap()
+        let client = reqwest::Client::builder().no_proxy().cookie_store(true);
+        client.build().unwrap()
+    }
+
+    /// The first admin, signed in.
+    pub async fn admin(&self) -> reqwest::Client {
+        let client = self.client();
+        let (_, code) = self
+            .setup_link
+            .as_ref()
+            .unwrap()
+            .split_once("#setup=")
+            .unwrap();
+        let body = json!({ "code": code, "email": ADMIN, "password": PASSWORD });
+        let request = client.post(format!("{}/api/v1/auth/register", self.url));
+        let answer = request.json(&body).send().await.unwrap();
+        assert_eq!(answer.status(), 201);
+        client
     }
 }

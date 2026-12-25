@@ -3,4 +3,5 @@
 mod base;
 #[path = "../common/mod.rs"]
 mod common;
+mod people;
 mod support;

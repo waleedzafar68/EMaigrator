@@ -50,7 +50,7 @@ pub trait KeyWrapper: Send + Sync {
     ) -> Result<Zeroizing<[u8; 32]>, SecretError>;
 }
 
-fn random<const N: usize>() -> Result<[u8; N], SecretError> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], SecretError> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| SecretError::Unavailable)?;
     Ok(bytes)

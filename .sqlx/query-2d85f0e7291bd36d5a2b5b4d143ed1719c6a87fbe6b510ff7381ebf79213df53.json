@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare new_session(bytea, uuid, text)\n-- $3 the hash that was checked. No row when the password has changed since. Waits for a reset that is still open.\ninsert into sessions (token_hash, user_id, expires_at)\nselect $1, u.id, now() + interval '12 hours' from users u where u.id = $2 and u.password_hash = $3 for share of u\nreturning expires_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2d85f0e7291bd36d5a2b5b4d143ed1719c6a87fbe6b510ff7381ebf79213df53"
+}

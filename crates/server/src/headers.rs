@@ -1,12 +1,11 @@
 //! What protects a browser: the security headers, and the check of where a change comes from.
 
-use std::future::ready;
-
 use axum::{
     Router,
+    extract::Request,
     http::{HeaderName, HeaderValue, header},
-    middleware::map_response,
-    response::{IntoResponse, Response},
+    middleware::{Next, from_fn},
+    response::IntoResponse,
 };
 use emaigrator_core::Settings;
 use tower_http::csrf::{ConfigError, CsrfLayer, ProtectionError};
@@ -40,16 +39,25 @@ pub fn csrf(public_url: &str) -> Result<CsrfLayer, ConfigError> {
     CsrfLayer::new().add_trusted_origin(public_url)
 }
 
-/// The security headers and the CSRF check around `routes`.
+/// The security headers and the CSRF check around `routes`. No cache keeps an answer of the API.
 pub fn protect(routes: Router, settings: &Settings) -> Router {
     // Not the connection: behind a proxy that is always plain http.
     let https = settings.public_url.starts_with("https://");
     let hsts = https.then_some((header::STRICT_TRANSPORT_SECURITY, HSTS));
-    let headers = move |mut response: Response| {
-        for (name, value) in HEADERS.into_iter().chain(hsts.clone()) {
-            response.headers_mut().insert(name, value);
+    let headers = move |request: Request, next: Next| {
+        let headers = HEADERS.into_iter().chain(hsts.clone());
+        let is_api = request.uri().path().starts_with("/api/v1/");
+        async move {
+            let mut response = next.run(request).await;
+            for (name, value) in headers {
+                response.headers_mut().insert(name, value);
+            }
+            if is_api {
+                let own = response.headers_mut().entry(header::CACHE_CONTROL);
+                own.or_insert(HeaderValue::from_static("no-store"));
+            }
+            response
         }
-        ready(response)
     };
     let refused = |_: ProtectionError| {
         tracing::warn!("a change from a page at another address than public_url was refused");
@@ -64,5 +72,5 @@ pub fn protect(routes: Router, settings: &Settings) -> Router {
     let csrf = csrf(&settings.public_url).unwrap_or_default();
     routes
         .layer(csrf.with_rejection_response(refused))
-        .layer(map_response(headers))
+        .layer(from_fn(headers))
 }

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare new_reset_code(bytea, uuid)\n-- No row within a minute of the last code, or when 3 are open. Only with the user locked.\ninsert into one_time_codes (code_hash, kind, user_id, expires_at)\nselect $1, 'reset', $2, now() + interval '1 hour'\nwhere (select count(*) < 3 and coalesce(max(created_at) <= now() - interval '1 minute', true)\n       from one_time_codes where kind = 'reset' and user_id = $2 and used_at is null and expires_at > now())\nreturning expires_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "one_time_codes",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "217e5bba324a292026c90de49711ecb749ef6138c5bd5a96d989e7a8159ba738"
+}

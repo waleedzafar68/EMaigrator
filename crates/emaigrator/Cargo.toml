@@ -45,7 +45,7 @@ uuid = "1.30.0"
 async-trait = "0.1.92"
 emaigrator-testkit.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["cookies", "json"] }
 tokio = { version = "1.55.0", features = ["process", "test-util"] }
 uuid = { version = "1.30.0", features = ["v7"] }
 zeroize = "1.9.2"

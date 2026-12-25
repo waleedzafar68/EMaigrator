@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare new_setup_code(bytea)\n-- No row when a user exists. An install has one setup code: a new one ends the old one.\ninsert into one_time_codes (code_hash, kind, expires_at)\nselect $1, 'setup', now() + interval '168 hours' where not exists (select from users)\non conflict (kind) where kind = 'setup' do update set\n  code_hash = excluded.code_hash, expires_at = excluded.expires_at, created_at = now(), used_at = null\nreturning expires_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "one_time_codes",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e2896267dbe134f936d7d0f2aee0b7ce3e617a182460be13a1247ded6fbc0eea"
+}

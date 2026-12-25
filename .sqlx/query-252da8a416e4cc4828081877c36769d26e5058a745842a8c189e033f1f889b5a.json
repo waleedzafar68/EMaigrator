@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare old_attempts\n-- Waits for no row, as old_sessions.\ndelete from auth_attempts where key in (\n  select key from auth_attempts where window_start < now() - interval '1 day' for update skip locked)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "252da8a416e4cc4828081877c36769d26e5058a745842a8c189e033f1f889b5a"
+}

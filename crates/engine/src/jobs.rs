@@ -8,7 +8,7 @@ use serde::{
     Deserialize,
     de::{IntoDeserializer, value},
 };
-use sqlx::{PgExecutor, types::JsonValue};
+use sqlx::{PgConnection, PgExecutor, types::JsonValue};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -142,8 +142,7 @@ impl TryFrom<JobRow> for Job {
         } = row;
         Ok(Self {
             id,
-            tenant: TenantId::new(tenant_id)
-                .ok_or_else(|| sqlx::Error::Decode("nil tenant id".into()))?,
+            tenant: self::tenant_id(tenant_id)?,
             status: word(status)?,
             mode: word(mode)?,
             run_no,
@@ -181,23 +180,37 @@ pub(crate) async fn read_job(
     Ok(row.try_into()?)
 }
 
-/// The first tenant is made once, also when two processes start at the same time.
-const FIRST_TENANT: i64 = 0x454d_6967_7261_7465;
+const INSTALL: i64 = 0x454d_6967_7261_7465;
+
+/// The first tenant and the first user are made once, also when two processes start at the same time.
+pub(crate) async fn lock_install(tx: &mut PgConnection) -> Result<(), StoreError> {
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(INSTALL)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// The one tenant of a self-hosted copy. Makes it when there is none. Needs `lock_install`.
+pub(crate) async fn one_tenant(tx: &mut PgConnection, name: &str) -> Result<TenantId, StoreError> {
+    let id = sqlx::query_file_scalar!("src/sql/install_tenant.sql", Uuid::now_v7(), name)
+        .fetch_one(tx)
+        .await?;
+    Ok(tenant_id(id.unwrap_or_default())?)
+}
+
+pub(crate) fn tenant_id(id: Uuid) -> Result<TenantId, sqlx::Error> {
+    TenantId::new(id).ok_or_else(|| sqlx::Error::Decode("nil tenant id".into()))
+}
 
 impl Store {
     /// The one tenant of a self-hosted copy. Makes it when there is none.
     pub async fn install_tenant(&self) -> Result<TenantId, StoreError> {
         let mut tx = self.pool().begin().await?;
-        sqlx::query("select pg_advisory_xact_lock($1)")
-            .bind(FIRST_TENANT)
-            .execute(&mut *tx)
-            .await?;
-        let id = sqlx::query_file_scalar!("src/sql/install_tenant.sql", Uuid::now_v7())
-            .fetch_one(&mut *tx)
-            .await?;
+        lock_install(&mut tx).await?;
+        let id = one_tenant(&mut tx, "default").await?;
         tx.commit().await?;
-        let id = id.and_then(TenantId::new);
-        Ok(id.ok_or_else(|| sqlx::Error::Decode("nil tenant id".into()))?)
+        Ok(id)
     }
 
     pub async fn create_job(&self, tenant: TenantId, by: Option<Uuid>) -> Result<Job, StoreError> {
