@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StepConnect } from "./StepConnect";
 import * as api from "../api/migrations";
+import { aMigration } from "../test/fixtures";
 
 // The provider rendered is migration[side]; side is "from", so we vary migration.from per test.
 const h = vi.hoisted(() => ({
@@ -20,8 +21,8 @@ describe("StepConnect (OAuth providers)", () => {
 
   it("Graph: collects tenant/client/account/secret and sends the GraphAppOAuth payload", async () => {
     h.migration = { id: "m1", from: "graph", to: "imap" };
-    const put = vi.spyOn(api, "putConnection").mockResolvedValue({} as never);
-    vi.spyOn(api, "testConnection").mockResolvedValue({ ok: true, folderCount: 9, messageCount: 100 } as never);
+    const put = vi.spyOn(api, "putConnection").mockResolvedValue(aMigration());
+    vi.spyOn(api, "testConnection").mockResolvedValue({ ok: true, folderCount: 9, messageCount: 100, error: null });
     render(<StepConnect />);
 
     await userEvent.type(screen.getByLabelText("Tenant ID"), "tid");
@@ -41,8 +42,8 @@ describe("StepConnect (OAuth providers)", () => {
 
   it("Gmail: collects account + service-account JSON and sends the GmailServiceAccountDwd payload", async () => {
     h.migration = { id: "m1", from: "gmail", to: "imap" };
-    const put = vi.spyOn(api, "putConnection").mockResolvedValue({} as never);
-    vi.spyOn(api, "testConnection").mockResolvedValue({ ok: true, folderCount: 12, messageCount: 50 } as never);
+    const put = vi.spyOn(api, "putConnection").mockResolvedValue(aMigration());
+    vi.spyOn(api, "testConnection").mockResolvedValue({ ok: true, folderCount: 12, messageCount: 50, error: null });
     render(<StepConnect />);
 
     await userEvent.type(screen.getByLabelText("Account email"), "user@biz.com");
@@ -61,10 +62,11 @@ describe("StepConnect (OAuth providers)", () => {
 
   it("Graph: surfaces a provider-specific failure (admin consent / secret), not the WorkMail copy", async () => {
     h.migration = { id: "m1", from: "graph", to: "imap" };
-    vi.spyOn(api, "putConnection").mockResolvedValue({} as never);
+    vi.spyOn(api, "putConnection").mockResolvedValue(aMigration());
     vi.spyOn(api, "testConnection").mockResolvedValue({
-      ok: false, folderCount: 0, messageCount: 0, errorCode: "GRAPH_AUTH_FAILED", rawDetail: "graph:UNAUTHORIZED",
-    } as never);
+      ok: false, folderCount: 0, messageCount: 0,
+      error: { code: "GRAPH_AUTH_FAILED", detail: "graph:401", diagnosis: "", suggestion: "", helpUrl: null },
+    });
     render(<StepConnect />);
 
     await userEvent.type(screen.getByLabelText("Client secret"), "wrong");

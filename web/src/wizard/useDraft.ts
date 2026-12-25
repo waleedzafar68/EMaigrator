@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { getMigration, putScope, setEndpoints } from "../api/migrations";
-import type { MigrationDto, ProviderId, ScopeRequest } from "../api/types";
+import type { Migration, ProviderId, ScopeRequest } from "../api/types";
 
 export function useDraft(id: string) {
-  const [migration, setMigration] = useState<MigrationDto | null>(null);
+  const [migration, setMigration] = useState<Migration | null>(null);
   const [error, setError] = useState<unknown>(null);
 
   useEffect(() => {

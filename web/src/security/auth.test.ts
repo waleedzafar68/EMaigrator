@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiFetch } from "../api/client";
+import { openEvents } from "../api/events";
+import { fakeEventSource } from "../test/fakeEventSource";
 
 describe("auth per API scheme (httpOnly cookie)", () => {
   afterEach(() => {
@@ -19,8 +19,11 @@ describe("auth per API scheme (httpOnly cookie)", () => {
     expect(Object.keys(headers).map((k) => k.toLowerCase())).not.toContain("authorization");
   });
 
-  it("signalr withUrl uses no storage-reading accessTokenFactory", () => {
-    const src = readFileSync(resolve(__dirname, "../api/signalr.ts"), "utf8");
-    expect(src).not.toMatch(/accessTokenFactory[\s\S]*?(local|session)Storage/);
+  it("opens the event stream with nothing but job ids in its address", () => {
+    const streams = fakeEventSource();
+    openEvents(["m1"], {})();
+    const { pathname, searchParams } = new URL(streams[0].url, "http://localhost");
+    expect(pathname).toBe("/api/v1/events");
+    expect([...searchParams]).toEqual([["migrationId", "m1"]]);
   });
 });

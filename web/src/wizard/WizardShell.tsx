@@ -3,9 +3,10 @@ import { Outlet, useLocation, useNavigate, useParams } from "react-router-dom";
 import { RotateCcw } from "lucide-react";
 import { createMigration, deleteMigration, getMigration } from "../api/migrations";
 import { listProviders } from "../api/providers";
-import type { MigrationDto, ProviderCapabilityDto } from "../api/types";
+import type { Migration, ProviderCapability } from "../api/types";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { errorAlertProps } from "../components/states/fromApiError";
+import { useAction } from "../lib/useAction";
 import { Stepper } from "./Stepper";
 import { stepsFor } from "./steps";
 
@@ -25,7 +26,7 @@ export function NewMigrationRedirect() {
 }
 
 /** Heuristic fallback used only when the API providers call is unavailable or `to` is unknown. */
-export function canBatchFor(migration: MigrationDto): boolean {
+export function canBatchFor(migration: Migration): boolean {
   return migration.to === "graph" || migration.to === "gmail";
 }
 
@@ -33,10 +34,11 @@ export function WizardShell() {
   const { id = "" } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
-  const [migration, setMigration] = useState<MigrationDto | null>(null);
+  const [migration, setMigration] = useState<Migration | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [providers, setProviders] = useState<ProviderCapabilityDto[] | null>(null);
+  const [providers, setProviders] = useState<ProviderCapability[] | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const discard = useAction();
 
   useEffect(() => {
     let active = true;
@@ -64,7 +66,7 @@ export function WizardShell() {
 
   // Mode-derived step set + label flow through the Stepper and the Outlet context so each step renders
   // its mode-appropriate variant.
-  const mode = migration.mode ?? "migrate";
+  const mode = migration.mode;
   const steps = stepsFor(mode);
 
   // The server's wizardStep no longer maps onto step indexes (the prepended mode step shifts every
@@ -82,14 +84,20 @@ export function WizardShell() {
         <button
           type="button"
           className={`inline-flex items-center gap-1.5 text-sm transition-colors ${confirmReset ? "text-error" : "text-fg-muted hover:text-fg"}`}
-          onClick={() => {
-            if (confirmReset) void deleteMigration(id).then(() => navigate("/"));
-            else setConfirmReset(true);
+          aria-disabled={discard.busy}
+          onClick={(event) => {
+            if (event.detail > 1) return; // the rest of a double click is no second decision
+            if (!confirmReset) return setConfirmReset(true);
+            void discard.run(async () => {
+              await deleteMigration(id);
+              navigate("/");
+            });
           }}
         >
           <RotateCcw size={14} aria-hidden />
-          {confirmReset ? "Click again to discard this migration" : "Reset / Start over"}
+          {discard.busy ? "Discarding…" : confirmReset ? "Click again to discard this migration" : "Reset / Start over"}
         </button>
+        {discard.error ? <div className="mt-3"><ErrorAlert {...errorAlertProps(discard.error)} /></div> : null}
       </div>
     </div>
   );

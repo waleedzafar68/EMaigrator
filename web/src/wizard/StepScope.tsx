@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useNavigate, useOutletContext } from "react-router-dom";
 import { AlertTriangle, Check, ChevronRight, Loader2, ShieldCheck, User, Users } from "lucide-react";
-import type { MailboxPairDto, MigrationDto, MigrationMode, ScopeRequest } from "../api/types";
+import type { MailboxPair, Migration, MigrationMode, ScopeRequest } from "../api/types";
 import { reconcile } from "../api/migrations";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -10,7 +10,7 @@ import { errorAlertProps } from "../components/states/fromApiError";
 import { useDraft } from "./useDraft";
 import { parsePairsCsv } from "./csv";
 
-interface ScopeCtx { migration: MigrationDto; canBatch: boolean; mode?: MigrationMode; }
+interface ScopeCtx { migration: Migration; canBatch: boolean; mode?: MigrationMode; }
 
 export function StepScope() {
   // `mode` defaults to migrate so a context that doesn't supply it stays on the full-migration path.
@@ -19,7 +19,7 @@ export function StepScope() {
   const navigate = useNavigate();
   const isReconcile = mode === "reconcile";
   const [isBatch, setIsBatch] = useState(false);
-  const [pairs, setPairs] = useState<MailboxPairDto[]>([]);
+  const [pairs, setPairs] = useState<MailboxPair[]>([]);
   const [csvErrors, setCsvErrors] = useState<string[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [newSource, setNewSource] = useState("");

@@ -1,85 +1,108 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StepRun } from "./StepRun";
 import * as api from "../api/migrations";
-import * as stream from "../api/useMigrationStream";
+import type { MailboxProgress, Migration, MigrationMode, Progress } from "../api/types";
+import { FakeEventSource, fakeEventSource } from "../test/fakeEventSource";
+import { aMigration, aProgress } from "../test/fixtures";
 
-let outlet: { migration: { id: string; isBatch: boolean; mode?: string; from?: string; to?: string; status?: string } } = {
-  migration: { id: "m1", isBatch: false },
-};
+let outlet: { migration: Migration };
 vi.mock("react-router-dom", () => ({
   useOutletContext: () => outlet,
   Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={String(to)}>{children}</a>,
 }));
 
-beforeEach(() => {
-  outlet = { migration: { id: "m1", isBatch: false } };
-  sessionStorage.clear();
-});
+let streams: FakeEventSource[];
 
-function mockStream(over: Partial<stream.MigrationStream>) {
-  vi.spyOn(stream, "useMigrationStream").mockReturnValue({
-    connectionState: "connected",
-    progress: { migrated: 2310, total: 3201, currentFolder: "/Archive/2023", msgPerMin: 412, status: "Running" },
-    status: "Running",
-    needsDecision: [],
-    ...over,
-  });
+function show(change?: Partial<Migration>) {
+  outlet = { migration: aMigration({ id: "m1", status: "Running", ...change }) };
+  return render(<StepRun />);
 }
 
+const inFolder = (...currentFolder: string[]): MailboxProgress => ({
+  id: "b1", source: "a@old.example.com", dest: "a@new.example.com", status: "Running", currentFolder,
+  total: 1, migrated: 0, skipped: 0, failed: 0, msgPerMin: 0, throttledUntil: null,
+  startedAt: null, finishedAt: null, error: null,
+});
+
+function sendProgress(mode: MigrationMode, progress: Progress, mailbox: MailboxProgress | null = null) {
+  act(() => streams[0].send("progress", { migrationId: "m1", mode, progress, mailbox }));
+}
+
+const reconciling = aProgress({
+  total: 3158, migrated: 318, skipped: 2840,
+  reconcile: { foldersDone: 3, folderTotal: 650, copied: 318, backfilled: 12, skipped: 2840 },
+});
+
 describe("StepRun", () => {
-  afterEach(() => vi.restoreAllMocks());
+  beforeEach(() => {
+    sessionStorage.clear();
+    streams = fakeEventSource();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
   it("renders live progress with current folder and throughput", () => {
-    mockStream({});
-    render(<StepRun />);
-    expect(screen.getByText(/2,310 \/ 3,201/)).toBeInTheDocument();
-    expect(screen.getByText(/\/Archive\/2023/)).toBeInTheDocument();
-    expect(screen.getByText(/412/)).toBeInTheDocument();
+    show();
+    expect(streams.map((stream) => stream.url)).toEqual(["/api/v1/events?migrationId=m1"]);
+    sendProgress("migrate", aProgress({ total: 3201, migrated: 2310, percent: 72.1, msgPerMin: 412 }), inFolder("Archive", "2023"));
+    expect(screen.getByText("2,310 / 3,201")).toBeInTheDocument();
+    expect(screen.getByText("72%")).toBeInTheDocument();
+    expect(screen.getByText("Archive/2023")).toBeInTheDocument();
+    expect(screen.getByText("412 msg/min")).toBeInTheDocument();
     expect(screen.getByText(/safe to close/i)).toBeInTheDocument();
   });
 
-  it("shows a throttling chip when the throttled flag is set (not via a bogus status)", () => {
-    vi.spyOn(stream, "useMigrationStream").mockReturnValue({
-      connectionState: "connected", status: "Running", needsDecision: [],
-      progress: { migrated: 5, total: 10, currentFolder: null, msgPerMin: 0, status: "Running", throttled: true },
-    });
-    render(<StepRun />);
+  it("shows a throttling chip when the throttled flag is set", () => {
+    show();
+    sendProgress("migrate", aProgress({ throttled: true }));
     expect(screen.getByText(/slowing to respect limits/i)).toBeInTheDocument();
   });
 
-  it("shows a reconnecting indicator without looking like failure", () => {
-    mockStream({ connectionState: "reconnecting" });
-    render(<StepRun />);
+  it("shows a reconnecting indicator until the next snapshot", () => {
+    show();
+    act(() => streams[0].fail(FakeEventSource.CONNECTING));
     expect(screen.getByText(/reconnecting/i)).toBeInTheDocument();
+    act(() => streams[0].send("snapshot", {
+      migrations: [{ id: "m1", status: "Running", mode: "migrate", progress: aProgress({ total: 20, migrated: 12 }) }],
+    }));
+    expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
+    expect(screen.getByText("12 / 20")).toBeInTheDocument();
   });
 
   it("wires pause/resume/cancel controls", async () => {
-    mockStream({});
-    const pause = vi.spyOn(api, "pause").mockResolvedValue({} as never);
-    render(<StepRun />);
+    const pause = vi.spyOn(api, "pause").mockResolvedValue(aMigration());
+    show();
     await userEvent.click(screen.getByRole("button", { name: /pause/i }));
     expect(pause).toHaveBeenCalledWith("m1");
   });
 
   it("shows Resume (not Pause) when paused", () => {
-    mockStream({ status: "Paused" });
-    render(<StepRun />);
+    show();
+    act(() => streams[0].send("status", { migrationId: "m1", status: "Paused" }));
     expect(screen.getByRole("button", { name: /resume/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /pause/i })).not.toBeInTheDocument();
   });
 
+  it("takes the status from the snapshot", () => {
+    show();
+    act(() => streams[0].send("snapshot", {
+      migrations: [{ id: "m1", status: "Paused", mode: "migrate", progress: aProgress() }],
+    }));
+    expect(screen.getByRole("button", { name: /resume/i })).toBeInTheDocument();
+  });
+
+  it("closes its stream when the person leaves", () => {
+    show().unmount();
+    expect(streams[0].readyState).toBe(FakeEventSource.CLOSED);
+  });
+
   it("renders folder-based reconcile progress + tiles, not the migrate %-block", () => {
-    outlet = { migration: { id: "m1", isBatch: false, mode: "reconcile" } };
-    vi.spyOn(stream, "useMigrationStream").mockReturnValue({
-      connectionState: "connected", status: "Running", needsDecision: [],
-      progress: {
-        migrated: 318, total: 3158, currentFolder: "/Inbox", msgPerMin: 0, status: "Running",
-        reconcile: { foldersDone: 3, folderTotal: 650, copied: 318, backfilled: 12, skipped: 2840 },
-      },
-    });
-    render(<StepRun />);
+    show({ mode: "reconcile" });
+    sendProgress("reconcile", reconciling, inFolder("Inbox"));
     expect(screen.getByText(/folder 3 of/i)).toBeInTheDocument();
     expect(screen.getByText("318")).toBeInTheDocument();        // Copied
     expect(screen.getByText("12")).toBeInTheDocument();         // Attachments backfilled
@@ -89,56 +112,31 @@ describe("StepRun", () => {
   });
 
   it("reconcile mode without progress shows the Reconciling frame, not the migrate % view", () => {
-    outlet = { migration: { id: "m1", isBatch: false, mode: "reconcile" } };
-    vi.spyOn(stream, "useMigrationStream").mockReturnValue({
-      connectionState: "connected", status: null, needsDecision: [], progress: null,
-    });
-    render(<StepRun />);
+    show({ mode: "reconcile" });
     expect(screen.getByRole("heading", { name: /reconciling/i })).toBeInTheDocument();
     expect(screen.getByText(/scanning folders/i)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /migrating/i })).not.toBeInTheDocument();
   });
 
-  it("rehydrates reconcile progress + activity from sessionStorage after a refresh", () => {
-    outlet = { migration: { id: "m1", isBatch: false, mode: "reconcile" } };
-    sessionStorage.setItem("em-run:m1", JSON.stringify({
-      progress: {
-        migrated: 4, total: 5, currentFolder: "SENT", msgPerMin: 0, status: "Running",
-        reconcile: { foldersDone: 1, folderTotal: 650, copied: 4, backfilled: 0, skipped: 1 },
-      },
-      activity: ["SENT"],
-    }));
-    vi.spyOn(stream, "useMigrationStream").mockReturnValue({
-      connectionState: "connected", status: null, needsDecision: [], progress: null,
-    });
-    render(<StepRun />);
-    expect(screen.getByText(/folder 1 of/i)).toBeInTheDocument();
-    expect(screen.getByText("SENT")).toBeInTheDocument(); // activity feed restored
+  it("keeps reconcile progress and activity over a reload", () => {
+    const { unmount } = show({ mode: "reconcile" });
+    sendProgress("reconcile", reconciling, inFolder("Sent"));
+    unmount();
+    show({ mode: "reconcile" });
+    expect(screen.getByText(/folder 3 of/i)).toBeInTheDocument();
+    expect(screen.getByText("Sent")).toBeInTheDocument(); // activity feed restored
   });
 
   it("reconcile shows a completion banner with a results link when the run finishes", () => {
-    outlet = { migration: { id: "m1", isBatch: false, mode: "reconcile" } };
-    vi.spyOn(stream, "useMigrationStream").mockReturnValue({
-      connectionState: "connected", status: "Partial", needsDecision: [],
-      progress: {
-        migrated: 362, total: 363, currentFolder: null, msgPerMin: 0, status: "Partial",
-        reconcile: { foldersDone: 650, folderTotal: 650, copied: 820, backfilled: 38, skipped: 276 },
-      },
-    });
-    render(<StepRun />);
+    show({ mode: "reconcile" });
+    act(() => streams[0].send("status", { migrationId: "m1", status: "Partial" }));
     expect(screen.getByText(/reconcile finished/i)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /view results/i })).toHaveAttribute("href", "/migrations/m1/results");
     expect(screen.queryByRole("button", { name: /pause/i })).not.toBeInTheDocument();
   });
 
   it("reconcile shows the terminal banner on a cold load (REST status, no stream)", () => {
-    // After the run, no further events arrive — a reloaded page must learn "done" from the REST
-    // migration status, not the stream.
-    outlet = { migration: { id: "m1", isBatch: false, mode: "reconcile", status: "Completed" } };
-    vi.spyOn(stream, "useMigrationStream").mockReturnValue({
-      connectionState: "connected", status: null, needsDecision: [], progress: null,
-    });
-    render(<StepRun />);
+    show({ mode: "reconcile", status: "Completed" });
     expect(screen.getByText(/reconcile complete/i)).toBeInTheDocument();
     expect(screen.queryByText(/scanning folders/i)).not.toBeInTheDocument();
   });

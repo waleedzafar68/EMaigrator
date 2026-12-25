@@ -1,7 +1,7 @@
 import { WifiOff } from "lucide-react";
-import type { ConnectionState } from "../../api/signalr";
+import type { Link } from "../../api/events";
 
-export function ReconnectingIndicator({ state }: { state: ConnectionState }) {
+export function ReconnectingIndicator({ state }: { state: Link }) {
   if (state !== "reconnecting") return null;
   return (
     <span role="status" className="inline-flex items-center gap-1.5 text-sm text-fg-muted">

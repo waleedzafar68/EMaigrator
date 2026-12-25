@@ -1,16 +1,16 @@
-import { Check, FileX2, X } from "lucide-react";
+import { Check, Circle, FileX2, X } from "lucide-react";
 import type { JSX } from "react";
-import type { AuditEntryDto } from "../api/types";
+import type { AuditEntry, LedgerStatus } from "../api/types";
 
-type AuditStatus = AuditEntryDto["status"];
-
-const STATUS: Record<AuditStatus, { label: string; icon: JSX.Element; cls: string }> = {
-  migrated: { label: "migrated", icon: <Check size={14} aria-hidden />, cls: "text-success" },
-  skipped: { label: "skipped", icon: <FileX2 size={14} aria-hidden />, cls: "text-fg-muted" },
-  failed: { label: "failed", icon: <X size={14} aria-hidden />, cls: "text-error" },
+const STATUS: Record<LedgerStatus, { label: string; icon: JSX.Element; cls: string }> = {
+  Pending: { label: "pending", icon: <Circle size={14} aria-hidden />, cls: "text-fg-muted" },
+  Writing: { label: "writing", icon: <Circle size={14} aria-hidden />, cls: "text-fg-muted" },
+  Migrated: { label: "migrated", icon: <Check size={14} aria-hidden />, cls: "text-success" },
+  Skipped: { label: "skipped", icon: <FileX2 size={14} aria-hidden />, cls: "text-fg-muted" },
+  Failed: { label: "failed", icon: <X size={14} aria-hidden />, cls: "text-error" },
 };
 
-function StatusCell({ status }: { status: AuditStatus }) {
+function StatusCell({ status }: { status: LedgerStatus }) {
   const { label, icon, cls } = STATUS[status];
   return (
     <span className={`inline-flex items-center gap-1.5 ${cls}`}>
@@ -20,7 +20,7 @@ function StatusCell({ status }: { status: AuditStatus }) {
   );
 }
 
-export function AuditTable({ entries }: { entries: AuditEntryDto[] }) {
+export function AuditTable({ entries }: { entries: AuditEntry[] }) {
   if (entries.length === 0) {
     return (
       <div className="rounded-[var(--radius)] border border-dashed border-border py-10 text-center">
@@ -41,14 +41,14 @@ export function AuditTable({ entries }: { entries: AuditEntryDto[] }) {
           </tr>
         </thead>
         <tbody>
-          {entries.map((e, i) => (
-            <tr key={i} className="border-b border-border last:border-0 hover:bg-surface-2/60">
+          {entries.map((e) => (
+            <tr key={e.id} className="border-b border-border last:border-0 hover:bg-surface-2/60">
               {/* React escapes text children by default — raw HTML is never injected */}
               <td className="max-w-[28ch] truncate px-3 py-2" title={e.subject ?? undefined}>
                 {e.subject ?? <span className="text-fg-subtle">(hidden)</span>}
               </td>
-              <td className="mono px-3 py-2 text-fg-muted">{e.date.slice(0, 10)}</td>
-              <td className="mono px-3 py-2 text-fg-muted">{e.sourceFolder}</td>
+              <td className="mono px-3 py-2 text-fg-muted">{e.date?.slice(0, 10) ?? "—"}</td>
+              <td className="mono px-3 py-2 text-fg-muted">{e.sourceFolder.join("/")}</td>
               <td className="px-3 py-2">
                 <StatusCell status={e.status} />
               </td>

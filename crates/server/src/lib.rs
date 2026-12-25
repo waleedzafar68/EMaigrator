@@ -7,6 +7,7 @@ mod openapi;
 pub mod report;
 mod router;
 mod state;
+pub mod web;
 pub mod wire;
 
 pub use headers::csrf;

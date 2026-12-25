@@ -1,156 +1,136 @@
-// Mirrors EMaigrator v1 CONTRACTS §3/§4/§6 — camelCase JSON. Do not invent fields.
+// FROZEN wire contract. Replaces web/src/api/types.ts. camelCase JSON, times are ISO 8601 in UTC.
+// The Rust types generate openapi.json; a test proves that the generated types and these are assignable both ways.
+
 export type ProviderId = "imap" | "graph" | "gmail";
 export type ConnectionSide = "from" | "to";
-
-export type JobStatus =
-  | "Draft" | "Queued" | "PreFlight" | "AwaitingApproval" | "Running"
-  | "Paused" | "Completed" | "Partial" | "Failed" | "Cancelled";
-
-export type AuthMethod =
-  | "ImapBasic" | "ImapOAuthXoauth2" | "GraphAppOAuth" | "GraphDelegatedOAuth"
-  | "GmailServiceAccountDwd" | "GmailDelegatedOAuth";
-
-export type Severity = "Info" | "Warning" | "Blocker";
-
-// Job mode chosen at the wizard's Step 1 (CONTRACTS §6). Drives the mode-branched wizard.
 export type MigrationMode = "migrate" | "reconcile";
-
-// GET /providers — capability matrix the API is authoritative for (CONTRACTS §3). camelCase.
-export interface ProviderCapabilityDto {
-  id: ProviderId;
-  canBeSource: boolean;
-  canBeDestination: boolean;
-  canBatch: boolean;
-  supportedAuth: AuthMethod[];
-}
-
+export type JobStatus =
+  | "Draft" | "PreFlight" | "AwaitingApproval" | "Running" | "Paused"
+  | "Completed" | "Partial" | "Failed" | "Cancelled";
+export type MailboxStatus = "Pending" | "Running" | "Completed" | "Partial" | "Failed" | "Cancelled";
+export type LedgerStatus = "Pending" | "Writing" | "Migrated" | "Skipped" | "Failed";
+export type AuthMethod = "ImapBasic" | "GraphAppOAuth" | "GmailServiceAccountDwd" | "WorkMailImpersonation";
+export type Severity = "Info" | "Warning" | "Blocker";
 export type RemediationAction =
   | "None" | "RetryWithBackoff" | "FlattenFolder" | "SanitizeFolderName"
   | "RenameFolder" | "MergeFolder" | "SkipMessage";
+export type IssueType =
+  | "FolderTooDeep" | "IllegalFolderName" | "FolderPathTooLong" | "ReservedFolderName" | "FolderCollision"
+  | "MessageTooLarge" | "MessageLarge" | "MissingCapability" | "SlowRun" | "ScopeNotFound" | "FolderNotRead";
+/** Folder segments, outermost first. Join with "/" for display only. */
+export type FolderPath = string[];
 
-// One type covers BOTH wire shapes (API canonical, camelCase):
-//   • REST   MigrationProgressSummary { migrated, total, percent, currentFolder, msgPerMin } — no migrationId, no status.
-//   • SignalR MigrationProgressDto    { migrationId, migrated, total, currentFolder, msgPerMin, status } — no percent.
-// `migrated`, `total`, `currentFolder`, `msgPerMin` are common; the side-specific fields are optional.
-export interface MigrationProgressDto {
-  migrated: number;            // API MigrationProgressSummary.Migrated / MigrationProgressDto.Migrated
-  total: number;
-  currentFolder: string | null;
-  msgPerMin: number;
-  migrationId?: string;        // SignalR push only — lets multi-row listeners route to the right row
-  percent?: number;            // REST summary only — prefer it when present, else compute migrated/total
-  status?: JobStatus;          // SignalR push only — ∈ JobStatus, never a throttling sentinel
-  // throttling is NOT a JobStatus (CONTRACTS freezes Status ∈ JobStatus); rides a dedicated
-  // optional flag the Api (Plan 08) sets from the rate-limiter. Absent/false ⇒ not throttled.
-  throttled?: boolean;
-  // SignalR push only, reconcile mode only (CONTRACTS §6): folder-based live counts. Absent on migrate.
-  reconcile?: {
-    foldersDone: number;
-    folderTotal: number;
-    copied: number;
-    backfilled: number;
-    skipped: number;
-  };
+// ---------- errors: every answer that is not 2xx ----------
+export type ErrorCode =
+  | "VALIDATION_FAILED" | "INVALID_JSON" | "INVALID_CSV" | "INVALID_SIDE" | "INVALID_FORMAT"
+  | "UNAUTHENTICATED" | "INVALID_CREDENTIALS" | "REGISTRATION_CLOSED" | "FORBIDDEN" | "NOT_FOUND"
+  | "INVALID_STATE" | "DATA_DELETED" | "CONNECTION_NOT_TESTED" | "NO_MAILBOXES" | "UNRESOLVED_ISSUES" | "EMAIL_TAKEN"
+  | "TOO_LARGE" | "RATE_LIMITED" | "INTERNAL";
+export interface ApiErrorBody {
+  code: ErrorCode;
+  message: string;
+  traceId: string;
+  fields?: Record<string, string[]>; // only with VALIDATION_FAILED, INVALID_CSV, UNRESOLVED_ISSUES
+  status?: JobStatus;                // only with INVALID_STATE
+}
+/** What a mail server's refusal means. `code` is a public code of the error catalogue or "UNKNOWN_ERROR". */
+export interface Explained {
+  code: string;
+  detail: string;                    // the sanitised signature, for example "graph:403:ErrorAccessDenied"
+  diagnosis: string;
+  suggestion: string;
+  helpUrl: string | null;
 }
 
-export interface MigrationDto {
-  id: string;
-  status: JobStatus;
-  wizardStep: number;
-  mode: MigrationMode;          // API MigrationDto.Mode — "migrate" (default) | "reconcile"
-  from: ProviderId | null;
-  to: ProviderId | null;
-  isBatch: boolean;
-  scopeSummary: string | null;
-  mailboxCount: number;
-  progress: MigrationProgressDto | null;
-  createdAt: string;
-}
+// ---------- people ----------
+export interface RegisterRequest { code: string; email: string; password: string; organizationName?: string }
+export interface LoginRequest { email: string; password: string }
+export interface Me { id: string; tenantId: string; email: string; isAdmin: boolean }
+export interface InviteRequest { email: string }
+export interface InviteResponse { link: string; expiresAt: string }
+export interface ResetRequest { email: string }
+export interface ResetConfirm { code: string; password: string }
 
-export interface ConnectionTestResult {
-  ok: boolean;
-  folderCount: number;
-  messageCount: number;
-  errorCode?: string | null;
-  rawDetail?: string | null;
+// ---------- jobs ----------
+export interface ProviderCapability {
+  id: ProviderId; canBeSource: boolean; canBeDestination: boolean; canBatch: boolean; supportedAuth: AuthMethod[];
 }
-
-export interface SetEndpointsRequest { from: ProviderId; to: ProviderId; }
-export interface ConnectionRequest {
-  auth: AuthMethod;
-  settings: Record<string, string>;
-  secret: string;
+export interface Counts { total: number; migrated: number; skipped: number; failed: number }
+export interface MailboxProgress extends Counts {
+  id: string; source: string; dest: string; status: MailboxStatus;
+  currentFolder: FolderPath | null; msgPerMin: number; throttledUntil: string | null;
+  startedAt: string | null; finishedAt: string | null; error: Explained | null;
 }
-export interface MailboxPairDto { sourceMailbox: string; destMailbox: string; }
+export interface ReconcileProgress { foldersDone: number; folderTotal: number; copied: number; backfilled: number; skipped: number }
+export interface Progress extends Counts {
+  /** floor((migrated + skipped + failed) * 1000 / total) / 10, and 0 when total is 0. */
+  percent: number; msgPerMin: number; throttled: boolean;
+  reconcile: ReconcileProgress | null; // only in mode "reconcile"
+}
+export interface ConnectionView {
+  provider: ProviderId; auth: AuthMethod; settings: Record<string, string>; // never a secret
+  hasSecret: boolean; testedAt: string | null; testOk: boolean | null; testError: Explained | null;
+}
+export interface Migration {
+  id: string; status: JobStatus; mode: MigrationMode; wizardStep: number;
+  from: ProviderId | null; to: ProviderId | null; isBatch: boolean; mailboxCount: number;
+  includeFolders: FolderPath[]; excludeFolders: FolderPath[]; since: string | null; before: string | null;
+  storeSubjects: boolean; keepSecretsUntil: string | null;
+  connections: { from: ConnectionView | null; to: ConnectionView | null };
+  progress: Progress | null; error: Explained | null;
+  createdAt: string; startedAt: string | null; finishedAt: string | null;
+  dataDeletedAt: string | null; // not null: no re-run, no reconcile
+}
+export interface SetEndpointsRequest { from: ProviderId; to: ProviderId }
+export interface SetModeRequest { mode: MigrationMode }
+/** Keys of `settings`: preset ("workmail" | "custom"), region, host, port, security, tenantId, clientId, accountEmail. */
+export interface ConnectionRequest { auth: AuthMethod; settings: Record<string, string>; secret?: string }
+/** `messageCount` null: not all was counted in time. The page then says "at least" before `folderCount`. */
+export interface ConnectionTestResult { ok: boolean; folderCount: number; messageCount: number | null; error: Explained | null }
+export interface MailboxPair { sourceMailbox: string; destMailbox: string; sourceSecret?: string }
 export interface ScopeRequest {
-  isBatch: boolean;
-  pairs: MailboxPairDto[];
-  includeFolders?: string[] | null;
-  excludeFolders?: string[] | null;
-  since?: string | null;
-  before?: string | null;
+  isBatch: boolean; pairs: MailboxPair[];
+  includeFolders?: FolderPath[]; excludeFolders?: FolderPath[]; since?: string | null; before?: string | null;
+  storeSubjects?: boolean; keepSecretsUntil?: string | null;
+  /** `connections.from` as the page showed it when the passwords were typed. Needed with a `sourceSecret`. */
+  sourceConnection?: { auth: AuthMethod; settings: Record<string, string> };
 }
-export interface PreflightIssueDto {
-  issueType: string;
-  affectedPaths: string[];
-  recommendedAction: RemediationAction;
-  options: RemediationAction[];
-  severity: Severity;
-  description: string;
+
+// ---------- pre-flight ----------
+export interface PreflightIssue {
+  id: string; issueType: IssueType; severity: Severity; mailboxId: string; path: FolderPath; count: number | null;
+  recommendedAction: RemediationAction; options: RemediationAction[]; description: string;
 }
-export interface MigrationEstimateDto {
-  mailboxCount: number;
-  folderCount: number;
-  messageCount: number;
-  totalBytes: number;
-  estimatedDurationSeconds: number;
+export interface Estimate { mailboxCount: number; folderCount: number; messageCount: number; totalBytes: number; estimatedDurationSeconds: number }
+export interface PreflightPlan { scanning: boolean; issues: PreflightIssue[]; estimate: Estimate }
+/** One entry for every issue whose `options` is not empty, or 409 UNRESOLVED_ISSUES. */
+export interface ApproveRequest { resolutions: { issueId: string; action: RemediationAction; newName?: string }[] }
+
+// ---------- results ----------
+export interface FolderResult extends Counts {
+  mailboxId: string; source: FolderPath; dest: FolderPath;
+  sourceCount: number | null; destFound: number | null; destMissing: number | null; // null until verified
+  error: Explained | null; // the source refused to list this folder, so its mail is not copied
 }
-export interface PreflightPlanDto {
-  issues: PreflightIssueDto[];
-  estimate: MigrationEstimateDto;
-  // API PreflightPlanDto.Scanning (always sent): true while the background scan is in flight
-  // (Job.Status == PreFlight and no stored plan yet) → issues/estimate are empty/zeroed; false once
-  // the stored plan exists. Poll GET /preflight while this is true. (CONTRACTS §6 async-preflight)
-  scanning: boolean;
+export interface Results {
+  status: JobStatus; counts: Counts; folders: FolderResult[];
+  /** null until every folder is verified. Show a tick only for true. */
+  matched: boolean | null;
+  failures: { error: Explained; count: number }[];
+  durationSeconds: number | null; logDeletesAt: string | null;
 }
-export interface ApproveRequest { resolutions: Record<string, RemediationAction>; }
-// Mirrors BOTH the API's REST NeedsDecisionItemDto and SignalR NeedsDecisionDto: { issueType, detail,
-// options } — options are RemediationAction names serialized as plain strings, with NO migrationId in
-// the payload (SignalR passes the id as a separate hub-method argument). (CONTRACTS §6)
-export interface NeedsDecisionDto {
-  issueType: string;
-  detail: string;
-  options: RemediationAction[];
+export interface AuditEntry {
+  id: string; mailboxId: string; subject: string | null; messageId: string | null; date: string | null;
+  sourceFolder: FolderPath; destFolder: FolderPath; status: LedgerStatus; sizeBytes: number | null; error: Explained | null;
 }
-// Mirrors the API ResultsDto: nested counts + reconciliation + the needs-decision queue, plus the
-// job's status and (when computable) duration + log-retention deadline. camelCase; do not invent fields.
-export interface ResultCounts {
-  migrated: number;
-  skipped: number;
-  failed: number;
-}
-export interface Reconciliation {
-  sourceCount: number;
-  destCount: number;
-  matched: boolean;
-}
-export interface ResultsDto {
-  counts: ResultCounts;
-  reconciliation: Reconciliation;
-  needsDecision: NeedsDecisionDto[];
-  status: JobStatus;            // API ResultsDto.Status — the Job's status (e.g. "Completed"|"Partial"|...)
-  // API ResultsDto.DurationSeconds: (max FinishedAt - min StartedAt) across the job's MailboxMigrations,
-  // in seconds; null while not all mailboxes have both started and finished.
-  durationSeconds: number | null;
-  // API ResultsDto.LogDeletesAt: ISO timestamp = latest MigrationLog.CreatedAt + LogRetentionDays
-  // (default 30); null when there are no log rows yet.
-  logDeletesAt: string | null;
-}
-export interface AuditEntryDto {
-  subject: string | null;
-  date: string;                // API AuditEntryDto.Date (DateTimeOffset → ISO string)
-  sourceFolder: string;
-  destFolder: string;
-  status: "migrated" | "skipped" | "failed";
-  errorCode?: string | null;
+/** Lists: `?after=<nextAfter>&limit=<1..500>`. */
+export interface PageOf<T> { items: T[]; nextAfter: string | null }
+
+// ---------- GET /api/v1/events ----------
+export interface StreamEvents {
+  snapshot: { migrations: { id: string; status: JobStatus; mode: MigrationMode; progress: Progress }[] };
+  progress: { migrationId: string; mode: MigrationMode; progress: Progress; mailbox: MailboxProgress | null };
+  status: { migrationId: string; status: JobStatus };
+  preflight: { migrationId: string; state: "done" | "failed"; error: Explained | null };
+  "session-expired": Record<string, never>;
 }

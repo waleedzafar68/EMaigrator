@@ -9,6 +9,13 @@ export default defineConfig({
   resolve: {
     alias: { "@": path.resolve(__dirname, "./src") },
   },
+  server: {
+    // Without changeOrigin: the CSRF check of the server compares Origin with Host.
+    proxy: {
+      "/api": { target: "http://127.0.0.1:8080" },
+      "/health": { target: "http://127.0.0.1:8080" },
+    },
+  },
   test: {
     environment: "jsdom",
     globals: true,

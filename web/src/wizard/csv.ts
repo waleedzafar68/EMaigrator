@@ -1,9 +1,9 @@
-import type { MailboxPairDto } from "../api/types";
+import type { MailboxPair } from "../api/types";
 
 // Note: simple comma split — RFC 4180 quoting/escaping is NOT supported.
 // Mailbox addresses must not contain commas or wrapping quotes.
-export function parsePairsCsv(text: string): { pairs: MailboxPairDto[]; errors: string[] } {
-  const pairs: MailboxPairDto[] = [];
+export function parsePairsCsv(text: string): { pairs: MailboxPair[]; errors: string[] } {
+  const pairs: MailboxPair[] = [];
   const errors: string[] = [];
   const lines = text.split(/\r?\n/);
   let dataRowIndex = 0;

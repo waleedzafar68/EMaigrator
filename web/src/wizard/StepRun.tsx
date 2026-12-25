@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useOutletContext } from "react-router-dom";
 import { AlertTriangle, CheckCheck, Copy, Folder, Gauge, Loader2, Paperclip, Pause, Play, ShieldCheck, Timer, X } from "lucide-react";
-import type { MigrationDto, MigrationProgressDto } from "../api/types";
+import { type Link as StreamLink, openEvents } from "../api/events";
+import type { FolderPath, JobStatus, Migration, Progress } from "../api/types";
 import { cancel, pause, resume } from "../api/migrations";
-import { useMigrationStream } from "../api/useMigrationStream";
 import { ProgressBar } from "../components/ProgressBar";
 import { ProviderRoute } from "../components/ProviderRoute";
 import { StatusChip } from "../components/StatusChip";
@@ -32,26 +32,45 @@ function StatTile({ icon, label, value }: { icon: React.ReactNode; label: string
 }
 
 export function StepRun() {
-  const { migration } = useOutletContext<{ migration: MigrationDto }>();
-  const isReconcile = (migration.mode ?? "migrate") === "reconcile";
-  const { progress: streamProgress, connectionState, status } = useMigrationStream(migration.id);
+  const { migration } = useOutletContext<{ migration: Migration }>();
+  const isReconcile = migration.mode === "reconcile";
+  const [link, setLink] = useState<StreamLink>("connecting");
+  const [streamProgress, setStreamProgress] = useState<Progress | null>(null);
+  const [folder, setFolder] = useState<FolderPath | null>(null);
+  const [status, setStatus] = useState<JobStatus | null>(null);
   const [dense, setDense] = useState(false);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
 
-  // Progress lives only in the live SignalR stream, so a page refresh used to reset the view to
-  // 0% until the NEXT event arrived (a long wait on big reconciles). Cache the last progress +
-  // activity per migration in sessionStorage — counts and folder names only, never message
-  // content — and rehydrate on mount so the view survives reloads.
+  useEffect(
+    () =>
+      openEvents([migration.id], {
+        link: setLink,
+        snapshot: ({ migrations: [job] }) => {
+          if (!job) return;
+          setStatus(job.status);
+          setStreamProgress(job.progress);
+        },
+        progress: ({ progress, mailbox }) => {
+          setStreamProgress(progress);
+          setFolder(mailbox?.currentFolder ?? null);
+        },
+        status: (next) => setStatus(next.status),
+      }),
+    [migration.id],
+  );
+
+  // Cache the last progress + activity per migration in sessionStorage — counts and folder names
+  // only, never message content — and rehydrate on mount so the view survives reloads.
   const storageKey = `em-run:${migration.id}`;
   const cached = useMemo(() => {
     try {
       return JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as
-        { progress: MigrationProgressDto; activity: string[] } | null;
+        { progress: Progress; activity: string[] } | null;
     } catch {
       return null;
     }
   }, [storageKey]);
-  const progress = streamProgress ?? cached?.progress ?? null;
+  const progress = streamProgress ?? migration.progress ?? cached?.progress ?? null;
 
   // Accumulate a small rolling window of throughput samples to draw a sparkline.
   const [samples, setSamples] = useState<{ t: number; rate: number }[]>([]);
@@ -66,12 +85,13 @@ export function StepRun() {
   // Seeded from the cache so the rehydrated head folder isn't re-appended.
   const [activity, setActivity] = useState<string[]>(() => cached?.activity ?? []);
   const lastFolder = useRef<string | null>(cached?.activity?.[0] ?? null);
+  const currentFolder = folder?.join("/") ?? null;
   useEffect(() => {
-    const f = progress?.currentFolder;
+    const f = currentFolder;
     if (!isReconcile || !f || f === lastFolder.current) return;
     lastFolder.current = f;
     setActivity((a) => [f, ...a].slice(0, 50));
-  }, [isReconcile, progress?.currentFolder]);
+  }, [isReconcile, currentFolder]);
 
   // Persist on every live event (best-effort: a full/blocked storage only loses refresh-survival).
   useEffect(() => {
@@ -83,18 +103,10 @@ export function StepRun() {
     }
   }, [streamProgress, activity, storageKey]);
 
-  const pct = !progress
-    ? 0
-    : typeof progress.percent === "number"
-      ? Math.round(progress.percent)
-      : progress.total > 0
-        ? Math.round((progress.migrated / progress.total) * 100)
-        : 0;
-  // Throttling is a dedicated flag, not a JobStatus value (see MigrationProgressDto).
+  const pct = Math.round(progress?.percent ?? 0);
   const throttled = progress?.throttled === true;
-  // After the run no further events arrive, so a reloaded page must learn "done" from the cached
-  // last event or the REST migration status — the live stream alone would leave it looking active.
-  const effStatus = status ?? progress?.status ?? migration.status ?? null;
+  // After the run no further events arrive, so a reloaded page must learn "done" from the REST status.
+  const effStatus = status ?? migration.status;
   const isPaused = effStatus === "Paused";
   const isTerminal =
     effStatus === "Completed" || effStatus === "Partial" || effStatus === "Failed" || effStatus === "Cancelled";
@@ -140,7 +152,7 @@ export function StepRun() {
               <div className="mt-1 text-sm text-fg-muted"><ProviderRoute from={migration.from} to={migration.to} /></div>
             ) : null}
           </div>
-          {connectionState === "reconnecting" ? (
+          {link === "reconnecting" ? (
             <span role="status" className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
               <span className="h-2 w-2 animate-pulse rounded-full bg-throttled" aria-hidden /> Reconnecting…
             </span>
@@ -232,7 +244,7 @@ export function StepRun() {
             <div className="mt-1 text-sm text-fg-muted"><ProviderRoute from={migration.from} to={migration.to} /></div>
           ) : null}
         </div>
-        {connectionState === "reconnecting" ? (
+        {link === "reconnecting" ? (
           <span role="status" className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
             <span className="h-2 w-2 animate-pulse rounded-full bg-throttled" aria-hidden /> Reconnecting…
           </span>
@@ -253,7 +265,7 @@ export function StepRun() {
       <div className="grid gap-[var(--grid-gap)] sm:grid-cols-3">
         <StatTile icon={<Gauge size={16} aria-hidden />} label="Throughput" value={`${rate} msg/min`} />
         <StatTile icon={<Timer size={16} aria-hidden />} label="Remaining" value={eta ?? (isTerminal ? "Done" : "—")} />
-        <StatTile icon={<Folder size={16} aria-hidden />} label="Current folder" value={progress?.currentFolder ?? "—"} />
+        <StatTile icon={<Folder size={16} aria-hidden />} label="Current folder" value={currentFolder ?? "—"} />
       </div>
 
       {samples.length >= 2 ? (

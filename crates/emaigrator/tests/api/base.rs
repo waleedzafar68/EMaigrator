@@ -176,6 +176,26 @@ async fn api_new_23_hsts_follows_the_public_url() {
     }
 }
 
+/// The web app is there when `npm run build` came before the Rust build.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_that_is_no_route_belongs_to_the_web_app() {
+    let app = TestApp::start().await;
+    let answer = get(&app, "/migrations/abc/run").await;
+    has_the_security_headers(answer.headers());
+    if answer.status() == 200 {
+        assert_eq!(answer.headers()["content-type"], "text/html");
+        assert_eq!(answer.headers()["cache-control"], "no-cache");
+        assert!(answer.text().await.unwrap().contains(r#"<div id="root">"#));
+    } else {
+        assert_eq!(answer.status(), 404);
+        let body: Value = answer.json().await.unwrap();
+        assert_eq!(
+            body["message"],
+            "The web app is not part of this build. Run npm run build in web/."
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_document_is_the_file_in_the_repository() {
     let app = TestApp::start().await;
@@ -405,8 +425,8 @@ async fn odd_requests_get_an_answer_and_leave_the_server_well() {
     let end = "Host: localhost\r\nConnection: close\r\n\r\n";
     let long = "a".repeat(60_000);
     for request in [
-        format!("GET /{long} HTTP/1.1\r\n{end}"),
-        format!("GET /%ff%00/../{{id}} HTTP/1.1\r\n{end}"),
+        format!("GET /api/{long} HTTP/1.1\r\n{end}"),
+        format!("GET /api/%ff%00/../{{id}} HTTP/1.1\r\n{end}"),
         format!("GET /api/v1/nope HTTP/1.1\r\nCookie: {long}\r\n{end}"),
         format!("NOPE /health HTTP/1.1\r\n{end}"),
     ] {

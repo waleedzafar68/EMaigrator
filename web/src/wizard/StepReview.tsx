@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useOutletContext } from "react-router-dom";
 import { CheckCircle2, Clock, FolderTree, HardDrive, Loader2, Mail } from "lucide-react";
-import type { MigrationDto, PreflightPlanDto, RemediationAction } from "../api/types";
+import type { Migration, PreflightPlan, RemediationAction } from "../api/types";
 import { approve, getPreflight, startPreflight } from "../api/migrations";
 import { Button } from "../components/ui/button";
 import { ErrorAlert } from "../components/ErrorAlert";
@@ -27,9 +27,9 @@ function Metric({ icon, children }: { icon: React.ReactNode; children: React.Rea
 }
 
 export function StepReview() {
-  const { migration } = useOutletContext<{ migration: MigrationDto }>();
+  const { migration } = useOutletContext<{ migration: Migration }>();
   const navigate = useNavigate();
-  const [plan, setPlan] = useState<PreflightPlanDto | null>(null);
+  const [plan, setPlan] = useState<PreflightPlan | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [resolutions, setResolutions] = useState<Record<string, RemediationAction>>({});
 
@@ -42,7 +42,7 @@ export function StepReview() {
         if (!active) return;
         setPlan(p);
         if (p.scanning) timerId = setTimeout(() => void poll(), 1500);
-        else setResolutions(Object.fromEntries(p.issues.map((i) => [i.issueType, i.recommendedAction])));
+        else setResolutions(Object.fromEntries(p.issues.map((i) => [i.id, i.recommendedAction])));
       } catch (e) {
         if (active) setError(e); // 401 redirects globally; surface anything else instead of hanging
       }
@@ -65,7 +65,8 @@ export function StepReview() {
   const e = plan.estimate;
 
   async function onApprove() {
-    await approve(migration.id, { resolutions });
+    const open = plan?.issues.filter((i) => i.options.length) ?? [];
+    await approve(migration.id, { resolutions: open.map((i) => ({ issueId: i.id, action: resolutions[i.id] })) });
     navigate(`/migrations/${migration.id}/run`);
   }
 
@@ -94,18 +95,20 @@ export function StepReview() {
       </h2>
       <ul className="space-y-3">
         {plan.issues.map((i) => (
-          <li key={i.issueType} className={`rounded-[var(--radius)] border p-3 ${i.severity === "Blocker" ? "border-error bg-error-bg" : "border-warning-line bg-warning-bg"}`}>
+          <li key={i.id} className={`rounded-[var(--radius)] border p-3 ${i.severity === "Blocker" ? "border-error bg-error-bg" : "border-warning-line bg-warning-bg"}`}>
             <p className="flex items-start gap-2">
               <FolderTree size={16} aria-hidden className={`mt-0.5 shrink-0 ${i.severity === "Blocker" ? "text-error" : "text-warning"}`} />
               <span>{i.description} {i.severity === "Blocker" ? <span className="font-medium text-error">(must fix)</span> : null}</span>
             </p>
-            <label className="mt-2 block text-sm text-fg-muted">Resolution
-              <select aria-label={`Resolution for ${i.issueType}`} value={resolutions[i.issueType] ?? i.recommendedAction}
-                onChange={(ev) => setResolutions((r) => ({ ...r, [i.issueType]: ev.target.value as RemediationAction }))}
-                className={resolutionSelectClass}>
-                {i.options.map((o) => <option key={o} value={o}>{ACTION_LABEL[o]}</option>)}
-              </select>
-            </label>
+            {i.options.length ? (
+              <label className="mt-2 block text-sm text-fg-muted">Resolution
+                <select aria-label={`Resolution for ${i.issueType}`} value={resolutions[i.id]}
+                  onChange={(ev) => setResolutions((r) => ({ ...r, [i.id]: ev.target.value as RemediationAction }))}
+                  className={resolutionSelectClass}>
+                  {i.options.map((o) => <option key={o} value={o}>{ACTION_LABEL[o]}</option>)}
+                </select>
+              </label>
+            ) : null}
           </li>
         ))}
       </ul>

@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowRight, LayoutGrid, List } from "lucide-react";
 import { listMigrations } from "../api/migrations";
-import { MigrationsHubClient } from "../api/signalr";
-import type { JobStatus, MigrationDto } from "../api/types";
+import { openEvents } from "../api/events";
+import type { Migration } from "../api/types";
 import { type ChipStatus, jobStatusToChip, StatusChip } from "../components/StatusChip";
 import { ProviderRoute } from "../components/ProviderRoute";
 import { ProgressBar } from "../components/ProgressBar";
@@ -11,22 +11,13 @@ import { buttonVariants } from "../components/ui/button";
 
 type Layout = "cards" | "list";
 
-// Non-terminal states whose rows we keep live via the hub.
-const NON_TERMINAL: ReadonlySet<JobStatus> = new Set<JobStatus>([
-  "Queued", "PreFlight", "AwaitingApproval", "Running", "Paused",
-]);
-
-function isNonTerminal(status: JobStatus): boolean {
-  return NON_TERMINAL.has(status);
-}
-
 // Status → left-accent bar color, so a row's state reads at a glance (paired with the icon+label chip).
 const ACCENT_BAR: Record<ChipStatus, string> = {
   done: "bg-success", running: "bg-accent", throttled: "bg-throttled",
   warning: "bg-warning", error: "bg-error", queued: "bg-idle",
 };
 
-function actionFor(m: MigrationDto): { to: string; label: string } {
+function actionFor(m: Migration): { to: string; label: string } {
   if (m.status === "Draft") return { to: `/migrations/${m.id}`, label: "Resume" };
   if (
     m.status === "Completed" ||
@@ -38,11 +29,8 @@ function actionFor(m: MigrationDto): { to: string; label: string } {
   return { to: `/migrations/${m.id}/run`, label: "View" };
 }
 
-function pct(m: MigrationDto): number {
-  const p = m.progress;
-  if (!p) return 0;
-  if (typeof p.percent === "number") return Math.round(p.percent);
-  return p.total > 0 ? Math.round((p.migrated / p.total) * 100) : 0;
+function pct(m: Migration): number {
+  return Math.round(m.progress?.percent ?? 0);
 }
 
 function Welcome() {
@@ -68,7 +56,7 @@ function Welcome() {
 }
 
 export function Dashboard() {
-  const [items, setItems] = useState<MigrationDto[] | null>(null);
+  const [items, setItems] = useState<Migration[] | null>(null);
   const [layout, setLayout] = useState<Layout>(
     (localStorage.getItem("em-dash-layout") as Layout) ?? "cards",
   );
@@ -76,60 +64,22 @@ export function Dashboard() {
   useEffect(() => {
     // On 401 the client redirects to /login; clear the loading state so we never hang on the skeleton.
     void listMigrations()
-      .then(setItems)
+      .then((page) => setItems(page.items))
       .catch(() => setItems([]));
   }, []);
 
-  // Live per-row updates: a SINGLE hub client subscribed to every in-flight row. Progress events
-  // carry the migrationId (wire MigrationProgressDto.MigrationId) so we can route them to the right
-  // row; StatusChanged already carries the id. Re-subscribes only when the live-id set changes.
-  const liveIds = (items ?? []).filter((m) => isNonTerminal(m.status)).map((m) => m.id);
-  const liveKey = liveIds.slice().sort().join(",");
+  // Not before the list is there: the first snapshot would find no row.
+  const hasRows = items !== null && items.length > 0;
   useEffect(() => {
-    if (!liveKey) return;
-    const ids = liveKey.split(",");
-    let client: MigrationsHubClient;
-    try {
-      client = new MigrationsHubClient();
-    } catch {
-      return; // realtime unavailable (e.g. no hub endpoint) — render without live updates
-    }
-    const offs = [
-      client.onProgress((dto) => {
-        if (!dto.migrationId) return;
-        setItems((prev) =>
-          prev?.map((m) =>
-            m.id === dto.migrationId
-              ? { ...m, progress: dto, status: dto.status ?? m.status }
-              : m,
-          ) ?? prev,
-        );
-      }),
-      client.onStatusChanged((id, status) => {
-        setItems((prev) =>
-          prev?.map((m) => (m.id === id ? { ...m, status: status as JobStatus } : m)) ?? prev,
-        );
-      }),
-    ];
-    let cancelled = false;
-    void (async () => {
-      try {
-        await client.start();
-        for (const id of ids) {
-          if (cancelled) return;
-          await client.subscribe(id);
-        }
-      } catch {
-        /* transient realtime failure — the table still shows the last server snapshot */
-      }
-    })();
-    return () => {
-      cancelled = true;
-      offs.forEach((off) => off());
-      for (const id of ids) void client.unsubscribe(id).catch(() => {});
-      void client.stop().catch(() => {});
-    };
-  }, [liveKey]);
+    if (!hasRows) return;
+    const change = (id: string, next: Partial<Migration>) =>
+      setItems((rows) => rows && rows.map((m) => (m.id === id ? { ...m, ...next } : m)));
+    return openEvents(null, {
+      snapshot: ({ migrations }) => migrations.forEach(({ id, ...next }) => change(id, next)),
+      progress: ({ migrationId, progress }) => change(migrationId, { progress }),
+      status: ({ migrationId, status }) => change(migrationId, { status }),
+    });
+  }, [hasRows]);
 
   function setAndPersist(l: Layout) {
     setLayout(l);
@@ -190,7 +140,7 @@ export function Dashboard() {
                   <div className="min-w-0">
                     <ProviderRoute from={m.from} to={m.to} />
                     <div className="mt-1 text-sm text-fg-muted">
-                      {m.scopeSummary ?? `${m.mailboxCount} mailboxes`}
+                      {m.mailboxCount} mailboxes
                     </div>
                   </div>
                   <StatusChip status={chip} />
@@ -225,7 +175,7 @@ export function Dashboard() {
                 <div className="min-w-0 flex-1">
                   <ProviderRoute from={m.from} to={m.to} />
                   <div className="text-sm text-fg-muted">
-                    {m.scopeSummary ?? `${m.mailboxCount} mailboxes`}
+                    {m.mailboxCount} mailboxes
                   </div>
                 </div>
                 {m.progress ? <span className="mono w-12 text-right text-sm text-fg-muted">{pct(m)}%</span> : null}

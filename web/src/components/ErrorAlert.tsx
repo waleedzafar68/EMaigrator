@@ -3,14 +3,17 @@ import { useState } from "react";
 
 export interface ErrorAlertProps {
   message: string;
+  /** What is wrong with each field of the request. */
+  fields?: Record<string, string[]>;
   helpLabel?: string;
   helpHref?: string;
   technicalDetail?: string | null;
   traceId?: string | null;
 }
 
-export function ErrorAlert({ message, helpLabel, helpHref, technicalDetail, traceId }: ErrorAlertProps) {
+export function ErrorAlert({ message, fields = {}, helpLabel, helpHref, technicalDetail, traceId }: ErrorAlertProps) {
   const [open, setOpen] = useState(false);
+  const reasons = Object.values(fields).flat();
   const hasTech = Boolean(technicalDetail || traceId);
   return (
     <div role="alert" className="rounded-[6px] border border-[color:var(--throttled-line)] bg-[color:var(--throttled-bg)] p-3 text-sm">
@@ -18,6 +21,11 @@ export function ErrorAlert({ message, helpLabel, helpHref, technicalDetail, trac
         <AlertTriangle size={16} className="mt-0.5 text-throttled" aria-hidden />
         <div className="space-y-1">
           <p className="text-fg">{message}</p>
+          {reasons.length ? (
+            <ul className="list-disc space-y-0.5 pl-4 text-fg">
+              {reasons.map((reason, i) => <li key={i}>{reason}</li>)}
+            </ul>
+          ) : null}
           {helpHref ? <a href={helpHref} className="text-accent">{helpLabel ?? "Learn more"}</a> : null}
           {hasTech ? (
             <div>

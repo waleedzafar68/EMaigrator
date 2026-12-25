@@ -23,6 +23,7 @@ export function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [organizationName, setOrganizationName] = useState("");
+  const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -40,14 +41,10 @@ export function Login() {
 
     setBusy(true);
     try {
-      // Register creates the account but does not sign in, so always finish with a login.
-      if (isRegister) {
-        await register({ email, password, organizationName });
-      }
-      await login({ email, password });
+      await (isRegister ? register({ code, email, password, organizationName }) : login({ email, password }));
       navigate("/", { replace: true });
     } catch (err) {
-      setError(messageFor(err, isRegister));
+      setError(messageFor(err));
     } finally {
       setBusy(false);
     }
@@ -74,6 +71,11 @@ export function Login() {
         </CardHeader>
         <CardContent>
           <form onSubmit={onSubmit} className="space-y-4" noValidate>
+            {isRegister && (
+              <Field id="code" label="Setup or invite code">
+                <Input id="code" autoComplete="off" required value={code} onChange={(e) => setCode(e.target.value)} />
+              </Field>
+            )}
             {isRegister && (
               <Field id="org" label="Organization">
                 <Input
@@ -167,14 +169,7 @@ function Field({
   );
 }
 
-function messageFor(err: unknown, isRegister: boolean): string {
-  if (err instanceof ApiError) {
-    if (err.status === 401) return "Incorrect email or password.";
-    if (isRegister && err.status === 400) {
-      return "Could not create the account — check the email and use a password of at least 12 characters.";
-    }
-    if (err.status === 409) return "An account with that email already exists.";
-    return err.message;
-  }
+function messageFor(err: unknown): string {
+  if (err instanceof ApiError) return [err.message, ...Object.values(err.fields).flat()].join(" ");
   return "Something went wrong. Please try again.";
 }

@@ -4,6 +4,7 @@ import { AppShell } from "../components/AppShell";
 import { Dashboard } from "../routes/Dashboard";
 import { Login } from "../routes/Login";
 import { Results } from "../routes/Results";
+import { ResumeStep } from "../wizard/ResumeStep";
 import { NewMigrationRedirect, WizardShell } from "../wizard/WizardShell";
 import { StepMode } from "../wizard/StepMode";
 import { StepFromTo } from "../wizard/StepFromTo";
@@ -11,28 +12,37 @@ import { StepConnect } from "../wizard/StepConnect";
 import { StepScope } from "../wizard/StepScope";
 import { StepReview } from "../wizard/StepReview";
 import { StepRun } from "../wizard/StepRun";
+import { RouteError } from "./RouteError";
 
 export const router = createBrowserRouter([
-  { path: "/login", element: <Login /> },
+  { path: "/login", element: <Login />, errorElement: <RouteError /> },
   {
     path: "/",
     element: <AppShell />,
+    errorElement: <RouteError />,
     children: [
-      { index: true, element: <Dashboard /> },
-      { path: "migrations/new", element: <NewMigrationRedirect /> },
       {
-        path: "migrations/:id",
-        element: <WizardShell />,
+        // A page that breaks leaves the frame around it alone.
+        errorElement: <RouteError />,
         children: [
-          { path: "mode", element: <StepMode /> },
-          { path: "from-to", element: <StepFromTo /> },
-          { path: "connect/:side", element: <StepConnect /> },
-          { path: "scope", element: <StepScope /> },
-          { path: "review", element: <StepReview /> },
-          { path: "run", element: <StepRun /> },
+          { index: true, element: <Dashboard /> },
+          { path: "migrations/new", element: <NewMigrationRedirect /> },
+          {
+            path: "migrations/:id",
+            element: <WizardShell />,
+            children: [
+              { index: true, element: <ResumeStep /> },
+              { path: "mode", element: <StepMode /> },
+              { path: "from-to", element: <StepFromTo /> },
+              { path: "connect/:side", element: <StepConnect /> },
+              { path: "scope", element: <StepScope /> },
+              { path: "review", element: <StepReview /> },
+              { path: "run", element: <StepRun /> },
+            ],
+          },
+          { path: "migrations/:id/results", element: <Results /> },
         ],
       },
-      { path: "migrations/:id/results", element: <Results /> },
     ],
   },
 ]);

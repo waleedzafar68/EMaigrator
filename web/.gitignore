@@ -10,8 +10,6 @@ dist-ssr
 
 # TypeScript incremental / project-reference build artifacts
 *.tsbuildinfo
-vite.config.js
-vite.config.d.ts
 
 # Playwright artifacts
 test-results/

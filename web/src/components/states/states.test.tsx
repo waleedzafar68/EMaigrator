@@ -27,7 +27,7 @@ describe("global states", () => {
   });
 
   it("ReconnectingIndicator only renders while reconnecting", () => {
-    const { rerender, queryByText } = render(<ReconnectingIndicator state="connected" />);
+    const { rerender, queryByText } = render(<ReconnectingIndicator state="live" />);
     expect(queryByText(/reconnecting/i)).toBeNull();
     rerender(<ReconnectingIndicator state="reconnecting" />);
     expect(queryByText(/reconnecting/i)).not.toBeNull();

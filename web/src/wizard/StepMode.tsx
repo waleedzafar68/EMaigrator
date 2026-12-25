@@ -3,7 +3,7 @@ import { useNavigate, useOutletContext } from "react-router-dom";
 import { Check, Mail, Wrench } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { setMode } from "../api/migrations";
-import type { MigrationDto, MigrationMode } from "../api/types";
+import type { Migration, MigrationMode } from "../api/types";
 import { Button } from "../components/ui/button";
 
 const MODES: { id: MigrationMode; title: string; blurb: string; Icon: LucideIcon }[] = [
@@ -22,7 +22,7 @@ const MODES: { id: MigrationMode; title: string; blurb: string; Icon: LucideIcon
 ];
 
 export function StepMode() {
-  const { migration } = useOutletContext<{ migration: MigrationDto }>();
+  const { migration } = useOutletContext<{ migration: Migration }>();
   const navigate = useNavigate();
   const [selected, setSelected] = useState<MigrationMode | null>(null);
   const [saving, setSaving] = useState(false);

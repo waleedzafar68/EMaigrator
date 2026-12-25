@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useOutletContext, useParams } from "react-router-dom";
 import { CheckCircle2, Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
-import type { AuthMethod, ConnectionSide, ConnectionTestResult, MigrationDto, ProviderId } from "../api/types";
+import type { AuthMethod, ConnectionSide, ConnectionTestResult, Migration, ProviderId } from "../api/types";
 import { putConnection, testConnection } from "../api/migrations";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { errorAlertProps } from "../components/states/fromApiError";
 import { imapDefaults, workmailHost, WORKMAIL_REGIONS, type WorkmailRegion } from "./connectPresets";
 
 const selectClass =
@@ -61,7 +62,7 @@ function OAuthGuide({ provider }: { provider: ProviderId }) {
 
 export function StepConnect() {
   const { side = "from" } = useParams<{ side: ConnectionSide }>();
-  const { migration } = useOutletContext<{ migration: MigrationDto }>();
+  const { migration } = useOutletContext<{ migration: Migration }>();
   const navigate = useNavigate();
   const provider = (side === "from" ? migration.from : migration.to) as ProviderId;
 
@@ -73,6 +74,7 @@ export function StepConnect() {
   const [clientId, setClientId] = useState("");
   const [secret, setSecret] = useState("");
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [testing, setTesting] = useState(false);
 
   const effectiveHost = useMemo(
@@ -95,19 +97,14 @@ export function StepConnect() {
   async function onTest() {
     setTesting(true);
     setResult(null);
+    setError(null);
     try {
       // The API shapes `secret` into the connector's bundle key per auth method, so we send the raw
       // credential: the IMAP password, the Graph client-secret value, or the full Gmail SA-JSON contents.
       await putConnection(migration.id, side, { auth, settings: settingsFor(), secret });
       setResult(await testConnection(migration.id, side));
     } catch (e) {
-      setResult({
-        ok: false,
-        folderCount: 0,
-        messageCount: 0,
-        errorCode: null,
-        rawDetail: e instanceof Error ? e.message : "Unexpected error",
-      });
+      setError(e);
     } finally {
       setTesting(false);
     }
@@ -210,16 +207,20 @@ export function StepConnect() {
 
       {result?.ok ? (
         <p role="status" className="inline-flex items-center gap-1.5 text-success">
-          <CheckCircle2 size={16} aria-hidden /> Connected — found {result.folderCount} folders, {result.messageCount.toLocaleString()} messages.
+          <CheckCircle2 size={16} aria-hidden /> Connected — found{" "}
+          {result.messageCount === null
+            ? `at least ${result.folderCount.toLocaleString()} folders.`
+            : `${result.folderCount.toLocaleString()} folders, ${result.messageCount.toLocaleString()} messages.`}
         </p>
       ) : null}
       {result && !result.ok ? (
         <ErrorAlert
           message={failure.message}
           helpLabel={failure.helpLabel} helpHref={failure.helpHref}
-          technicalDetail={`${result.errorCode ?? ""} ${result.rawDetail ?? ""}`.trim()}
+          technicalDetail={result.error && `${result.error.code} ${result.error.detail}`}
         />
       ) : null}
+      {error ? <ErrorAlert {...errorAlertProps(error)} /> : null}
 
       <Button type="button" disabled={!result?.ok} onClick={onContinue} className="block">
         Continue

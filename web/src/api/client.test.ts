@@ -1,16 +1,31 @@
+import { createElement } from "react";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ErrorAlert } from "../components/ErrorAlert";
+import { errorAlertProps } from "../components/states/fromApiError";
 import { ApiError, apiFetch } from "./client";
+
+const JSON_TYPE = { "Content-Type": "application/json" };
+const answers = (body: BodyInit | null, init?: ResponseInit) =>
+  vi.stubGlobal("fetch", vi.fn().mockImplementation(() => Promise.resolve(new Response(body, init))));
+
+async function refusal(work: Promise<unknown>): Promise<ApiError> {
+  const error = await work.then(() => null, (e: unknown) => e);
+  expect(error).toBeInstanceOf(ApiError);
+  return error as ApiError;
+}
 
 describe("apiFetch", () => {
   beforeEach(() => localStorage.clear());
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
   it("calls /api/v1 with credentials include and parses JSON", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ id: "m1", status: "Draft" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
+      new Response(JSON.stringify({ id: "m1", status: "Draft" }), { status: 200, headers: JSON_TYPE }),
     );
     vi.stubGlobal("fetch", fetchMock);
     const out = await apiFetch<{ id: string; status: string }>("/migrations/m1");
@@ -20,27 +35,90 @@ describe("apiFetch", () => {
     expect(init.credentials).toBe("include");
   });
 
-  it("maps a non-2xx response to ApiError with trace id", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({ message: "We couldn't sign in.", errorCode: "AUTH_FAILED", traceId: "4f9c-21a8" }),
-          { status: 401, headers: { "Content-Type": "application/json", "X-Trace-Id": "4f9c-21a8" } },
-        ),
-      ),
+  it("g66_the_server_text_and_fields_reach_the_user", async () => {
+    const row = "duplicate source mailbox 'a@old.com' at row 3.";
+    answers(
+      JSON.stringify({ code: "INVALID_CSV", message: "The file has mistakes.", traceId: "4f9c21a8", fields: { pairs: [row] } }),
+      { status: 400, headers: JSON_TYPE },
     );
-    await expect(apiFetch("/migrations/m1")).rejects.toMatchObject({
-      status: 401,
-      code: "AUTH_FAILED",
-      traceId: "4f9c-21a8",
-    } satisfies Partial<ApiError>);
+    const refused = await refusal(apiFetch("/migrations/m1/scope"));
+    expect(refused).toMatchObject({
+      status: 400, code: "INVALID_CSV", message: "The file has mistakes.", traceId: "4f9c21a8",
+      fields: { pairs: [row] }, jobStatus: null, retryAfter: null,
+    });
+    render(createElement(ErrorAlert, errorAlertProps(refused)));
+    expect(screen.getByRole("alert")).toHaveTextContent("The file has mistakes.");
+    expect(screen.getByRole("listitem")).toHaveTextContent(row);
+    await userEvent.click(screen.getByRole("button", { name: "Technical details" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("4f9c21a8");
+
+    answers("<html><h1>502 Bad Gateway</h1></html>", { status: 502, headers: { "Content-Type": "text/html" } });
+    expect(await refusal(apiFetch("/migrations"))).toMatchObject({
+      status: 502, code: null, message: "The server gave an answer we cannot read (502).", fields: {},
+    });
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    expect(await refusal(apiFetch("/migrations"))).toMatchObject({
+      status: 0, code: null, message: "The server cannot be reached.",
+    });
+  });
+
+  it("reads the job status of a 409 and the wait of a 429", async () => {
+    const body = { code: "INVALID_STATE", message: "This job is Running.", traceId: "1", status: "Running" };
+    answers(JSON.stringify(body), { status: 409 });
+    expect(await refusal(apiFetch("/x"))).toMatchObject({ jobStatus: "Running", retryAfter: null });
+    answers(JSON.stringify({ code: "RATE_LIMITED", message: "Too many tries.", traceId: "1" }), {
+      status: 429, headers: { "Retry-After": "42" },
+    });
+    expect(await refusal(apiFetch("/x"))).toMatchObject({ jobStatus: null, retryAfter: 42 });
+  });
+
+  it.each([
+    ["no body", null, 500],
+    ["another shape", '{"error":"no"}', 400],
+    ["a part of the shape", '{"code":"INTERNAL","traceId":"1"}', 500],
+    ["a list", "[]", 400],
+    ["null", "null", 400],
+    ["half a body", '{"code":"INTERNAL",', 500],
+    ["a page in place of the data", "<!doctype html>", 200],
+  ])("says so when an answer cannot be read: %s", async (_, body, status) => {
+    answers(body, { status, headers: { "X-Trace-Id": "77aa" } });
+    expect(await refusal(apiFetch("/x"))).toMatchObject({
+      status, code: null, traceId: "77aa", message: `The server gave an answer we cannot read (${status}).`,
+    });
+  });
+
+  it("says that the server is away when the connection breaks inside an answer", async () => {
+    const body = new ReadableStream({ start: (stream) => stream.error(new TypeError("network error")) });
+    answers(body, { status: 200 });
+    expect(await refusal(apiFetch("/x"))).toMatchObject({ status: 0, message: "The server cannot be reached." });
+  });
+
+  it("passes an abort of the caller on as it is", async () => {
+    vi.stubGlobal("fetch", vi.fn((_: string, init: RequestInit) => {
+      init.signal?.throwIfAborted();
+      return Promise.reject(new Error("not aborted"));
+    }));
+    const work = apiFetch("/x", { signal: AbortSignal.abort() });
+    await expect(work).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("names the type of a text body, and leaves that of a form to the browser", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })));
+    vi.stubGlobal("fetch", fetchMock);
+    const typeOf = async (body?: BodyInit) => {
+      await apiFetch("/x", { method: "PUT", body });
+      return new Headers(fetchMock.mock.lastCall?.[1].headers).get("Content-Type");
+    };
+    expect(await typeOf("{}")).toBe("application/json");
+    expect(await typeOf(new FormData())).toBeNull();
+    expect(await typeOf()).toBeNull();
   });
 
   it("never touches localStorage for auth", async () => {
     const setItem = vi.spyOn(Storage.prototype, "setItem");
     const getItem = vi.spyOn(Storage.prototype, "getItem");
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+    answers("{}", { status: 200 });
     await apiFetch("/migrations");
     expect(setItem).not.toHaveBeenCalledWith(expect.stringMatching(/token|auth|jwt/i), expect.anything());
     expect(getItem).not.toHaveBeenCalledWith(expect.stringMatching(/token|auth|jwt/i));

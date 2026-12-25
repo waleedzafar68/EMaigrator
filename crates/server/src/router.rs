@@ -18,6 +18,7 @@ use crate::{
     headers::protect,
     health,
     openapi::{Document, document},
+    web,
 };
 
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -35,7 +36,8 @@ pub fn router(state: AppState) -> Router {
     let (routes, _) = api().split_for_parts();
     let routes = routes
         .route("/openapi.json", get(document))
-        .layer(Extension(health::Last::default()));
+        .layer(Extension(health::Last::default()))
+        .fallback(web::page::<web::WebApp>);
     layers(routes.with_state(state), &settings)
 }
 
