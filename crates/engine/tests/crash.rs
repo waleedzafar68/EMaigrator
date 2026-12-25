@@ -38,7 +38,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, unbounded_channel},
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -105,8 +105,11 @@ async fn child_worker() {
     let engine = engine_with(store(&pool).await, ends.clone(), settings, timing);
     println!("up");
     let ended = engine.run_job(job, CancellationToken::new()).await;
-    // The job may be over before this process begins. Every other error is a fault.
-    let is_over = matches!(ended, Ok(_) | Err(StoreError::InvalidState(_)));
+    // The job may be over before this process begins. Every other answer is a fault.
+    let is_over = matches!(
+        ended,
+        Ok(JobStatus::Completed) | Err(StoreError::InvalidState(JobStatus::Completed))
+    );
     assert!(is_over, "{ended:?}");
     // The last crash point: the job is committed.
     ends.stop("end").await;
@@ -544,8 +547,12 @@ async fn killed_at_random_moments_every_message_arrives_once() {
 
 /// Stops a worker that has message 6 in its hands and wakes it when the next worker has claimed the
 /// mailbox. What the sleeper had written then, what it has written at the end, and `totals`.
+/// `end_lease`: the test ends the lease of the sleeper, else its time does.
 #[cfg(unix)]
-async fn freeze(more: &[(&str, &str)]) -> ((i64, i64), (i64, i64), (i64, i64, i64)) {
+async fn freeze(
+    more: &[(&str, &str)],
+    end_lease: bool,
+) -> ((i64, i64), (i64, i64), (i64, i64, i64)) {
     let (db, job) = one_job().await;
     let more = [&[(STOP_AT, "entry:6")], more].concat();
     let mut worker = Worker::start(&db, 0, 20, &more);
@@ -554,6 +561,7 @@ async fn freeze(more: &[(&str, &str)]) -> ((i64, i64), (i64, i64), (i64, i64, i6
     // transaction after 30 s. That is a test of its own in `queue.rs`, so here it sleeps outside of one.
     let open = "select query from pg_stat_activity where datname = current_database()
                 and backend_type = 'client backend' and xact_start is not null and pid <> pg_backend_pid()";
+    let since = Instant::now();
     loop {
         worker.signal("-STOP");
         sleep(ms(20)).await;
@@ -562,8 +570,16 @@ async fn freeze(more: &[(&str, &str)]) -> ((i64, i64), (i64, i64), (i64, i64, i6
             break;
         };
         println!("stopped inside a transaction, once more: {query}");
+        assert!(
+            since.elapsed() < ms(30_000),
+            "for 30 s the worker was inside a transaction at every stop: {query}"
+        );
         worker.signal("-CONT");
         sleep(ms(10)).await;
+    }
+    if end_lease {
+        let end = sqlx::query("update work set lease_until = now()").execute(&db.pool);
+        end.await.unwrap();
     }
     go(&db.pool).await;
 
@@ -594,7 +610,7 @@ async fn freeze(more: &[(&str, &str)]) -> ((i64, i64), (i64, i64), (i64, i64, i6
 #[cfg(unix)]
 #[tokio::test]
 async fn a_frozen_worker_writes_nothing_after_waking() {
-    let (before, after, totals) = freeze(&[]).await;
+    let (before, after, totals) = freeze(&[], false).await;
     assert_eq!((before, after), ((5, 5), (5, 5)));
     assert_eq!(totals, (20, 20, 0));
 }
@@ -603,7 +619,8 @@ async fn a_frozen_worker_writes_nothing_after_waking() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_worker_that_missed_the_end_of_its_lease_files_nothing() {
-    let (before, after, totals) = freeze(&[(LEASE, "5000"), (GUARD, "3600000")]).await;
+    // The lease is long, so that it cannot end before the worker is frozen.
+    let (before, after, totals) = freeze(&[(LEASE, "60000"), (GUARD, "3600000")], true).await;
     // It was awake and made a draft. The ledger did not take its id, so nothing was filed.
     assert_eq!((before, after), ((5, 5), (6, 5)));
     assert_eq!(totals, (20, 20, 1));

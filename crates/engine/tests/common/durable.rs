@@ -34,8 +34,8 @@ pub struct Durable {
     pub writer: String,
     /// The process prints `at <point>` here and goes no further before `go`.
     pub stop_at: Option<String>,
-    /// What each message takes: one third before the draft, one before the ledger has its id, one before
-    /// it is filed.
+    /// What each message takes: one quarter before the draft, one before the ledger has its id, one before
+    /// it is filed, and one before the engine knows that.
     pub delay: Duration,
     /// Ignores `Attempt::Repeat` and lists nothing.
     pub blind: bool,
@@ -225,7 +225,7 @@ impl MailDestination for Mailbox {
         let (ends, n) = (&self.ends, &request.meta.at.0);
         let key = request.key.to_hex();
         ends.stop(&format!("entry:{n}")).await;
-        sleep(ends.delay / 3).await;
+        sleep(ends.delay / 4).await;
         if let Attempt::Repeat { draft } = &request.attempt
             && !ends.blind
         {
@@ -257,10 +257,10 @@ impl MailDestination for Mailbox {
             .bind(&ends.writer);
         draft.execute(&ends.pool).await.unwrap();
         ends.stop(&format!("drafted:{n}")).await;
-        sleep(ends.delay / 3).await;
+        sleep(ends.delay / 4).await;
         journal.draft_created(&id).await?;
         ends.stop(&format!("noted:{n}")).await;
-        sleep(ends.delay / 3).await;
+        sleep(ends.delay / 4).await;
         let file = "update outside.mail set folder = $2, key = $3 where id = $1";
         let file = sqlx::query(file).bind(&id.0).bind(&to.native).bind(&key);
         let filed = file.execute(&ends.pool).await.unwrap().rows_affected();
@@ -269,6 +269,7 @@ impl MailDestination for Mailbox {
             "somebody deleted the draft of a write in progress"
         );
         ends.stop(&format!("filed:{n}")).await;
+        sleep(ends.delay / 4).await;
         Ok(Written::Created(id))
     }
 
