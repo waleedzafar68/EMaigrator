@@ -68,6 +68,7 @@ impl From<Account> for String {
 pub struct InvalidAccount;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
     Imap,
@@ -76,6 +77,7 @@ pub enum ProviderId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum AuthMethod {
     ImapBasic,
     GraphAppOAuth,
@@ -90,6 +92,7 @@ impl AuthMethod {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(as = ConnectionSide))]
 #[serde(rename_all = "lowercase")]
 pub enum Side {
     From,

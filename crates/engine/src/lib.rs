@@ -27,7 +27,7 @@ pub use mail::{Mail, Mailer};
 pub use results::{AuditFilter, AuditRow};
 #[doc(hidden)]
 pub use retention::sweep;
-pub use runner::Engine;
+pub use runner::{Engine, sql_state};
 #[doc(hidden)]
 pub use runner::{LeaseGuard, Rate, Timing, elapsed};
 pub use secrets::{KeyWrapper, MissingSecret, SecretError, key_wrapper, open, seal};

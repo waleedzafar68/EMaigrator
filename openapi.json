@@ -1,0 +1,1790 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "EMaigrator",
+    "description": "The API of the web app.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "v1"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Database, schema and key are fine.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/live": {
+      "get": {
+        "summary": "The process answers.",
+        "operationId": "live",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiErrorBody": {
+        "type": "object",
+        "description": "Every answer that is not 2xx.",
+        "required": [
+          "code",
+          "message",
+          "traceId"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode"
+          },
+          "fields": {
+            "type": "object",
+            "description": "Only with `VALIDATION_FAILED`, `INVALID_CSV` and `UNRESOLVED_ISSUES`.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus",
+            "description": "Only with `INVALID_STATE`."
+          },
+          "traceId": {
+            "type": "string",
+            "description": "Also in the header `X-Trace-Id`, and in the log."
+          }
+        }
+      },
+      "ApproveRequest": {
+        "type": "object",
+        "description": "One entry for every issue whose `options` is not empty, or 409 `UNRESOLVED_ISSUES`.",
+        "required": [
+          "resolutions"
+        ],
+        "properties": {
+          "resolutions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IssueAnswer"
+            }
+          }
+        }
+      },
+      "AuditEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "mailboxId",
+          "subject",
+          "messageId",
+          "date",
+          "sourceFolder",
+          "destFolder",
+          "status",
+          "sizeBytes",
+          "error"
+        ],
+        "properties": {
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "destFolder": {
+            "$ref": "#/components/schemas/FolderPath"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Explained"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "mailboxId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "messageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sizeBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "sourceFolder": {
+            "$ref": "#/components/schemas/FolderPath"
+          },
+          "status": {
+            "$ref": "#/components/schemas/LedgerStatus"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuthMethod": {
+        "type": "string",
+        "enum": [
+          "ImapBasic",
+          "GraphAppOAuth",
+          "GmailServiceAccountDwd",
+          "WorkMailImpersonation"
+        ]
+      },
+      "ConnectionRequest": {
+        "type": "object",
+        "description": "Keys of `settings`: `preset` (`workmail` or `custom`), `region`, `host`, `port`, `security`, `tenantId`, `clientId`, `accountEmail`.",
+        "required": [
+          "auth",
+          "settings"
+        ],
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/AuthMethod"
+          },
+          "secret": {
+            "type": "string"
+          },
+          "settings": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ConnectionSide": {
+        "type": "string",
+        "enum": [
+          "from",
+          "to"
+        ]
+      },
+      "ConnectionTestResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "folderCount",
+          "messageCount",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Explained"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "folderCount": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "messageCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`null`: not all was counted in time. The page then says \"at least\" before `folderCount`.",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ConnectionView": {
+        "type": "object",
+        "required": [
+          "provider",
+          "auth",
+          "settings",
+          "hasSecret",
+          "testedAt",
+          "testOk",
+          "testError"
+        ],
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/AuthMethod"
+          },
+          "hasSecret": {
+            "type": "boolean"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ProviderId"
+          },
+          "settings": {
+            "type": "object",
+            "description": "Never a secret.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "testError": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Explained"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "testOk": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "testedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "Connections": {
+        "type": "object",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "Counts": {
+        "type": "object",
+        "required": [
+          "total",
+          "migrated",
+          "skipped",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "migrated": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "VALIDATION_FAILED",
+          "INVALID_JSON",
+          "INVALID_CSV",
+          "INVALID_SIDE",
+          "INVALID_FORMAT",
+          "UNAUTHENTICATED",
+          "INVALID_CREDENTIALS",
+          "REGISTRATION_CLOSED",
+          "FORBIDDEN",
+          "NOT_FOUND",
+          "INVALID_STATE",
+          "DATA_DELETED",
+          "CONNECTION_NOT_TESTED",
+          "NO_MAILBOXES",
+          "UNRESOLVED_ISSUES",
+          "EMAIL_TAKEN",
+          "TOO_LARGE",
+          "RATE_LIMITED",
+          "INTERNAL"
+        ]
+      },
+      "Estimate": {
+        "type": "object",
+        "required": [
+          "mailboxCount",
+          "folderCount",
+          "messageCount",
+          "totalBytes",
+          "estimatedDurationSeconds"
+        ],
+        "properties": {
+          "estimatedDurationSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "folderCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Folders with `selectable` true.",
+            "minimum": 0
+          },
+          "mailboxCount": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "messageCount": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "totalBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "Explained": {
+        "type": "object",
+        "description": "What a mail server's refusal means.",
+        "required": [
+          "code",
+          "detail",
+          "diagnosis",
+          "suggestion",
+          "helpUrl"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "A public code of the error catalogue, or `UNKNOWN_ERROR`."
+          },
+          "detail": {
+            "type": "string",
+            "description": "The sanitised signature, for example `graph:403:ErrorAccessDenied`."
+          },
+          "diagnosis": {
+            "type": "string"
+          },
+          "helpUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suggestion": {
+            "type": "string"
+          }
+        }
+      },
+      "Failures": {
+        "type": "object",
+        "required": [
+          "error",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "error": {
+            "$ref": "#/components/schemas/Explained"
+          }
+        }
+      },
+      "FolderPath": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Ordered segments. Stored and sent as a JSON list, never as joined text (CORE-NEW-8)."
+      },
+      "FolderResult": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Counts"
+          },
+          {
+            "type": "object",
+            "required": [
+              "mailboxId",
+              "source",
+              "dest",
+              "sourceCount",
+              "destFound",
+              "destMissing",
+              "error"
+            ],
+            "properties": {
+              "dest": {
+                "$ref": "#/components/schemas/FolderPath"
+              },
+              "destFound": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              },
+              "destMissing": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              },
+              "error": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Explained",
+                    "description": "The source refused to list this folder, so its mail is not copied."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "mailboxId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "source": {
+                "$ref": "#/components/schemas/FolderPath"
+              },
+              "sourceCount": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "The three are `null` until the folder is verified."
+              }
+            }
+          }
+        ]
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "InviteRequest": {
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          }
+        }
+      },
+      "InviteResponse": {
+        "type": "object",
+        "required": [
+          "link",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "link": {
+            "type": "string"
+          }
+        }
+      },
+      "IssueAnswer": {
+        "type": "object",
+        "required": [
+          "issueId",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RemediationAction"
+          },
+          "issueId": {
+            "type": "string"
+          },
+          "newName": {
+            "type": "string"
+          }
+        }
+      },
+      "IssueType": {
+        "type": "string",
+        "enum": [
+          "FolderTooDeep",
+          "IllegalFolderName",
+          "FolderPathTooLong",
+          "ReservedFolderName",
+          "FolderCollision",
+          "MessageTooLarge",
+          "MessageLarge",
+          "MissingCapability",
+          "SlowRun",
+          "ScopeNotFound",
+          "FolderNotRead"
+        ]
+      },
+      "JobStatus": {
+        "type": "string",
+        "enum": [
+          "Draft",
+          "PreFlight",
+          "AwaitingApproval",
+          "Running",
+          "Paused",
+          "Completed",
+          "Partial",
+          "Failed",
+          "Cancelled"
+        ]
+      },
+      "LedgerStatus": {
+        "type": "string",
+        "enum": [
+          "Pending",
+          "Writing",
+          "Migrated",
+          "Skipped",
+          "Failed"
+        ]
+      },
+      "LoginRequest": {
+        "type": "object",
+        "required": [
+          "email",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "MailboxPair": {
+        "type": "object",
+        "required": [
+          "sourceMailbox",
+          "destMailbox"
+        ],
+        "properties": {
+          "destMailbox": {
+            "type": "string"
+          },
+          "sourceMailbox": {
+            "type": "string"
+          },
+          "sourceSecret": {
+            "type": "string"
+          }
+        }
+      },
+      "MailboxProgress": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Counts"
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "source",
+              "dest",
+              "status",
+              "currentFolder",
+              "msgPerMin",
+              "throttledUntil",
+              "startedAt",
+              "finishedAt",
+              "error"
+            ],
+            "properties": {
+              "currentFolder": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/FolderPath"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "dest": {
+                "type": "string"
+              },
+              "error": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Explained"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "finishedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "msgPerMin": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "source": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "status": {
+                "$ref": "#/components/schemas/MailboxStatus"
+              },
+              "throttledUntil": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          }
+        ]
+      },
+      "MailboxStatus": {
+        "type": "string",
+        "enum": [
+          "Pending",
+          "Running",
+          "Completed",
+          "Partial",
+          "Failed",
+          "Cancelled"
+        ]
+      },
+      "Me": {
+        "type": "object",
+        "required": [
+          "id",
+          "tenantId",
+          "email",
+          "isAdmin"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "isAdmin": {
+            "type": "boolean"
+          },
+          "tenantId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Migration": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "mode",
+          "wizardStep",
+          "from",
+          "to",
+          "isBatch",
+          "mailboxCount",
+          "includeFolders",
+          "excludeFolders",
+          "since",
+          "before",
+          "storeSubjects",
+          "keepSecretsUntil",
+          "connections",
+          "progress",
+          "error",
+          "createdAt",
+          "startedAt",
+          "finishedAt",
+          "dataDeletedAt"
+        ],
+        "properties": {
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "connections": {
+            "$ref": "#/components/schemas/Connections"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dataDeletedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Not `null`: no re-run, no reconcile."
+          },
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Explained"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "excludeFolders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderPath"
+            }
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "from": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProviderId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "includeFolders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderPath"
+            }
+          },
+          "isBatch": {
+            "type": "boolean"
+          },
+          "keepSecretsUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "mailboxCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/MigrationMode"
+          },
+          "progress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Progress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          },
+          "storeSubjects": {
+            "type": "boolean"
+          },
+          "to": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProviderId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wizardStep": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "MigrationMode": {
+        "type": "string",
+        "enum": [
+          "migrate",
+          "reconcile"
+        ]
+      },
+      "PageOf_AuditEntry": {
+        "type": "object",
+        "description": "Lists: `?after=<nextAfter>&limit=<1..500>`.",
+        "required": [
+          "items",
+          "nextAfter"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "mailboxId",
+                "subject",
+                "messageId",
+                "date",
+                "sourceFolder",
+                "destFolder",
+                "status",
+                "sizeBytes",
+                "error"
+              ],
+              "properties": {
+                "date": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "destFolder": {
+                  "$ref": "#/components/schemas/FolderPath"
+                },
+                "error": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Explained"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "mailboxId": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "messageId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sizeBytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64"
+                },
+                "sourceFolder": {
+                  "$ref": "#/components/schemas/FolderPath"
+                },
+                "status": {
+                  "$ref": "#/components/schemas/LedgerStatus"
+                },
+                "subject": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "nextAfter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PageOf_Migration": {
+        "type": "object",
+        "description": "Lists: `?after=<nextAfter>&limit=<1..500>`.",
+        "required": [
+          "items",
+          "nextAfter"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "status",
+                "mode",
+                "wizardStep",
+                "from",
+                "to",
+                "isBatch",
+                "mailboxCount",
+                "includeFolders",
+                "excludeFolders",
+                "since",
+                "before",
+                "storeSubjects",
+                "keepSecretsUntil",
+                "connections",
+                "progress",
+                "error",
+                "createdAt",
+                "startedAt",
+                "finishedAt",
+                "dataDeletedAt"
+              ],
+              "properties": {
+                "before": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "connections": {
+                  "$ref": "#/components/schemas/Connections"
+                },
+                "createdAt": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "dataDeletedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time",
+                  "description": "Not `null`: no re-run, no reconcile."
+                },
+                "error": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Explained"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "excludeFolders": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FolderPath"
+                  }
+                },
+                "finishedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "from": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ProviderId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "includeFolders": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FolderPath"
+                  }
+                },
+                "isBatch": {
+                  "type": "boolean"
+                },
+                "keepSecretsUntil": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "mailboxCount": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "mode": {
+                  "$ref": "#/components/schemas/MigrationMode"
+                },
+                "progress": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Progress"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "since": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "startedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "status": {
+                  "$ref": "#/components/schemas/JobStatus"
+                },
+                "storeSubjects": {
+                  "type": "boolean"
+                },
+                "to": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ProviderId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wizardStep": {
+                  "type": "integer",
+                  "format": "int32"
+                }
+              }
+            }
+          },
+          "nextAfter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PreflightEnd": {
+        "type": "string",
+        "enum": [
+          "done",
+          "failed"
+        ]
+      },
+      "PreflightEvent": {
+        "type": "object",
+        "required": [
+          "migrationId",
+          "state",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Explained"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "migrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PreflightEnd"
+          }
+        }
+      },
+      "PreflightIssue": {
+        "type": "object",
+        "required": [
+          "id",
+          "issueType",
+          "severity",
+          "mailboxId",
+          "path",
+          "count",
+          "recommendedAction",
+          "options",
+          "description"
+        ],
+        "properties": {
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "`i1`, `i2`, ... within one plan."
+          },
+          "issueType": {
+            "$ref": "#/components/schemas/IssueType"
+          },
+          "mailboxId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Nil in issues from `resolve_destinations`, which does not know the mailbox. The caller sets it."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemediationAction"
+            },
+            "description": "Not empty: the user must choose one before the run may start."
+          },
+          "path": {
+            "$ref": "#/components/schemas/FolderPath",
+            "description": "Empty when the issue is about the whole mailbox."
+          },
+          "recommendedAction": {
+            "$ref": "#/components/schemas/RemediationAction"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          }
+        }
+      },
+      "PreflightPlan": {
+        "type": "object",
+        "required": [
+          "scanning",
+          "issues",
+          "estimate"
+        ],
+        "properties": {
+          "estimate": {
+            "$ref": "#/components/schemas/Estimate"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreflightIssue"
+            }
+          },
+          "scanning": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Progress": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Counts"
+          },
+          {
+            "type": "object",
+            "required": [
+              "percent",
+              "msgPerMin",
+              "throttled",
+              "reconcile"
+            ],
+            "properties": {
+              "msgPerMin": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "percent": {
+                "type": "number",
+                "format": "double",
+                "description": "floor((migrated + skipped + failed) * 1000 / total) / 10, and 0 when total is 0."
+              },
+              "reconcile": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReconcileProgress",
+                    "description": "Only in mode `reconcile`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "throttled": {
+                "type": "boolean"
+              }
+            }
+          }
+        ]
+      },
+      "ProgressEvent": {
+        "type": "object",
+        "required": [
+          "migrationId",
+          "mode",
+          "progress",
+          "mailbox"
+        ],
+        "properties": {
+          "mailbox": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MailboxProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "migrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/MigrationMode"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/Progress"
+          }
+        }
+      },
+      "ProviderCapability": {
+        "type": "object",
+        "required": [
+          "id",
+          "canBeSource",
+          "canBeDestination",
+          "canBatch",
+          "supportedAuth"
+        ],
+        "properties": {
+          "canBatch": {
+            "type": "boolean"
+          },
+          "canBeDestination": {
+            "type": "boolean"
+          },
+          "canBeSource": {
+            "type": "boolean"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ProviderId"
+          },
+          "supportedAuth": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuthMethod"
+            }
+          }
+        }
+      },
+      "ProviderId": {
+        "type": "string",
+        "enum": [
+          "imap",
+          "graph",
+          "gmail"
+        ]
+      },
+      "ReconcileProgress": {
+        "type": "object",
+        "required": [
+          "foldersDone",
+          "folderTotal",
+          "copied",
+          "backfilled",
+          "skipped"
+        ],
+        "properties": {
+          "backfilled": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "copied": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "folderTotal": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "foldersDone": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RegisterRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "email",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "organizationName": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "RemediationAction": {
+        "type": "string",
+        "enum": [
+          "None",
+          "RetryWithBackoff",
+          "FlattenFolder",
+          "SanitizeFolderName",
+          "RenameFolder",
+          "MergeFolder",
+          "SkipMessage"
+        ]
+      },
+      "ResetConfirm": {
+        "type": "object",
+        "required": [
+          "code",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "ResetRequest": {
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          }
+        }
+      },
+      "Results": {
+        "type": "object",
+        "required": [
+          "status",
+          "counts",
+          "folders",
+          "matched",
+          "failures",
+          "durationSeconds",
+          "logDeletesAt"
+        ],
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "durationSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Failures"
+            }
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderResult"
+            }
+          },
+          "logDeletesAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "matched": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`null` until every folder is verified. Show a tick only for `true`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        }
+      },
+      "ScopeRequest": {
+        "type": "object",
+        "required": [
+          "isBatch",
+          "pairs"
+        ],
+        "properties": {
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "excludeFolders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderPath"
+            }
+          },
+          "includeFolders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderPath"
+            }
+          },
+          "isBatch": {
+            "type": "boolean"
+          },
+          "keepSecretsUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "pairs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MailboxPair"
+            }
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "sourceConnection": {
+            "$ref": "#/components/schemas/SourceConnection",
+            "description": "`connections.from` as the page showed it when the passwords were typed. Needed with a `sourceSecret`."
+          },
+          "storeSubjects": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SessionExpired": {
+        "type": "object"
+      },
+      "SetEndpointsRequest": {
+        "type": "object",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/ProviderId"
+          },
+          "to": {
+            "$ref": "#/components/schemas/ProviderId"
+          }
+        }
+      },
+      "SetModeRequest": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/MigrationMode"
+          }
+        }
+      },
+      "Severity": {
+        "type": "string",
+        "enum": [
+          "Info",
+          "Warning",
+          "Blocker"
+        ]
+      },
+      "Snapshot": {
+        "type": "object",
+        "required": [
+          "migrations"
+        ],
+        "properties": {
+          "migrations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SnapshotMigration"
+            }
+          }
+        }
+      },
+      "SnapshotMigration": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "mode",
+          "progress"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/MigrationMode"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/Progress"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        }
+      },
+      "SourceConnection": {
+        "type": "object",
+        "required": [
+          "auth",
+          "settings"
+        ],
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/AuthMethod"
+          },
+          "settings": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "StatusEvent": {
+        "type": "object",
+        "required": [
+          "migrationId",
+          "status"
+        ],
+        "properties": {
+          "migrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        }
+      },
+      "StreamEvents": {
+        "type": "object",
+        "description": "The name of each event, and its data.",
+        "required": [
+          "snapshot",
+          "progress",
+          "status",
+          "preflight",
+          "session-expired"
+        ],
+        "properties": {
+          "preflight": {
+            "$ref": "#/components/schemas/PreflightEvent"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/ProgressEvent"
+          },
+          "session-expired": {
+            "$ref": "#/components/schemas/SessionExpired"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/Snapshot"
+          },
+          "status": {
+            "$ref": "#/components/schemas/StatusEvent"
+          }
+        }
+      }
+    }
+  }
+}

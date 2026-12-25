@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 const SECRET_SCAN: &str = r#"docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --config /repo/.gitleaks.toml --redact --no-banner"#;
 
 /// The jobs of `ci.yml`, each with a command it must run. The eleventh job, `advisories`, has a workflow of
-/// its own. `None`: 05.1 and 07.1 replace the step of that job.
+/// its own. `None`: 07.1 replaces the step of that job.
 const CI_JOBS: [(&str, Option<&str>); 10] = [
     ("fmt", Some("cargo fmt --all --check")),
     (
@@ -15,7 +15,7 @@ const CI_JOBS: [(&str, Option<&str>); 10] = [
     ("test", Some("scripts/findings-check.sh")),
     ("contract-sql", Some("scripts/contract-sql.sh")),
     ("web", Some("npm run scan:bundle")),
-    ("openapi-drift", None),
+    ("openapi-drift", Some("scripts/openapi.sh")),
     (
         "licences",
         Some("cargo deny --all-features --locked check bans licenses sources"),
@@ -82,6 +82,12 @@ fn every_job_of_the_contract_exists() {
     assert!(
         runs(&job("ci.yml", "contract-sql"), check),
         "job contract-sql does not run {check}"
+    );
+    // The script alone only writes the file.
+    let check = "git diff --exit-code";
+    assert!(
+        runs(&job("ci.yml", "openapi-drift"), check),
+        "job openapi-drift does not run {check}"
     );
     // GitHub reports a skipped job as a success, and a skipped step leaves its job green.
     assert!(

@@ -1,0 +1,6 @@
+//! The HTTP API from outside. Run one module with `cargo nextest run -p emaigrator --test api base::`.
+
+mod base;
+#[path = "../common/mod.rs"]
+mod common;
+mod support;

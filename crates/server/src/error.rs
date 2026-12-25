@@ -1,0 +1,452 @@
+//! One shape for every answer that is an error, whichever layer it comes from.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use axum::{
+    Json,
+    extract::{FromRequest, FromRequestParts, MatchedPath, Path, Request},
+    http::{HeaderValue, StatusCode, header, request::Parts},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use emaigrator_core::JobStatus;
+use emaigrator_engine::{StoreError, sql_state};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IntoDeserializer, value},
+};
+use tracing::Instrument;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::wire::ApiErrorBody;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[schema(as = ErrorCode)]
+pub enum Code {
+    ValidationFailed,
+    InvalidJson,
+    InvalidCsv,
+    InvalidSide,
+    InvalidFormat,
+    Unauthenticated,
+    InvalidCredentials,
+    RegistrationClosed,
+    Forbidden,
+    NotFound,
+    InvalidState,
+    DataDeleted,
+    ConnectionNotTested,
+    NoMailboxes,
+    UnresolvedIssues,
+    EmailTaken,
+    TooLarge,
+    RateLimited,
+    Internal,
+}
+
+impl Code {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::ValidationFailed
+            | Self::InvalidJson
+            | Self::InvalidCsv
+            | Self::InvalidSide
+            | Self::InvalidFormat => StatusCode::BAD_REQUEST,
+            Self::Unauthenticated | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
+            Self::RegistrationClosed | Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::InvalidState
+            | Self::DataDeleted
+            | Self::ConnectionNotTested
+            | Self::NoMailboxes
+            | Self::UnresolvedIssues
+            | Self::EmailTaken => StatusCode::CONFLICT,
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// For an answer that no code of ours made.
+    fn of(status: StatusCode) -> Self {
+        match status {
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Self::NotFound,
+            StatusCode::PAYLOAD_TOO_LARGE => Self::TooLarge,
+            status if status.is_client_error() => Self::ValidationFailed,
+            _ => Self::Internal,
+        }
+    }
+
+    /// For people. A handler that knows more sets its own text.
+    fn text(self) -> &'static str {
+        match self {
+            Self::ValidationFailed => "Check the highlighted fields.",
+            Self::InvalidJson => "The request does not have the form that the server expects.",
+            Self::InvalidCsv => "The file has mistakes.",
+            Self::InvalidSide => "The side of a connection is from or to.",
+            Self::InvalidFormat => "The format of a report is csv or pdf.",
+            Self::Unauthenticated => "Sign in first.",
+            Self::InvalidCredentials => "The email address or the password is wrong.",
+            Self::RegistrationClosed => "Registration is closed. Ask an admin for an invite link.",
+            Self::Forbidden => "This request is not allowed.",
+            Self::NotFound => "There is nothing at this address.",
+            Self::InvalidState => "The migration is in a state that does not allow this.",
+            Self::DataDeleted => "The data of this migration was deleted. Start a new one.",
+            Self::ConnectionNotTested => "Test both connections first.",
+            Self::NoMailboxes => "Choose at least one mailbox first.",
+            Self::UnresolvedIssues => "Choose an action for every problem first.",
+            Self::EmailTaken => "This email address is already in use.",
+            Self::TooLarge => "The request is too large.",
+            Self::RateLimited => "Too many tries. Wait a moment, then try again.",
+            Self::Internal => {
+                "Something went wrong on the server. Quote the trace id when you report it."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ApiError {
+    pub code: Code,
+    pub message: String,
+    pub fields: BTreeMap<String, Vec<String>>,
+    /// With `InvalidState`.
+    pub job: Option<JobStatus>,
+    pub retry_after: Option<Duration>,
+}
+
+impl ApiError {
+    pub fn new(code: Code) -> Self {
+        Self {
+            code,
+            message: code.text().to_owned(),
+            fields: BTreeMap::new(),
+            job: None,
+            retry_after: None,
+        }
+    }
+
+    /// `VALIDATION_FAILED` for one field. `name` as in the JSON.
+    pub fn field(name: &str, text: impl Into<String>) -> Self {
+        let fields = BTreeMap::from([(name.to_owned(), vec![text.into()])]);
+        Self {
+            fields,
+            ..Self::new(Code::ValidationFailed)
+        }
+    }
+}
+
+/// Without a body: `answer` writes it, because only that knows the trace id.
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut response = self.code.status().into_response();
+        if let Some(wait) = self.retry_after {
+            let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.into());
+        }
+        response.extensions_mut().insert(self);
+        response
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(error: StoreError) -> Self {
+        let code = match &error {
+            StoreError::NotFound => Code::NotFound,
+            StoreError::InvalidState(status) => {
+                return Self {
+                    job: Some(*status),
+                    ..Self::new(Code::InvalidState)
+                };
+            }
+            // A code that only a start or `/health` can meet is none of ours.
+            StoreError::NotReady(name) => {
+                let name = IntoDeserializer::<value::Error>::into_deserializer(*name);
+                Code::deserialize(name).unwrap_or(Code::Internal)
+            }
+            StoreError::Database(_) | StoreError::Secret(_) => Code::Internal,
+        };
+        if code == Code::Internal {
+            tracing::error!(code = sql_state(&error), "a request failed: {error}");
+        }
+        Self::new(code)
+    }
+}
+
+/// The outermost layer. Gives the request its trace id, and writes the body of every error.
+pub(crate) async fn answer(request: Request, next: Next) -> Response {
+    let trace_id = format!("{:016x}", getrandom::u64().unwrap_or_default());
+    // Not the address: what somebody asks for can hold a mailbox name or a code.
+    let route = request.extensions().get().map(MatchedPath::as_str);
+    let span = tracing::info_span!("request", trace_id, method = %request.method(), route);
+    let (mut parts, mut body) = next.run(request).instrument(span).await.into_parts();
+    if parts.status.is_client_error() || parts.status.is_server_error() {
+        let error = parts.extensions.remove::<ApiError>().unwrap_or_else(|| {
+            let error = ApiError::new(Code::of(parts.status));
+            parts.status = error.code.status();
+            error
+        });
+        let text = Json(ApiErrorBody {
+            code: error.code,
+            message: error.message,
+            trace_id: trace_id.clone(),
+            fields: error.fields,
+            status: error.job,
+        });
+        let (json, text) = text.into_response().into_parts();
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.extend(json.headers);
+        body = text;
+    }
+    if let Ok(trace_id) = HeaderValue::try_from(trace_id) {
+        parts.headers.insert("x-trace-id", trace_id);
+    }
+    Response::from_parts(parts, body)
+}
+
+/// A JSON body. The refusals of `axum` have statuses of their own and repeat pieces of the input.
+pub struct ApiJson<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        match Json::from_request(request, state).await {
+            Ok(Json(body)) => Ok(Self(body)),
+            Err(refused) if refused.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(ApiError::new(Code::TooLarge))
+            }
+            Err(_) => Err(ApiError::new(Code::InvalidJson)),
+        }
+    }
+}
+
+/// The part `{id}` of a path, also when the path has other parts.
+pub struct JobId(pub Uuid);
+
+impl<S: Send + Sync> FromRequestParts<S> for JobId {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        #[derive(Deserialize)]
+        struct Named {
+            id: Uuid,
+        }
+        match Path::from_request_parts(parts, state).await {
+            Ok(Path(Named { id })) => Ok(Self(id)),
+            Err(_) => Err(ApiError::new(Code::NotFound)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        extract::DefaultBodyLimit,
+        http::{HeaderMap, Method, header::CONTENT_TYPE},
+        routing::{get, post, put},
+    };
+    use emaigrator_engine::SecretError;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        router::layers,
+        wire::{ApproveRequest, LoginRequest, ScopeRequest},
+    };
+
+    const JSON: Option<&str> = Some("application/json");
+
+    /// The layers of the whole server around a few small routes.
+    async fn ask(
+        method: Method,
+        path: &str,
+        kind: Option<&str>,
+        body: Body,
+    ) -> (u16, HeaderMap, Value) {
+        async fn takes<T>(_: ApiJson<T>) {}
+        async fn limited() -> ApiError {
+            ApiError {
+                retry_after: Some(Duration::from_millis(1_200)),
+                ..ApiError::new(Code::RateLimited)
+            }
+        }
+        let routes = Router::new()
+            .route("/login", post(takes::<LoginRequest>))
+            .route("/approve", post(takes::<ApproveRequest>))
+            .route("/scope", put(takes::<ScopeRequest>))
+            .route("/x/{id}", get(async |JobId(id)| id.to_string()))
+            .route("/x/{id}/{side}", get(async |JobId(id)| id.to_string()))
+            .route("/panic", get(async || -> () { panic!("hunter2") }))
+            .route(
+                "/teapot",
+                get(async || (StatusCode::IM_A_TEAPOT, "hunter2")),
+            )
+            .route(
+                "/gateway",
+                get(async || (StatusCode::BAD_GATEWAY, "hunter2")),
+            )
+            .route(
+                "/field",
+                get(async || ApiError::field("password", "Too short.")),
+            )
+            .route("/limited", get(limited))
+            .route(
+                "/state",
+                get(async || ApiError::from(StoreError::InvalidState(JobStatus::Running))),
+            )
+            .route(
+                "/file",
+                post(async |_: String| ()).layer(DefaultBodyLimit::max(2 << 20)),
+            );
+        let settings = json!({ "database": { "url": "postgres://localhost/none" }, "secrets": {} });
+        let settings = serde_json::from_value(settings).unwrap();
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(kind) = kind {
+            request = request.header(CONTENT_TYPE, kind);
+        }
+        let request = request.body(body).unwrap();
+        let answer = layers(routes, &settings).oneshot(request).await.unwrap();
+        let (parts, body) = answer.into_parts();
+        let text = to_bytes(body, usize::MAX).await.unwrap();
+        assert!(!text.windows(7).any(|part| part == b"hunter2"));
+        let value = serde_json::from_slice(&text).unwrap_or_default();
+        (parts.status.as_u16(), parts.headers, value)
+    }
+
+    fn has_the_shape((status, headers, body): &(u16, HeaderMap, Value), expected: u16, code: &str) {
+        assert_eq!((*status, &body["code"]), (expected, &json!(code)), "{body}");
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["x-trace-id"], *body["traceId"].as_str().unwrap());
+        assert_eq!(headers["x-frame-options"], "DENY");
+        assert_ne!(body["message"].as_str().unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn api_new_13_bad_bodies_are_400_not_500() {
+        let null = r#"{"email":null,"password":"hunter2"}"#;
+        let good = r#"{"email":"a@example.com","password":"hunter2"}"#;
+        for (method, path, kind, body) in [
+            (Method::POST, "/login", JSON, null),
+            (Method::POST, "/approve", JSON, "{}"),
+            (Method::PUT, "/scope", JSON, r#"{"isBatch":"#),
+            (Method::POST, "/login", None, good),
+            (Method::POST, "/login", Some("text/plain"), good),
+            (Method::POST, "/login", JSON, ""),
+            (
+                Method::POST,
+                "/login",
+                JSON,
+                r#"{"email":"a","email":"b","password":"hunter2"}"#,
+            ),
+        ] {
+            let answer = ask(method, path, kind, Body::from(body)).await;
+            has_the_shape(&answer, 400, "INVALID_JSON");
+        }
+        for kind in ["application/json", "application/json; charset=utf-8"] {
+            let (status, ..) = ask(Method::POST, "/login", Some(kind), Body::from(good)).await;
+            assert_eq!(status, 200);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_413() {
+        const LIMIT: usize = 1024 * 1024;
+        // Spaces are JSON too, so only the size is wrong.
+        let body = |length: usize| {
+            let mut text = br#"{"email":"a@example.com","password":"p"}"#.to_vec();
+            text.resize(length, b' ');
+            text
+        };
+        let chunked = |text: Vec<u8>| {
+            let parts: Vec<_> = text.chunks(100_000).map(<[u8]>::to_vec).collect();
+            Body::from_stream(futures_util::stream::iter(
+                parts.into_iter().map(Ok::<_, std::io::Error>),
+            ))
+        };
+        for over in [Body::from(body(LIMIT + 1)), chunked(body(LIMIT + 1))] {
+            let answer = ask(Method::POST, "/login", JSON, over).await;
+            has_the_shape(&answer, 413, "TOO_LARGE");
+        }
+        for fits in [Body::from(body(LIMIT)), chunked(body(LIMIT))] {
+            assert_eq!(ask(Method::POST, "/login", JSON, fits).await.0, 200);
+        }
+        // A route may have a limit of its own, and that of `axum` is no error of ours.
+        let answer = ask(Method::POST, "/file", None, Body::from(body(LIMIT + 1))).await;
+        assert_eq!(answer.0, 200);
+        let answer = ask(Method::POST, "/file", None, Body::from(body(2 * LIMIT + 1))).await;
+        has_the_shape(&answer, 413, "TOO_LARGE");
+    }
+
+    #[tokio::test]
+    async fn an_id_that_is_no_uuid_is_404() {
+        for path in ["/x/nope", "/x/%ff", "/x/nope/from", "/x/1"] {
+            let answer = ask(Method::GET, path, None, Body::empty()).await;
+            has_the_shape(&answer, 404, "NOT_FOUND");
+        }
+        let id = "0193e7a0-0000-7000-8000-000000000001";
+        for path in [format!("/x/{id}"), format!("/x/{id}/from")] {
+            assert_eq!(ask(Method::GET, &path, None, Body::empty()).await.0, 200);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_layer_ends_in_the_one_shape() {
+        for (path, status, code) in [
+            ("/panic", 500, "INTERNAL"),
+            ("/gateway", 500, "INTERNAL"),
+            ("/teapot", 400, "VALIDATION_FAILED"),
+            ("/login", 404, "NOT_FOUND"),
+            ("/nope", 404, "NOT_FOUND"),
+        ] {
+            let answer = ask(Method::GET, path, None, Body::empty()).await;
+            has_the_shape(&answer, status, code);
+        }
+        let field = ask(Method::GET, "/field", None, Body::empty()).await;
+        has_the_shape(&field, 400, "VALIDATION_FAILED");
+        assert_eq!(field.2["fields"], json!({ "password": ["Too short."] }));
+        assert!(field.2.get("status").is_none());
+
+        let state = ask(Method::GET, "/state", None, Body::empty()).await;
+        has_the_shape(&state, 409, "INVALID_STATE");
+        assert_eq!(state.2["status"], "Running");
+        assert!(state.2.get("fields").is_none());
+
+        let limited = ask(Method::GET, "/limited", None, Body::empty()).await;
+        has_the_shape(&limited, 429, "RATE_LIMITED");
+        // Rounded up: a caller that comes back after it is not refused again.
+        assert_eq!(limited.1["retry-after"], "2");
+    }
+
+    #[test]
+    fn an_error_of_the_store_has_the_code_of_its_name() {
+        // Every name that the engine uses, and the two that no request can meet.
+        for (name, code) in [
+            ("CONNECTION_NOT_TESTED", Code::ConnectionNotTested),
+            ("DATA_DELETED", Code::DataDeleted),
+            ("NO_MAILBOXES", Code::NoMailboxes),
+            ("UNRESOLVED_ISSUES", Code::UnresolvedIssues),
+            ("VALIDATION_FAILED", Code::ValidationFailed),
+            ("EMAIL_TAKEN", Code::EmailTaken),
+            ("DOTNET_DATABASE", Code::Internal),
+            ("SCHEMA_OUT_OF_DATE", Code::Internal),
+        ] {
+            assert_eq!(
+                ApiError::from(StoreError::NotReady(name)).code,
+                code,
+                "{name}"
+            );
+        }
+        assert_eq!(ApiError::from(StoreError::NotFound).code, Code::NotFound);
+        let secret = ApiError::from(StoreError::Secret(SecretError::Config("hunter2".into())));
+        assert_eq!(secret.code, Code::Internal);
+        assert!(!secret.message.contains("hunter2"));
+    }
+}

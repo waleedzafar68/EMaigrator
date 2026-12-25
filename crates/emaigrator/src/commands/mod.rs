@@ -1,11 +1,13 @@
 //! One file for each command, and what several of them need.
 
 pub mod connect_test;
+pub mod health;
 pub mod migrate;
 pub mod migration_new;
 pub mod preflight;
 pub mod report;
 pub mod run;
+pub mod serve;
 pub mod status;
 
 use std::path::PathBuf;
@@ -48,6 +50,8 @@ pub async fn dispatch(
     };
     // Boxed, so that this future does not hold room for the largest one.
     match command {
+        Command::Serve => Box::pin(serve::command(context)).await,
+        Command::Health => health::command(context).await,
         Command::Migrate => Box::pin(migrate::command(context)).await,
         Command::Migration(MigrationCommand::New { force }) => {
             migration_new::command(context.console, context.options.profile.as_deref(), force)
@@ -72,6 +76,17 @@ pub async fn dispatch(
 impl Context<'_, '_> {
     /// The settings and the log. Keep the guard until the command has ended.
     fn settings(&self) -> Result<(Settings, Telemetry), Failure> {
+        self.settings_with(|settings| {
+            // A server on the same computer uses the same file, and has the port already.
+            settings.telemetry.metrics_listen = None;
+        })
+    }
+
+    /// `change`: before the log is set up.
+    fn settings_with(
+        &self,
+        change: impl FnOnce(&mut Settings),
+    ) -> Result<(Settings, Telemetry), Failure> {
         let named = || std::env::var_os("EMAIGRATOR_CONFIG").filter(|path| !path.is_empty());
         let file = self.options.config.clone();
         let mut settings =
@@ -79,8 +94,7 @@ impl Context<'_, '_> {
                 let errors: Vec<_> = errors.iter().map(ToString::to_string).collect();
                 Failure::config(errors.join("; "))
             })?;
-        // A server on the same computer uses the same file, and has the port already.
-        settings.telemetry.metrics_listen = None;
+        change(&mut settings);
         let telemetry = telemetry::init(&settings.telemetry, self.options.verbose);
         Ok((settings, telemetry.map_err(Failure::config)?))
     }

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum JobStatus {
     Draft,
     PreFlight,
@@ -15,6 +16,7 @@ pub enum JobStatus {
     Cancelled,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum MailboxStatus {
     Pending,
     Running,
@@ -24,6 +26,7 @@ pub enum MailboxStatus {
     Cancelled,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(as = MigrationMode))]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Migrate,

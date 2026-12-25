@@ -1,0 +1,53 @@
+# FROZEN keys. Every key except database.url and secrets.master_key has a default, shown here. An optional key is a comment.
+# Environment: EMAIGRATOR_ + path with __ , for example EMAIGRATOR_DATABASE__URL. The environment wins.
+listen = "127.0.0.1:8080"
+public_url = "http://localhost:8080"
+allow_insecure_http = false
+trusted_proxies = []
+
+[database]
+url = "postgres://emaigrator@localhost/emaigrator"
+# password = ""              # wins over a password inside url; any character is allowed
+max_connections = 10
+
+[secrets]
+mode = "LocalKey"            # the only mode of this version
+master_key = ""              # base64 of 32 random bytes; empty stops the start
+previous_keys = []
+
+[engine]
+max_mailboxes = 8
+copies_per_mailbox = 1       # raise only after the measured live run
+memory_budget_mb = 512       # one message takes about three times its size
+
+[limits]
+graph_requests_per_10_min = 10000
+graph_open_requests = 4
+graph_upload_mb_per_5_min = 150
+gmail_imports_per_second = 4
+imap_connections = 2
+
+[imap]
+allowed_private_hosts = []
+allowed_ports = []           # besides 993 and 143
+# extra_ca_file = "/etc/emaigrator/ca.pem"   # one more trusted certificate authority, PEM
+
+[graph]
+import_mode = "standard"     # or beta-import-mime
+
+[retention]
+log_days = 30
+ledger_days = 90
+
+# [smtp]
+# host = "smtp.example.com"
+# port = 587
+# tls = "starttls"           # implicit, none
+# username = ""
+# password = ""
+# from = "EMaigrator <noreply@example.com>"
+
+[telemetry]
+json_logs = false
+# otlp_endpoint = "http://localhost:4318"   # traces only, OTLP over HTTP. The program adds /v1/traces
+# metrics_listen = "127.0.0.1:9464"

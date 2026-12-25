@@ -14,11 +14,16 @@ pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
 }
 
 pub(super) async fn migrate(store: &Store) -> Result<(), Failure> {
-    store.migrate().await.map_err(|error| match error {
+    store.migrate().await.map_err(refused)
+}
+
+/// Why `Store::migrate` did not work.
+pub(super) fn refused(error: StoreError) -> Failure {
+    match error {
         StoreError::NotReady("SCHEMA_OUT_OF_DATE") => Failure::new(
             Exit::Connection,
             "This database was changed by a newer version of the program. Use that version.",
         ),
         error => error.into(),
-    })
+    }
 }

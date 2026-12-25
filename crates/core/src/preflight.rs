@@ -17,6 +17,7 @@ const GRAPH_BYTES_PER_SECOND: u64 = 500_000 * 3 / 4;
 const SLOW_RUN_SECONDS: u64 = 86_400;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum IssueType {
     FolderTooDeep,
     IllegalFolderName,
@@ -32,6 +33,7 @@ pub enum IssueType {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(as = PreflightIssue))]
 #[serde(rename_all = "camelCase")]
 pub struct Issue {
     /// `i1`, `i2`, ... within one plan.
@@ -42,6 +44,7 @@ pub struct Issue {
     pub mailbox_id: Uuid,
     /// Empty when the issue is about the whole mailbox.
     pub path: FolderPath,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub count: Option<u64>,
     pub recommended_action: RemediationAction,
     /// Not empty: the user must choose one before the run may start.
@@ -101,6 +104,7 @@ pub struct ScannedMailbox {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Estimate {
     pub mailbox_count: u64,

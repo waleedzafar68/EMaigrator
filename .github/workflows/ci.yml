@@ -128,19 +128,15 @@ jobs:
 
   openapi-drift:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Task 05.1 replaces this step with the comparison of openapi.json and the program.
-      - name: Not switched on yet
-        run: |
-          if [ -e crates/server/src/openapi.rs ]; then
-            echo "::error::crates/server/src/openapi.rs exists: give this job its real steps"
-            exit 1
-          fi
-          echo "::warning::openapi-drift checks nothing until crates/server/src/openapi.rs exists"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/openapi.sh
+      - run: git diff --exit-code
 
   licences:
     runs-on: ubuntu-24.04

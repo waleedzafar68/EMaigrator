@@ -422,7 +422,7 @@ fn note(ended: Result<(), JoinError>) {
 }
 
 /// The five characters of PostgreSQL. No other part of a database error may reach a log.
-pub(crate) fn sql_state(error: &StoreError) -> Option<String> {
+pub fn sql_state(error: &StoreError) -> Option<String> {
     match error {
         StoreError::Database(error) => Some(error.as_database_error()?.code()?.into_owned()),
         _ => None,

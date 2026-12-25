@@ -23,6 +23,8 @@ use crate::{commands, output::Console};
 #[repr(u8)]
 pub enum Exit {
     Success = 0,
+    /// Only `health`.
+    Unhealthy = 1,
     Usage = 2,
     /// A mail server, or the database.
     Connection = 3,
@@ -85,6 +87,10 @@ pub struct Options {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Bring the database up to date, then serve the web app and run the migrations.
+    Serve,
+    /// Ask the server on this computer how it is. Exit code 0: well, 1: not well, or no answer.
+    Health,
     /// Bring the database up to date.
     Migrate,
     /// Work with profiles.
@@ -211,11 +217,11 @@ pub async fn run<'a>(
     }
 }
 
-/// Longer than `Engine::run_job` needs to give its lease back, and a delete after it.
+/// Longer than the engine needs to give its leases back, and a delete after it. `serve` needs no more.
 const LAST_WAIT: Duration = Duration::from_secs(40);
 
 const FORCED: &str = "Stopped at once, nothing was cleaned up. The migration and its stored secrets may still be in the \
-                      database. If nobody goes on with it, the first run that starts 30 days from now or later deletes the secrets.";
+                      database. If neither you nor a server goes on with it, the first run that starts 30 days from now or later deletes the secrets.";
 
 /// Fires at Ctrl+C and at SIGTERM. A second one, or a program that has not stopped after `LAST_WAIT`, ends the process.
 pub fn stop_on_signal() -> CancellationToken {

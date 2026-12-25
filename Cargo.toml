@@ -10,12 +10,15 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
 emaigrator-connectors = { path = "crates/connectors" }
 emaigrator-core = { path = "crates/core" }
 emaigrator-engine = { path = "crates/engine" }
 emaigrator-server = { path = "crates/server" }
 emaigrator-testkit = { path = "crates/testkit" }
+reqwest = { version = "0.13.5", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "macros", "migrate", "uuid", "time", "json"] }
+utoipa = { version = "6.0.0", features = ["time", "uuid"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

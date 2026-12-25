@@ -8,6 +8,7 @@ use crate::lower;
 
 /// Ordered segments. Stored and sent as a JSON list, never as joined text (CORE-NEW-8).
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(transparent)]
 pub struct FolderPath(pub Vec<String>);
 impl FolderPath {
