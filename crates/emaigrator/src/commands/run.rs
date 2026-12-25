@@ -223,3 +223,31 @@ async fn copy(
         _ => Exit::Failed,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use emaigrator_core::{FolderPath, Issue, IssueType, RemediationAction};
+
+    use super::*;
+
+    /// No scan makes a blocker without an answer today, so no other test can see this rule.
+    #[test]
+    fn a_blocker_without_an_answer_stops_accept_fixes_too() {
+        let mut plan = Plan::default();
+        plan.issues.push(Issue {
+            id: "i1".into(),
+            issue_type: IssueType::MessageTooLarge,
+            severity: Severity::Blocker,
+            mailbox_id: Uuid::nil(),
+            path: FolderPath(vec!["A".into()]),
+            count: Some(1),
+            recommended_action: RemediationAction::SkipMessage,
+            options: vec![RemediationAction::SkipMessage],
+            description: "Too large.".into(),
+        });
+        assert_eq!(answers(&plan, true).unwrap().len(), 1);
+        plan.issues[0].options.clear();
+        let refused = answers(&plan, true).unwrap_err();
+        assert_eq!(refused.exit, Exit::PreflightBlocked);
+    }
+}

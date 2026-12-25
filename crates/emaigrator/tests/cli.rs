@@ -19,7 +19,7 @@ use common::{DATE, Fakes, NEW, OLD, Output, cli, fakes, program, start};
 use emaigrator::{
     build::build,
     cli::{Cli, Exit},
-    output::{Checked, Connected, Ended, Numbers, Outcome, State},
+    output::{Checked, Connected, Console, Ended, Numbers, Outcome, State},
     profile::Profile,
     prompt::key_file,
     settings::load_from,
@@ -345,6 +345,15 @@ async fn ops_new_4_verbose_turns_the_log_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_server_beside_it_keeps_the_metrics_port() {
+    let fakes = fakes().await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap();
+    fakes.settings(&format!("[telemetry]\nmetrics_listen = \"{address}\"\n"));
+    cli(&fakes, &["migrate"], &[]).exits(0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ops_new_5_a_database_that_is_down_gives_one_line_and_exit_3() {
     let fakes = fakes().await;
     // Taken and given back, so nobody listens there.
@@ -489,6 +498,11 @@ async fn ops_new_17_no_terminal_and_no_variable_exits_7() {
         let args = ["connect", "test", "--side", side];
         let refused = cli(&fakes, &args, &[(variable, "")]).exits(7);
         assert!(refused.err.contains(variable), "{refused:?}");
+        // Not the error of a question that was asked.
+        assert!(
+            refused.err.contains("or start in a terminal"),
+            "{refused:?}"
+        );
         assert_eq!(refused.out, "");
     }
     // That an empty answer is asked again: `prompt::tests`.
@@ -736,6 +750,19 @@ fn a_profile_error_names_the_field_and_not_the_value() {
 }
 
 #[test]
+fn a_name_from_a_server_cannot_steer_the_terminal() {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut console = Console {
+        out: &mut out,
+        err: &mut err,
+        json: false,
+    };
+    console.note("a\u{1b}[2J\r\u{9b}b\nc");
+    let shown = String::from_utf8(err).unwrap();
+    assert_eq!(shown, "a\u{fffd}[2J\u{fffd}\u{fffd}b\nc\n");
+}
+
+#[test]
 fn texts_of_ops_34() {
     let connected = |tested: Result<Probe, ErrorCode>| Connected::from(&tested).text();
     let probe = |folders, messages| Ok(Probe { folders, messages });
@@ -832,6 +859,38 @@ async fn run_with_an_open_issue_exits_4_and_writes_nothing() {
     let [made] = &all[..] else { panic!("{all:?}") };
     let made: Vec<_> = made.iter().map(String::as_str).collect();
     assert_eq!(fakes.arrived(&made), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocker_stops_the_look_and_the_run() {
+    let fakes = fakes().await;
+    fakes.mail(1..=1);
+    // One byte more than Microsoft 365 takes. Only its size is read.
+    fakes
+        .imap
+        .append(OLD, "INBOX", "", DATE, &vec![b'x'; 150 * 1024 * 1024 + 1]);
+    let found = cli(&fakes, &["preflight", "--json"], &[]).exits(4);
+    let issues = &found.json()["issues"];
+    assert_eq!(issues[0]["issueType"], "MessageTooLarge", "{issues}");
+    cli(&fakes, &["run"], &[]).exits(4);
+    assert_eq!(fakes.sql(JOBS).await, "0");
+    assert_eq!(fakes.arrived(INBOX), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_that_cannot_end_exits_3_with_its_reason() {
+    let fakes = fakes().await;
+    // Both sides are tested before the scan, the new one last. Then the password changes.
+    let slow = Fault::Delay(Duration::from_secs(1));
+    fakes.graph.fault("*", 1, slow);
+    let running = start(&fakes, &["run"], &[]);
+    until(async || !fakes.graph.requests().is_empty()).await;
+    fakes.imap.add_user(OLD, "changed");
+    let ended = running.end().exits(3);
+    let reason = "The pre-flight could not end. The mail server refused the sign-in.";
+    assert!(ended.err.contains(reason), "{ended:?}");
+    assert_eq!(fakes.sql(JOBS).await, "0");
+    assert_eq!(fakes.sql(SECRETS).await, "0");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -958,6 +1017,21 @@ async fn migrate_refuses_a_dotnet_database() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn migrate_refuses_a_database_of_a_newer_program() {
+    let fakes = fakes().await;
+    cli(&fakes, &["migrate"], &[]).exits(0);
+    fakes
+        .change(
+            "insert into _sqlx_migrations (version, description, success, checksum, execution_time)
+                 values (999, 'x', true, '', 0)",
+        )
+        .await;
+    // Not "Run emaigrator migrate."
+    let refused = cli(&fakes, &["migrate"], &[]).exits(3);
+    assert!(refused.err.contains("a newer version"), "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reading_commands_never_change_the_schema() {
     let fakes = fakes().await;
     let id = Uuid::now_v7().to_string();
@@ -1022,7 +1096,13 @@ async fn a_job_cancelled_before_its_first_run_exits_7() {
     let fakes = fakes().await;
     cli(&fakes, &["migrate"], &[]).exits(0);
     let id = fakes.other_job(NEW).await.to_string();
-    // No secret is given, so a question for one would end with another text.
+    // Its secrets are gone, and none is given: a question for one would end with another text.
+    fakes
+        .change(&format!(
+            "insert into connections (job_id, side, provider, auth, settings)
+                 values ('{id}', 'from', 'imap', 'ImapBasic', '{{}}')"
+        ))
+        .await;
     let env = [("EMAIGRATOR_SECRET_FROM", ""), ("EMAIGRATOR_SECRET_TO", "")];
     for (status, run_no) in [
         ("Cancelled", 0),

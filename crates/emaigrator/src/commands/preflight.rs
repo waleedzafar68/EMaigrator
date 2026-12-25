@@ -191,3 +191,34 @@ pub(super) async fn delete(app: &AppState, access: Access, job: Uuid) -> Result<
     );
     Err(Failure::new(failed.exit, text))
 }
+
+#[cfg(test)]
+mod tests {
+    use emaigrator_connectors::BaseUrls;
+    use emaigrator_testkit::database;
+    use sqlx::ConnectOptions;
+
+    use super::*;
+    use crate::{build::build, settings::load_from};
+
+    #[tokio::test]
+    async fn work_that_a_server_has_done_is_no_error() {
+        let url = database().await.connect_options().to_url_lossy();
+        let env = [
+            ("EMAIGRATOR_DATABASE__URL", url.as_str()),
+            (
+                "EMAIGRATOR_SECRETS__MASTER_KEY",
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ),
+        ];
+        let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let settings = load_from(None, env).unwrap();
+        let app = build(settings, BaseUrls::default()).await.unwrap();
+        app.store.migrate().await.unwrap();
+        let tenant = app.store.install_tenant().await.unwrap();
+        let job = create(&app, Access::Tenant(tenant)).await.unwrap();
+        // Not in `PreFlight` or `Running`, so nothing is left to do.
+        let ended = run_job(&app, job, &CancellationToken::new()).await;
+        assert_eq!(ended.unwrap(), JobStatus::Draft);
+    }
+}
