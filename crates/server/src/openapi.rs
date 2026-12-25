@@ -25,7 +25,7 @@ use crate::{error::Code, router::api, wire};
         wire::MailboxProgress, wire::Me, wire::Migration, wire::PageOf<wire::AuditEntry>,
         wire::PageOf<wire::Migration>, wire::PreflightPlan, wire::Progress, wire::ProviderCapability,
         wire::ReconcileProgress, wire::RegisterRequest, wire::ResetConfirm, wire::ResetRequest, wire::Results,
-        wire::ScopeRequest, wire::SetEndpointsRequest, wire::SetModeRequest, wire::StreamEvents,
+        wire::ScopeForm, wire::ScopeRequest, wire::SetEndpointsRequest, wire::SetModeRequest, wire::StreamEvents,
     ))
 )]
 pub(crate) struct Document;

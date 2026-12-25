@@ -18,6 +18,7 @@ mod runner;
 #[doc(hidden)]
 pub mod secrets;
 mod store;
+mod view;
 
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ pub use runner::{Engine, sql_state};
 pub use runner::{LeaseGuard, Rate, Timing, elapsed};
 pub use secrets::{KeyWrapper, MissingSecret, SecretError, key_wrapper, open, seal};
 pub use store::{Page, Store, StoreError};
+pub use view::{ConnectionInfo, JobView};
 
 pub const LEASE: Duration = Duration::from_secs(60);
 pub const HEARTBEAT: Duration = Duration::from_secs(20);

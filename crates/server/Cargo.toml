@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["multipart", "query"] }
 axum-extra = { version = "0.12.7", default-features = false, features = ["cookie"] }
 csv = "1.4.0"
 emaigrator-connectors.workspace = true

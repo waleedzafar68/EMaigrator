@@ -7,10 +7,12 @@
 
 use std::collections::BTreeMap;
 
+use emaigrator_connectors::{ConnectionSpec, ImapTls, ProviderInfo};
 use emaigrator_core::{
-    AuthMethod, Estimate, FolderPath, Issue, JobStatus, MailboxStatus, Mode, ProviderId,
-    RemediationAction,
+    AuthMethod, ErrorCode, Estimate, FolderPath, Issue, JobStatus, MailboxStatus, Mode, ProviderId,
+    RemediationAction, Side, explain,
 };
+use emaigrator_engine::{ConnectionInfo, JobView, Mailbox};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, serde::rfc3339};
@@ -304,7 +306,7 @@ pub struct SourceConnection {
     pub settings: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Default, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScopeRequest {
     pub is_batch: bool,
@@ -324,6 +326,21 @@ pub struct ScopeRequest {
     /// `connections.from` as the page showed it when the passwords were typed. Needed with a `sourceSecret`.
     #[schema(nullable = false)]
     pub source_connection: Option<SourceConnection>,
+}
+
+/// `PUT scope` as a form. A file always makes a batch.
+#[derive(ToSchema)]
+#[expect(
+    dead_code,
+    reason = "for the document, the form is read piece by piece"
+)]
+pub struct ScopeForm {
+    /// CSV with the columns `source_mailbox` and `destination_mailbox`, at most 5 MiB.
+    #[schema(value_type = String, content_media_type = "text/csv")]
+    file: Vec<u8>,
+    /// Its `pairs` mean nothing here.
+    #[schema(nullable = false)]
+    scope: Option<ScopeRequest>,
 }
 
 // Pre-flight
@@ -497,8 +514,183 @@ pub enum PreflightEnd {
 #[derive(Serialize, ToSchema)]
 pub struct SessionExpired {}
 
+// What the engine gives, as the API shows it
+
+impl From<&ProviderInfo> for ProviderCapability {
+    fn from(info: &ProviderInfo) -> Self {
+        Self {
+            id: info.id,
+            can_be_source: info.can_be_source,
+            can_be_destination: info.can_be_destination,
+            can_batch: info.can_batch,
+            supported_auth: info.supported_auth.to_vec(),
+        }
+    }
+}
+
+impl From<emaigrator_engine::Counts> for Counts {
+    fn from(counts: emaigrator_engine::Counts) -> Self {
+        Self {
+            total: counts.total.into(),
+            migrated: counts.migrated.into(),
+            skipped: counts.skipped.into(),
+            failed: counts.failed.into(),
+        }
+    }
+}
+
+pub fn progress(view: &JobView) -> Progress {
+    let counts = Counts::from(view.counts);
+    let done = counts.migrated + counts.skipped + counts.failed;
+    // Rounded down, so that 100 means that nothing is open.
+    let tenths = (done * 1000).checked_div(counts.total).unwrap_or(0);
+    let reconcile = ReconcileProgress {
+        folders_done: view.folders_done,
+        folder_total: view.folders_total,
+        copied: counts.migrated,
+        backfilled: view.backfilled,
+        // A repaired message is in both. The folder can know of it a moment before the mailbox does.
+        skipped: (counts.skipped - view.backfilled).max(0),
+    };
+    Progress {
+        counts,
+        percent: f64::from(u16::try_from(tenths).unwrap_or(1000)) / 10.0,
+        msg_per_min: view.msgs_per_min,
+        throttled: view.throttled,
+        reconcile: (view.job.mode == Mode::Reconcile).then_some(reconcile),
+    }
+}
+
+pub fn explained(code: &ErrorCode) -> Explained {
+    let rule = explain(code);
+    let text = |known: Option<&str>, other: &str| known.unwrap_or(other).to_owned();
+    Explained {
+        code: text(rule.map(|rule| rule.public_code), "UNKNOWN_ERROR"),
+        detail: code.as_str().to_owned(),
+        diagnosis: text(
+            rule.map(|rule| rule.diagnosis),
+            "An error that this program does not know.",
+        ),
+        suggestion: text(
+            rule.map(|rule| rule.suggestion),
+            "Try again. If it happens again, report the problem with this code.",
+        ),
+        help_url: rule
+            .and_then(|rule| rule.help)
+            .map(|path| format!("https://emaigrator.com{path}")),
+    }
+}
+
+pub fn mailbox(row: &Mailbox) -> MailboxProgress {
+    MailboxProgress {
+        id: row.id,
+        source: row.source.as_str().to_owned(),
+        dest: row.dest.as_str().to_owned(),
+        status: row.status,
+        counts: row.counts.into(),
+        current_folder: row.current_folder.clone(),
+        msg_per_min: row.msgs_per_min.into(),
+        throttled_until: row.throttled_until,
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+        error: row.error_code.as_ref().map(explained),
+    }
+}
+
+/// `ConnectionSpec::parse` turns it back into the same spec.
+pub fn settings(spec: &ConnectionSpec) -> BTreeMap<String, String> {
+    let own = match spec {
+        ConnectionSpec::WorkMail { region, .. } => {
+            vec![
+                ("preset", "workmail".to_owned()),
+                ("region", region.clone()),
+            ]
+        }
+        ConnectionSpec::Imap {
+            host, port, tls, ..
+        } => {
+            let security = match tls {
+                ImapTls::Implicit => "implicit",
+                ImapTls::StartTls => "starttls",
+            };
+            vec![
+                ("preset", "custom".to_owned()),
+                ("host", host.clone()),
+                ("port", port.to_string()),
+                ("security", security.to_owned()),
+            ]
+        }
+        ConnectionSpec::Graph {
+            tenant_id,
+            client_id,
+            ..
+        } => vec![
+            ("tenantId", tenant_id.clone()),
+            ("clientId", client_id.clone()),
+        ],
+        ConnectionSpec::Gmail { .. } => vec![],
+    };
+    let account = spec.default_account();
+    let account = account.map(|account| ("accountEmail", account.as_str().to_owned()));
+    let all = own.into_iter().chain(account);
+    all.map(|(key, value)| (key.to_owned(), value)).collect()
+}
+
+impl From<&ConnectionInfo> for ConnectionView {
+    fn from(info: &ConnectionInfo) -> Self {
+        Self {
+            provider: info.spec.provider(),
+            auth: info.auth,
+            settings: settings(&info.spec),
+            has_secret: info.has_secret,
+            tested_at: info.tested_at,
+            test_ok: info.test_ok,
+            test_error: info.test_code.as_ref().map(explained),
+        }
+    }
+}
+
+impl From<JobView> for Migration {
+    fn from(view: JobView) -> Self {
+        let side = |side: Side| {
+            let mut all = view.connections.iter();
+            all.find(|info| info.side == side).map(Into::into)
+        };
+        let connections = Connections {
+            from: side(Side::From),
+            to: side(Side::To),
+        };
+        let progress = (view.mailbox_count > 0).then(|| progress(&view));
+        let job = view.job;
+        Self {
+            id: job.id,
+            status: job.status,
+            mode: job.mode,
+            wizard_step: job.wizard_step,
+            from: job.from,
+            to: job.to,
+            is_batch: job.is_batch,
+            mailbox_count: view.mailbox_count,
+            include_folders: job.include,
+            exclude_folders: job.exclude,
+            since: job.since,
+            before: job.before,
+            store_subjects: job.store_subjects,
+            keep_secrets_until: job.keep_secrets_until,
+            connections,
+            progress,
+            error: job.error_code.as_ref().map(explained),
+            created_at: job.created_at,
+            started_at: job.started_at,
+            finished_at: job.finished_at,
+            data_deleted_at: job.data_deleted_at,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use emaigrator_core::{Account, TenantId};
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json, to_value};
     use time::macros::datetime;
@@ -512,7 +704,7 @@ mod tests {
         failed: 0,
     };
 
-    fn progress() -> Progress {
+    fn some_progress() -> Progress {
         Progress {
             counts: COUNTS,
             percent: 50.0,
@@ -687,7 +879,7 @@ mod tests {
         let event = ProgressEvent {
             migration_id: id,
             mode: Mode::Migrate,
-            progress: progress(),
+            progress: some_progress(),
             mailbox: None,
         };
         let preflight = PreflightEvent {
@@ -710,7 +902,7 @@ mod tests {
             ("ApiErrorBody", to_value(body), 2),
             ("Explained", to_value(explained()), 0),
             ("MailboxProgress", to_value(mailbox), 0),
-            ("Progress", to_value(progress()), 0),
+            ("Progress", to_value(some_progress()), 0),
             ("ConnectionView", to_value(connection), 0),
             ("Connections", to_value(&migration.connections), 0),
             ("Migration", to_value(&migration), 0),
@@ -730,6 +922,132 @@ mod tests {
             assert_eq!(sent, required, "{name}");
             assert_eq!(all.len(), required.len() + left_out, "{name}");
         }
+    }
+
+    fn view(mode: Mode, [total, migrated, skipped, failed]: [i32; 4]) -> JobView {
+        let job = emaigrator_engine::Job {
+            id: Uuid::nil(),
+            tenant: TenantId::new(Uuid::max()).unwrap(),
+            status: JobStatus::Running,
+            mode,
+            run_no: 1,
+            version: 1,
+            from: None,
+            to: None,
+            is_batch: false,
+            wizard_step: 5,
+            include: vec![],
+            exclude: vec![],
+            since: None,
+            before: None,
+            store_subjects: false,
+            keep_secrets_until: None,
+            plan: None,
+            error_code: None,
+            created_at: datetime!(2027-01-31 08:00 UTC),
+            started_at: None,
+            finished_at: None,
+            data_deleted_at: None,
+        };
+        JobView {
+            job,
+            mailbox_count: 1,
+            counts: emaigrator_engine::Counts {
+                total,
+                migrated,
+                skipped,
+                failed,
+            },
+            msgs_per_min: 7,
+            throttled: true,
+            folders_done: 1,
+            folders_total: 10,
+            backfilled: 1,
+            connections: vec![],
+        }
+    }
+
+    #[test]
+    fn percent_is_the_share_of_messages_that_are_done() {
+        for (counts, percent) in [
+            ([20, 5, 0, 0], 25.0),
+            ([5, 3, 1, 1], 100.0),
+            ([3, 1, 0, 0], 33.3),
+            ([3000, 2999, 0, 0], 99.9),
+            ([40, 0, 40, 0], 100.0),
+            ([0, 0, 0, 0], 0.0),
+            ([i32::MAX, i32::MAX, 0, 0], 100.0),
+        ] {
+            let progress = progress(&view(Mode::Migrate, counts));
+            assert_eq!(progress.percent, percent, "{counts:?}");
+            assert!(progress.reconcile.is_none());
+        }
+    }
+
+    #[test]
+    fn a_reconcile_shows_its_folders_and_counts_a_repair_once() {
+        let shown = |counts| to_value(progress(&view(Mode::Reconcile, counts))).unwrap();
+        let expected = json!({ "foldersDone": 1, "folderTotal": 10, "copied": 5, "backfilled": 1, "skipped": 2 });
+        assert_eq!(shown([9, 5, 3, 0])["reconcile"], expected);
+        assert_eq!(shown([9, 5, 0, 0])["reconcile"]["skipped"], 0);
+        assert_eq!(shown([9, 5, 0, 0])["msgPerMin"], 7);
+        assert_eq!(shown([9, 5, 0, 0])["throttled"], true);
+    }
+
+    #[test]
+    fn shown_settings_can_be_sent_back() {
+        let account = Some(Account::parse("a@old.example.com").unwrap());
+        let imap = |port, tls| ConnectionSpec::Imap {
+            host: "mail.example.com".to_owned(),
+            port,
+            tls,
+            account: account.clone(),
+        };
+        let guid = "11111111-2222-3333-4444-555555555555".to_owned();
+        for (auth, spec) in [
+            (
+                AuthMethod::ImapBasic,
+                ConnectionSpec::WorkMail {
+                    region: "eu-west-1".to_owned(),
+                    account: account.clone(),
+                },
+            ),
+            (AuthMethod::ImapBasic, imap(143, ImapTls::StartTls)),
+            (AuthMethod::ImapBasic, imap(143, ImapTls::Implicit)),
+            (
+                AuthMethod::GraphAppOAuth,
+                ConnectionSpec::Graph {
+                    tenant_id: "contoso.com".to_owned(),
+                    client_id: guid.clone(),
+                    account: account.clone(),
+                },
+            ),
+            (
+                AuthMethod::GraphAppOAuth,
+                ConnectionSpec::Graph {
+                    tenant_id: guid.clone(),
+                    client_id: guid,
+                    account: None,
+                },
+            ),
+        ] {
+            let back = ConnectionSpec::parse(spec.provider(), auth, &settings(&spec));
+            assert_eq!(back.unwrap(), spec);
+        }
+    }
+
+    #[test]
+    fn a_code_without_a_rule_is_an_unknown_error() {
+        let known = explained(&ErrorCode::new("imap:auth-failed"));
+        assert_eq!(known.code, "IMAP_AUTH_FAILED");
+        assert_eq!(known.detail, "imap:auth-failed");
+        let help = "https://emaigrator.com/docs/connectors/workmail-imap/";
+        assert_eq!(known.help_url.as_deref(), Some(help));
+        let unknown = explained(&ErrorCode::new("other:418:Teapot"));
+        assert_eq!(unknown.code, "UNKNOWN_ERROR");
+        assert_eq!(unknown.detail, "other:418:Teapot");
+        assert!(!unknown.diagnosis.is_empty() && !unknown.suggestion.is_empty());
+        assert!(unknown.help_url.is_none());
     }
 
     #[test]

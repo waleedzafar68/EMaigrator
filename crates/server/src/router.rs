@@ -22,7 +22,7 @@ use crate::{
     headers::protect,
     health,
     openapi::{Document, document},
-    routes::auth,
+    routes::{auth, draft, providers},
     session::trusted_proxies,
     web,
 };
@@ -32,6 +32,8 @@ const BODY_LIMIT: usize = 1024 * 1024;
 const OPEN_BODY_LIMIT: usize = 16 * 1024;
 /// Until the head of an answer.
 pub(crate) const ANSWER_TIME: Duration = Duration::from_mins(1);
+/// For an upload, and for the sign-in to a slow mail server.
+const LONG_ANSWER_TIME: Duration = Duration::from_mins(3);
 
 /// Every route of CONTRACTS section 9.
 pub(crate) fn api() -> OpenApiRouter<AppState> {
@@ -45,12 +47,24 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::logout))
         .routes(routes!(auth::me))
         .routes(routes!(auth::invite))
+        .routes(routes!(providers::list_providers))
+        .routes(routes!(draft::create, draft::list))
+        .routes(routes!(draft::show, draft::discard))
+        .routes(routes!(draft::set_endpoints))
+        .routes(routes!(draft::set_mode))
+        .routes(routes!(draft::set_connection))
+        .routes(routes!(draft::mailboxes))
         .merge(open)
         .layer(from_fn_with_state(ANSWER_TIME, in_time));
+    let slow = OpenApiRouter::new()
+        .routes(routes!(draft::test_connection))
+        .routes(routes!(draft::set_scope))
+        .layer(from_fn_with_state(LONG_ANSWER_TIME, in_time));
     OpenApiRouter::with_openapi(Document::openapi())
         .routes(routes!(health::live))
         .routes(routes!(health::health))
         .merge(timed)
+        .merge(slow)
 }
 
 /// Drops a handler that takes too long, and with it the database connection that it holds.

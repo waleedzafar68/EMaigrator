@@ -174,7 +174,7 @@ impl TestApp {
     }
 
     /// Until so many connections wait for a lock of the database.
-    async fn waiting(&self, connections: i64) {
+    pub async fn waiting(&self, connections: i64) {
         let waiting =
             "pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
         let since = Instant::now();
@@ -1375,10 +1375,10 @@ async fn no_code_or_token_is_in_the_database() {
 // The program
 
 /// The real program. It stops when the test ends.
-struct Server {
+pub struct Server {
     child: Child,
     log: PathBuf,
-    url: String,
+    pub url: String,
 }
 
 impl Drop for Server {
@@ -1388,7 +1388,7 @@ impl Drop for Server {
 }
 
 impl Server {
-    async fn start(pool: &PgPool, env: &[(&str, &str)]) -> Self {
+    pub async fn start(pool: &PgPool, env: &[(&str, &str)]) -> Self {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = free.local_addr().unwrap().to_string();
         drop(free);
@@ -1433,7 +1433,7 @@ impl Server {
     }
 
     /// Everything on standard error so far.
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         fs::read_to_string(&self.log).unwrap()
     }
 

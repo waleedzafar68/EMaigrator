@@ -4,6 +4,7 @@ pub mod error;
 mod headers;
 mod health;
 mod openapi;
+pub mod pairs_csv;
 pub mod report;
 mod router;
 mod routes;

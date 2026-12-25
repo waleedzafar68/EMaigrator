@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare jobs_page(uuid, text, text, uuid, bigint)\nselect * from jobs j\nwhere ($1::uuid is null or j.tenant_id = $1) and ($2::text is null or j.status = $2)\n  and ($3::text is null or exists (select 1 from mailboxes m where m.job_id = j.id\n       and (position(lower($3) in lower(m.source_account)) > 0 or position(lower($3) in lower(m.dest_account)) > 0)))\n  and ($4::uuid is null or j.id < $4)\norder by j.id desc limit $5\n",
+  "query": "-- prepare jobs_page(uuid, text, text, uuid, bigint)\n-- Every column but the plan: it holds the folder names of whole mailboxes, and no list shows it\nselect id, tenant_id, created_by, status, mode, desired_state, run_no, from_provider, to_provider, is_batch, wizard_step, include_folders,\n       exclude_folders, since, before, store_subjects, keep_secrets_until, preflight_no, null::jsonb as plan, error_code, version,\n       created_at, started_at, finished_at, paused_at, data_deleted_at\nfrom jobs j\nwhere ($1::uuid is null or j.tenant_id = $1) and ($2::text is null or j.status = $2)\n  and ($3::text is null or exists (select 1 from mailboxes m where m.job_id = j.id\n       and (position(lower($3) in lower(m.source_account)) > 0 or position(lower($3) in lower(m.dest_account)) > 0)))\n  and ($4::uuid is null or j.id < $4)\norder by j.id desc limit $5\n",
   "describe": {
     "columns": [
       {
@@ -205,12 +205,7 @@
         "ordinal": 18,
         "name": "plan",
         "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "jobs",
-            "name": "plan"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 19,
@@ -318,7 +313,7 @@
       false,
       true,
       false,
-      true,
+      null,
       true,
       false,
       false,
@@ -328,5 +323,5 @@
       true
     ]
   },
-  "hash": "bef8918c71730e10744d3153a975bbe656130c68c1e5b0d26950b85eb7922e48"
+  "hash": "b178d17c6d5e6e6444d5a60f378e98d9270a6fe173030f75be18c009aac73e06"
 }
