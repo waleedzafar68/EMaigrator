@@ -1,0 +1,405 @@
+//! The recorded run between two real mailboxes. Needs the variables of `scripts/live/env.example`, a PostgreSQL server in
+//! `TEST_DATABASE_URL`, and a count of the source:
+//!
+//! `python3 scripts/live/count.py source`
+//! `cargo nextest run -p emaigrator --test live --run-ignored only --no-capture`
+//!
+//! It prints numbers and `folder-NN` only. What the program says goes into files in `LIVE_DIR`, with names and the id.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use url::Url;
+
+/// The crash comes when so many messages are done.
+const KILL_AT: u64 = 300;
+
+/// An error is a text of ours: an error of a library can hold a name or an address.
+type Done<T> = Result<T, String>;
+
+#[test]
+#[ignore = "needs two real mailboxes, see the head of the file"]
+fn g131_live_workmail_to_microsoft_365() -> Done<()> {
+    let live = Live::prepare()?;
+    let source = Source::read(&live.dir)?;
+    println!(
+        "source by count.py: folders {}, messages {}, megabytes {:.1}",
+        source.expected.len(),
+        source.messages(),
+        source.megabytes
+    );
+
+    for side in ["from", "to"] {
+        let args = ["connect", "test", "--side", side, "--json"];
+        let found = live.json(&format!("connect-{side}"), &args, &[0])?;
+        let (folders, messages) = (&found["folderCount"], &found["messageCount"]);
+        println!("connection test {side}: folders {folders}, messages {messages}");
+    }
+    let found = live.json("preflight", &["preflight", "--json"], &[0, 4])?;
+    let estimate = &found["estimate"];
+    println!(
+        "pre-flight: folders {}, messages {}, issues {}",
+        estimate["folderCount"],
+        estimate["messageCount"],
+        found["issues"].as_array().map_or(0, Vec::len)
+    );
+
+    let began = Instant::now();
+    let args = ["run", "--accept-fixes", "--json", "--verbose"];
+    let id = live.crash(live.start("run", &args)?)?;
+    let killed = live.status(&id)?;
+    println!("killed: {killed}");
+
+    let args = ["resume", "--id", &id, "--json", "--verbose"];
+    let first = Numbers::of(&live.json("resume", &args, &[0, 6])?)?;
+    let minutes = began.elapsed().as_secs_f64() / 60.0;
+    println!("after resume: {first}");
+    #[expect(clippy::cast_precision_loss, reason = "a number for people")]
+    let speed = first.migrated as f64 / minutes;
+    println!(
+        "took {minutes:.1} minutes, with the wait after the crash: messages per minute {speed:.0}, megabytes per minute \
+         {:.1}, answers 429: {}",
+        source.megabytes / minutes,
+        live.throttled()?
+    );
+
+    let report = live.dir.join("report.csv");
+    let file = report.to_str().ok_or("LIVE_DIR is no UTF-8")?;
+    live.run("report", &["report", "--id", &id, "--out", file], &[0])?;
+    let strange = source.compare(&report)?;
+
+    let again = Numbers::of(&live.json("again", &args[..4], &[0, 6])?)?;
+    println!("second run: {again}");
+
+    let mut wrong = strange;
+    let mut must = |good: bool, text: &str| {
+        if !good {
+            wrong.push(text.to_owned());
+        }
+    };
+    must(killed.migrated < source.messages(), "the crash came late");
+    must(first.failed == 0 && again.failed == 0, "messages failed");
+    must(first.pending == 0, "messages are left");
+    must(
+        first.migrated == source.messages(),
+        "the total is not right",
+    );
+    must(again.migrated == 0, "the second run copied messages");
+    if wrong.is_empty() {
+        println!("RESULT: good. Now count.py dest, count.py compare and count.py source");
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
+}
+
+struct Live {
+    dir: PathBuf,
+    secrets: [(&'static str, String); 2],
+}
+
+impl Live {
+    /// Checks everything that a person can forget, then makes a new database, the settings and the profile.
+    fn prepare() -> Done<Self> {
+        let mut missing = Vec::new();
+        let mut need = |name| match std::env::var(name) {
+            Ok(value) if !value.is_empty() => value,
+            _ => {
+                missing.push(name);
+                String::new()
+            }
+        };
+        let dir = PathBuf::from(need("LIVE_DIR"));
+        let (region, old) = (need("LIVE_WORKMAIL_REGION"), need("LIVE_WORKMAIL_ACCOUNT"));
+        let (tenant, client) = (need("LIVE_GRAPH_TENANT_ID"), need("LIVE_GRAPH_CLIENT_ID"));
+        let new = need("LIVE_GRAPH_ACCOUNT");
+        let secrets = [
+            ("EMAIGRATOR_SECRET_FROM", need("LIVE_WORKMAIL_PASSWORD")),
+            ("EMAIGRATOR_SECRET_TO", need("LIVE_GRAPH_CLIENT_SECRET")),
+        ];
+        let server = need("TEST_DATABASE_URL");
+        if !missing.is_empty() {
+            return Err(format!("missing variables: {}", missing.join(", ")));
+        }
+
+        let mode = fs::metadata(&dir).map(|found| found.permissions().mode() & 0o777);
+        if !dir.is_absolute() || mode.ok() != Some(0o700) {
+            return Err("LIVE_DIR is no folder with a full path and mode 0700".to_owned());
+        }
+        let real = dir.canonicalize().map_err(|_| "LIVE_DIR: not found")?;
+        if real.ancestors().any(|above| above.join(".git").exists()) {
+            return Err("LIVE_DIR is inside a repository".to_owned());
+        }
+
+        let (url, key) = tokio::runtime::Runtime::new()
+            .map_err(|_| "no runtime")?
+            .block_on(database(&server))?;
+        let live = Self { dir, secrets };
+        let settings = format!(
+            "[database]\nurl = {}\n[secrets]\nmaster_key = {}\n",
+            json!(url),
+            json!(key)
+        );
+        live.write("settings.toml", &settings)?;
+        let profile = json!({
+            "from": { "provider": "imap", "auth": "ImapBasic", "settings": {
+                "preset": "workmail", "region": region, "accountEmail": old } },
+            "to": { "provider": "graph", "auth": "GraphAppOAuth", "settings": {
+                "tenantId": tenant, "clientId": client, "accountEmail": new } },
+            // `large` has a run of its own.
+            "scope": { "pairs": [ { "sourceMailbox": old, "destMailbox": new } ], "excludeFolders": ["large"] }
+        });
+        live.write("profile.json", &profile.to_string())?;
+        Ok(live)
+    }
+
+    fn write(&self, name: &str, text: &str) -> Done<()> {
+        // The mode is only for a new file.
+        let _ = fs::remove_file(self.dir.join(name));
+        let mut file = self.file(name)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())
+            .map_err(|_| format!("cannot write {name}"))
+    }
+
+    fn file(&self, name: &str) -> Done<File> {
+        let mut options = OpenOptions::new();
+        let options = options.write(true).create(true).truncate(true).mode(0o600);
+        let file = options.open(self.dir.join(name));
+        file.map_err(|_| format!("cannot write {name} in LIVE_DIR"))
+    }
+
+    fn read(&self, name: &str) -> Done<String> {
+        fs::read_to_string(self.dir.join(name))
+            .map_err(|_| format!("cannot read {name} in LIVE_DIR"))
+    }
+
+    /// Starts the shipped program. The secrets are in its environment, never in an argument.
+    fn start(&self, name: &str, args: &[&str]) -> Done<Child> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_emaigrator"));
+        for (variable, _) in std::env::vars_os() {
+            let variable = variable.to_string_lossy().into_owned();
+            if variable.starts_with("EMAIGRATOR_") || variable.starts_with("LIVE_") {
+                command.env_remove(variable);
+            }
+        }
+        if !args.contains(&"--id") {
+            command.arg("--profile").arg(self.dir.join("profile.json"));
+        }
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("EMAIGRATOR_CONFIG", self.dir.join("settings.toml"))
+            .envs(self.secrets.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::null())
+            .stdout(self.file(&format!("{name}.out"))?)
+            .stderr(self.file(&format!("{name}.err"))?)
+            .spawn()
+            .map_err(|_| format!("{name}: the program does not start"))
+    }
+
+    fn run(&self, name: &str, args: &[&str], good: &[i32]) -> Done<()> {
+        let ended = self.start(name, args)?.wait();
+        let code = ended.ok().and_then(|status| status.code()).unwrap_or(-1);
+        if good.contains(&code) {
+            return Ok(());
+        }
+        Err(format!(
+            "{name} ended with exit code {code}: see {name}.err in LIVE_DIR"
+        ))
+    }
+
+    fn json(&self, name: &str, args: &[&str], good: &[i32]) -> Done<Value> {
+        self.run(name, args, good)?;
+        serde_json::from_str(&self.read(&format!("{name}.out"))?)
+            .map_err(|_| format!("{name} printed no JSON"))
+    }
+
+    fn status(&self, id: &str) -> Done<Numbers> {
+        let args = ["status", "--id", id, "--json"];
+        Numbers::of(&self.json("status", &args, &[0])?)
+    }
+
+    /// Kills the run in the middle, as a power cut does. Returns the id that it printed.
+    fn crash(&self, mut run: Child) -> Done<String> {
+        let result = self.middle(&mut run);
+        // Also after an error: nobody else would end it. `kill` sends SIGKILL.
+        let _ = run.kill();
+        let _ = run.wait();
+        result
+    }
+
+    fn middle(&self, run: &mut Child) -> Done<String> {
+        loop {
+            sleep(Duration::from_millis(500));
+            if let Ok(Some(ended)) = run.try_wait() {
+                let code = ended.code().unwrap_or(-1);
+                return Err(format!(
+                    "the run ended with exit code {code} before {KILL_AT} messages: see run.err in LIVE_DIR"
+                ));
+            }
+            let said = self.read("run.err")?;
+            let id = said
+                .lines()
+                .find_map(|line| line.strip_prefix("Migration "));
+            if let Some(id) = id
+                && self.status(id)?.migrated >= KILL_AT
+            {
+                return Ok(id.to_owned());
+            }
+        }
+    }
+
+    /// Answers "too many requests" that the program wrote down.
+    fn throttled(&self) -> Done<usize> {
+        let said = self.read("run.err")? + &self.read("resume.err")?;
+        Ok(said
+            .lines()
+            .filter(|line| line.contains("status=429"))
+            .count())
+    }
+}
+
+/// A new database on this server, and a random master key. No test drops it: the later passes need it.
+async fn database(server: &str) -> Done<(String, String)> {
+    let mut url: Url = server.parse().map_err(|_| "TEST_DATABASE_URL: no URL")?;
+    let connected = PgConnection::connect(server).await;
+    let mut admin = connected.map_err(|_| "TEST_DATABASE_URL: no connection to the server")?;
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let name = format!(
+        "emaigrator_live_{}",
+        since.map_err(|_| "a wrong clock")?.as_secs()
+    );
+    let create = format!("create database {name} template template0");
+    let made = sqlx::query(AssertSqlSafe(create)).execute(&mut admin).await;
+    made.map_err(|_| "TEST_DATABASE_URL: the server makes no database")?;
+    let key =
+        "select encode(sha256((gen_random_uuid()::text || gen_random_uuid())::bytea), 'base64')";
+    let key = sqlx::query_scalar(key).fetch_one(&mut admin).await;
+    url.set_path(&name);
+    Ok((url.into(), key.map_err(|_| "no random key")?))
+}
+
+struct Numbers {
+    status: String,
+    migrated: u64,
+    skipped: u64,
+    failed: u64,
+    pending: u64,
+}
+
+impl Numbers {
+    fn of(value: &Value) -> Done<Self> {
+        let number = |name: &str| value[name].as_u64().ok_or(format!("no number {name}"));
+        Ok(Self {
+            status: value["status"].as_str().ok_or("no status")?.to_owned(),
+            migrated: number("migrated")?,
+            skipped: number("skipped")?,
+            failed: number("failed")?,
+            pending: number("pending")?,
+        })
+    }
+}
+
+impl std::fmt::Display for Numbers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            status,
+            migrated,
+            skipped,
+            failed,
+            pending,
+        } = self;
+        write!(
+            f,
+            "{status}, migrated {migrated}, skipped {skipped}, failed {failed}, pending {pending}"
+        )
+    }
+}
+
+/// What `count.py source` found, without the folder `large`.
+struct Source {
+    /// The number that `count.py` gave the folder, by its path.
+    numbers: BTreeMap<String, u64>,
+    /// Messages by that number.
+    expected: BTreeMap<u64, u64>,
+    megabytes: f64,
+}
+
+impl Source {
+    fn read(dir: &Path) -> Done<Self> {
+        let text = fs::read_to_string(dir.join("source.json"))
+            .map_err(|_| "source.json is missing: run count.py source first")?;
+        let count: Value = serde_json::from_str(&text).map_err(|_| "source.json: no JSON")?;
+        let (mut numbers, mut expected) = (BTreeMap::new(), BTreeMap::new());
+        let mut bytes = 0;
+        for folder in count["folders"].as_array().ok_or("source.json: old")? {
+            // Without a number: `large`, or a folder that cannot hold mail.
+            let Some(nr) = folder["nr"].as_u64() else {
+                continue;
+            };
+            let path = folder["path"].as_array().ok_or("source.json: no path")?;
+            let path: Vec<_> = path.iter().filter_map(Value::as_str).collect();
+            let messages = folder["messages"].as_array().ok_or("source.json: old")?;
+            numbers.insert(path.join("/"), nr);
+            *expected.entry(nr).or_default() += messages.len() as u64;
+            bytes += messages.iter().filter_map(|m| m[2].as_u64()).sum::<u64>();
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a number for people")]
+        let megabytes = bytes as f64 / 1e6;
+        Ok(Self {
+            numbers,
+            expected,
+            megabytes,
+        })
+    }
+
+    fn messages(&self) -> u64 {
+        self.expected.values().sum()
+    }
+
+    /// Prints the `Migrated` rows of the report beside the count of the source. Returns what is wrong.
+    fn compare(&self, report: &Path) -> Done<Vec<String>> {
+        let mut rows = csv::Reader::from_path(report).map_err(|_| "report.csv: cannot be read")?;
+        let (mut migrated, mut others) = (BTreeMap::<u64, u64>::new(), BTreeMap::new());
+        let mut nowhere = 0;
+        for row in rows.records() {
+            let row = row.map_err(|_| "report.csv: a row cannot be read")?;
+            let [_, _, folder, _, status, code, _] = row.iter().collect::<Vec<_>>()[..] else {
+                return Err("report.csv: other columns".to_owned());
+            };
+            if status != "Migrated" {
+                *others.entry(format!("{status} {code}")).or_insert(0_u64) += 1;
+            } else if let Some(nr) = self.numbers.get(folder) {
+                *migrated.entry(*nr).or_default() += 1;
+            } else {
+                nowhere += 1;
+            }
+        }
+        let mut wrong = Vec::new();
+        for (nr, source) in &self.expected {
+            let rows = migrated.get(nr).copied().unwrap_or_default();
+            println!("folder-{nr:02} source {source}, Migrated rows {rows}");
+            if rows != *source {
+                wrong.push(format!("folder-{nr:02} is not right"));
+            }
+        }
+        for (what, rows) in others {
+            println!("other rows: {} {rows}", what.trim_end());
+        }
+        if nowhere > 0 {
+            wrong.push(format!(
+                "{nowhere} rows are in folders that count.py did not see"
+            ));
+        }
+        Ok(wrong)
+    }
+}

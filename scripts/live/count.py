@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""Counts the mail on both sides of the recorded run, and shares no code with the program.
+
+  count.py make --test-mailbox [--set NAME]   put invented mail into the WorkMail test mailbox
+  count.py source                             count that mailbox, over IMAP, and change nothing
+  count.py dest                               count the Microsoft 365 mailbox, over Graph
+  count.py compare                            say what is missing and what is there too often
+
+Exit code: 0 good, 1 `compare` found a difference, 2 wrong use or a missing variable, 3 no result.
+
+It needs Python 3.9 or later and nothing else. The variables are the `LIVE_*` ones of `env.example`.
+`LIVE_DIR` is a folder of mode 0700 outside every repository. The files in it hold folder names, so
+they stay there. The terminal shows numbers and `folder-NN` only; `compare.json` has the names.
+
+Only for tests, and only for servers on this computer:
+  COUNT_TEST_IMAP    localhost:PORT in place of WorkMail
+  COUNT_TEST_GRAPH   http://127.0.0.1:PORT or https://localhost:PORT in place of Microsoft 365
+  COUNT_TEST_CA      the file with the authority of their certificates
+"""
+import base64
+import collections
+import datetime
+import email.parser
+import email.utils
+import hashlib
+import http.client
+import imaplib
+import json
+import os
+import pathlib
+import re
+import ssl
+import stat
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# The sets of `make`. Each row: folder, messages, how many of them have an attachment, and the bytes
+# of the smallest and of the largest one. A parent stands before its children.
+SETS = {
+    "main": [  # 12 folders, 2,000 messages, 200 attachments
+        (("INBOX",), 120, 40, 10_000, 10_000_000),
+        (("Projekte",), 60, 20, 10_000, 10_000_000),
+        (("Projekte", "2024"), 90, 20, 10_000, 10_000_000),
+        (("Projekte", "2024", "Angebote"), 45, 15, 10_000, 10_000_000),
+        (("Projekte", "2025"), 80, 20, 10_000, 10_000_000),
+        (("Projekte", "2025", "Rechnungen März"), 55, 15, 10_000, 10_000_000),
+        (("Grüße",), 40, 5, 10_000, 10_000_000),
+        (("Grüße", "Österreich"), 25, 5, 10_000, 10_000_000),
+        (("Version 1.2",), 35, 10, 10_000, 10_000_000),
+        (("Rundbriefe",), 1200, 20, 10_000, 10_000_000),
+        (("Reisen",), 150, 20, 10_000, 10_000_000),
+        (("Reisen", "Belege"), 100, 10, 10_000, 10_000_000),
+    ],
+    # One message of about 37,000,000 bytes. The server may refuse it: that is a result too.
+    "large": [(("large",), 1, 1, 27_000_000, 27_000_000)],
+    # For the pass with 5 new messages.
+    "later": [(("later",), 5, 0, 0, 0)],
+}
+DEFAULT_SETS = ("main", "large")
+LEFT_OUT = "large"  # has a run of its own, so `compare` leaves it out
+
+REGIONS = ("us-east-1", "us-west-2", "eu-west-1")
+# The standard folders under the names that WorkMail and other English servers give them. A name in
+# another language finds no partner, and a person looks.
+ROLES = {
+    "inbox": "inbox",
+    "sent": "sentitems", "sent items": "sentitems",
+    "drafts": "drafts",
+    "trash": "deleteditems", "deleted items": "deleteditems",
+    "junk": "junkemail", "junk email": "junkemail", "junk e-mail": "junkemail",
+}
+CHUNK = 200  # messages in one FETCH
+WAITS = [1, 2, 5, 10, 30]  # seconds between the tries of one request
+TIMEOUT = 300
+
+
+class Stop(Exception):
+    """No result. The text is ours: never a word of a server, a name or an address."""
+
+    def __init__(self, text, code=3):
+        super().__init__(text)
+        self.code = code
+
+
+def need(name):
+    value = os.environ.get(name)
+    if not value:
+        raise Stop(f"missing variable: {name}", 2)
+    return value
+
+
+def code_of(text):
+    """The response code of an IMAP answer, for example [OVERQUOTA]. The words after it stay unsaid."""
+    found = re.search(r"\[([A-Z][A-Z-]{1,30})[\] ]", str(text))
+    return f" [{found[1]}]" if found else ""
+
+
+# ---- The folder LIVE_DIR
+
+
+def live_dir():
+    folder = pathlib.Path(need("LIVE_DIR"))
+    if not folder.is_absolute() or not folder.is_dir():
+        raise Stop("LIVE_DIR is no folder with a full path: make it with mkdir -m 700", 2)
+    folder = folder.resolve()
+    if stat.S_IMODE(folder.stat().st_mode) != 0o700:
+        raise Stop("LIVE_DIR can be read by others: chmod 700", 2)
+    if any((above / ".git").exists() for above in (folder, *folder.parents)):
+        raise Stop("LIVE_DIR is inside a repository: take another folder", 2)
+    return folder
+
+
+def save(folder, name, content):
+    new = folder / (name + ".new")
+    new.unlink(missing_ok=True)
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+        json.dump(content, file, ensure_ascii=False, indent=1)
+    os.replace(new, folder / name)
+
+
+def load(folder, name, command):
+    try:
+        return json.loads((folder / name).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise Stop(f"{name} is missing: run count.py {command}, and look whether it ended well") from None
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+# ---- What both sides have in common
+
+
+def key_of(path, role):
+    """Two folders with one key are partners. Accents count the same in both forms."""
+    first = "*" + role if role else path[0]
+    return tuple(unicodedata.normalize("NFC", name) for name in (first, *path[1:]))
+
+
+def source_key(path):
+    return key_of(path, ROLES.get(path[0].strip().lower()))
+
+
+def is_left_out(path):
+    return path[0].lower() == LEFT_OUT
+
+
+def fingerprint(message_id):
+    """The SHA-256 of the trimmed Message-ID, or None without one."""
+    text = " ".join(str(message_id or "").split())
+    return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest() if text else None
+
+
+def test_server(variable):
+    """The address from a test variable, never one outside this computer."""
+    value = os.environ.get(variable)
+    if not value:
+        return None
+    if urllib.parse.urlsplit(value if "//" in value else "//" + value).hostname not in ("localhost", "127.0.0.1"):
+        raise Stop(f"{variable} is for servers on this computer only", 2)
+    print(f"TEST: {variable} is set, this is not the real server")
+    return value
+
+
+def tls(is_test):
+    # The authority of the tests is never trusted for a real server.
+    return ssl.create_default_context(cafile=os.environ.get("COUNT_TEST_CA") if is_test else None)
+
+
+# ---- IMAP
+
+
+def sign_in():
+    account, password = need("LIVE_WORKMAIL_ACCOUNT"), need("LIVE_WORKMAIL_PASSWORD")
+    region = need("LIVE_WORKMAIL_REGION")
+    if region not in REGIONS:
+        raise Stop("LIVE_WORKMAIL_REGION is none of " + ", ".join(REGIONS), 2)
+    test = test_server("COUNT_TEST_IMAP")
+    host, port = test.rsplit(":", 1) if test else (f"imap.mail.{region}.awsapps.com", 993)
+
+    def connect():
+        try:
+            server = imaplib.IMAP4_SSL(host, int(port), ssl_context=tls(test), timeout=TIMEOUT)
+        except (OSError, imaplib.IMAP4.error) as error:
+            raise Stop(f"IMAP: no connection ({type(error).__name__})") from None
+        ask(server, "sign-in", server.authenticate, "PLAIN", lambda _: f"\0{account}\0{password}".encode())
+        return server
+
+    return connect
+
+
+class Lost(Stop):
+    """The connection ended, so nobody knows whether the last command was done."""
+
+
+class Refused(Stop):
+    pass
+
+
+def ask(server, what, command, *args):
+    """The data of an answer. NO and BAD are errors here, never an empty answer."""
+    try:
+        kind, data = command(*args)
+    except (imaplib.IMAP4.abort, OSError) as error:
+        raise Lost(f"IMAP: the connection ended at {what} ({type(error).__name__})") from None
+    except imaplib.IMAP4.error as error:
+        raise Refused(f"IMAP: {what} was refused{code_of(error)}") from None
+    if kind != "OK":
+        raise Refused(f"IMAP: {what} was refused{code_of(data)}")
+    return data
+
+
+def from_utf7(name):
+    def part(found):
+        code = found[1].replace(",", "/")
+        return base64.b64decode(code + "=" * (-len(code) % 4)).decode("utf-16-be") if code else "&"
+
+    return re.sub("&([^-]*)-", part, name.decode("utf-8"))
+
+
+def to_utf7(name):
+    def part(found):
+        if found[0] == "&":
+            return "&-"
+        code = base64.b64encode(found[0].encode("utf-16-be")).decode().rstrip("=")
+        return "&" + code.replace("/", ",") + "-"
+
+    return re.sub("&|[^ -~]+", part, name).encode()
+
+
+def quoted(name):
+    return b'"' + name.replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
+
+
+def list_folders(server):
+    """(path, name on the wire, whether it can hold mail) of every folder. Every line must be read."""
+    found = {}
+    for line in ask(server, "the folder list", server.list, '""', '"*"'):
+        literal = None
+        if isinstance(line, tuple):
+            line, literal = line
+        if not line:
+            continue  # None: no folder. Empty: the end of a line with a literal.
+        parts = re.fullmatch(rb'\(([^)]*)\) (?:"(\\?.)"|NIL) (.+)', line, re.S)
+        if not parts:
+            raise Stop("IMAP: a line of the folder list cannot be read")
+        name = literal if literal is not None else parts[3]
+        if literal is None and name.startswith(b'"'):
+            name = re.sub(rb"\\(.)", rb"\1", name[1:-1])
+        separator = parts[2][-1:].decode() if parts[2] else None
+        try:
+            text = from_utf7(name)
+        except ValueError:
+            raise Stop("IMAP: a folder name cannot be read") from None
+        path = [part for part in text.split(separator) if part] if separator else [text]
+        if not path:
+            continue  # the root
+        holds_mail = not {b"\\noselect", b"\\nonexistent"} & set(parts[1].lower().split())
+        # INBOX is one folder, however often and in whatever case it is listed.
+        same = ("inbox",) if text.lower() == "inbox" else tuple(path)
+        if same not in found or holds_mail and not found[same][2]:
+            found[same] = (path, name, holds_mail)
+    if not found:
+        raise Stop("IMAP: the folder list is empty")
+    return list(found.values())
+
+
+def open_folder(server, name):
+    """Opens it for reading only. Returns how many messages the server says it has."""
+    return int(ask(server, "opening a folder", lambda: server.select(quoted(name), readonly=True))[-1])
+
+
+def read_folder(server, name):
+    """[fingerprint, flags, bytes, received] of every message, or an error: never a part of them."""
+    exists = open_folder(server, name)
+    uids = b" ".join(line for line in ask(server, "SEARCH", server.uid, "SEARCH", "ALL") if line).split()
+    if len(set(uids)) != exists or len(uids) != exists:
+        raise Stop("IMAP: a folder says one number and lists another. If mail came in just now, start again")
+    messages = {}
+    for at in range(0, len(uids), CHUNK):
+        asked = b",".join(uids[at:at + CHUNK]).decode()
+        items = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])"
+        for text, header in answers(ask(server, "FETCH", server.uid, "FETCH", asked, items)):
+            uid, size = re.search(rb"\bUID (\d+)", text), re.search(rb"\bRFC822\.SIZE (\d+)", text)
+            flags, date = re.search(rb"\bFLAGS \(([^)]*)\)", text), re.search(rb'\bINTERNALDATE "([^"]+)"', text)
+            if not (uid and size and flags and date):
+                raise Stop("IMAP: an answer to FETCH has a part missing")
+            message_id = email.parser.BytesHeaderParser().parsebytes(header).get("Message-ID")
+            # Recent says something about sessions, not about the message.
+            flags = sorted(set(flags[1].decode("ascii", "replace").split()) - {"\\Recent"})
+            messages[uid[1]] = [fingerprint(message_id), flags, int(size[1]), received(date[1].decode())]
+    if set(messages) != set(uids):
+        raise Stop("IMAP: FETCH left out a message. If mail was deleted just now, start again")
+    return [messages[uid] for uid in uids]
+
+
+def answers(data):
+    """The text and the header of each message in a FETCH answer."""
+    found = []
+    for part in data:
+        text, literal = part if isinstance(part, tuple) else (part or b"", None)
+        if re.match(rb"\d+ \(", text):
+            found.append([b"", b""])
+        if not found:
+            continue
+        found[-1][0] += text + b" "
+        found[-1][1] += literal or b""
+    # Without a header it is news about a flag that nobody asked for.
+    return [(text, header) for text, header in found if b"BODY[HEADER]" in text]
+
+
+def received(text):
+    """Seconds since 1970, or None for a date that cannot be read."""
+    for form in ("%d-%b-%Y %H:%M:%S %z", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            date = datetime.datetime.strptime(text.strip(), form)
+        except ValueError:
+            continue
+        return int((date if date.tzinfo else date.replace(tzinfo=datetime.timezone.utc)).timestamp())
+    return None
+
+
+# ---- source
+
+
+def source():
+    folder = live_dir()
+    connect = sign_in()
+    # An old count must not pass for this one when this one fails.
+    if (folder / "source.json").exists():
+        os.replace(folder / "source.json", folder / "source-before.json")
+    server = connect()
+    began, folders = now(), []
+    for path, name, holds_mail in list_folders(server):
+        messages = read_folder(server, name) if holds_mail else []
+        folders.append({"path": path, "holds_mail": holds_mail, "messages": messages})
+    server.logout()
+    folders.sort(key=lambda f: (source_key(f["path"]), f["path"]))
+    counted = [f for f in folders if f["holds_mail"] and not is_left_out(f["path"])]
+    keys = sorted({source_key(f["path"]) for f in counted})
+    for f in counted:
+        f["nr"] = keys.index(source_key(f["path"])) + 1
+    save(folder, "source.json", {"counted": began, "folders": folders})
+
+    def line(what, some):
+        mails = [m for f in some for m in f["messages"]]
+        size = sum(m[2] for m in mails) / 1e6
+        print(f"{what}: folders {len(some)}, messages {len(mails)}, megabytes {size:.1f}")
+        return mails
+
+    with_mail = [f for f in folders if f["holds_mail"]]
+    mails = line("source", with_mail)
+    line("  of these for compare", counted)
+    ids = collections.Counter(m[0] for m in mails if m[0])
+    print(f"  read {sum(chr(92) + 'Seen' in m[1] for m in mails)}, without a Message-ID "
+          f"{sum(not m[0] for m in mails)}, with the Message-ID of another one {sum(ids.values()) - len(ids)}")
+    if (folder / "source-before.json").exists():
+        against(load(folder, "source-before.json", "source")["folders"], folders)
+
+
+def against(before, after):
+    """Shows that a run changed nothing at the source."""
+    def content(folders, part):
+        return {tuple(f["path"]): collections.Counter(json.dumps(part(m)) for m in f["messages"]) for f in folders}
+
+    (old, new), (old_flags, new_flags) = [
+        [content(folders, part) for folders in (before, after)] for part in (lambda m: [m[0], m[2], m[3]], lambda m: m)
+    ]
+    messages = {path for path in old.keys() | new.keys() if old.get(path) != new.get(path)}
+    flags = {path for path in old_flags.keys() & new_flags.keys() if old_flags[path] != new_flags[path]} - messages
+    print(f"  against the count before: folders with other messages {len(messages)}, with other flags {len(flags)}")
+
+
+# ---- dest
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None  # the token would go along to another host
+
+
+class Graph:
+    def __init__(self):
+        tenant, client = need("LIVE_GRAPH_TENANT_ID"), need("LIVE_GRAPH_CLIENT_ID")
+        secret, account = need("LIVE_GRAPH_CLIENT_SECRET"), need("LIVE_GRAPH_ACCOUNT")
+        test = test_server("COUNT_TEST_GRAPH")
+        self.host = test or "https://graph.microsoft.com"
+        self.mailbox = f"{self.host}/v1.0/users/{urllib.parse.quote(account, safe='')}"
+        self.opener = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=tls(test)))
+        self.headers = {}
+        form = {"grant_type": "client_credentials", "client_id": client, "client_secret": secret,
+                "scope": "https://graph.microsoft.com/.default"}
+        login = test or "https://login.microsoftonline.com"
+        token = self.ask(f"{login}/{urllib.parse.quote(tenant, safe='')}/oauth2/v2.0/token",
+                         urllib.parse.urlencode(form).encode())
+        self.headers = {"Authorization": f"Bearer {token['access_token']}"}
+
+    def ask(self, url, body=None, may_miss=False):
+        """The JSON of an answer. Every call here only reads, so it may be sent again."""
+        for wait in [*WAITS, None]:
+            after = None
+            try:
+                with self.opener.open(urllib.request.Request(url, body, self.headers), timeout=TIMEOUT) as answer:
+                    found = json.loads(answer.read())
+                if not isinstance(found, dict):
+                    raise ValueError
+                return found
+            except urllib.error.HTTPError as error:
+                if may_miss and error.code == 404:
+                    return None
+                what = f"{error.code}{graph_code(error)}"
+                after = error.headers.get("Retry-After")
+                if error.code not in (429, 500, 502, 503, 504):
+                    raise Stop(f"Microsoft 365 answered {what}") from None
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                # An answer that breaks off is one of these.
+                if isinstance(getattr(error, "reason", None), ssl.SSLCertVerificationError):
+                    raise Stop("Microsoft 365: the certificate of the server is not accepted") from None
+                what = f"nothing that can be read ({type(error).__name__})"
+            if wait is None:
+                raise Stop(f"Microsoft 365 answered {what}, {len(WAITS) + 1} times")
+            time.sleep(min(int(after), TIMEOUT) if after and after.isdigit() else wait)
+
+    def pages(self, path):
+        """Every item of every page."""
+        items, seen, url = {}, set(), self.mailbox + path
+        while url:
+            seen.add(url)
+            page = self.ask(url)
+            if not isinstance(page.get("value"), list):
+                raise Stop("Microsoft 365: a page has no list")
+            for item in page["value"]:
+                if not item.get("id") or item["id"] in items:
+                    raise Stop("Microsoft 365: a listing has an item twice or without an id. "
+                               "If the mailbox changed just now, start again")
+                items[item["id"]] = item
+            url = page.get("@odata.nextLink")
+            if url:
+                url = urllib.parse.quote(url, safe="%/:=&?~#+!$,;'@()*[]")
+                if url in seen or not url.startswith(self.host + "/"):
+                    raise Stop("Microsoft 365: the link to the next page leads nowhere")
+        return list(items.values())
+
+    def folders(self):
+        """(path, id of the top folder above it or of itself, item) of every folder, search folders left out, and
+        how many folders the parents say but do not list. The mailbox itself also counts its calendars and
+        contacts, so its number is not asked for."""
+        fields = "$top=100&includeHiddenFolders=true&$select=id,displayName,childFolderCount,totalItemCount,isHidden"
+        open_, found, lost = [((), None, 0, "/mailFolders")], [], 0
+        while open_:
+            above, top, says, address = open_.pop()
+            children = self.pages(f"{address}?{fields}")
+            lost += max(0, says - len(children))
+            for item in children:
+                if item.get("@odata.type") == "#microsoft.graph.mailSearchFolder":
+                    continue
+                path = (*above, item.get("displayName") or "(unnamed)")
+                if len(path) > 300:
+                    raise Stop("Microsoft 365: the folders have no end")
+                found.append((path, top or item["id"], item))
+                address = f"/mailFolders/{urllib.parse.quote(item['id'], safe='')}/childFolders"
+                open_.append((path, top or item["id"], item.get("childFolderCount") or 0, address))
+        return found, lost
+
+
+def graph_code(error):
+    try:
+        body = json.loads(error.read())["error"]
+        code = body["code"] if isinstance(body, dict) else body
+        return f" {code}" if re.fullmatch("[A-Za-z_]{1,60}", code) else ""
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return ""
+
+
+def dest():
+    folder = live_dir()
+    # An old count must not pass for this one when this one fails.
+    (folder / "dest.json").unlink(missing_ok=True)
+    graph, began = Graph(), now()
+    # The fixed names find the standard folders in a mailbox of any language. The shown name is no proof: mail in a
+    # second folder "Sent" beside Sent Items is in the wrong place.
+    roles = {}
+    for role in sorted(set(ROLES.values())):
+        found = graph.ask(f"{graph.mailbox}/mailFolders/{role}?$select=id", may_miss=role != "inbox")
+        if found:
+            roles[found["id"]] = role
+    listed, lost = graph.folders()
+    folders = []
+    for path, top, item in listed:
+        address = f"/mailFolders/{urllib.parse.quote(item['id'], safe='')}/messages"
+        fields = "$top=1000&$select=id,internetMessageId,receivedDateTime,isRead,hasAttachments"
+        messages = [
+            [fingerprint(m.get("internetMessageId")), bool(m.get("isRead")), bool(m.get("hasAttachments")),
+             received(m.get("receivedDateTime") or "")]
+            for m in graph.pages(f"{address}?{fields}")
+        ]
+        folders.append({"path": path, "role": roles.get(top),
+                        "hidden": bool(item.get("isHidden")), "says": item.get("totalItemCount") or 0,
+                        "messages": messages})
+    save(folder, "dest.json", {"counted": began, "folders": folders, "folders_not_listed": lost})
+    mails = [m for f in folders for m in f["messages"]]
+    print(f"destination: folders {len(folders)}, messages {len(mails)}")
+    print(f"  read {sum(m[1] for m in mails)}, with attachments {sum(m[2] for m in mails)}, "
+          f"without a Message-ID {sum(not m[0] for m in mails)}")
+    left = {role: sum(len(f["messages"]) for f in folders if f["role"] == role and len(f["path"]) == 1)
+            for role in ("drafts", "deleteditems")}
+    print(f"  left over: in Drafts {left['drafts']}, in Deleted Items {left['deleteditems']}")
+
+
+# ---- compare
+
+
+def compare():
+    folder = live_dir()
+    left, right = load(folder, "source.json", "source"), load(folder, "dest.json", "dest")
+    print(f"source counted {left['counted']}, destination counted {right['counted']}")
+    pairs, apart = collections.defaultdict(lambda: ([], [])), [0, 0]
+    for side, folders in enumerate((left["folders"], right["folders"])):
+        for f in folders:
+            if is_left_out(f["path"]):
+                apart[side] += len(f["messages"])
+            elif side or f["holds_mail"]:
+                key = key_of(f["path"], f["role"]) if side else source_key(f["path"])
+                pairs[key][side].append(f)
+    # First the numbers that `source` gave, then what only the destination has.
+    order = sorted(pairs, key=lambda key: (not pairs[key][0], key))
+    totals, rows, empty = collections.Counter(), [], 0
+    for key in order:
+        ours, theirs = pairs[key]
+        mine, there = [[m for f in side for m in f["messages"]] for side in (ours, theirs)]
+        # A folder that holds more than its list shows. In a hidden one that is no mail.
+        doubt = sum(f["says"] > len(f["messages"]) for f in theirs if ours or not f["hidden"])
+        if not ours and not there and not doubt:
+            empty += 1
+            continue
+        a, b = [collections.Counter(m[0] for m in side) for side in (mine, there)]
+        # Messages without an id are the entry None: only their number can be compared.
+        missing, extra = a - b, b - a
+        numbers = {"source": len(mine), "destination": len(there), "missing": sum(missing.values()),
+                   "extra": sum(extra.values())}
+        totals.update(numbers)
+        totals.update({"alone": not (ours and theirs), "doubt": doubt})
+        once = {m[0]: m for m in there if m[0] and b[m[0]] == 1}
+        for m in mine:
+            if m[0] in once and a[m[0]] == 1:
+                other = once[m[0]]
+                totals["read"] += ("\\Seen" in m[1]) != other[1]
+                totals["date"] += None in (m[3], other[3]) or abs(m[3] - other[3]) > 1
+        note = "" if ours and theirs else f", no folder at the {'destination' if ours else 'source'}"
+        note += ", the folder holds more than its list shows" if doubt else ""
+        nr = ours[0]["nr"] if ours else len(rows) + 1
+        print(f"folder-{nr:02} " + ", ".join(f"{name} {n}" for name, n in numbers.items()) + note)
+        rows.append({"nr": nr, "names": [[f["path"] for f in side] for side in (ours, theirs)], **numbers,
+                     "missing_ids": list(missing.elements()), "extra_ids": list(extra.elements())})
+    save(folder, "compare.json", rows)
+    if not totals["source"]:
+        raise Stop("the source has no message, so there is nothing to compare")
+    lost = right["folders_not_listed"]
+    print("all       " + ", ".join(f"{name} {totals[name]}" for name in ("source", "destination", "missing", "extra")))
+    print(f"folders without a partner {totals['alone']}, folders that hold more than their list shows "
+          f"{totals['doubt']}, folders that were not listed {lost}")
+    print(f"empty folders only at the destination {empty}, left out: folder {LEFT_OUT}, source {apart[0]}, "
+          f"destination {apart[1]}")
+    print(f"to look at: other read mark {totals['read']}, other received date {totals['date']}")
+    good = not (totals["missing"] or totals["extra"] or totals["alone"] or totals["doubt"] or lost)
+    print("RESULT: the same on both sides" if good else "RESULT: NOT the same")
+    return 0 if good else 1
+
+
+# ---- make
+
+
+def text_part(text, kind="plain"):
+    return f"Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + lines(text.encode())
+
+
+def file_part(kind, name, data, more="Content-Disposition: attachment"):
+    return (f'Content-Type: {kind}; name="{name}"\r\n{more}; filename="{name}"\r\n'
+            f"Content-Transfer-Encoding: base64\r\n\r\n{lines(data)}")
+
+
+def lines(data):
+    return base64.encodebytes(data).decode().replace("\n", "\r\n")
+
+
+def multipart(kind, *parts):
+    mark = f"part-{hashlib.sha256(''.join(parts).encode()).hexdigest()[:16]}"
+    body = "".join(f"--{mark}\r\n{part}\r\n" for part in parts)
+    return f'Content-Type: multipart/{kind}; boundary="{mark}"\r\n\r\n{body}--{mark}--\r\n'
+
+
+PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+
+def specials():
+    """The three messages that a person opens on both sides."""
+    signature = file_part("application/pkcs7-signature", "smime.p7s", b"made-up signature, signs nothing")
+    signed = multipart('signed; protocol="application/pkcs7-signature"; micalg=sha-256',
+                       text_part("This message has a made-up signature."), signature)
+    inner = ("From: Inner Sender <inner@example.com>\r\nTo: Test Person <test.person@example.com>\r\n"
+             "Subject: the message inside\r\nDate: Wed, 31 Jan 2024 22:00:00 +0000\r\n"
+             "Message-ID: <inside@count.example.com>\r\nMIME-Version: 1.0\r\n" + text_part("I was forwarded."))
+    forwarded = multipart("mixed", text_part("See the message inside."),
+                          f"Content-Type: message/rfc822\r\nContent-Disposition: attachment\r\n\r\n{inner}")
+    picture = file_part("image/png", "dot.png", PIXEL, "Content-ID: <dot@example.com>\r\nContent-Disposition: inline")
+    page = text_part('<p>One dot: <img src="cid:dot@example.com" width="40" height="40"></p>', "html")
+    return [("signed", signed), ("forwarded", forwarded), ("inline picture", multipart("related", page, picture))]
+
+
+def invented(name):
+    """(folder, flags, received date, bytes) of each message of a set. The same bytes at every start."""
+    rows = SETS[name]
+    total, files = sum(row[1] for row in rows), sum(row[2] for row in rows)
+    first = datetime.datetime(2015, 1, 5, 7, 30, tzinfo=datetime.timezone.utc)
+    last = datetime.datetime(2026, 11, 30, 19, 45, tzinfo=datetime.timezone.utc)
+    n = file = 0
+    left = specials() if name == "main" else []
+    for folder, count, with_file, smallest, largest in rows:
+        for at in range(count):
+            n += 1
+            zone = datetime.timezone(datetime.timedelta(minutes=(0, 60, 180, 330, -300, -480)[n % 6]))
+            date = (first + (last - first) * (n / total)).replace(microsecond=0).astimezone(zone)
+            text = f"Invented message {n} of the set {name}. Viele Grüße, nothing here is real.\r\n" * (1 + n % 7)
+            subject, body = f"{name} {n:04}", text_part(text)
+            if n % 4 == 1:
+                page = text_part(f"<html><body><h1>{subject}</h1><p>{text}</p></body></html>", "html")
+                body = multipart("alternative", body, page)
+            # The messages with a file are spread over the folder, and the sizes over the folders.
+            if at * with_file // count != (at + 1) * with_file // count:
+                step = (file * 67 % files) / max(1, files - 1)
+                # Most are small, as in real mail: the exponent keeps the whole set near 150 MB.
+                size = round(smallest * (largest / smallest) ** step ** 4)
+                data = hashlib.shake_256(f"{name} {n}".encode()).digest(size)
+                body = multipart("mixed", body, file_part("application/octet-stream", f"file-{n:04}.bin", data))
+                subject += f" file of {size} bytes"
+                file += 1
+            elif left:
+                kind, body = left.pop(0)
+                subject += f" {kind}"
+            if n % 10 == 0:
+                subject = f"=?utf-8?B?{base64.b64encode((subject + ' für Jürgen').encode()).decode()}?="
+            sent = email.utils.format_datetime(date - datetime.timedelta(hours=5))
+            head = (f"From: Test Sender <sender@example.com>\r\nTo: Test Person <test.person@example.com>\r\n"
+                    f"Subject: {subject}\r\nDate: {sent}\r\nMessage-ID: <{name}-{n:04}@count.example.com>\r\n"
+                    "MIME-Version: 1.0\r\n")
+            flags = " ".join(flag for flag, every in (("\\Seen", n % 3), ("\\Flagged", n % 17 == 0),
+                                                      ("\\Answered", n % 11 == 0)) if every)
+            yield folder, flags, imaplib.Time2Internaldate(date), (head + body).encode()
+
+
+def make(names):
+    connect = sign_in()
+    server = connect()
+    there = {tuple(path): (name, holds_mail) for path, name, holds_mail in list_folders(server)}
+    inbox = next((path for path in there if len(path) == 1 and path[0].lower() == "inbox"), ("INBOX",))
+    root = ask(server, "the folder list", server.list, '""', '""')[0] or b""
+    separator = re.match(rb'\([^)]*\) "(\\?.)"', root[0] if isinstance(root, tuple) else root)
+    separator = separator[1][-1:].decode() if separator else "/"
+    folders = {}
+    for path in (row[0] for name in names for row in SETS[name]):
+        if any(separator in part for part in path):
+            raise Stop("IMAP: this server splits a folder name of the set. Nothing was changed")
+        path_there = inbox if path == ("INBOX",) else path
+        wire, holds_mail = there.get(path_there, (to_utf7(separator.join(path_there)), None))
+        folders[path] = [wire, 0]
+        if holds_mail is None:
+            continue
+        if not holds_mail:
+            raise Stop("IMAP: a folder of the set is there and cannot hold mail. Nothing was changed")
+        mails = read_folder(server, wire)
+        if path == ("INBOX",):
+            # Every mailbox has it, so only mail of the set counts.
+            ids = {fingerprint(f"<{name}-{n:04}@count.example.com>")
+                   for name in names for n in range(1, 1 + sum(row[1] for row in SETS[name]))}
+            folders[path][1] = len(mails)
+            mails = [m for m in mails if m[0] in ids]
+        if mails:
+            raise Stop("a folder of the set is already there and holds messages. Nothing was changed. If the set is "
+                       "complete, go on with count.py source. If not, delete the folders of the set and its messages "
+                       "in the Inbox by hand, then start again")
+    for path, (wire, _) in folders.items():
+        if path not in there and path != ("INBOX",):
+            ask(server, "making a folder", server.create, quoted(wire))
+    for name in names:
+        done, size, began = collections.Counter(), 0, time.monotonic()
+        for path, flags, date, mime in invented(name):
+            wire, before = folders[path]
+            for tries_left in (2, 1, 0):
+                try:
+                    ask(server, "APPEND", server.append, quoted(wire), f"({flags})", date, mime)
+                except Refused as error:
+                    if name != LEFT_OUT:
+                        raise Stop(f"{error}, after {sum(done.values())} messages of {name}. Delete the folders of the "
+                                   "set and its messages in the Inbox by hand, then start again") from None
+                    print(f"{name}: not accepted. {error}")
+                    break
+                except Lost as error:
+                    # The message may have landed, so the folder is asked before it is sent again.
+                    server = connect()
+                    if open_folder(server, wire) == before + done[path]:
+                        if tries_left:
+                            continue
+                        if name != LEFT_OUT:
+                            raise Stop(f"{error}, 3 times, after {sum(done.values())} messages of {name}") from None
+                        print(f"{name}: not accepted. {error}, 3 times")
+                        break
+                done[path] += 1
+                size += len(mime)
+                break
+            if done and sum(done.values()) % 100 == 0:
+                print(f"{name}: {sum(done.values())} messages", flush=True)
+        for path in {row[0] for row in SETS[name]}:
+            if open_folder(server, folders[path][0]) != folders[path][1] + done[path]:
+                raise Stop(f"{name}: a folder does not hold what was put into it")
+        print(f"{name}: put {sum(done.values())} messages, {size / 1e6:.1f} megabytes into {len(SETS[name])} folders "
+              f"in {(time.monotonic() - began) / 60:.1f} minutes")
+    server.logout()
+
+
+# ----
+
+
+def main(args):
+    if args == ["source"]:
+        return source()
+    if args == ["dest"]:
+        return dest()
+    if args == ["compare"]:
+        return compare()
+    if args[:1] == ["make"]:
+        if "--test-mailbox" not in args:
+            raise Stop("make writes into LIVE_WORKMAIL_ACCOUNT. Never point it at a mailbox a person uses. "
+                       "If it is a test mailbox: count.py make --test-mailbox", 2)
+        rest = [arg for arg in args[1:] if arg != "--test-mailbox"]
+        if not rest:
+            return make(DEFAULT_SETS)
+        if len(rest) == 2 and rest[0] == "--set" and rest[1] in SETS:
+            return make(rest[1:])
+    raise Stop(f"usage: count.py make --test-mailbox [--set {'|'.join(SETS)}] | source | dest | compare", 2)
+
+
+def guarded(args):
+    """The exit code. The text of a foreign error can hold an address, so only its kind and place are shown."""
+    try:
+        return main(args) or 0
+    except Stop as stop:
+        print(f"count.py: {stop}", file=sys.stderr)
+        return stop.code
+    except KeyboardInterrupt:
+        print("count.py: stopped by hand, no result", file=sys.stderr)
+        return 130
+    except Exception as error:  # noqa: BLE001
+        at = error.__traceback__
+        while at.tb_next and at.tb_next.tb_frame.f_code.co_filename == __file__:
+            at = at.tb_next
+        print(f"count.py: stopped by {type(error).__name__} at line {at.tb_lineno}, no result", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(guarded(sys.argv[1:]))

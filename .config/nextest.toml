@@ -9,3 +9,8 @@ database = { max-threads = 8 }
 [[profile.default.overrides]]
 filter = "package(emaigrator-engine) | package(emaigrator-testkit) | package(emaigrator)"
 test-group = "database"
+
+# A person starts it, with `--run-ignored only`. Real servers need longer than 5 minutes.
+[[profile.default.overrides]]
+filter = "package(emaigrator) & binary(live)"
+slow-timeout = "10m"

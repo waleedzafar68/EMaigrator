@@ -68,6 +68,7 @@ jobs:
         with:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --locked
+      - run: python3 scripts/live/tests/test_count.py
       - run: scripts/findings-check.sh
 
   contract-sql:
