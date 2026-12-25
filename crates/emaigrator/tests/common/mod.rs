@@ -305,3 +305,158 @@ fn child_entry() {
     });
     std::process::exit(code.into());
 }
+
+// ---------- the mailbox of the lead path ----------
+
+/// In the body and in the attachment of every message.
+pub const BODY: &str = "body-canary-7319";
+/// `INTERNALDATE` is on the next day in UTC, and the header `Date` of `message` is years away.
+const RECEIVED: [&str; 2] = ["-Jan-2026 23:30:", " -0800"];
+
+/// Source folder, its attributes, how many messages it holds, and where they land.
+type LeadFolder = (&'static str, &'static str, u32, &'static [&'static str]);
+
+/// The last one may have another name at the source.
+const LEAD: [LeadFolder; 7] = [
+    ("INBOX", "", 10, &["Inbox"]),
+    ("INBOX/Projects", "", 3, &["Inbox", "Projects"]),
+    ("Projects", "\\Noselect", 0, &["Projects"]),
+    ("Projects/2024", "", 0, &["Projects", "2024"]),
+    ("Projects/2024/Q1", "", 4, &["Projects", "2024", "Q1"]),
+    ("Sent", "\\Sent", 2, &["Sent Items"]),
+    ("Grüße", "", 1, &["Grüße"]),
+];
+
+/// Of message 1 to 20, in the order of `LEAD`. 2 has none, 3 and 4 share one (R-8), and so do 5 and 18, in two folders.
+fn lead_id(n: u32) -> Option<String> {
+    let number = match n {
+        2 => return None,
+        4 => 3,
+        18 => 5,
+        n => n,
+    };
+    Some(format!("<lead-{number}@old.example.com>"))
+}
+
+/// Message `n` as the source has it. The attachment of message 1 has 6,000,000 bytes, too many for one request.
+pub fn lead_message(n: u32) -> Vec<u8> {
+    let size = if n == 1 { 6_000_000 } else { 200 };
+    let file = format!("file-{n}.bin");
+    let text = lead_text(n, &[(&file, size)]);
+    // Each line of the file is another one, so that no two pieces of it look the same.
+    let full = "x".repeat(74);
+    let lines = text.split("\r\n").enumerate().map(|(at, line)| {
+        if line == full {
+            format!("{BODY}{at:058}")
+        } else {
+            line.to_owned()
+        }
+    });
+    lines.collect::<Vec<_>>().join("\r\n").into_bytes()
+}
+
+fn lead_text(n: u32, files: &[(&str, usize)]) -> String {
+    let (id, subject) = (lead_id(n), format!("subject-canary-{n}"));
+    let mime = message(id.as_deref(), &subject, &format!("{BODY} Grüße {n}"), files);
+    String::from_utf8(mime).unwrap()
+}
+
+/// Puts the 20 messages into the old mailbox. Those with an even number are read.
+pub fn lead_mailbox(fakes: &Fakes) {
+    lead_mailbox_with(fakes, "Grüße");
+}
+
+/// `last`: the name of the last folder at the source.
+pub fn lead_mailbox_with(fakes: &Fakes, last: &str) {
+    let mut n = 0;
+    for (folder, attributes, count, _) in LEAD {
+        let folder = if folder == "Grüße" { last } else { folder };
+        fakes.imap.add_folder(OLD, folder, attributes);
+        for _ in 0..count {
+            n += 1;
+            let flags = if n % 2 == 0 { "\\Seen" } else { "" };
+            let date = format!("{n:02}{}{n:02}{}", RECEIVED[0], RECEIVED[1]);
+            fakes
+                .imap
+                .append(OLD, folder, flags, &date, &lead_message(n));
+        }
+    }
+}
+
+/// Every message is at the destination once, in its folder, with its own date, read state, bytes and attachment, and
+/// the mailbox holds nothing else. The source is as it was.
+#[track_caller]
+pub fn assert_complete(fakes: &Fakes) {
+    // Before the messages: a folder that is missing has none.
+    let empty =
+        ["Drafts", "Deleted Items", "Junk Email", "Outbox"].map(|name| vec![name.to_owned()]);
+    let lead = LEAD.map(|(.., path)| path.iter().map(|&name| name.to_owned()).collect());
+    let mut folders = [&empty[..], &lead[..]].concat();
+    folders.sort();
+    assert_eq!(fakes.graph.folders(NEW), folders);
+    for [folder] in empty.map(|path| <[String; 1]>::try_from(path).unwrap()) {
+        assert_eq!(fakes.arrived(&[&folder]), 0, "{folder}");
+    }
+
+    let mut n = 0;
+    for (.., count, path) in LEAD {
+        let mut arrived = fakes.graph.folder(NEW, path);
+        // The dates grow with the number.
+        arrived.sort_by(|a, b| a.received.cmp(&b.received));
+        let seen: Vec<_> = arrived
+            .iter()
+            .map(|mail| {
+                let (received, id) = (mail.received.clone(), mail.internet_message_id.clone());
+                (received.unwrap(), id, mail.read, mail.attachments.clone())
+            })
+            .collect();
+        let expected: Vec<_> = (n + 1..=n + count)
+            .map(|n| {
+                let received = format!("2026-01-{:02}T07:30:{n:02}Z", n + 1);
+                (
+                    received,
+                    lead_id(n),
+                    n % 2 == 0,
+                    vec![format!("file-{n}.bin")],
+                )
+            })
+            .collect();
+        assert_eq!(seen, expected, "{path:?}");
+        for mail in &arrived {
+            n += 1;
+            let source = lead_message(n);
+            let text = std::str::from_utf8(&source).unwrap();
+            let (_, file) = text.split_once(".bin\"\r\n\r\n").unwrap();
+            let (file, _) = file.split_once("\r\n--").unwrap();
+            // The large file goes by itself, and the rest is the message without it.
+            let mime = if n == 1 {
+                lead_text(n, &[]).into_bytes()
+            } else {
+                source.clone()
+            };
+            // Not `assert_eq`: it would print millions of bytes.
+            assert!(mail.mime == mime, "the bytes of message {n}");
+            assert!(
+                mail.contents == [file.as_bytes()],
+                "the file of message {n}"
+            );
+        }
+    }
+    assert_eq!(n, 20);
+
+    let is_marking = |line: &String| line.contains("BODY[");
+    assert!(
+        !fakes.imap.commands().iter().any(is_marking),
+        "the source shows read mail"
+    );
+    let open = fakes.graph.most_open_requests();
+    assert!(open <= 4, "{open} requests at once");
+}
+
+impl Running {
+    /// SIGKILL. Returns when the process is gone.
+    pub fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}

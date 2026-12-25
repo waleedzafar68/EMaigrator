@@ -471,6 +471,7 @@ impl Message {
             read: self.read,
             received: Some(self.received.clone()),
             attachments: self.attachments.iter().map(|a| a.name.clone()).collect(),
+            contents: self.attachments.iter().map(|a| a.bytes.clone()).collect(),
             migration_key: self.property(MIGRATION_KEY),
             is_draft: self.draft,
         }

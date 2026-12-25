@@ -55,6 +55,8 @@ pub struct StoredMessage {
     pub read: bool,
     pub received: Option<String>,
     pub attachments: Vec<String>,
+    /// The decoded bytes of each attachment, in the same order.
+    pub contents: Vec<Vec<u8>>,
     pub migration_key: Option<String>,
     pub is_draft: bool,
 }
