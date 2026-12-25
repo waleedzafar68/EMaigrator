@@ -550,8 +550,12 @@ mod tests {
         is_strict::<IssueAnswer>(answer.clone());
         is_strict::<ApproveRequest>(json!({ "resolutions": [answer] }));
         // A new type needs a line above.
-        let types = include_str!("wire.rs").lines();
-        let types = types.filter(|line| line.starts_with("#[derive(Deserialize"));
+        let types = include_str!("wire.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let derives = types.split("#[derive(").skip(1);
+        let types = derives.filter(|rest| rest.split(")]").next().unwrap().contains("Deserialize"));
         assert_eq!(types.count(), 13);
     }
 

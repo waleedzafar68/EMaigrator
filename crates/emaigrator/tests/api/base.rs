@@ -363,7 +363,7 @@ async fn health_asks_a_slow_database_once_at_a_time() {
         while waiting().await == 0 {
             assert!(since.elapsed() < secs(20), "nobody asks");
         }
-        // The next question may come at `LIMIT`, 2 s after the first.
+        // The question ends after 2 s, and the next one comes a second later.
         let (since, mut most) = (Instant::now(), 0);
         while since.elapsed() < secs(1) {
             most = most.max(waiting().await);
@@ -540,7 +540,7 @@ async fn the_log_has_the_trace_id_and_not_the_address() {
         "ERROR",
         "\"GET\"",
         "route=\"/health\"",
-        "a request failed: ",
+        "the database is not well: ",
         "code=\"55000\"",
     ] {
         assert!(cause.contains(part), "{cause}");

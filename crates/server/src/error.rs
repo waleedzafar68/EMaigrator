@@ -205,6 +205,8 @@ pub(crate) async fn answer(request: Request, next: Next) -> Response {
     let span = tracing::info_span!("request", trace_id, method, route);
     let answered = next.run(request).instrument(span.clone()).await;
     let (mut parts, mut body) = answered.into_parts();
+    // For the log. The one that goes out can be another.
+    let status = parts.status.as_u16();
     if parts.status.is_client_error() || parts.status.is_server_error() {
         let error = parts.extensions.remove::<ApiError>().unwrap_or_else(|| {
             let error = ApiError::new(Code::of(parts.status));
@@ -212,7 +214,7 @@ pub(crate) async fn answer(request: Request, next: Next) -> Response {
             error
         });
         if parts.status.is_server_error() {
-            tracing::error!(parent: &span, status = parts.status.as_u16(), "the answer is an error");
+            tracing::error!(parent: &span, status, "the answer is an error");
         }
         let text = Json(ApiErrorBody {
             code: error.code,
@@ -369,6 +371,11 @@ mod tests {
             );
         let settings = json!({ "database": { "url": "postgres://localhost/none" }, "secrets": {} });
         let settings = serde_json::from_value(settings).unwrap();
+        // What the log has to name, whatever goes out.
+        let status = if path == "/gateway" { 502 } else { 500 };
+        let known = method.as_str() != "hunter2";
+        let name = if known { method.as_str() } else { "OTHER" };
+        let named = [format!("method=\"{name}\""), format!(" status={status}")];
         let mut request = Request::builder().method(method).uri(path);
         if let Some(kind) = kind {
             request = request.header(CONTENT_TYPE, kind);
@@ -388,7 +395,8 @@ mod tests {
         // The caller is asked to quote the trace id, so there is something to find.
         let trace = parts.headers["x-trace-id"].to_str().unwrap();
         let errors = log.lines().filter(|line| line.contains("ERROR"));
-        let own = errors.filter(|line| line.contains(trace) && line.contains(" status="));
+        let own = errors
+            .filter(|line| line.contains(trace) && named.iter().all(|part| line.contains(part)));
         let failed = usize::from(parts.status.is_server_error());
         assert_eq!(own.count(), failed, "{path}: {log}");
         let value = serde_json::from_slice(&text).unwrap_or_default();
@@ -497,6 +505,10 @@ mod tests {
         let method = Method::from_bytes(b"hunter2").unwrap();
         let answer = ask(method, "/any", None, Body::empty()).await;
         has_the_shape(&answer, 500, "INTERNAL");
+        for method in "GET HEAD OPTIONS POST PUT PATCH DELETE TRACE CONNECT".split(' ') {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            assert_eq!(ask(method, "/any", None, Body::empty()).await.0, 500);
+        }
 
         let field = ask(Method::GET, "/field", None, Body::empty()).await;
         has_the_shape(&field, 400, "VALIDATION_FAILED");
