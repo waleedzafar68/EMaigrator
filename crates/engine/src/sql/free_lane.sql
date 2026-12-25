@@ -6,5 +6,5 @@ with gone as materialized (
       and exists (select 1 from work w where w.job_id = $1 and w.lane = b.lane and w.state = 'ready')
     for update skip locked)
 update work b set state = case when j.desired_state = 'pause' then 'held' else 'ready' end,
-    lease_token = null, lease_owner = null, lease_until = null
+    lease_token = null, lease_owner = null
 from jobs j, gone where b.id = gone.id and j.id = b.job_id

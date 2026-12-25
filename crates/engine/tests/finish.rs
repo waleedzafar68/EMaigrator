@@ -13,7 +13,7 @@ use common::{
 };
 use emaigrator_core::{
     Access, EngineSettings, ErrorClass, ErrorCode, FolderPath, JobStatus, MailError, MailboxStatus,
-    RetentionSettings,
+    RetentionSettings, Side,
 };
 use emaigrator_engine::{
     Engine, LEASE, Page, Scope, StoreError,
@@ -312,6 +312,72 @@ async fn a_job_left_alone_loses_its_secrets_after_30_days() {
     silent.secret = None;
     let kept = db.store.set_connection(db.me, batch, silent).await;
     kept.unwrap();
+}
+
+/// Its program was killed. Work done lately keeps the secrets, however old they are.
+#[tokio::test]
+async fn a_run_that_nobody_went_on_with_loses_its_secrets_after_30_days() {
+    let (db, fake) = (db().await, mail(&[A.0]));
+    let pool = db.store.pool();
+    let claimed = async |job| {
+        let claimed = queue::claim(pool, "w", LEASE, Some(job)).await;
+        claimed.unwrap().unwrap()
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let given_back = approved(&db, &[A]).await;
+    let lease = claimed(given_back).await;
+    queue::release(&mut conn, &lease).await.unwrap().unwrap();
+    // One mailbox is done, the other one still waits.
+    let half = approved(&db, &[B, C]).await;
+    let lease = claimed(half).await;
+    queue::complete(&mut conn, &lease).await.unwrap().unwrap();
+    // The run after it found its lease over, and took it away.
+    let taken = approved(&db, &[D]).await;
+    claimed(taken).await;
+    let over = "update work set lease_until = now() - interval '1 s' where job_id = $1";
+    sql(&db, over, taken).await;
+    let next = approved(&db, &[("e@old.example.com", D.1)]).await;
+    assert_eq!(queue::free_lane(pool, next).await.unwrap(), 1);
+
+    let jobs = [(given_back, "2"), (half, "3"), (taken, "2")];
+    for (job, _) in jobs {
+        for old in [
+            "update credentials set created_at = now() - interval '31 days' where job_id = $1",
+            "update work set run_at = now() - interval '31 days' where job_id = $1",
+            // The scan before the run was long ago too.
+            "update work set lease_until = now() - interval '31 days' where job_id = $1 and kind = 'preflight'",
+        ] {
+            sql(&db, old, job).await;
+        }
+    }
+    sweep_now(&db).await;
+    for (job, all) in jobs {
+        assert_eq!(secrets(&db, job).await, all);
+    }
+
+    let old = "update work set lease_until = lease_until - interval '31 days' where job_id = $1";
+    for (job, _) in jobs {
+        sql(&db, old, job).await;
+    }
+    sweep_now(&db).await;
+    for (job, _) in jobs {
+        assert_eq!(secrets(&db, job).await, "0");
+    }
+
+    // Who goes on with it is told, and gives them again.
+    assert_eq!(run_to_end(&db, &fake, given_back).await, JobStatus::Failed);
+    let mailbox = &db.store.mailboxes(db.me, given_back).await.unwrap()[0];
+    let code = Some(ErrorCode::new("engine:secret-unreadable"));
+    assert_eq!(mailbox.error_code, code);
+    let missing = db.store.missing_secrets(db.me, given_back).await.unwrap();
+    let sides: Vec<_> = missing.iter().map(|entry| entry.side).collect();
+    assert_eq!(sides, [Side::From, Side::To]);
+    renew(&db, given_back).await;
+    db.store.rerun(db.me, given_back).await.unwrap();
+    assert_eq!(
+        run_to_end(&db, &fake, given_back).await,
+        JobStatus::Completed
+    );
 }
 
 /// Every ledger row of the job, as one hash.

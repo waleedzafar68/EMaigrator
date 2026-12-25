@@ -107,6 +107,7 @@ delete from folders where id = :tid;
 begin; execute lock_job(:J); execute pause(:J); execute hold(:J); commit;
 execute release(:'d_id', :B);
 select pg_temp.ok((select state = 'held' and attempt = 0 from work where id = :'d_id'), 'release after pause parks the item');
+select pg_temp.ok((select lease_until is not null and lease_token is null from work where id = :'d_id'), 'an item that was given back still says when it was last held');
 insert into work (id, kind, lane, job_id, run_no, max_attempts, state, lease_token, lease_owner, lease_until) values (gen_random_uuid(), 'email', 'probe', :J, 1, 5, 'leased', :A, 'w1', now() + interval '1 minute') returning id as p_id \gset
 execute release(:'p_id', :A);
 select pg_temp.ok((select state = 'ready' from work where id = :'p_id'), 'a mail that is given back during a pause is not parked');
@@ -151,6 +152,16 @@ insert into credentials (id, job_id, side, sealed, created_at) select gen_random
 execute old_secrets;
 select pg_temp.ok((select count(*) = 1 and min(job_id::text) like '%225' from credentials), 'a draft and a job paused for 30 days lose their secrets, a job paused yesterday keeps them');
 delete from jobs where status in ('Draft','Paused');
+
+-- secrets of a scan or a run whose program was killed
+insert into jobs (id, tenant_id, status) values ('22222222-2222-4222-8222-222222222226', :T, 'PreFlight'), ('22222222-2222-4222-8222-222222222227', :T, 'Running'), ('22222222-2222-4222-8222-222222222228', :T, 'Running'), ('22222222-2222-4222-8222-222222222229', :T, 'Running');
+insert into credentials (id, job_id, side, sealed, created_at) select gen_random_uuid(), id, 'from', '\x05', now() - interval '40 days' from jobs where id::text like '%22_' and status in ('PreFlight','Running');
+insert into work (id, kind, lane, job_id, run_no, max_attempts, run_at, lease_until) select gen_random_uuid(), 'preflight', id::text, id, 1, 3,
+    case when id::text like '%229' then now() else now() - interval '40 days' end, case when id::text like '%228' then now() - interval '1 day' else now() - interval '31 days' end
+    from jobs where id::text like '%22_' and status in ('PreFlight','Running');
+execute old_secrets;
+select pg_temp.ok((select array_agg(right(job_id::text, 3) order by job_id) = '{228,229}' from credentials), 'a scan and a run that nobody worked on for 30 days lose their secrets, one held yesterday or due now keeps them');
+delete from jobs where id::text like '%22_' and status in ('PreFlight','Running');
 
 -- re-run, then cancel with one leased and one idle mailbox
 begin; execute start_run(:J, 'migrate', '{Completed,Partial,Failed,Cancelled}') \gset r_
