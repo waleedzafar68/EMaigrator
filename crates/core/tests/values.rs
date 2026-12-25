@@ -207,15 +207,29 @@ fn migration_key_vectors() {
 }
 
 #[test]
-fn g21_scope_filter_matches_the_exact_path_in_any_case() {
+fn g21_scope_filter_takes_a_folder_and_all_below_it() {
     let projects = [path(&["Projects"])];
-    assert!(in_scope(&path(&["projects"]), &projects, &[]));
-    assert!(!in_scope(&path(&["Projects", "Sub"]), &projects, &[]));
-    assert!(!in_scope(&path(&["Projects"]), &projects, &projects));
-    assert!(in_scope(&path(&["Projects", "Sub"]), &[], &projects));
-    assert!(in_scope(&path(&["Anything"]), &[], &[]));
-    assert!(!in_scope(&path(&["PROJECTS"]), &[], &projects));
+    let sub = [path(&["Projects", "Sub"])];
+    let below: [&[&str]; 3] = [&["projects"], &["PROJECTS", "Sub"], &["Projects", "a", "b"]];
+    for folder in below.map(path) {
+        assert!(in_scope(&folder, &projects, &[]), "{folder}");
+        assert!(!in_scope(&folder, &[], &projects), "{folder}");
+        assert!(!in_scope(&folder, &projects, &projects), "{folder}");
+        assert!(in_scope(&folder, &[], &[]), "{folder}");
+    }
+    for folder in [path(&["Projects 2"]), path(&["Old", "Projects"])] {
+        assert!(!in_scope(&folder, &projects, &[]), "{folder}");
+        assert!(in_scope(&folder, &[], &projects), "{folder}");
+    }
+    assert!(in_scope(&path(&["Projects"]), &projects, &sub));
+    assert!(in_scope(&path(&["Projects", "Other"]), &projects, &sub));
+    assert!(!in_scope(&path(&["Projects", "sub"]), &projects, &sub));
+    assert!(!in_scope(&path(&["Projects", "Sub", "a"]), &projects, &sub));
+    assert!(!in_scope(&path(&["Projects"]), &sub, &[]));
     assert!(!in_scope(&path(&["A", "B"]), &[path(&["A/B"])], &[]));
+    // An entry without a name is no folder: it neither takes nor leaves out all mail.
+    assert!(!in_scope(&path(&["Projects"]), &[path(&[])], &[]));
+    assert!(in_scope(&path(&["Projects"]), &[], &[path(&[])]));
 }
 
 #[test]

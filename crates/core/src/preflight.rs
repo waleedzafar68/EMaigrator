@@ -203,7 +203,9 @@ fn scope_issues(mailboxes: &[ScannedMailbox]) -> impl Iterator<Item = Issue> {
                 .all(|mailbox| mailbox.scope_missing.contains(entry))
         })
         .map(|entry| {
-            let text = format!("No folder has the name \"{entry}\", so this filter does nothing.");
+            let text = format!(
+                "No folder has the name \"{entry}\". Check the folder list: mail may be left out or copied by mistake."
+            );
             Issue::new(IssueType::ScopeNotFound, entry, &[], text)
         })
 }

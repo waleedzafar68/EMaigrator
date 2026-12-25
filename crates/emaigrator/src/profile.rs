@@ -1,12 +1,20 @@
 //! The profile of one migration, a JSON file. No error repeats a value of it, except
 //! the name of an unknown provider: a secret may stand in the wrong place.
 
-use std::{collections::BTreeMap, io::ErrorKind, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    io::ErrorKind,
+    path::Path,
+};
 
 use emaigrator_connectors::{ConnectionSpec, providers};
 use emaigrator_core::{Account, AuthMethod, FolderPath, ProviderId, Side};
 use emaigrator_engine::{Pair, Scope};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, MapAccess, Visitor},
+};
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -80,7 +88,7 @@ impl Profile {
     pub fn parse(text: &str) -> Result<Self, Failure> {
         // These errors name a place in the file and quote nothing of it.
         let value = serde_json::from_str(text).map_err(|error| invalid(&error.to_string()))?;
-        let top = match lowered(value) {
+        let top = match lowered(value, false)? {
             Value::Object(top) => top,
             Value::Null => return Err(Failure::config("Profile file deserialized to null.")),
             _ => return Err(invalid("expected an object")),
@@ -291,24 +299,66 @@ fn wrong(part: &str, problem: &str) -> Failure {
     Failure::config(format!("Profile: {part}.{problem}."))
 }
 
-/// Names match in any letter case, except those of `settings`: the connectors know only one spelling.
-fn lowered(value: Value) -> Value {
-    match value {
-        Value::Object(fields) => {
-            let fields = fields.into_iter().map(|(key, value)| {
-                let key = key.to_lowercase();
-                let value = if key == "settings" {
-                    value
-                } else {
-                    lowered(value)
-                };
-                (key, value)
-            });
-            Value::Object(fields.collect())
-        }
-        Value::Array(items) => items.into_iter().map(lowered).collect(),
-        other => other,
+/// Any JSON, with every field of the file: `Value` keeps only the last of two with one name.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Node {
+    Object(Fields),
+    List(Vec<Node>),
+    Other(Value),
+}
+
+struct Fields(Vec<(String, Node)>);
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        input.deserialize_map(FieldsVisitor)
     }
+}
+
+struct FieldsVisitor;
+
+impl<'de> Visitor<'de> for FieldsVisitor {
+    type Value = Fields;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
+        let mut fields = Vec::new();
+        while let Some(field) = map.next_entry()? {
+            fields.push(field);
+        }
+        Ok(Fields(fields))
+    }
+}
+
+/// Names match in any letter case, except those of `settings`: the connectors know only one spelling.
+/// A name that stands twice is refused everywhere: one of the two would be lost without a word.
+fn lowered(node: Node, in_settings: bool) -> Result<Value, Failure> {
+    let fields = match node {
+        Node::Object(Fields(fields)) => fields,
+        Node::List(items) => {
+            return items
+                .into_iter()
+                .map(|item| lowered(item, in_settings))
+                .collect();
+        }
+        Node::Other(value) => return Ok(value),
+    };
+    let (mut object, mut seen) = (Map::new(), BTreeSet::new());
+    for (name, node) in fields {
+        let lower = name.to_lowercase();
+        if !seen.insert(lower.clone()) {
+            return Err(Failure::config(format!(
+                "Profile: {name}: this field stands twice."
+            )));
+        }
+        let value = lowered(node, in_settings || lower == "settings")?;
+        object.insert(if in_settings { name } else { lower }, value);
+    }
+    Ok(Value::Object(object))
 }
 
 /// A day begins at midnight UTC. A time without its zone is refused: cut to a day it would leave mail behind.

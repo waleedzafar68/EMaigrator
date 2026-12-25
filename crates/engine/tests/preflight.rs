@@ -487,6 +487,22 @@ async fn a_filter_that_matches_no_folder_is_in_the_plan() {
         .collect();
     assert_eq!(missing, [path(&["Archiv"])]);
     assert_eq!(plan.estimate.folder_count, 1);
+
+    // The mailbox does not list `Clients` itself, only a folder below it.
+    world.imap.add_folder(OLD, "Clients/2024", "");
+    let clients = |scope| Scope {
+        include: vec![path(&["Clients"])],
+        ..scope
+    };
+    let job = world.job(&[A], clients).await;
+    let plan = world.scan(job).await.plan.unwrap();
+    let mut types = plan.issues.iter().map(|issue| issue.issue_type);
+    assert!(
+        !types.any(|found| found == IssueType::ScopeNotFound),
+        "{:?}",
+        plan.issues
+    );
+    assert_eq!(plan.estimate.folder_count, 1);
 }
 
 /// A folder that only holds folders is not listed, but its name is taken. An unreadable message

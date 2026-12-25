@@ -134,12 +134,14 @@ pub struct Folder {
     pub count: Option<u64>,
 }
 
-/// Exact path, any letter case, include first, then exclude. An empty list means no filter (CORE-25).
+/// An entry takes its folder and all below it, any letter case, include first, then exclude. An empty list means no
+/// filter. (CORE-25 took the exact path only: a list with `Projects` left the mail of `Projects/2024` behind.)
 /// The only scope filter: pre-flight, copy, reconcile and verify all call it (G-21).
 pub fn in_scope(path: &FolderPath, include: &[FolderPath], exclude: &[FolderPath]) -> bool {
     let listed = |list: &[FolderPath]| {
         list.iter().any(|entry| {
-            entry.depth() == path.depth()
+            // An entry without a name would take every folder.
+            (1..=path.depth()).contains(&entry.depth())
                 && entry
                     .segments()
                     .iter()

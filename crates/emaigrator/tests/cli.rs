@@ -467,6 +467,30 @@ async fn ops_new_7_run_copies_only_the_dates_and_folders_of_the_profile() {
     assert_eq!(fakes.arrived(INBOX), 0);
 }
 
+/// The mail stands only in a folder below the one that the list names.
+#[tokio::test(flavor = "multi_thread")]
+async fn ops_new_7_a_folder_list_takes_all_below_its_folders() {
+    let below = vec!["Projects".to_owned(), "2024".to_owned()];
+    for (list, in_inbox, in_below) in [("excludeFolders", 1, None), ("includeFolders", 0, Some(2))]
+    {
+        let fakes = fakes().await;
+        fakes.imap.add_folder(OLD, "Projects", "");
+        fakes.imap.add_folder(OLD, "Projects/2024", "");
+        fakes.mail(1..=1);
+        for n in 2..=3 {
+            fakes.append("Projects/2024", n, DATE);
+        }
+        fakes.profile(&json!({ list: ["Projects"] }));
+        let ran = cli(&fakes, &["run", "--json"], &[]).exits(0);
+        let copied = in_inbox + in_below.unwrap_or(0);
+        assert_eq!(ran.json()["migrated"], copied, "{list}");
+        assert_eq!(fakes.arrived(INBOX), in_inbox, "{list}");
+        let made = fakes.graph.folders(NEW).contains(&below);
+        let arrived = made.then(|| fakes.arrived(&["Projects", "2024"]));
+        assert_eq!(arrived, in_below, "{list}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ops_new_8_preflight_leaves_no_row_and_no_secret() {
     let fakes = fakes().await;
@@ -738,6 +762,43 @@ fn no_time_is_cut_and_no_field_is_skipped() {
         let text = profile_with(|p| p.pointer_mut(path).unwrap()["sinse"] = json!("hunter2"));
         let refused = check(&text).unwrap_err();
         assert_eq!(refused, format!("Profile: {named}: unknown field."));
+    }
+}
+
+/// JSON itself keeps the last one, and a list or a day before it is lost without a word.
+#[test]
+fn a_field_that_stands_twice_is_refused() {
+    let profile = profile_with(|_| {});
+    for (object, name) in [
+        ("{", "from"),
+        ("\"from\":{", "provider"),
+        ("\"settings\":{", "host"),
+        ("\"scope\":{", "pairs"),
+        ("\"pairs\":[{", "sourceMailbox"),
+    ] {
+        for first in [name.to_owned(), name.to_uppercase()] {
+            let twice = format!("{object}\"{first}\":\"hunter2\",");
+            let text = profile.replacen(object, &twice, 1);
+            assert_ne!(text, profile);
+            let refused = check(&text).unwrap_err();
+            assert_eq!(
+                refused,
+                format!("Profile: {name}: this field stands twice.")
+            );
+        }
+    }
+    // The same name in two objects is no fault, and what follows the profile is.
+    check(&profile).unwrap();
+    let more = check(&format!("{profile} {{}}")).unwrap_err();
+    assert!(
+        more.starts_with("Profile file is not valid JSON: trailing characters"),
+        "{more}"
+    );
+    // As deep as JSON is read, and one deeper.
+    for (deep, problem) in [(126, "x: unknown field."), (127, "recursion limit")] {
+        let text = format!("{{\"x\":{}{}}}", "[".repeat(deep), "]".repeat(deep));
+        let refused = check(&text).unwrap_err();
+        assert!(refused.contains(problem), "{refused}");
     }
 }
 

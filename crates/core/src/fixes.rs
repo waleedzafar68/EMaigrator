@@ -1315,7 +1315,7 @@ mod tests {
             IssueType::ScopeNotFound,
             Severity::Warning,
             path("Old"),
-            "No folder has the name \"Old\", so this filter does nothing.",
+            "No folder has the name \"Old\". Check the folder list: mail may be left out or copied by mistake.",
         );
     }
 
