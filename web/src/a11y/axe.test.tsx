@@ -8,10 +8,7 @@ import { fakeEventSource } from "../test/fakeEventSource";
 import { aMigration, aProgress } from "../test/fixtures";
 
 describe("axe a11y", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
+  afterEach(() => { vi.restoreAllMocks(); });
   it("dashboard has no detectable violations", async () => {
     fakeEventSource();
     const running = aMigration({ status: "Running", from: "imap", to: "graph", mailboxCount: 218, progress: aProgress() });

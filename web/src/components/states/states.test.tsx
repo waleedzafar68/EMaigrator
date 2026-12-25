@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { ErrorAlert } from "../ErrorAlert";
 import { EmptyState } from "./EmptyState";
 import { ErrorState } from "./ErrorState";
 import { ReconnectingIndicator } from "./ReconnectingIndicator";
@@ -26,10 +27,19 @@ describe("global states", () => {
     expect(onRetry).toHaveBeenCalled();
   });
 
+  it("ErrorAlert opens its technical details, also when there is only a trace id", async () => {
+    render(<ErrorAlert message="It broke" traceId="4f9c21a8" />);
+    const details = screen.getByRole("button", { name: "Technical details" });
+    expect(details).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(details);
+    expect(details).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("alert")).toHaveTextContent("trace: 4f9c21a8");
+  });
+
   it("ReconnectingIndicator only renders while reconnecting", () => {
     const { rerender, queryByText } = render(<ReconnectingIndicator state="live" />);
     expect(queryByText(/reconnecting/i)).toBeNull();
     rerender(<ReconnectingIndicator state="reconnecting" />);
-    expect(queryByText(/reconnecting/i)).not.toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Reconnecting…");
   });
 });

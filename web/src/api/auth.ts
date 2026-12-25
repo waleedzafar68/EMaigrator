@@ -20,7 +20,7 @@ export const login = (body: LoginRequest) =>
 /** POST /auth/logout — clears the HttpOnly auth cookie (API answers 204). */
 export const logout = () => apiFetch<void>("/auth/logout", { method: "POST" });
 
-export const getMe = () => apiFetch<Me>("/auth/me");
+export const getMe = (signal?: AbortSignal) => apiFetch<Me>("/auth/me", { signal });
 
 export const invite = (body: InviteRequest) =>
   apiFetch<InviteResponse>("/auth/invites", { method: "POST", body: JSON.stringify(body) });

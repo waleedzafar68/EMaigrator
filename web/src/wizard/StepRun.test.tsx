@@ -40,10 +40,7 @@ describe("StepRun", () => {
     sessionStorage.clear();
     streams = fakeEventSource();
   });
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
+  afterEach(() => { vi.restoreAllMocks(); });
 
   it("renders live progress with current folder and throughput", () => {
     show();
@@ -93,6 +90,13 @@ describe("StepRun", () => {
       migrations: [{ id: "m1", status: "Paused", mode: "migrate", progress: aProgress() }],
     }));
     expect(screen.getByRole("button", { name: /resume/i })).toBeInTheDocument();
+  });
+
+  it("keeps its stream when the same job arrives anew", () => {
+    const { rerender } = show();
+    outlet = { migration: { ...outlet.migration } };
+    rerender(<StepRun />);
+    expect(streams).toHaveLength(1);
   });
 
   it("closes its stream when the person leaves", () => {

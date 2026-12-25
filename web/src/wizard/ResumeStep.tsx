@@ -1,5 +1,6 @@
 import { Navigate, useOutletContext } from "react-router-dom";
 import type { ConnectionView, Migration } from "../api/types";
+import { Skeleton } from "../components/states/Skeleton";
 
 type Step = "mode" | "from-to" | "connect/from" | "connect/to" | "scope" | "review" | "run" | "results";
 
@@ -29,6 +30,7 @@ export function stepFor(m: Migration): Step {
 }
 
 export function ResumeStep() {
-  const { migration } = useOutletContext<{ migration: Migration }>();
+  const { migration, isFresh } = useOutletContext<{ migration: Migration; isFresh: boolean }>();
+  if (!isFresh) return <Skeleton label="Loading" />;
   return <Navigate to={stepFor(migration)} replace />;
 }

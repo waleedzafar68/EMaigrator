@@ -54,7 +54,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (res.status === 401) onUnauthorized?.();
   let body: unknown;
   try {
-    if (res.ok) return (text ? JSON.parse(text) : undefined) as T;
+    if (res.ok) return (hasNoBody(res.status) && !text ? undefined : JSON.parse(text)) as T;
     body = JSON.parse(text);
   } catch {
     // No JSON, so not from our server. `body` stays undefined.
@@ -70,6 +70,8 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   const { code, message, traceId, fields = {}, status: jobStatus = null } = body;
   throw new ApiError(res.status, message, { code, traceId, fields, jobStatus, retryAfter });
 }
+
+const hasNoBody = (status: number) => status === 202 || status === 204;
 
 function isErrorBody(body: unknown): body is ApiErrorBody {
   const { code, message, traceId } = (body ?? {}) as Partial<ApiErrorBody>;

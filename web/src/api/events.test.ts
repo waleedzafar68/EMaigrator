@@ -82,6 +82,10 @@ describe("openEvents", () => {
     expect(on.link).toHaveBeenLastCalledWith("live");
     await wait(MINUTE);
     expect(on.poll).toHaveBeenCalledTimes(3);
+
+    streams[0].fail(CONNECTING); // lost once more
+    await wait(10 * SECOND);
+    expect(on.poll).toHaveBeenCalledTimes(4);
     expect(streams).toHaveLength(1);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -109,6 +113,33 @@ describe("openEvents", () => {
     streams[1].send("snapshot", snapshot);
     expect(on.link).toHaveBeenLastCalledWith("live");
     expect(signIn).not.toHaveBeenCalled();
+  });
+
+  it("goes on when /auth/me never answers", async () => {
+    // The fake clock does not reach the real AbortSignal.timeout.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((time) => {
+      const limit = new AbortController();
+      setTimeout(() => limit.abort(new DOMException("too slow", "TimeoutError")), time);
+      return limit.signal;
+    });
+    fetchMock.mockImplementation((_, { signal }: RequestInit) => new Promise((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason as DOMException));
+    }));
+    close = openEvents(null, on);
+    streams[0].fail(CLOSED);
+    await wait(13 * SECOND - 1);
+    expect(streams).toHaveLength(1);
+    await wait(1);
+    expect(streams).toHaveLength(2);
+    streams[1].send("snapshot", snapshot);
+    expect(on.link).toHaveBeenLastCalledWith("live");
+
+    // The question of a hidden tab has the same limit.
+    fetchMock.mockClear();
+    tab("hidden");
+    await wait(40 * SECOND + 10 * MINUTE);
+    const [[, { signal }]] = fetchMock.mock.calls as [string, RequestInit][];
+    expect(signal?.aborted).toBe(true);
   });
 
   it("asks at once when the session has ended", async () => {

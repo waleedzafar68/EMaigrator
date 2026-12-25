@@ -1,4 +1,5 @@
 import { act, render, renderHook, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
@@ -35,6 +36,21 @@ describe("useAction", () => {
     await act(() => result.current.run(() => Promise.reject(refused)));
     await act(() => result.current.run(() => Promise.resolve()));
     expect(result.current.error).toBeNull();
+  });
+
+  it("hands the answer to `done`, but not of a failure, and not when the page was left", async () => {
+    const done = vi.fn();
+    const { result, unmount } = renderHook(() => useAction(), { wrapper: StrictMode });
+    await act(() => result.current.run(() => Promise.resolve("m1"), done));
+    expect(done.mock.calls).toEqual([["m1"]]);
+    await act(() => result.current.run(() => Promise.reject(new ApiError(409, "No.")), done));
+
+    let finish: (id: string) => void = () => {};
+    const work = result.current.run(() => new Promise<string>((resolve) => { finish = resolve; }), done);
+    unmount();
+    finish("m2");
+    await work;
+    expect(done).toHaveBeenCalledOnce();
   });
 
   it("shows a failure that does not come from the server, and logs it", async () => {

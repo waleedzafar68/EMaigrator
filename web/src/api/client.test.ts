@@ -80,6 +80,7 @@ describe("apiFetch", () => {
     ["a list", "[]", 400],
     ["null", "null", 400],
     ["half a body", '{"code":"INTERNAL",', 500],
+    ["nothing in place of the data", "", 200],
     ["a page in place of the data", "<!doctype html>", 200],
   ])("says so when an answer cannot be read: %s", async (_, body, status) => {
     answers(body, { status, headers: { "X-Trace-Id": "77aa" } });

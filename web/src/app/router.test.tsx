@@ -1,6 +1,8 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { RouterProvider } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { apiFetch } from "../api/client";
 import * as api from "../api/migrations";
 import * as providers from "../api/providers";
 import type { ConnectionView, Migration } from "../api/types";
@@ -31,7 +33,6 @@ describe("router", () => {
     vi.mocked(providers.listProviders).mockImplementation(never);
     vi.mocked(api.listMigrations).mockImplementation(never);
   });
-  afterEach(() => vi.unstubAllGlobals());
 
   const both = { from: "imap", to: "graph" } as const;
   const ok = connection();
@@ -39,6 +40,7 @@ describe("router", () => {
   const cases: [Partial<Migration>, string][] = [
     [{ wizardStep: 1 }, "mode"],
     [{ wizardStep: 2 }, "from-to"],
+    [{ from: "imap", wizardStep: 2 }, "from-to"],
     [both, "connect/from"],
     [{ ...both, connections: { from: connection({ testOk: false }), to: ok } }, "connect/from"],
     [{ ...both, connections: { from: ok, to: null } }, "connect/to"],
@@ -68,6 +70,51 @@ describe("router", () => {
       // Back leads to where the person came from, not to the address that jumps.
       expect(router.state.historyAction).toBe("REPLACE");
     }
+  });
+
+  describe("with an old job still on the page", () => {
+    const other = "0193e7a0-0000-7000-8000-000000000002";
+    let answer: (m: Migration) => void;
+    /** On a step of a draft. Every answer from now on waits for `answer`. */
+    async function onAStep() {
+      vi.mocked(api.getMigration).mockResolvedValue(aMigration());
+      render(<RouterProvider router={router} />);
+      await act(() => router.navigate(`/migrations/${id}/mode`));
+      await screen.findByRole("button", { name: /start over/i });
+      vi.mocked(api.getMigration).mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    }
+
+    it.each([
+      ["another job", other, "Completed", "results"],
+      ["the same job, which runs now", id, "Running", "run"],
+    ] as const)("waits for the answer before it chooses a step: %s", async (_, next, status, step) => {
+      await onAStep();
+      await act(() => router.navigate(`/migrations/${next}`));
+      expect(router.state.location.pathname).toBe(`/migrations/${next}`);
+      expect(screen.getByRole("status", { name: "Loading" })).toBeInTheDocument();
+      await act(async () => answer(aMigration({ ...ready, id: next, status })));
+      expect(router.state.location.pathname).toBe(`/migrations/${next}/${step}`);
+    });
+
+    it("never shows it at the address of another job, nor its half confirmed discard", async () => {
+      await onAStep();
+      await userEvent.click(screen.getByRole("button", { name: /start over/i }));
+      await act(() => router.navigate(`/migrations/${other}/mode`));
+      expect(screen.queryByRole("button", { name: /discard|start over/i })).not.toBeInTheDocument();
+      await act(async () => answer(aMigration({ id: other })));
+      expect(screen.getByRole("button", { name: /start over/i })).toBeInTheDocument();
+    });
+  });
+
+  it("leads to sign-in after a 401, and stays there", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response("{}", { status: 401 })));
+    render(<RouterProvider router={router} />);
+    await act(() => router.navigate("/"));
+    await act(() => expect(apiFetch("/x")).rejects.toMatchObject({ status: 401 }));
+    expect(router.state.location.pathname).toBe("/login");
+    const { key } = router.state.location;
+    await act(() => expect(apiFetch("/x")).rejects.toMatchObject({ status: 401 }));
+    expect(router.state.location.key).toBe(key);
   });
 
   it("shows a page that breaks as an error, inside the frame of the app", async () => {

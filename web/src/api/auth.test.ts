@@ -64,7 +64,7 @@ describe("auth api", () => {
   });
 
   it("has every other route of the contract", async () => {
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })));
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(null, { status: 202 })));
     vi.stubGlobal("fetch", fetchMock);
     await getMe();
     await invite({ email: "a@b.com" });

@@ -1,10 +1,12 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WizardShell, NewMigrationRedirect } from "./WizardShell";
 import { ApiError } from "../api/client";
 import * as migrationsApi from "../api/migrations";
 import * as providersApi from "../api/providers";
+import type { Migration } from "../api/types";
 import { aMigration } from "../test/fixtures";
 
 const nav = vi.fn();
@@ -98,6 +100,28 @@ describe("WizardShell", () => {
       expect(nav.mock.calls).toEqual([["/"]]);
     });
 
+    it.each(["Enter", "Space"])("does not take a held key for a second decision: %s", async (key) => {
+      const discard = vi.spyOn(migrationsApi, "deleteMigration").mockResolvedValue(undefined);
+      const button = await openShell();
+      button.focus();
+      await userEvent.keyboard(`[${key}>5/]`);
+      expect(button).toHaveTextContent("Click again to discard");
+      expect(discard).not.toHaveBeenCalled();
+      await userEvent.keyboard(`[${key}]`);
+      expect(discard).toHaveBeenCalledOnce();
+    });
+
+    it("leaves a person alone who has gone on meanwhile", async () => {
+      let finish = () => {};
+      vi.spyOn(migrationsApi, "deleteMigration").mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+      const button = await openShell();
+      await userEvent.click(button);
+      await userEvent.click(button);
+      cleanup();
+      await act(async () => finish());
+      expect(nav).not.toHaveBeenCalled();
+    });
+
     it("needs two separate clicks, and sends one call", async () => {
       const discard = vi.spyOn(migrationsApi, "deleteMigration").mockReturnValue(new Promise(() => {}));
       const button = await openShell();
@@ -126,5 +150,20 @@ describe("NewMigrationRedirect", () => {
     );
     render(<NewMigrationRedirect />);
     expect(await screen.findByRole("alert")).toHaveTextContent(/could not create/i);
+  });
+
+  it("leaves a person alone who has gone on meanwhile", async () => {
+    let finish: (m: Migration) => void = () => {};
+    vi.spyOn(migrationsApi, "createMigration").mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(<NewMigrationRedirect />).unmount();
+    await act(async () => finish(migration));
+    expect(nav).not.toHaveBeenCalled();
+  });
+
+  it("creates one draft and opens its first step", async () => {
+    const create = vi.spyOn(migrationsApi, "createMigration").mockResolvedValue(migration);
+    render(<NewMigrationRedirect />, { wrapper: StrictMode });
+    await waitFor(() => expect(nav.mock.calls).toEqual([["/migrations/m1/mode", { replace: true }]]));
+    expect(create).toHaveBeenCalledOnce();
   });
 });

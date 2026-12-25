@@ -18,26 +18,25 @@ const running = aMigration({
 
 let streams: FakeEventSource[];
 
-function renderDash(...items: Migration[]) {
+async function renderDash(...items: Migration[]) {
   vi.mocked(api.listMigrations).mockResolvedValue({ items, nextAfter: null });
-  return render(<MemoryRouter><Dashboard /></MemoryRouter>);
+  const page = render(<MemoryRouter><Dashboard /></MemoryRouter>);
+  if (items.length) await waitFor(() => expect(streams).toHaveLength(1));
+  return page;
 }
 
 describe("Dashboard", () => {
   beforeEach(() => { streams = fakeEventSource(); });
-  afterEach(() => {
-    vi.clearAllMocks();
-    vi.unstubAllGlobals();
-  });
+  afterEach(() => { vi.clearAllMocks(); });
 
   it("shows the welcome state when there are no migrations", async () => {
-    renderDash();
+    await renderDash();
     expect(await screen.findByRole("button", { name: /start your first migration/i })).toBeInTheDocument();
     expect(streams).toHaveLength(0);
   });
 
   it("lists migrations with status chips, context actions, and per-row progress", async () => {
-    renderDash(draft, running);
+    await renderDash(draft, running);
     expect(await screen.findByText("218 mailboxes")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /resume/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /view/i })).toBeInTheDocument();
@@ -45,7 +44,7 @@ describe("Dashboard", () => {
   });
 
   it("toggles cards/list density and persists the choice", async () => {
-    renderDash(running);
+    await renderDash(running);
     await screen.findByText("218 mailboxes");
     await userEvent.click(screen.getByRole("button", { name: /list view/i }));
     await waitFor(() => expect(localStorage.getItem("em-dash-layout")).toBe("list"));
@@ -53,7 +52,7 @@ describe("Dashboard", () => {
 
   it("follows every job over one stream", async () => {
     const other = aMigration({ id: "r2", status: "Paused", mailboxCount: 3, progress: aProgress({ percent: 10 }) });
-    const { unmount } = renderDash(running, other);
+    const { unmount } = await renderDash(running, other);
     await screen.findByText("218 mailboxes");
     expect(streams.map((stream) => stream.url)).toEqual(["/api/v1/events"]);
 
@@ -76,7 +75,7 @@ describe("Dashboard", () => {
   });
 
   it("ignores an event of a job that is not in the list", async () => {
-    renderDash(running);
+    await renderDash(running);
     await screen.findByText("218 mailboxes");
     act(() => streams[0].send("progress", {
       migrationId: "other", mode: "migrate", progress: aProgress({ percent: 1 }), mailbox: null,

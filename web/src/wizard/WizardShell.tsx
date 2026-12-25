@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Outlet, useLocation, useNavigate, useParams } from "react-router-dom";
 import { RotateCcw } from "lucide-react";
 import { createMigration, deleteMigration, getMigration } from "../api/migrations";
@@ -12,15 +12,10 @@ import { stepsFor } from "./steps";
 
 export function NewMigrationRedirect() {
   const navigate = useNavigate();
-  const started = useRef(false);
-  const [error, setError] = useState<unknown>(null);
+  const { run, error } = useAction();
   useEffect(() => {
-    if (started.current) return;
-    started.current = true;
-    void createMigration()
-      .then((m) => navigate(`/migrations/${m.id}/mode`, { replace: true }))
-      .catch((e: unknown) => setError(e)); // 401 redirects globally; show anything else
-  }, [navigate]);
+    void run(createMigration, (m) => navigate(`/migrations/${m.id}/mode`, { replace: true }));
+  }, [run, navigate]);
   if (error) return <ErrorAlert {...errorAlertProps(error)} />;
   return <div role="status" aria-label="Creating migration" className="h-24 animate-pulse rounded bg-surface-2" />;
 }
@@ -30,11 +25,16 @@ export function canBatchFor(migration: Migration): boolean {
   return migration.to === "graph" || migration.to === "gmail";
 }
 
+/** Each job has a shell of its own, so nothing of the job before is shown or clicked. */
 export function WizardShell() {
   const { id = "" } = useParams();
+  return <JobShell key={id} id={id} />;
+}
+
+function JobShell({ id }: { id: string }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const [migration, setMigration] = useState<Migration | null>(null);
+  const [fetched, setFetched] = useState<{ migration: Migration; at: string } | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [providers, setProviders] = useState<ProviderCapability[] | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -43,10 +43,10 @@ export function WizardShell() {
   useEffect(() => {
     let active = true;
     void getMigration(id)
-      .then((m) => { if (active) setMigration(m); })
+      .then((m) => { if (active) setFetched({ migration: m, at: location.key }); })
       .catch((e: unknown) => { if (active) setError(e); }); // 401 redirects globally; show anything else
     return () => { active = false; };
-  }, [id, location.pathname]); // re-fetch on each step so children see fresh server state
+  }, [id, location.key]); // re-fetch on each step so children see fresh server state
 
   useEffect(() => {
     let active = true;
@@ -58,7 +58,11 @@ export function WizardShell() {
   }, []);
 
   if (error) return <ErrorAlert {...errorAlertProps(error)} />;
-  if (!migration) return <div role="status" aria-label="Loading" className="h-24 animate-pulse rounded bg-surface-2" />;
+  if (!fetched) return <div role="status" aria-label="Loading" className="h-24 animate-pulse rounded bg-surface-2" />;
+
+  // Between two steps the old answer stays on the page. It must not choose the next step.
+  const isFresh = fetched.at === location.key;
+  const { migration } = fetched;
 
   // API authority for canBatch; fall back to the heuristic if providers are unavailable or `to` is unknown.
   const apiCanBatch = providers?.find((p) => p.id === migration.to)?.canBatch;
@@ -79,19 +83,17 @@ export function WizardShell() {
   return (
     <div className="mx-auto max-w-[760px]">
       <Stepper current={current} maxReached={maxReached} migrationId={id} steps={steps} mode={mode} />
-      <Outlet context={{ migration, canBatch, mode }} />
+      <Outlet context={{ migration, isFresh, canBatch, mode }} />
       <div className="mt-10 border-t border-border pt-4">
         <button
           type="button"
           className={`inline-flex items-center gap-1.5 text-sm transition-colors ${confirmReset ? "text-error" : "text-fg-muted hover:text-fg"}`}
           aria-disabled={discard.busy}
+          onKeyDown={(event) => { if (event.repeat) event.preventDefault(); }} // a held Enter clicks again and again
           onClick={(event) => {
             if (event.detail > 1) return; // the rest of a double click is no second decision
             if (!confirmReset) return setConfirmReset(true);
-            void discard.run(async () => {
-              await deleteMigration(id);
-              navigate("/");
-            });
+            void discard.run(() => deleteMigration(id), () => navigate("/"));
           }}
         >
           <RotateCcw size={14} aria-hidden />

@@ -128,7 +128,7 @@ export function Results() {
               variant="outline"
               size="sm"
               aria-disabled={again.busy}
-              onClick={() => void again.run(async () => { await rerun(id); })}
+              onClick={() => void again.run(() => rerun(id))}
             >
               <RefreshCw size={14} aria-hidden /> {again.busy ? "Starting…" : "Re-run unfinished items"}
             </Button>

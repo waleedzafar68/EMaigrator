@@ -19,10 +19,11 @@ const POLL = 10_000;
 const NEXT_TRY = 3_000;
 const HIDDEN = 30_000;
 const KEEP_SESSION = 10 * 60_000;
+const ANSWER = 10_000;
 
 type Timer = ReturnType<typeof setTimeout>;
 
-/** Follows the named jobs, or all of them. Returns "close". */
+/** Follows the named jobs. `null` follows all jobs, and so does an empty list. Returns "close". */
 export function openEvents(ids: string[] | null, on: Handlers): () => void {
   const query = new URLSearchParams((ids ?? []).map((id) => ["migrationId", id])).toString();
   const address = `/api/v1/events${query && `?${query}`}`;
@@ -78,7 +79,8 @@ export function openEvents(ids: string[] | null, on: Handlers): () => void {
   /** Asking keeps the session alive. On a 401 the client goes to sign-in, and nothing is left to do here. */
   async function keepSession() {
     try {
-      await getMe();
+      // With a limit: the next try waits for the answer, and a dead connection never gives one.
+      await getMe(AbortSignal.timeout(ANSWER));
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) close();
     }

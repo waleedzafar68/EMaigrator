@@ -30,7 +30,7 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(health::health))
 }
 
-/// The whole server, with its security headers. An address that it does not know is an error 404.
+/// The whole server, with its security headers. An address that is no route goes to the web app.
 pub fn router(state: AppState) -> Router {
     let settings = state.settings.clone();
     let (routes, _) = api().split_for_parts();
