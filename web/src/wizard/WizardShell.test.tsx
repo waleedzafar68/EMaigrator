@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -109,6 +109,13 @@ describe("WizardShell", () => {
       expect(discard).not.toHaveBeenCalled();
       await userEvent.keyboard(`[${key}]`);
       expect(discard).toHaveBeenCalledOnce();
+    });
+
+    it("lets a held Tab go on", async () => {
+      const button = await openShell();
+      expect(fireEvent.keyDown(button, { key: "Tab", repeat: true })).toBe(true);
+      expect(fireEvent.keyDown(button, { key: "Tab", shiftKey: true, repeat: true })).toBe(true);
+      expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(false);
     });
 
     it("leaves a person alone who has gone on meanwhile", async () => {

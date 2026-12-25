@@ -5,6 +5,7 @@ import { ApiError } from "../api/client";
  * The work behind a button. A second click while `busy` does nothing, and a failure ends in `error`.
  * Mark the busy button with `aria-disabled`: `disabled` would take the focus away from it.
  * Navigate in `done`, as in `run(() => createJob(), (job) => navigate(job.id))`: it is left out when the person has gone.
+ * A route with a parameter needs a `key` for that, or its page stays when only the parameter changes.
  */
 export function useAction() {
   const [busy, setBusy] = useState(false);

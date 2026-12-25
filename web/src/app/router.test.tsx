@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { apiFetch } from "../api/client";
+import { ApiError, apiFetch } from "../api/client";
 import * as api from "../api/migrations";
 import * as providers from "../api/providers";
 import type { ConnectionView, Migration } from "../api/types";
@@ -94,6 +94,36 @@ describe("router", () => {
       expect(screen.getByRole("status", { name: "Loading" })).toBeInTheDocument();
       await act(async () => answer(aMigration({ ...ready, id: next, status })));
       expect(router.state.location.pathname).toBe(`/migrations/${next}/${step}`);
+    });
+
+    it("asks anew at each visit, also at the same address", async () => {
+      await onAStep();
+      await act(() => router.navigate(`/migrations/${id}`));
+      await act(async () => answer(aMigration()));
+      expect(router.state.location.pathname).toBe(`/migrations/${id}/mode`);
+      // Back at the first address before the step has its answer.
+      await act(() => router.navigate(`/migrations/${id}`));
+      expect(router.state.location.pathname).toBe(`/migrations/${id}`);
+      await act(async () => answer(aMigration({ ...ready, status: "Running" })));
+      expect(router.state.location.pathname).toBe(`/migrations/${id}/run`);
+
+      vi.mocked(api.getMigration).mockClear();
+      await act(() => router.navigate(`/migrations/${id}/run`));
+      expect(api.getMigration).toHaveBeenCalledOnce();
+    });
+
+    it("shows the job again when a read works after one that failed", async () => {
+      await onAStep();
+      vi.mocked(api.getMigration).mockRejectedValueOnce(new ApiError(0, "The server cannot be reached."));
+      await act(() => router.navigate(`/migrations/${id}/review`));
+      expect(await screen.findByRole("alert")).toHaveTextContent("The server cannot be reached.");
+      await act(() => router.navigate(-1));
+      await waitFor(() => expect(router.state.location.pathname).toBe(`/migrations/${id}/mode`));
+      // Until the answer is there: no jump to the old job and back.
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      await act(async () => answer(aMigration()));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /start over/i })).toBeInTheDocument();
     });
 
     it("never shows it at the address of another job, nor its half confirmed discard", async () => {

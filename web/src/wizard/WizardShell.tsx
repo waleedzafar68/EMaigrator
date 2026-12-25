@@ -43,7 +43,11 @@ function JobShell({ id }: { id: string }) {
   useEffect(() => {
     let active = true;
     void getMigration(id)
-      .then((m) => { if (active) setFetched({ migration: m, at: location.key }); })
+      .then((m) => {
+        if (!active) return;
+        setFetched({ migration: m, at: location.key });
+        setError(null);
+      })
       .catch((e: unknown) => { if (active) setError(e); }); // 401 redirects globally; show anything else
     return () => { active = false; };
   }, [id, location.key]); // re-fetch on each step so children see fresh server state
@@ -89,7 +93,7 @@ function JobShell({ id }: { id: string }) {
           type="button"
           className={`inline-flex items-center gap-1.5 text-sm transition-colors ${confirmReset ? "text-error" : "text-fg-muted hover:text-fg"}`}
           aria-disabled={discard.busy}
-          onKeyDown={(event) => { if (event.repeat) event.preventDefault(); }} // a held Enter clicks again and again
+          onKeyDown={(event) => { if (event.repeat && event.key === "Enter") event.preventDefault(); }} // a held Enter clicks again and again
           onClick={(event) => {
             if (event.detail > 1) return; // the rest of a double click is no second decision
             if (!confirmReset) return setConfirmReset(true);
