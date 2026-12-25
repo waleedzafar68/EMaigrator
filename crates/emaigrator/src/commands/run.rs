@@ -3,21 +3,24 @@
 use emaigrator_core::{Access, JobStatus, Mode, Plan, Severity};
 use emaigrator_engine::{Job, Resolution, StoreError};
 use emaigrator_server::AppState;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
     Context, find, numbers,
-    preflight::{Wanted, create, delete, run_job, scan},
+    preflight::{LAST_WORDS, Wanted, create, delete, run_job, scan},
     unless,
 };
 use crate::{
     cli::{Exit, Failure},
-    output::{Checked, Console, Ended, Outcome, explained},
+    output::{Checked, Console, Ended, Numbers, Outcome, explained},
     prompt::secret,
 };
 
 const WAITING: &str = "Waiting: another process works on this mailbox. If it was killed, the wait ends after 60 seconds.";
+
+const BESIDE: &str = "Another process still works on this mailbox. If it is a server with this database, it goes on with the migration.";
 
 pub async fn from_profile(context: Context<'_, '_>, accept_fixes: bool) -> Result<Exit, Failure> {
     let wanted = Wanted::read(context.options.profile.as_deref())?;
@@ -28,7 +31,9 @@ pub async fn from_profile(context: Context<'_, '_>, accept_fixes: bool) -> Resul
     context.console.note(&format!("Migration {job}"));
     let approved = async {
         let plan = scan(&app, access, job, wanted, secrets, &context.stop).await?;
-        context.console.note(&Checked::from(&plan).text());
+        for line in Checked::from(&plan).text().lines() {
+            context.console.note(line);
+        }
         let answers = answers(&plan, accept_fixes)?;
         unless(&context.stop, approve(&app, access, job, answers)).await
     };
@@ -187,13 +192,19 @@ async fn copy(
     use JobStatus as S;
     let Context { console, stop, .. } = context;
     let ended = async {
-        // Only now: this process holds nothing itself.
+        // Only now: this process holds nothing itself. Asked once, so of two runs that come here at the same moment
+        // one waits without a word.
         let held = async { Ok(app.store.lane_is_held(access, job).await?) };
         if unless(&stop, held).await? {
             console.note(WAITING);
         }
         let status = run_job(app, job, &stop).await?;
         if status == S::Running {
+            // This process has given its lease back, so it is somebody else.
+            let held = timeout(LAST_WORDS, app.store.lane_is_held(access, job)).await;
+            if let Ok(Ok(true)) = held {
+                console.note(BESIDE);
+            }
             return Err(Failure::cancelled());
         }
         numbers(&app.store, access, job).await
@@ -205,34 +216,45 @@ async fn copy(
             return Err(failure);
         }
     };
-    console.result(&Ended::from(ended))?;
-    for mailbox in app.store.mailboxes(access, job).await? {
-        if let Some(code) = &mailbox.error_code {
-            console.note(&format!("{}: {}", mailbox.source.as_str(), explained(code)));
-        }
+    // The mail is copied, whether or not somebody can read that here.
+    if let Err(failure) = console.result(&Ended::from(ended)) {
+        console.note(&failure.text);
     }
-    Ok(match ended.status {
-        S::Completed if ended.failed == 0 => Exit::Success,
-        S::Completed | S::Partial => Exit::Partial,
-        S::Paused => {
-            console.note(&format!(
-                "Somebody paused the migration. Go on with: emaigrator resume --id {job}"
-            ));
-            Exit::Partial
+    // From here on the exit code is the one of the job, whatever else fails.
+    match app.store.mailboxes(access, job).await {
+        Ok(mailboxes) => {
+            for mailbox in mailboxes {
+                if let Some(code) = &mailbox.error_code {
+                    console.note(&format!("{}: {}", mailbox.source.as_str(), explained(code)));
+                }
+            }
         }
+        Err(error) => console.note(&Failure::from(error).text),
+    }
+    if ended.status == S::Paused {
+        console.note(&format!(
+            "Somebody paused the migration. Go on with: emaigrator resume --id {job}"
+        ));
+    }
+    Ok(exit(&ended))
+}
+
+fn exit(ended: &Numbers) -> Exit {
+    match ended.status {
+        JobStatus::Completed if ended.failed == 0 => Exit::Success,
+        JobStatus::Completed | JobStatus::Partial | JobStatus::Paused => Exit::Partial,
         _ => Exit::Failed,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use emaigrator_core::{FolderPath, Issue, IssueType, RemediationAction};
+    use emaigrator_engine::control;
 
-    use super::*;
+    use super::{super::tests::app, *};
 
-    /// No scan makes a blocker without an answer today, so no other test can see this rule.
-    #[test]
-    fn a_blocker_without_an_answer_stops_accept_fixes_too() {
+    fn blocked() -> Plan {
         let mut plan = Plan::default();
         plan.issues.push(Issue {
             id: "i1".into(),
@@ -245,6 +267,42 @@ mod tests {
             options: vec![RemediationAction::SkipMessage],
             description: "Too large.".into(),
         });
+        plan
+    }
+
+    /// Today each recommended action solves its issue, so no run can come here.
+    #[tokio::test]
+    async fn an_answer_that_solves_nothing_exits_4() {
+        let (app, access, job) = app().await;
+        let mut tx = app.store.pool().begin().await.unwrap();
+        let scanning = "update jobs set status = 'PreFlight', preflight_no = 1";
+        sqlx::query(scanning).execute(&mut *tx).await.unwrap();
+        let ended = control::finish_preflight(&mut tx, job, 1, Ok(&blocked())).await;
+        assert!(ended.unwrap());
+        tx.commit().await.unwrap();
+        let refused = approve(&app, access, job, vec![]).await.unwrap_err();
+        assert_eq!(refused.exit, Exit::PreflightBlocked);
+        assert!(refused.text.contains("choose a name"), "{}", refused.text);
+    }
+
+    #[test]
+    fn a_run_with_a_failed_message_is_never_a_success() {
+        let ended = |failed| Numbers {
+            id: Uuid::nil(),
+            status: JobStatus::Completed,
+            migrated: 1,
+            skipped: 0,
+            failed,
+            pending: 0,
+        };
+        assert_eq!(exit(&ended(0)), Exit::Success);
+        assert_eq!(exit(&ended(1)), Exit::Partial);
+    }
+
+    /// No scan makes a blocker without an answer today, so no other test can see this rule.
+    #[test]
+    fn a_blocker_without_an_answer_stops_accept_fixes_too() {
+        let mut plan = blocked();
         assert_eq!(answers(&plan, true).unwrap().len(), 1);
         plan.issues[0].options.clear();
         let refused = answers(&plan, true).unwrap_err();

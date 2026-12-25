@@ -1,6 +1,6 @@
 //! What a command writes. Standard output holds only the result, everything else goes to standard error.
 
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 
 use emaigrator_core::{
     ErrorCode, FolderPath, Issue, IssueType, JobStatus, Plan, Probe, RemediationAction, Severity,
@@ -15,29 +15,43 @@ pub struct Console<'a> {
     pub out: &'a mut (dyn Write + Send),
     pub err: &'a mut (dyn Write + Send),
     pub json: bool,
+    /// A result went to standard output, or a part of it: nothing else may follow there.
+    pub written: bool,
 }
 
 impl Console<'_> {
     pub fn result(&mut self, result: &(impl Outcome + Serialize)) -> Result<(), Failure> {
+        self.written = true;
         let text = if self.json {
             serde_json::to_string_pretty(result).map_err(io::Error::from)
         } else {
-            Ok(plain(&result.text()))
+            Ok(result.text())
         };
         let written = text.and_then(|text| {
             writeln!(self.out, "{text}")?;
             self.out.flush()
         });
-        written.map_err(|error| Failure::config(format!("The result cannot be written: {error}.")))
+        match written {
+            // As with `| head`. The command has done its work.
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => {
+                self.note("Nobody read the result: standard output is closed.");
+                Ok(())
+            }
+            Err(error) => Err(Failure::config(format!(
+                "The result cannot be written: {error}."
+            ))),
+            Ok(()) => Ok(()),
+        }
     }
 
-    /// For people, on standard error. Nobody is left to tell when it cannot be written.
+    /// One line for people, on standard error. Nobody is left to tell when it cannot be written.
     pub fn note(&mut self, text: &str) {
         let _ = writeln!(self.err, "{}", plain(text));
     }
 
     pub fn error(&mut self, text: &str) {
-        if self.json {
+        if self.json && !self.written {
+            self.written = true;
             let error = serde_json::json!({ "error": text });
             let _ = writeln!(self.out, "{error:#}");
         } else {
@@ -46,14 +60,18 @@ impl Console<'_> {
     }
 }
 
-/// Names of folders come from a server. They must not steer the terminal.
+/// Names come from a server or a profile. They must not steer the terminal, fake a line or turn the writing around.
 fn plain(text: &str) -> String {
-    let steers = |c: char| c.is_control() && c != '\n';
+    let steers = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
     text.replace(steers, "\u{fffd}")
 }
 
 /// A result has two forms: its fields as JSON, and this text.
 pub trait Outcome {
+    /// Names in it are cleaned with `plain`: only the text itself may begin a new line.
     fn text(&self) -> String;
 }
 
@@ -189,7 +207,7 @@ impl Outcome for Checked<'_> {
                 description,
             } = issue;
             let paths: Vec<_> = affected_paths.iter().map(ToString::to_string).collect();
-            let paths = paths.join(", ");
+            let (paths, description) = (plain(&paths.join(", ")), plain(description));
             format!(
                 "  [{severity:?}] {issue_type:?}: {description} → recommended: {recommended_action:?} (paths: {paths})"
             )

@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// For the last words to the database after an error or Ctrl+C. A silent connection must not hold the program.
-const DELETE: Duration = Duration::from_secs(10);
+pub(super) const LAST_WORDS: Duration = Duration::from_secs(10);
 
 pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
     let wanted = Wanted::read(context.options.profile.as_deref())?;
@@ -180,13 +180,22 @@ pub(super) async fn delete(app: &AppState, access: Access, job: Uuid) -> Result<
         store.set_mode(access, job, Mode::Migrate).await?;
         store.discard(access, job).await
     };
-    let failed = match timeout(DELETE, work).await {
-        Ok(Ok(()) | Err(StoreError::NotFound)) => return Ok(()),
+    let failed = match timeout(LAST_WORDS, work).await {
+        // Cancelled before its first run: its secrets went with that.
+        Ok(Ok(()) | Err(StoreError::NotFound | StoreError::InvalidState(JobStatus::Cancelled))) => {
+            return Ok(());
+        }
+        // The approval arrived, only its answer was lost.
+        Ok(Err(StoreError::InvalidState(JobStatus::Running))) => {
+            let text = format!("Go on with: emaigrator resume --id {job}");
+            return Err(Failure::new(Exit::Cancelled, text));
+        }
         Ok(Err(error)) => Failure::from(error),
         Err(_) => Failure::new(Exit::Connection, "The database does not answer."),
     };
     let text = format!(
-        "Migration {job} and its stored secrets could not be deleted. They are deleted after 30 days. {}",
+        "Migration {job} could not be deleted, and its secrets may still be stored. The first run that starts 30 \
+         days from now or later deletes them. {}",
         failed.text
     );
     Err(Failure::new(failed.exit, text))
@@ -194,31 +203,36 @@ pub(super) async fn delete(app: &AppState, access: Access, job: Uuid) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use emaigrator_connectors::BaseUrls;
-    use emaigrator_testkit::database;
-    use sqlx::ConnectOptions;
-
-    use super::*;
-    use crate::{build::build, settings::load_from};
+    use super::{super::tests::app, *};
 
     #[tokio::test]
     async fn work_that_a_server_has_done_is_no_error() {
-        let url = database().await.connect_options().to_url_lossy();
-        let env = [
-            ("EMAIGRATOR_DATABASE__URL", url.as_str()),
-            (
-                "EMAIGRATOR_SECRETS__MASTER_KEY",
-                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-            ),
-        ];
-        let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
-        let settings = load_from(None, env).unwrap();
-        let app = build(settings, BaseUrls::default()).await.unwrap();
-        app.store.migrate().await.unwrap();
-        let tenant = app.store.install_tenant().await.unwrap();
-        let job = create(&app, Access::Tenant(tenant)).await.unwrap();
+        let (app, _, job) = app().await;
         // Not in `PreFlight` or `Running`, so nothing is left to do.
         let ended = run_job(&app, job, &CancellationToken::new()).await;
         assert_eq!(ended.unwrap(), JobStatus::Draft);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_cannot_be_deleted_is_told_as_it_is() {
+        let (app, access, job) = app().await;
+        let becomes = async |status: &str| {
+            let change = sqlx::query("update jobs set status = $1, run_no = 1");
+            change.bind(status).execute(app.store.pool()).await.unwrap();
+            delete(&app, access, job).await.map_err(|told| told.text)
+        };
+        // Nothing of it is left to tell about.
+        assert_eq!(becomes("Cancelled").await, Ok(()));
+        let next = format!("Go on with: emaigrator resume --id {job}");
+        assert_eq!(becomes("Running").await, Err(next));
+        let text = format!(
+            "Migration {job} could not be deleted, and its secrets may still be stored. The first run that starts 30 days \
+             from now or later deletes them."
+        );
+        let told = becomes("Paused").await.unwrap_err();
+        assert!(told.starts_with(&text), "{told}");
+        app.store.pool().close().await;
+        let told = delete(&app, access, job).await.unwrap_err().text;
+        assert!(told.starts_with(&text), "{told}");
     }
 }

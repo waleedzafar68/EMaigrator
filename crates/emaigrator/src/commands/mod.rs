@@ -180,3 +180,30 @@ impl From<StoreError> for Failure {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use emaigrator_testkit::database;
+    use sqlx::ConnectOptions;
+
+    use super::{preflight::create, *};
+
+    /// The parts on a database of their own, and a new job.
+    pub async fn app() -> (AppState, Access, Uuid) {
+        let url = database().await.connect_options().to_url_lossy();
+        let env = [
+            ("EMAIGRATOR_DATABASE__URL", url.as_str()),
+            (
+                "EMAIGRATOR_SECRETS__MASTER_KEY",
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ),
+        ];
+        let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let settings = settings::load_from(None, env).unwrap();
+        let app = build(settings, BaseUrls::default()).await.unwrap();
+        app.store.migrate().await.unwrap();
+        let access = Access::Tenant(app.store.install_tenant().await.unwrap());
+        let job = create(&app, access).await.unwrap();
+        (app, access, job)
+    }
+}

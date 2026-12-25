@@ -1,4 +1,5 @@
-//! The profile of one migration, a JSON file. No error repeats a value of it: a secret may stand in the wrong place.
+//! The profile of one migration, a JSON file. No error repeats a value of it, except
+//! the name of an unknown provider: a secret may stand in the wrong place.
 
 use std::{collections::BTreeMap, io::ErrorKind, path::Path};
 
@@ -7,10 +8,7 @@ use emaigrator_core::{Account, AuthMethod, FolderPath, ProviderId, Side};
 use emaigrator_engine::{Pair, Scope};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use time::{
-    Date, OffsetDateTime,
-    format_description::well_known::{Iso8601, Rfc3339},
-};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::cli::Failure;
 
@@ -45,8 +43,8 @@ struct RawScope {
     isbatch: bool,
     #[serde(default)]
     pairs: Vec<RawPair>,
-    includefolders: Option<Vec<RawPath>>,
-    excludefolders: Option<Vec<RawPath>>,
+    includefolders: Option<Value>,
+    excludefolders: Option<Value>,
     since: Option<String>,
     before: Option<String>,
 }
@@ -59,10 +57,7 @@ struct RawPair {
 }
 
 #[derive(Deserialize)]
-#[serde(
-    untagged,
-    expecting = "expected a list of folder names, or a text such as Projects/2024"
-)]
+#[serde(untagged)]
 enum RawPath {
     List(Vec<String>),
     Text(String),
@@ -90,6 +85,31 @@ impl Profile {
             Value::Null => return Err(Failure::config("Profile file deserialized to null.")),
             _ => return Err(invalid("expected an object")),
         };
+        // A misspelled `excludeFolders` would copy mail that the user left out. The connectors check `settings`.
+        let object = |name| top.get(name).and_then(Value::as_object);
+        let scope = object("scope");
+        // `tenantId` is of the .NET version and means nothing here.
+        let all = ["from", "to", "scope", "storesubjects", "tenantid"];
+        only_known("", Some(&top), &all)?;
+        for side in ["from", "to"] {
+            only_known(side, object(side), &["provider", "auth", "settings"])?;
+        }
+        let filters = ["includefolders", "excludefolders", "since", "before"];
+        only_known(
+            "scope",
+            scope,
+            &[&filters[..], &["isbatch", "pairs"]].concat(),
+        )?;
+        let pairs = scope
+            .and_then(|scope| scope.get("pairs"))
+            .and_then(Value::as_array);
+        for pair in pairs.into_iter().flatten() {
+            only_known(
+                "scope.pairs",
+                pair.as_object(),
+                &["sourcemailbox", "destmailbox"],
+            )?;
+        }
         for side in ["from", "to"] {
             let settings = top.get(side).and_then(|side| side.get("settings"));
             for key in settings
@@ -244,6 +264,24 @@ pub(crate) fn full(file: &Path) -> String {
         .to_string()
 }
 
+/// `known`: in lower case, as `lowered` makes them.
+fn only_known(at: &str, part: Option<&Map<String, Value>>, known: &[&str]) -> Result<(), Failure> {
+    let mut keys = part.into_iter().flat_map(Map::keys);
+    match keys.find(|key| !known.contains(&key.as_str())) {
+        Some(key) => {
+            let at = if at.is_empty() {
+                at.to_owned()
+            } else {
+                format!("{at}.")
+            };
+            Err(Failure::config(format!(
+                "Profile: {at}{key}: unknown field."
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
 fn invalid(problem: &str) -> Failure {
     Failure::config(format!("Profile file is not valid JSON: {problem}"))
 }
@@ -273,28 +311,35 @@ fn lowered(value: Value) -> Value {
     }
 }
 
-/// A day begins at midnight UTC.
+/// A day begins at midnight UTC. A time without its zone is refused: cut to a day it would leave mail behind.
 fn moment(name: &str, text: Option<String>) -> Result<Option<OffsetDateTime>, Failure> {
     let Some(text) = text else { return Ok(None) };
-    let day = || Date::parse(&text, &Iso8601::DATE).map(|day| day.midnight().assume_utc());
-    let moment = OffsetDateTime::parse(&text, &Rfc3339).or_else(|_| day());
-    let problem = "use a date such as 2026-01-31 or a time such as 2026-01-31T08:00:00Z";
+    let read = |text: &str| OffsetDateTime::parse(text, &Rfc3339);
+    let moment = read(&text).or_else(|_| read(&format!("{text}T00:00:00Z")));
+    let problem =
+        "use a day such as 2026-01-31 or a time with its zone such as 2026-01-31T08:00:00Z";
     moment
         .map(Some)
         .map_err(|_| wrong("scope", &format!("{name}: {problem}")))
 }
 
-fn paths(name: &str, given: Option<Vec<RawPath>>) -> Result<Vec<FolderPath>, Failure> {
-    let paths = given.unwrap_or_default().into_iter().map(|path| {
+fn paths(name: &str, given: Option<Value>) -> Result<Vec<FolderPath>, Failure> {
+    let refused = |problem| wrong("scope", &format!("{name}: {problem}"));
+    let given = given.map_or(Ok(Vec::new()), Vec::<RawPath>::deserialize);
+    let given = given.map_err(|_| {
+        refused("expected a list, each folder a list of names or a text such as Projects/2024")
+    })?;
+    let paths = given.into_iter().map(|path| {
         let names = match path {
             RawPath::List(names) => names,
             RawPath::Text(text) => text.split('/').map(str::to_owned).collect(),
         };
         if names.is_empty() || names.iter().any(String::is_empty) {
-            return Err(wrong(
-                "scope",
-                &format!("{name}: a folder has an empty name"),
-            ));
+            return Err(refused("a folder has an empty name"));
+        }
+        // PostgreSQL takes no NUL.
+        if names.iter().any(|name| name.contains('\0')) {
+            return Err(refused("a folder name holds a NUL character"));
         }
         Ok(FolderPath(names))
     });

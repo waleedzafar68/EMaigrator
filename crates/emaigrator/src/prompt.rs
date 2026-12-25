@@ -14,7 +14,7 @@ use crate::{cli::Failure, output::Console};
 
 /// Ctrl+C at the question ends with `Failure::cancelled`.
 ///
-/// shortcut: a SIGINT from another program at the question leaves the terminal without echo, until `rpassword` can stop
+/// shortcut: a SIGINT or SIGTERM from another program at the question leaves the terminal without echo, until `rpassword` can stop
 /// reading.
 pub async fn secret(
     console: &mut Console<'_>,
@@ -100,6 +100,7 @@ mod tests {
             out: &mut out,
             err: &mut err,
             json: false,
+            written: false,
         };
         assert_eq!(
             ask(&mut console, "Secret: ", read).await.unwrap(),

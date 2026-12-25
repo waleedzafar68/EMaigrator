@@ -200,7 +200,8 @@ impl Running {
         let done = self.child.wait_with_output().unwrap();
         let text = |bytes| String::from_utf8(bytes).unwrap();
         let out = match self.result {
-            Some(file) => fs::read(file).unwrap(),
+            // No file when the test took the output away.
+            Some(file) => fs::read(file).unwrap_or_default(),
             None => done.stdout,
         };
         let output = Output {
@@ -299,7 +300,7 @@ fn child_entry() {
     let mut out = File::create(std::env::var_os("CLI_CHILD_OUT").unwrap()).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let code = runtime.block_on(async {
-        let stop = cli::stop_on_ctrl_c();
+        let stop = cli::stop_on_signal();
         cli::run(args, urls, &mut out, &mut std::io::stderr(), stop).await
     });
     std::process::exit(code.into());

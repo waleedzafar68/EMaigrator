@@ -66,6 +66,25 @@ pub(crate) fn database(error: &sqlx::Error) -> String {
         sqlx::Error::Database(answer) => {
             format!("The database refused: {}.", answer.message())
         }
-        _ => "The database cannot be reached.".to_owned(),
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => {
+            "The database cannot be reached.".to_owned()
+        }
+        sqlx::Error::Tls(_) => {
+            "A secure connection to the database could not be set up. Check sslmode and sslrootcert in database.url."
+                .to_owned()
+        }
+        _ => "The database gave an answer that this program cannot use.".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::database;
+
+    #[test]
+    fn only_a_database_that_was_not_reached_is_called_away() {
+        let away = "The database cannot be reached.";
+        assert_eq!(database(&sqlx::Error::PoolTimedOut), away);
+        assert_ne!(database(&sqlx::Error::RowNotFound), away);
     }
 }

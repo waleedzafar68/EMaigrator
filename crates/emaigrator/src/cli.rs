@@ -1,10 +1,17 @@
 //! The arguments, the exit codes and what every command shares. Everything but `main`.
 
-use std::{ffi::OsString, io::Write, path::PathBuf, time::Duration};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    path::PathBuf,
+    time::Duration,
+};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use emaigrator_connectors::BaseUrls;
 use emaigrator_core::Side;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::{signal::ctrl_c, time::sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -179,7 +186,12 @@ pub async fn run<'a>(
         }
     };
     let json = options.json;
-    let mut console = Console { out, err, json };
+    let mut console = Console {
+        out,
+        err,
+        json,
+        written: false,
+    };
     let cancelled = match command {
         Command::Run { .. } | Command::Resume { .. } => "Run cancelled.",
         Command::Reconcile { .. } => "Reconcile cancelled.",
@@ -199,23 +211,41 @@ pub async fn run<'a>(
     }
 }
 
-/// Longer than `Engine::run_job` needs to finish the message in progress and to give its lease back.
-const LAST_WAIT: Duration = Duration::from_secs(30);
+/// Longer than `Engine::run_job` needs to give its lease back, and a delete after it.
+const LAST_WAIT: Duration = Duration::from_secs(40);
 
-/// Fires at Ctrl+C. A second Ctrl+C, or a program that has not stopped after `LAST_WAIT`, ends the process.
-pub fn stop_on_ctrl_c() -> CancellationToken {
+const FORCED: &str = "Stopped at once, nothing was cleaned up. The migration and its stored secrets may still be in the \
+                      database. If nobody goes on with it, the first run that starts 30 days from now or later deletes the secrets.";
+
+/// Fires at Ctrl+C and at SIGTERM. A second one, or a program that has not stopped after `LAST_WAIT`, ends the process.
+pub fn stop_on_signal() -> CancellationToken {
     let stop = CancellationToken::new();
     let fired = stop.clone();
     tokio::spawn(async move {
-        if ctrl_c().await.is_err() {
+        if asked_to_stop().await.is_err() {
             return;
         }
         fired.cancel();
         tokio::select! {
-            _ = ctrl_c() => {}
+            _ = asked_to_stop() => {}
             () = sleep(LAST_WAIT) => {}
         }
+        let _ = writeln!(io::stderr(), "{FORCED}");
         std::process::exit(i32::from(Exit::Cancelled as u8));
     });
     stop
+}
+
+/// Not at SIGHUP: a handler would undo `nohup`.
+async fn asked_to_stop() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            pressed = ctrl_c() => pressed,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c().await
 }

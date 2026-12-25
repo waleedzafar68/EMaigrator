@@ -1,6 +1,10 @@
 //! `emaigrator report`
 
-use std::{fs::File, io::Write, path::PathBuf};
+use std::{
+    fs::File,
+    io::{ErrorKind, Write},
+    path::PathBuf,
+};
 
 use emaigrator_server::report::csv::{self, ReportError};
 use uuid::Uuid;
@@ -22,7 +26,10 @@ pub async fn command(
     unless(&context.stop, find(&app.store, access, id)).await?;
     let mut opened;
     let out: &mut (dyn Write + Send) = match &file {
-        None => &mut *context.console.out,
+        None => {
+            context.console.written = true;
+            &mut *context.console.out
+        }
         Some(path) => {
             opened = File::create(path).map_err(|error| {
                 Failure::config(format!("Could not write {}: {error}", full(path)))
@@ -31,13 +38,15 @@ pub async fn command(
         }
     };
     let written = async {
-        let written = csv::ledger(&app.store, access, id, out).await;
-        written.map_err(|error| match error {
-            ReportError::Store(error) => error.into(),
-            ReportError::Write(error) => {
-                Failure::config(format!("Could not write the report: {error}"))
-            }
-        })
+        match csv::ledger(&app.store, access, id, out).await {
+            Ok(()) => Ok(()),
+            // As with `| head`: the reader has seen enough.
+            Err(ReportError::Write(error)) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+            Err(ReportError::Store(error)) => Err(error.into()),
+            Err(ReportError::Write(error)) => Err(Failure::config(format!(
+                "Could not write the report: {error}"
+            ))),
+        }
     };
     unless(&context.stop, written).await?;
     Ok(Exit::Success)

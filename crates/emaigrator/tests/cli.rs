@@ -15,7 +15,7 @@ use std::{
 };
 
 use clap::CommandFactory;
-use common::{DATE, Fakes, NEW, OLD, Output, cli, fakes, program, start};
+use common::{DATE, Fakes, NEW, OLD, Output, TEST_KEY, cli, fakes, program, start};
 use emaigrator::{
     build::build,
     cli::{Cli, Exit},
@@ -107,7 +107,10 @@ async fn g70_the_report_holds_every_row() {
     assert_eq!(copied.count(), 20);
     let first = lines[1];
     let begin = "1@old.example.com,2026-01-05T10:00:00Z,INBOX,INBOX,Migrated,,";
-    assert!(first.starts_with(begin), "{first}");
+    let size = first.strip_prefix(begin).unwrap();
+    let stored = "select size_bytes from ledger where message_id = '1@old.example.com'";
+    assert_eq!(size, fakes.sql(stored).await);
+    assert!(size.parse::<u64>().unwrap() > 0);
     // More rows than one page, and what a field must be quoted for.
     fakes
         .change(
@@ -380,6 +383,27 @@ async fn ops_new_5_a_database_that_is_down_gives_one_line_and_exit_3() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_was_reached_is_not_called_away() {
+    let fakes = fakes().await;
+    let id = Uuid::now_v7().to_string();
+    // The database of the tests speaks no TLS.
+    for query in [
+        "sslmode=require",
+        "sslmode=verify-full&sslrootcert=/no/such/file",
+    ] {
+        let url = format!(
+            "{}?{query}",
+            fakes.database_url().split('?').next().unwrap()
+        );
+        let env = [("EMAIGRATOR_DATABASE__URL", &url[..])];
+        let refused = cli(&fakes, &["status", "--id", &id], &env).exits(3);
+        let text = "ERROR: A secure connection to the database could not be set up.";
+        assert!(refused.err.contains(text), "{refused:?}");
+        assert!(!refused.err.contains("/no/such"), "{refused:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_database_address_exits_7() {
     let fakes = fakes().await;
     let id = Uuid::now_v7().to_string();
@@ -421,9 +445,13 @@ async fn ops_new_7_run_copies_only_the_dates_and_folders_of_the_profile() {
     ]) {
         fakes.append("Projects/2024", n, date);
     }
-    fakes.append("INBOX", 5, "10-Jan-2026 12:00:00 +0000");
+    fakes.imap.add_folder(OLD, "Projects/2023", "");
+    for (n, folder) in [(5, "INBOX"), (6, "Projects/2023")] {
+        fakes.append(folder, n, "10-Jan-2026 12:00:00 +0000");
+    }
     fakes.profile(&json!({
-        "since": "2026-01-10T00:00:00Z", "before": "2026-01-12", "includeFolders": ["Projects/2024"]
+        "since": "2026-01-10T00:00:00Z", "before": "2026-01-12", "includeFolders": ["Projects/2024", "Projects/2023"],
+        "excludeFolders": ["Projects/2023"]
     }));
     let ran = cli(&fakes, &["run", "--json"], &[]).exits(0);
     assert_eq!(ran.json()["migrated"], 2);
@@ -676,6 +704,44 @@ async fn profile_vectors() {
 }
 
 #[test]
+fn no_time_is_cut_and_no_field_is_skipped() {
+    // Cut to a day, each of these but the first five would leave mail behind without a word.
+    for time in [
+        "2026-01-10x",
+        "2026-02-30",
+        "2026-W02-6",
+        "2026-010",
+        "20260110",
+        "2026-01-10T23:59:59",
+        "2026-01-10 23:59",
+        "2026-01-10T23:59Z",
+        "2026-01-10T23:59:59+0000",
+        "2026-01-10T23:59:59,5Z",
+        "2026-01-10T23:59:60Z",
+        "2026-01-10T24:00:00Z",
+        "2026-01-10T23:59:59Z or so",
+    ] {
+        for name in ["since", "before"] {
+            let refused = check(&profile_with(|p| p["scope"][name] = json!(time))).unwrap_err();
+            let named = format!("Profile: scope.{name}: use a day such as");
+            assert!(refused.starts_with(&named), "{refused}");
+            assert!(!refused.contains(time), "{refused}");
+        }
+    }
+    for (path, named) in [
+        ("", "sinse"),
+        ("/from", "from.sinse"),
+        ("/to", "to.sinse"),
+        ("/scope", "scope.sinse"),
+        ("/scope/pairs/0", "scope.pairs.sinse"),
+    ] {
+        let text = profile_with(|p| p.pointer_mut(path).unwrap()["sinse"] = json!("hunter2"));
+        let refused = check(&text).unwrap_err();
+        assert_eq!(refused, format!("Profile: {named}: unknown field."));
+    }
+}
+
+#[test]
 fn a_profile_error_names_the_field_and_not_the_value() {
     type Change = fn(&mut Value);
     // V9: the wrong value is not repeated.
@@ -700,7 +766,7 @@ fn a_profile_error_names_the_field_and_not_the_value() {
         unknown,
         "No connector plugin registered for provider 'yahoo'."
     );
-    let changes: [(Change, &str); 9] = [
+    let changes: [(Change, &str); 11] = [
         (|p| p["to"] = p["from"].clone(), "to.provider"),
         (
             |p| p["from"]["settings"]["accountEmail"] = json!(""),
@@ -729,7 +795,15 @@ fn a_profile_error_names_the_field_and_not_the_value() {
         ),
         (
             |p| p["scope"]["includeFolders"] = json!([1]),
-            "scope: expected a list of folder names",
+            "scope.includeFolders: expected a list",
+        ),
+        (
+            |p| p["scope"]["excludeFolders"] = json!("hunter2"),
+            "scope.excludeFolders: expected a list",
+        ),
+        (
+            |p| p["scope"]["excludeFolders"] = json!([["a", "b\0c"]]),
+            "scope.excludeFolders: a folder name holds a NUL",
         ),
     ];
     for (change, expected) in changes {
@@ -738,6 +812,9 @@ fn a_profile_error_names_the_field_and_not_the_value() {
     }
     let scope = check(&profile_with(|p| {
         p["scope"]["includeFolders"] = json!(["Projects/2024", ["A/B", "C"]]);
+        p["scope"]["excludeFolders"] = json!(["Projects/2024/Old"]);
+        p["scope"]["since"] = json!("2026-01-10");
+        p["scope"]["before"] = json!("2026-01-10T23:59:59+02:00");
         p["scope"]["pairs"][0]["sourceMailbox"] = json!(OLD.to_uppercase());
         p["tenantId"] = json!("self-host");
     }))
@@ -747,6 +824,10 @@ fn a_profile_error_names_the_field_and_not_the_value() {
         scope.include,
         [path(&["Projects", "2024"]), path(&["A/B", "C"])]
     );
+    assert_eq!(scope.exclude, [path(&["Projects", "2024", "Old"])]);
+    let range = [scope.since, scope.before].map(|time| time.unwrap().unix_timestamp());
+    // `date -u -r` gives 2026-01-10 00:00:00 and 21:59:59.
+    assert_eq!(range, [1_768_003_200, 1_768_082_399]);
 }
 
 #[test]
@@ -756,10 +837,125 @@ fn a_name_from_a_server_cannot_steer_the_terminal() {
         out: &mut out,
         err: &mut err,
         json: false,
+        written: false,
     };
-    console.note("a\u{1b}[2J\r\u{9b}b\nc");
-    let shown = String::from_utf8(err).unwrap();
-    assert_eq!(shown, "a\u{fffd}[2J\u{fffd}\u{fffd}b\nc\n");
+    let name = "\u{1b}[2J\r\u{9b}\nERROR: x\u{202e}\u{2066}\u{200f}\u{2028}\u{2029}é";
+    console.note(name);
+    let plan = Plan {
+        issues: vec![Issue {
+            id: "i1".into(),
+            issue_type: IssueType::FolderTooDeep,
+            severity: Severity::Warning,
+            mailbox_id: Uuid::nil(),
+            path: FolderPath(vec![name.into()]),
+            count: None,
+            recommended_action: RemediationAction::FlattenFolder,
+            options: vec![],
+            description: name.into(),
+        }],
+        ..Plan::default()
+    };
+    console.result(&Checked::from(&plan)).unwrap();
+    let clean =
+        "\u{fffd}[2J\u{fffd}\u{fffd}\u{fffd}ERROR: x\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}é";
+    assert_eq!(String::from_utf8(err).unwrap(), format!("{clean}\n"));
+    let shown = String::from_utf8(out).unwrap();
+    assert_eq!(shown.lines().count(), 3, "{shown}");
+    assert_eq!(shown.matches(clean).count(), 2, "{shown}");
+}
+
+#[test]
+fn standard_output_holds_one_json_value_at_most() {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut console = Console {
+        out: &mut out,
+        err: &mut err,
+        json: true,
+        written: false,
+    };
+    console.error("first");
+    console.error("second");
+    let shown: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(shown, json!({ "error": "first" }));
+    assert_eq!(err, b"ERROR: second\n");
+}
+
+/// A database that lets no job go.
+async fn keeps_its_jobs(fakes: &Fakes) {
+    cli(fakes, &["migrate"], &[]).exits(0);
+    fakes
+        .change(
+            "create function no() returns trigger language plpgsql as $$ begin raise exception 'not today'; end $$;
+             create trigger no before delete on jobs for each row execute function no();",
+        )
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_leaves_secrets_behind_says_so_once() {
+    let fakes = fakes().await;
+    keeps_its_jobs(&fakes).await;
+    let later = "The first run that starts 30 days from now or later deletes them.";
+    let checked = cli(&fakes, &["preflight", "--json"], &[]).exits(3);
+    // The plan is the one value of standard output.
+    assert_eq!(checked.json()["issues"], json!([]));
+    assert!(checked.err.contains(later), "{checked:?}");
+
+    fakes.imap.add_folder(OLD, "a:b", "");
+    fakes.append("a:b", 1, DATE);
+    let blocked = cli(&fakes, &["run"], &[]).exits(4);
+    assert!(blocked.err.contains(later), "{blocked:?}");
+    // That is true for an install that has only the command line.
+    let old = "update credentials set created_at = now() - interval '31 days';
+               update work set run_at = now() - interval '31 days', lease_until = now() - interval '31 days'";
+    fakes.change(old).await;
+    let kept = "select count(*) from credentials where created_at < now() - interval '30 days'";
+    assert_eq!(fakes.sql(kept).await, "4");
+    cli(&fakes, &["preflight"], &[]).exits(3);
+    assert_eq!(fakes.sql(kept).await, "0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_output_does_not_change_the_end_of_a_run() {
+    let fakes = fakes().await;
+    fakes.mail(1..=3);
+    let pipe = fakes.path("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let env = [("CLI_CHILD_OUT", pipe.to_str().unwrap())];
+    let running = start(&fakes, &["run", "--json"], &env);
+    // Opens when the program does, and closes at once.
+    drop(fs::File::open(&pipe).unwrap());
+    let ended = running.end().exits(0);
+    assert!(ended.err.contains("Nobody read the result"), "{ended:?}");
+    assert_eq!(fakes.arrived(INBOX), 3);
+
+    let id = ended.id();
+    let settings = fakes.path("settings.toml");
+    for command in ["report", "status"] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_emaigrator"))
+            .args([command, "--id", &id, "--config"])
+            .arg(&settings)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let done = child.wait_with_output().unwrap();
+        let err = String::from_utf8(done.stderr).unwrap();
+        assert_eq!(done.status.code(), Some(0), "{err}");
+        assert_eq!(err.is_empty(), command == "report", "{err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limits_of_the_settings_reach_the_connectors() {
+    let fakes = fakes().await;
+    // Six requests at once, then five in two seconds. The test sends more than six.
+    fakes.settings("[limits]\ngraph_requests_per_10_min = 1500\n");
+    let since = Instant::now();
+    cli(&fakes, &["connect", "test", "--side", "to"], &[]).exits(0);
+    assert!(since.elapsed() > Duration::from_millis(500));
 }
 
 #[test]
@@ -977,6 +1173,93 @@ async fn ctrl_c_exits_130_and_gives_the_lease_back() {
     cli(&fakes, &["resume", "--id", &id], &env).exits(0);
     assert_eq!(fakes.arrived(INBOX), 20);
     assert_eq!(fakes.sql(SECRETS).await, "0");
+}
+
+/// The real program with a database that never answers.
+#[test]
+fn the_program_ends_at_ctrl_c_and_at_sigterm() {
+    let id = Uuid::now_v7().to_string();
+    let database = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "postgres://postgres@{}/none",
+        database.local_addr().unwrap()
+    );
+    for (signal, command, code, text) in [
+        ("-INT", "status", Some(130), "ERROR: Cancelled.\n"),
+        (
+            "-TERM",
+            "reconcile",
+            Some(130),
+            "ERROR: Reconcile cancelled.\n",
+        ),
+        // Left alone, or `nohup` would do nothing: here it ends the process.
+        ("-HUP", "status", None, ""),
+    ] {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_emaigrator"))
+            .args([command, "--id", &id])
+            .env("EMAIGRATOR_DATABASE__URL", &url)
+            .env("EMAIGRATOR_SECRETS__MASTER_KEY", TEST_KEY)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It has begun to ask.
+        let _asking = database.accept().unwrap();
+        let since = Instant::now();
+        let pid = child.id().to_string();
+        let sent = std::process::Command::new("kill")
+            .args([signal, &pid])
+            .status();
+        assert!(sent.unwrap().success());
+        let ended = child.wait_with_output().unwrap();
+        assert_eq!(ended.status.code(), code, "{signal}");
+        assert_eq!(String::from_utf8(ended.stderr).unwrap(), text);
+        assert!(since.elapsed() < Duration::from_secs(5), "{signal}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_ctrl_c_says_what_may_be_left() {
+    let fakes = fakes().await;
+    fakes.mail(1..=3);
+    let slow = Fault::Delay(Duration::from_secs(5));
+    fakes.graph.fault("POST /messages", 1, slow);
+    let running = start(&fakes, &["run"], &[]);
+    until(async || {
+        let asked = fakes.graph.requests();
+        asked
+            .iter()
+            .any(|line| line.starts_with("POST") && line.ends_with("/messages"))
+    })
+    .await;
+    running.interrupt();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    running.interrupt();
+    let ended = running.end().exits(130);
+    let last = ended.err.lines().last().unwrap();
+    assert!(
+        last.starts_with("Stopped at once, nothing was cleaned up."),
+        "{ended:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_beside_a_working_process_says_who_goes_on() {
+    let fakes = fakes().await;
+    fakes.mail(1..=10);
+    let slow = Fault::Delay(Duration::from_millis(300));
+    fakes.graph.fault("POST /messages", 99, slow);
+    let works = start(&fakes, &["run"], &[]);
+    until(async || !fakes.graph.folders(NEW).is_empty() && fakes.arrived(INBOX) > 0).await;
+    let id = fakes.sql("select id from jobs").await;
+    let beside = start(&fakes, &["resume", "--id", &id], &[]);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    beside.interrupt();
+    let line = "Another process still works on this mailbox.";
+    let ended = beside.end().exits(130);
+    assert!(ended.err.contains(line), "{ended:?}");
+    works.interrupt();
+    let alone = works.end().exits(130);
+    assert!(!alone.err.contains(line), "{alone:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
