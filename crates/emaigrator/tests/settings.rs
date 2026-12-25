@@ -396,6 +396,57 @@ fn the_public_url_is_stored_as_an_origin() {
     }
 }
 
+/// The server trusts this origin, and a browser sends the same text.
+#[test]
+fn every_public_url_that_loads_can_be_trusted() {
+    for (value, origin) in [
+        (
+            "https://mail.example.com:8443",
+            "https://mail.example.com:8443",
+        ),
+        ("http://NAS.Example.com:80", "http://nas.example.com"),
+        ("http://nas_1:8080/", "http://nas_1:8080"),
+        ("http://192.168.1.10:8080", "http://192.168.1.10:8080"),
+        ("https://[2001:DB8::0:1]:8443", "https://[2001:db8::1]:8443"),
+        ("http://[::1]", "http://[::1]"),
+        ("https://Bücher.example", "https://xn--bcher-kva.example"),
+        (
+            "https://例え.テスト:444",
+            "https://xn--r8jz45g.xn--zckzah:444",
+        ),
+    ] {
+        let env = [
+            ("EMAIGRATOR_PUBLIC_URL", value),
+            ("EMAIGRATOR_ALLOW_INSECURE_HTTP", "true"),
+        ];
+        assert_eq!(loads(BASE, &env).public_url, origin);
+        assert!(emaigrator_server::csrf(origin).is_ok(), "{origin}");
+    }
+    // Every other sign that the parser of the address lets through in a name.
+    let mut loaded = 0;
+    for sign in (' '..='~').filter(|sign| !sign.is_ascii_alphanumeric()) {
+        let value = format!("https://a{sign}b.example.com");
+        match load(BASE, &[("EMAIGRATOR_PUBLIC_URL", &value)]) {
+            Ok(settings) => {
+                loaded += 1;
+                assert!(
+                    emaigrator_server::csrf(&settings.public_url).is_ok(),
+                    "{value}"
+                );
+            }
+            Err(errors) => assert!(errors[0].starts_with("public_url: "), "{errors:?}"),
+        }
+    }
+    assert!(loaded > 2);
+    assert_eq!(
+        refused(
+            BASE,
+            &[("EMAIGRATOR_PUBLIC_URL", "https://a\"b.example.com")]
+        ),
+        ["public_url: is not a valid address"]
+    );
+}
+
 #[test]
 fn texts_and_lists_arrive_as_written() {
     for password in ["00123", "true", "1e5", "p@ss:w/rd#,x"] {

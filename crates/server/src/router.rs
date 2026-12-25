@@ -1,7 +1,7 @@
 //! All routes, and the layers around them.
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::DefaultBodyLimit,
     middleware::from_fn,
     response::{IntoResponse, Response},
@@ -33,7 +33,9 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
 pub fn router(state: AppState) -> Router {
     let settings = state.settings.clone();
     let (routes, _) = api().split_for_parts();
-    let routes = routes.route("/openapi.json", get(document));
+    let routes = routes
+        .route("/openapi.json", get(document))
+        .layer(Extension(health::Last::default()));
     layers(routes.with_state(state), &settings)
 }
 

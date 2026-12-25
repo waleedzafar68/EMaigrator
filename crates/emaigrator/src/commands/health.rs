@@ -22,10 +22,22 @@ pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
     let sick = |text| Failure::new(Exit::Unhealthy, text);
     let client = reqwest::Client::builder().no_proxy().timeout(LIMIT);
     let client = client.build().map_err(|error| sick(error.to_string()))?;
-    let asked = client.get(format!("http://{address}/health")).send().await;
-    match asked.map(|answer| answer.status()) {
-        Ok(status) if status.is_success() => Ok(Exit::Success),
-        Ok(status) => Err(sick(format!(
+    let asked = async {
+        let answer = client
+            .get(format!("http://{address}/health"))
+            .send()
+            .await?;
+        Ok::<_, reqwest::Error>((answer.status(), answer.text().await?))
+    };
+    match asked.await {
+        // Any program can answer 200 on this port.
+        Ok((status, body)) if status.is_success() && body == r#"{"status":"ok"}"# => {
+            Ok(Exit::Success)
+        }
+        Ok((status, _)) if status.is_success() => {
+            Err(sick(format!("Another program answers at {address}.")))
+        }
+        Ok((status, _)) => Err(sick(format!(
             "The server at {address} is not well: {status}."
         ))),
         Err(_) => Err(sick(format!("No server answers at {address}."))),

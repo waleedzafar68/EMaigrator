@@ -1,6 +1,6 @@
 //! `emaigrator serve`: the web server and the engine in one process.
 
-use std::{io, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use axum::{Extension, Router, extract::ConnectInfo, serve::Listener};
 use emaigrator_engine::StoreError;
@@ -19,6 +19,9 @@ use crate::cli::{Exit, Failure};
 
 /// For open requests after the stop. An open event stream never ends by itself.
 const LAST_REQUESTS: Duration = Duration::from_secs(5);
+
+/// Open connections. A process has 1024 file handles on many systems, and the engine needs some.
+const CONNECTIONS: usize = 512;
 
 pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
     match start(context).await {
@@ -42,8 +45,13 @@ async fn start(context: Context<'_, '_>) -> Result<Exit, Failure> {
         .console
         .note(&format!("The server listens on {address}."));
     let ended = serve(state, listener, context.stop).await;
-    ended.map_err(|error| Failure::new(Exit::Connection, error.to_string()))?;
+    ended.map_err(engine_ended)?;
     Ok(Exit::Success)
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "for map_err")]
+fn engine_ended(error: io::Error) -> Failure {
+    Failure::new(Exit::Connection, error.to_string())
 }
 
 /// Migrates under the lock. From 05.2 on it also returns the setup link when no user exists.
@@ -72,17 +80,29 @@ pub async fn serve(
 }
 
 /// Not `axum::serve`: that waits for a request without a limit, and cannot drop a connection.
-async fn listen(router: Router, mut listener: TcpListener, stop: &CancellationToken) {
+async fn listen<L>(router: Router, mut listener: L, stop: &CancellationToken)
+where
+    L: Listener<Addr = SocketAddr>,
+{
     let mut server = http1::Builder::new();
     // With a timer, a connection that sends no whole request head for 30 s is closed.
     server.timer(TokioTimer::new());
     let (open, mut connections) = (GracefulShutdown::new(), JoinSet::new());
+    let mut warned = false;
     loop {
+        if connections.len() < CONNECTIONS / 2 {
+            warned = false;
+        } else if connections.len() == CONNECTIONS && !warned {
+            warned = true;
+            tracing::warn!(
+                "{CONNECTIONS} connections are open. A new one waits until another ends."
+            );
+        }
         let (stream, peer) = tokio::select! {
             () = stop.cancelled() => break,
             Some(_) = connections.join_next() => continue,
             // Waits and tries again when the process has no file handle left.
-            accepted = Listener::accept(&mut listener) => accepted,
+            accepted = listener.accept(), if connections.len() < CONNECTIONS => accepted,
         };
         let service = router.clone().layer(Extension(ConnectInfo(peer)));
         let connection =
@@ -96,23 +116,33 @@ async fn listen(router: Router, mut listener: TcpListener, stop: &CancellationTo
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, net::SocketAddr};
+    use std::{
+        convert::Infallible,
+        sync::{Arc, Mutex},
+    };
 
-    use axum::{body::Body, routing::get};
+    use axum::{
+        body::Body,
+        routing::{get, post},
+    };
+    use emaigrator_core::TelemetrySettings;
+    use emaigrator_server::error::ApiJson;
     use futures_util::{StreamExt, stream};
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
         net::TcpStream,
+        sync::mpsc,
         task::JoinHandle,
-        time::Instant,
+        time::{Instant, sleep},
     };
 
     use super::*;
 
-    /// `/peer`, and `/events`, which never ends.
-    async fn web() -> (SocketAddr, CancellationToken, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+    /// `/peer`, `/json`, and `/events`, which never ends.
+    fn serve_on<L>(listener: L) -> (CancellationToken, JoinHandle<()>)
+    where
+        L: Listener<Addr = SocketAddr>,
+    {
         let stop = CancellationToken::new();
         let peer = async |ConnectInfo(peer): ConnectInfo<SocketAddr>| peer.to_string();
         let events = async || {
@@ -121,10 +151,135 @@ mod tests {
         };
         let router = Router::new()
             .route("/peer", get(peer))
+            .route("/json", post(async |_: ApiJson<String>| ()))
             .route("/events", get(events));
         let told = stop.clone();
         let web = tokio::spawn(async move { listen(router, listener, &told).await });
+        (stop, web)
+    }
+
+    async fn web() -> (SocketAddr, CancellationToken, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, web) = serve_on(listener);
         (address, stop, web)
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Connections in memory: no file handles, and nothing on the way that a paused clock does not see.
+    struct Memory(mpsc::UnboundedReceiver<DuplexStream>);
+
+    impl Listener for Memory {
+        type Io = DuplexStream;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (DuplexStream, SocketAddr) {
+            let stream = self.0.recv().await.unwrap();
+            (stream, ([127, 0, 0, 1], 1).into())
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(([127, 0, 0, 1], 1).into())
+        }
+    }
+
+    async fn answer(client: &mut DuplexStream, request: &str) -> String {
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut seen = vec![0; 4096];
+        let length = client.read(&mut seen).await.unwrap();
+        String::from_utf8(seen[..length].to_vec()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn at_most_512_connections_are_open() {
+        const ASK: &str = "GET /peer HTTP/1.1\r\nHost: a\r\n\r\n";
+        let log = Log::default();
+        let settings = TelemetrySettings::default();
+        let writer = log.clone();
+        let lines = crate::telemetry::subscriber(&settings, false, move || writer.clone());
+        let _caught = tracing::subscriber::set_default(lines);
+
+        let (sender, waiting) = mpsc::unbounded_channel();
+        let (_stop, _web) = serve_on(Memory(waiting));
+        let connect = || {
+            let (client, server) = duplex(4096);
+            sender.send(server).unwrap();
+            client
+        };
+        let mut open: Vec<_> = (0..512).map(|_| connect()).collect();
+        assert!(
+            answer(&mut open[511], ASK)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        // Each one that ends lets one more in, and does not repeat the warning.
+        for _ in 0..3 {
+            let mut late = connect();
+            late.write_all(ASK.as_bytes()).await.unwrap();
+            let mut first = [0; 12];
+            let early = timeout(Duration::from_secs(5), late.read_exact(&mut first)).await;
+            assert!(early.is_err());
+            drop(open.remove(0));
+            late.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"HTTP/1.1 200");
+            open.push(late);
+        }
+        assert_eq!(log.text().matches("512 connections are open").count(), 1);
+
+        // It is well again, and says so when it happens again.
+        open.clear();
+        sleep(Duration::from_secs(1)).await;
+        open.extend((0..512).map(|_| connect()));
+        assert!(
+            answer(&mut open[511], ASK)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(log.text().matches("512 connections are open").count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_drips_ends_with_its_connection() {
+        let (sender, waiting) = mpsc::unbounded_channel();
+        let (_stop, _web) = serve_on(Memory(waiting));
+        let (mut client, server) = duplex(4096);
+        sender.send(server).unwrap();
+        let head = "POST /json HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n";
+        client.write_all(head.as_bytes()).await.unwrap();
+        let since = Instant::now();
+        // Until the server has closed its side.
+        while client.write_all(b" ").await.is_ok() {
+            sleep(Duration::from_secs(2)).await;
+            assert!(since.elapsed() < Duration::from_secs(100));
+        }
+        let took = since.elapsed().as_secs();
+        assert!((30..=32).contains(&took), "{took}");
+        let mut text = String::new();
+        client.read_to_string(&mut text).await.unwrap();
+        assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+    }
+
+    #[test]
+    fn the_end_of_the_engine_is_exit_code_3() {
+        assert_eq!(engine_ended(io::Error::other("x")).exit, Exit::Connection);
     }
 
     async fn send(address: SocketAddr, text: &str) -> TcpStream {
@@ -171,6 +326,11 @@ mod tests {
         }
         let since = Instant::now();
         stop.cancel();
+        // Nobody new comes in while the last requests end.
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!web.is_finished());
         // The process goes on, as it does while the engine ends.
         web.await.unwrap();
         let left = timeout(Duration::from_secs(1), client.read(&mut seen)).await;
@@ -180,6 +340,5 @@ mod tests {
             took >= LAST_REQUESTS && took < LAST_REQUESTS * 2,
             "{took:?}"
         );
-        assert!(TcpStream::connect(address).await.is_err());
     }
 }

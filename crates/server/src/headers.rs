@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use emaigrator_core::Settings;
-use tower_http::csrf::{CsrfLayer, ProtectionError};
+use tower_http::csrf::{ConfigError, CsrfLayer, ProtectionError};
 
 use crate::error::{ApiError, Code};
 
@@ -34,6 +34,12 @@ const HEADERS: [(HeaderName, HeaderValue); 4] = [
 ];
 const HSTS: HeaderValue = HeaderValue::from_static("max-age=31536000; includeSubDomains");
 
+/// `Err`: no browser can have this origin. The settings refuse such a `public_url`.
+pub fn csrf(public_url: &str) -> Result<CsrfLayer, ConfigError> {
+    // A proxy may change `Host`, and then that is not the address that the browser knows.
+    CsrfLayer::new().add_trusted_origin(public_url)
+}
+
 /// The security headers and the CSRF check around `routes`.
 pub fn protect(routes: Router, settings: &Settings) -> Router {
     // Not the connection: behind a proxy that is always plain http.
@@ -45,8 +51,18 @@ pub fn protect(routes: Router, settings: &Settings) -> Router {
         }
         ready(response)
     };
-    let refused = |_: ProtectionError| ApiError::new(Code::Forbidden).into_response();
+    let refused = |_: ProtectionError| {
+        tracing::warn!("a change from a page at another address than public_url was refused");
+        let message = "This page was opened at another address than the server expects. \
+                       Open it at the address in public_url.";
+        ApiError {
+            message: message.to_owned(),
+            ..ApiError::new(Code::Forbidden)
+        }
+        .into_response()
+    };
+    let csrf = csrf(&settings.public_url).unwrap_or_default();
     routes
-        .layer(CsrfLayer::new().with_rejection_response(refused))
+        .layer(csrf.with_rejection_response(refused))
         .layer(map_response(headers))
 }

@@ -279,6 +279,10 @@ fn origin(text: &str, allow_insecure_http: bool) -> Result<String, &'static str>
     if url.scheme() == "http" && !allow_insecure_http && !this_computer {
         return Err("must begin with https://, or set allow_insecure_http to true");
     }
+    // The parser lets signs through that no name can have.
+    if emaigrator_server::csrf(&origin).is_err() {
+        return Err("is not a valid address");
+    }
     Ok(origin)
 }
 

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, time::Duration};
 use axum::{
     Json,
     extract::{FromRequest, FromRequestParts, MatchedPath, Path, Request},
-    http::{HeaderValue, StatusCode, header, request::Parts},
+    http::{HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -15,11 +15,15 @@ use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, IntoDeserializer, value},
 };
+use tokio::time::timeout;
 use tracing::Instrument;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::wire::ApiErrorBody;
+
+/// For a whole JSON body, not for each piece of it.
+const BODY_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -171,25 +175,45 @@ impl From<StoreError> for ApiError {
             StoreError::Database(_) | StoreError::Secret(_) => Code::Internal,
         };
         if code == Code::Internal {
+            // The cause. `answer` logs the answer.
             tracing::error!(code = sql_state(&error), "a request failed: {error}");
         }
         Self::new(code)
     }
 }
 
+/// Any other word is a method too, whatever its length. The log and the trace export call it `OTHER`.
+const METHODS: [Method; 9] = [
+    Method::GET,
+    Method::HEAD,
+    Method::OPTIONS,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::TRACE,
+    Method::CONNECT,
+];
+
 /// The outermost layer. Gives the request its trace id, and writes the body of every error.
 pub(crate) async fn answer(request: Request, next: Next) -> Response {
     let trace_id = format!("{:016x}", getrandom::u64().unwrap_or_default());
     // Not the address: what somebody asks for can hold a mailbox name or a code.
     let route = request.extensions().get().map(MatchedPath::as_str);
-    let span = tracing::info_span!("request", trace_id, method = %request.method(), route);
-    let (mut parts, mut body) = next.run(request).instrument(span).await.into_parts();
+    let known = METHODS.iter().find(|known| *known == request.method());
+    let method = known.map_or("OTHER", Method::as_str);
+    let span = tracing::info_span!("request", trace_id, method, route);
+    let answered = next.run(request).instrument(span.clone()).await;
+    let (mut parts, mut body) = answered.into_parts();
     if parts.status.is_client_error() || parts.status.is_server_error() {
         let error = parts.extensions.remove::<ApiError>().unwrap_or_else(|| {
             let error = ApiError::new(Code::of(parts.status));
             parts.status = error.code.status();
             error
         });
+        if parts.status.is_server_error() {
+            tracing::error!(parent: &span, status = parts.status.as_u16(), "the answer is an error");
+        }
         let text = Json(ApiErrorBody {
             code: error.code,
             message: error.message,
@@ -215,12 +239,16 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
-        match Json::from_request(request, state).await {
-            Ok(Json(body)) => Ok(Self(body)),
-            Err(refused) if refused.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+        match timeout(BODY_TIME, Json::from_request(request, state)).await {
+            Ok(Ok(Json(body))) => Ok(Self(body)),
+            Ok(Err(refused)) if refused.status() == StatusCode::PAYLOAD_TOO_LARGE => {
                 Err(ApiError::new(Code::TooLarge))
             }
-            Err(_) => Err(ApiError::new(Code::InvalidJson)),
+            Ok(Err(_)) => Err(ApiError::new(Code::InvalidJson)),
+            Err(_) => Err(ApiError {
+                message: "The request took too long to arrive.".to_owned(),
+                ..ApiError::new(Code::InvalidJson)
+            }),
         }
     }
 }
@@ -245,16 +273,24 @@ impl<S: Send + Sync> FromRequestParts<S> for JobId {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{self, Write},
+        sync::{Arc, Mutex},
+    };
+
     use axum::{
         Router,
         body::{Body, to_bytes},
         extract::DefaultBodyLimit,
-        http::{HeaderMap, Method, header::CONTENT_TYPE},
-        routing::{get, post, put},
+        http::{HeaderMap, header::CONTENT_TYPE},
+        routing::{any, get, post, put},
     };
     use emaigrator_engine::SecretError;
+    use futures_util::stream;
     use serde_json::{Value, json};
+    use tokio::time::{Instant, sleep};
     use tower::ServiceExt;
+    use utoipa::PartialSchema;
 
     use super::*;
     use crate::{
@@ -264,7 +300,20 @@ mod tests {
 
     const JSON: Option<&str> = Some("application/json");
 
-    /// The layers of the whole server around a few small routes.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The layers of the whole server around a few small routes. What a request holds, and what an error
+    /// knows, is marked with `hunter2`, and may come back in no answer and no line of the log.
     async fn ask(
         method: Method,
         path: &str,
@@ -299,6 +348,18 @@ mod tests {
             )
             .route("/limited", get(limited))
             .route(
+                "/code/{code}",
+                get(async |Path(code): Path<Code>| ApiError::new(code)),
+            )
+            .route("/any", any(async || StatusCode::INTERNAL_SERVER_ERROR))
+            .route(
+                "/store",
+                get(async || {
+                    let secret = SecretError::Config("hunter2".into());
+                    ApiError::from(StoreError::Secret(secret))
+                }),
+            )
+            .route(
                 "/state",
                 get(async || ApiError::from(StoreError::InvalidState(JobStatus::Running))),
             )
@@ -313,10 +374,23 @@ mod tests {
             request = request.header(CONTENT_TYPE, kind);
         }
         let request = request.body(body).unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let lines = tracing_subscriber::fmt().with_writer(move || writer.clone());
+        let caught = tracing::subscriber::set_default(lines.finish());
         let answer = layers(routes, &settings).oneshot(request).await.unwrap();
+        drop(caught);
         let (parts, body) = answer.into_parts();
         let text = to_bytes(body, usize::MAX).await.unwrap();
         assert!(!text.windows(7).any(|part| part == b"hunter2"));
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("hunter2"), "{log}");
+        // The caller is asked to quote the trace id, so there is something to find.
+        let trace = parts.headers["x-trace-id"].to_str().unwrap();
+        let errors = log.lines().filter(|line| line.contains("ERROR"));
+        let own = errors.filter(|line| line.contains(trace) && line.contains(" status="));
+        let failed = usize::from(parts.status.is_server_error());
+        assert_eq!(own.count(), failed, "{path}: {log}");
         let value = serde_json::from_slice(&text).unwrap_or_default();
         (parts.status.as_u16(), parts.headers, value)
     }
@@ -344,6 +418,18 @@ mod tests {
                 Method::POST,
                 "/login",
                 JSON,
+                r#"{"email":"a@example.com","password":"p","hunter2":1}"#,
+            ),
+            (
+                Method::PUT,
+                "/scope",
+                JSON,
+                r#"{"isBatch":false,"pairs":[],"excludeFoldesr":[["hunter2"]]}"#,
+            ),
+            (
+                Method::POST,
+                "/login",
+                JSON,
                 r#"{"email":"a","email":"b","password":"hunter2"}"#,
             ),
         ] {
@@ -367,9 +453,7 @@ mod tests {
         };
         let chunked = |text: Vec<u8>| {
             let parts: Vec<_> = text.chunks(100_000).map(<[u8]>::to_vec).collect();
-            Body::from_stream(futures_util::stream::iter(
-                parts.into_iter().map(Ok::<_, std::io::Error>),
-            ))
+            Body::from_stream(stream::iter(parts.into_iter().map(Ok::<_, std::io::Error>)))
         };
         for over in [Body::from(body(LIMIT + 1)), chunked(body(LIMIT + 1))] {
             let answer = ask(Method::POST, "/login", JSON, over).await;
@@ -402,6 +486,7 @@ mod tests {
         for (path, status, code) in [
             ("/panic", 500, "INTERNAL"),
             ("/gateway", 500, "INTERNAL"),
+            ("/store", 500, "INTERNAL"),
             ("/teapot", 400, "VALIDATION_FAILED"),
             ("/login", 404, "NOT_FOUND"),
             ("/nope", 404, "NOT_FOUND"),
@@ -409,6 +494,10 @@ mod tests {
             let answer = ask(Method::GET, path, None, Body::empty()).await;
             has_the_shape(&answer, status, code);
         }
+        let method = Method::from_bytes(b"hunter2").unwrap();
+        let answer = ask(method, "/any", None, Body::empty()).await;
+        has_the_shape(&answer, 500, "INTERNAL");
+
         let field = ask(Method::GET, "/field", None, Body::empty()).await;
         has_the_shape(&field, 400, "VALIDATION_FAILED");
         assert_eq!(field.2["fields"], json!({ "password": ["Too short."] }));
@@ -423,6 +512,51 @@ mod tests {
         has_the_shape(&limited, 429, "RATE_LIMITED");
         // Rounded up: a caller that comes back after it is not refused again.
         assert_eq!(limited.1["retry-after"], "2");
+    }
+
+    #[tokio::test]
+    async fn every_code_has_the_status_of_the_contract() {
+        let table = [
+            (400, "VALIDATION_FAILED"),
+            (400, "INVALID_JSON"),
+            (400, "INVALID_CSV"),
+            (400, "INVALID_SIDE"),
+            (400, "INVALID_FORMAT"),
+            (401, "UNAUTHENTICATED"),
+            (401, "INVALID_CREDENTIALS"),
+            (403, "REGISTRATION_CLOSED"),
+            (403, "FORBIDDEN"),
+            (404, "NOT_FOUND"),
+            (409, "INVALID_STATE"),
+            (409, "DATA_DELETED"),
+            (409, "CONNECTION_NOT_TESTED"),
+            (409, "NO_MAILBOXES"),
+            (409, "UNRESOLVED_ISSUES"),
+            (409, "EMAIL_TAKEN"),
+            (413, "TOO_LARGE"),
+            (429, "RATE_LIMITED"),
+            (500, "INTERNAL"),
+        ];
+        for (status, code) in table {
+            let answer = ask(Method::GET, &format!("/code/{code}"), None, Body::empty()).await;
+            has_the_shape(&answer, status, code);
+        }
+        // A new code needs a line above.
+        let all = serde_json::to_value(Code::schema()).unwrap();
+        assert_eq!(all["enum"], json!(table.map(|(_, code)| code)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_does_not_end_is_refused_after_30_s() {
+        let drops = stream::unfold((), async |()| {
+            sleep(Duration::from_secs(2)).await;
+            Some((Ok::<_, io::Error>(" "), ()))
+        });
+        let since = Instant::now();
+        let answer = ask(Method::POST, "/login", JSON, Body::from_stream(drops)).await;
+        assert_eq!(since.elapsed().as_secs(), 30);
+        has_the_shape(&answer, 400, "INVALID_JSON");
+        assert_eq!(answer.2["message"], "The request took too long to arrive.");
     }
 
     #[test]

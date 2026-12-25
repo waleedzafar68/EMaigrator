@@ -9,6 +9,7 @@ mod router;
 mod state;
 pub mod wire;
 
+pub use headers::csrf;
 pub use openapi::openapi_json;
 pub use router::router;
 pub use state::AppState;

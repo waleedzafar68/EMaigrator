@@ -18,7 +18,7 @@ use emaigrator_testkit::{Fault, database};
 use reqwest::{Method, Response, header::HeaderMap};
 use secrecy::ExposeSecret;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, PgPool, migrate::Migrate};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
-    common::{NEW, TEST_KEY, fakes, program, start},
+    common::{self, NEW, TEST_KEY, fakes, program, start},
     support::TestApp,
 };
 
@@ -91,23 +91,51 @@ async fn g66_every_error_has_code_message_and_trace_id() {
     for method in [Method::POST, Method::OPTIONS, Method::TRACE] {
         error(send(method, "/health", plain).await, 404, "NOT_FOUND").await;
     }
-    for header in [
-        ("sec-fetch-site", "cross-site"),
-        ("origin", "http://other.example.com"),
-    ] {
-        for path in [nope, "/health"] {
-            error(send(Method::POST, path, header).await, 403, "FORBIDDEN").await;
+    let changes = [Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
+    for (method, path) in changes
+        .iter()
+        .flat_map(|method| [nope, "/health", "/api/v1/auth/login"].map(|path| (method, path)))
+    {
+        for header in [
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "http://other.example.com"),
+        ] {
+            error(send(method.clone(), path, header).await, 403, "FORBIDDEN").await;
         }
+        // The page of the server itself.
+        let same = send(method.clone(), nope, ("origin", &app.url)).await;
+        error(same, 404, "NOT_FOUND").await;
     }
-    // The page of the server itself.
-    let same = send(Method::POST, nope, ("origin", &app.url)).await;
-    error(same, 404, "NOT_FOUND").await;
+    let refused = send(Method::POST, nope, ("sec-fetch-site", "cross-site")).await;
+    let refused: Value = refused.json().await.unwrap();
+    let text = refused["message"].as_str().unwrap();
+    assert!(
+        text.ends_with("Open it at the address in public_url."),
+        "{text}"
+    );
 
     let head = send(Method::HEAD, nope, plain).await;
     assert_eq!(head.status(), 404);
     has_the_security_headers(head.headers());
     assert!(head.headers().contains_key("x-trace-id"));
     assert_eq!(head.text().await.unwrap(), "");
+}
+
+/// As behind a proxy that sends a `Host` of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_at_the_public_url_is_trusted_whatever_the_host() {
+    let own = "http://nas.example.com:3000";
+    let app = TestApp::start_with(|s| own.clone_into(&mut s.public_url)).await;
+    for (origin, status) in [
+        (own, 404),
+        ("http://nas.example.com", 403),
+        ("https://nas.example.com:3000", 403),
+        ("null", 403),
+    ] {
+        let request = app.client().post(format!("{}/api/v1/nope", app.url));
+        let answer = request.header("origin", origin).send().await.unwrap();
+        assert_eq!(answer.status(), status, "{origin}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -122,7 +150,9 @@ async fn g87_every_answer_carries_the_security_headers() {
     ] {
         for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
             let request = app.client().request(method, format!("{}{path}", app.url));
-            has_the_security_headers(request.send().await.unwrap().headers());
+            let answer = request.send().await.unwrap();
+            has_the_security_headers(answer.headers());
+            assert!(answer.headers().contains_key("x-trace-id"), "{path}");
         }
     }
 }
@@ -159,6 +189,19 @@ async fn the_document_is_the_file_in_the_repository() {
 async fn get(app: &TestApp, path: &str) -> Response {
     let request = app.client().get(format!("{}{path}", app.url));
     request.send().await.unwrap()
+}
+
+/// The first answer that is not 200. The last good one is valid for a second.
+async fn sick(app: &TestApp) -> Response {
+    let since = Instant::now();
+    loop {
+        let answer = get(app, "/health").await;
+        if answer.status() != 200 {
+            return answer;
+        }
+        assert!(since.elapsed() < secs(20), "it stays well");
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The database takes no connection any more.
@@ -201,7 +244,7 @@ async fn g106_health_on_the_web_port_tells_the_truth() {
     health(&format!("0.0.0.0:{port}")).exits(0);
 
     lock_out(&app.pool).await;
-    error(get(&app, "/health").await, 503, "INTERNAL").await;
+    error(sick(&app).await, 503, "INTERNAL").await;
     assert_eq!(get(&app, "/health/live").await.status(), 200);
     for (listen, asked, why) in [
         ("0.0.0.0", "127.0.0.1", "503"),
@@ -210,6 +253,42 @@ async fn g106_health_on_the_web_port_tells_the_truth() {
         let sick = health(&format!("{listen}:{port}")).exits(1);
         assert!(sick.err.contains(&format!("{asked}:{port}")), "{sick:?}");
         assert!(sick.err.contains(why), "{sick:?}");
+    }
+}
+
+/// What `emaigrator health` says about a program that answers with `answer`, and how long it takes.
+async fn asked(answer: &'static str) -> (common::Output, Duration) {
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = other.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut client, _) = other.accept().await.unwrap();
+        assert_ne!(client.read(&mut [0; 1024]).await.unwrap(), 0);
+        client.write_all(answer.as_bytes()).await.unwrap();
+        // Until the other side has gone.
+        while client.read(&mut [0; 1024]).await.is_ok_and(|n| n > 0) {}
+    });
+    let since = Instant::now();
+    let env = [
+        ("EMAIGRATOR_LISTEN", listen.as_str()),
+        ("EMAIGRATOR_DATABASE__URL", "postgres://localhost/none"),
+        ("EMAIGRATOR_SECRETS__MASTER_KEY", TEST_KEY),
+    ];
+    let ended = program(&std::env::temp_dir(), &["health"], &env);
+    (ended, since.elapsed())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_believes_only_our_own_answer() {
+    let ours = "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}";
+    asked(ours).await.0.exits(0);
+    let page = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>";
+    let other = asked(page).await.0.exits(1);
+    assert!(other.err.contains("Another program"), "{other:?}");
+    // It takes the question, and never ends its answer.
+    for silent in ["", "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{"] {
+        let (ended, took) = asked(silent).await;
+        ended.exits(1);
+        assert!(took >= secs(3) && took < secs(15), "{took:?}");
     }
 }
 
@@ -247,6 +326,7 @@ async fn health_does_not_wait_for_a_silent_database() {
     assert_eq!(get(&app, "/health").await.status(), 200);
 
     away.send(true).unwrap();
+    error(sick(&app).await, 503, "INTERNAL").await;
     // More than the pool has places.
     for _ in 0..2 {
         let since = Instant::now();
@@ -264,6 +344,35 @@ async fn health_does_not_wait_for_a_silent_database() {
         assert!(since.elapsed() < secs(30), "it stays sick");
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_asks_a_slow_database_once_at_a_time() {
+    let app = TestApp::start().await;
+    let mut other = app.pool.begin().await.unwrap();
+    let lock = "lock table _sqlx_migrations in access exclusive mode";
+    sqlx::raw_sql(lock).execute(&mut *other).await.unwrap();
+    let waiting = async || {
+        let text = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+        let count = sqlx::query_scalar::<_, i64>(text).fetch_one(&app.pool);
+        count.await.unwrap()
+    };
+    let asked = futures_util::future::join_all((0..8).map(|_| get(&app, "/health")));
+    let seen = async {
+        let since = Instant::now();
+        while waiting().await == 0 {
+            assert!(since.elapsed() < secs(20), "nobody asks");
+        }
+        // The next question may come at `LIMIT`, 2 s after the first.
+        let (since, mut most) = (Instant::now(), 0);
+        while since.elapsed() < secs(1) {
+            most = most.max(waiting().await);
+        }
+        most
+    };
+    let (answers, most) = tokio::join!(asked, seen);
+    assert_eq!(most, 1);
+    assert!(answers.iter().all(|answer| answer.status() == 503));
 }
 
 #[test]
@@ -402,16 +511,100 @@ async fn the_log_has_the_trace_id_and_not_the_address() {
     well(port).await;
     lock_out(&pool).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let asked = client.get(format!("http://127.0.0.1:{port}/health?token=hunter2"));
-    let trace = error(asked.send().await.unwrap(), 503, "INTERNAL").await;
+    let health = format!("http://127.0.0.1:{port}/health?token=hunter2");
+    let since = Instant::now();
+    let answer = loop {
+        let answer = client.get(&health).send().await.unwrap();
+        if answer.status() != 200 {
+            break answer;
+        }
+        assert!(since.elapsed() < secs(20), "it stays well");
+        sleep(Duration::from_millis(50)).await;
+    };
+    let sick = error(answer, 503, "INTERNAL").await;
+    let change = client
+        .post(&health)
+        .header("origin", "http://hunter2.example.com");
+    let refused = error(change.send().await.unwrap(), 403, "FORBIDDEN").await;
     let asked = client.get(format!("http://127.0.0.1:{metrics}/metrics"));
     assert_eq!(asked.send().await.unwrap().status(), 200);
     let (_, text, _) = terminate(server).await;
-    let line = text.lines().find(|line| line.contains(&trace)).unwrap();
-    for part in ["ERROR", "GET", "route=\"/health\"", "a request failed: "] {
-        assert!(line.contains(part), "{line}");
+    let lines = |trace: &str| {
+        let lines = text.lines().filter(|line| line.contains(trace));
+        lines.collect::<Vec<_>>()
+    };
+    let [cause, answer] = lines(&sick)[..] else {
+        panic!("{text}")
+    };
+    for part in [
+        "ERROR",
+        "\"GET\"",
+        "route=\"/health\"",
+        "a request failed: ",
+        "code=\"55000\"",
+    ] {
+        assert!(cause.contains(part), "{cause}");
     }
+    assert!(answer.contains("status=503"), "{answer}");
+    let [refused] = lines(&refused)[..] else {
+        panic!("{text}")
+    };
+    assert!(refused.contains(" WARN "), "{refused}");
     assert!(!text.contains("hunter2"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_database_is_in_the_log() {
+    let (pool, port) = (database().await, free_port());
+    let real = pool.connect_options();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut url = real.to_url_lossy();
+    url.set_port(Some(listener.local_addr().unwrap().port()))
+        .unwrap();
+    let (away, seen) = watch::channel(false);
+    let database = (real.get_host().to_owned(), real.get_port());
+    tokio::spawn(relay(listener, database, seen));
+    let mut server = server(&pool, port, &[("EMAIGRATOR_DATABASE__URL", url.as_str())]);
+    well(port).await;
+    away.send(true).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let since = Instant::now();
+    let trace = loop {
+        let asked = client.get(format!("http://127.0.0.1:{port}/health")).send();
+        let answer = asked.await.unwrap();
+        if answer.status() != 200 {
+            break error(answer, 503, "INTERNAL").await;
+        }
+        assert!(since.elapsed() < secs(20), "it stays well");
+        sleep(Duration::from_millis(50)).await;
+    };
+    server.start_kill().unwrap();
+    let text = server.wait_with_output().await.unwrap().stderr;
+    let text = String::from_utf8(text).unwrap();
+    let mut lines = text.lines().filter(|line| line.contains(&trace));
+    assert!(lines.any(|line| line.contains("gave no answer")), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_during_the_migration_is_exit_code_0_too() {
+    let (pool, port) = (database().await, free_port());
+    // Another start is at it, and holds the lock.
+    let mut other = pool.acquire().await.unwrap();
+    other.lock().await.unwrap();
+    let server = server(&pool, port, &[]);
+    let since = Instant::now();
+    let waits = "select exists (select from pg_locks join pg_database d on d.oid = database \
+                 where locktype = 'advisory' and not granted and datname = current_database())";
+    while !sqlx::query_scalar::<_, bool>(waits)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    {
+        assert!(since.elapsed() < secs(20), "it does not wait");
+        sleep(Duration::from_millis(20)).await;
+    }
+    let (code, text, _) = terminate(server).await;
+    assert_eq!(code, Some(0), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

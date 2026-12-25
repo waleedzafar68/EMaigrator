@@ -2,6 +2,7 @@
 //!
 //! - `T | null` on the wire: `Option<T>` with `schema(required)`.
 //! - A field that may be left out: `skip_serializing_if`, and `schema(nullable = false)` when it is never `null`.
+//! - What a caller sends has `deny_unknown_fields`: a misspelled `excludeFolders` must not copy mail that somebody left out.
 //! - A secret is a `SecretString`, and no type here has a `Debug`.
 
 use std::collections::BTreeMap;
@@ -57,7 +58,7 @@ pub struct Explained {
 // People
 
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterRequest {
     #[schema(value_type = String)]
     pub code: SecretString,
@@ -69,6 +70,7 @@ pub struct RegisterRequest {
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoginRequest {
     pub email: String,
     #[schema(value_type = String)]
@@ -85,6 +87,7 @@ pub struct Me {
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InviteRequest {
     pub email: String,
 }
@@ -98,11 +101,13 @@ pub struct InviteResponse {
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResetRequest {
     pub email: String,
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResetConfirm {
     #[schema(value_type = String)]
     pub code: SecretString,
@@ -249,18 +254,21 @@ pub struct Migration {
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetEndpointsRequest {
     pub from: ProviderId,
     pub to: ProviderId,
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetModeRequest {
     pub mode: Mode,
 }
 
 /// Keys of `settings`: `preset` (`workmail` or `custom`), `region`, `host`, `port`, `security`, `tenantId`, `clientId`, `accountEmail`.
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionRequest {
     pub auth: AuthMethod,
     pub settings: BTreeMap<String, String>,
@@ -281,7 +289,7 @@ pub struct ConnectionTestResult {
 }
 
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MailboxPair {
     pub source_mailbox: String,
     pub dest_mailbox: String,
@@ -290,13 +298,14 @@ pub struct MailboxPair {
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SourceConnection {
     pub auth: AuthMethod,
     pub settings: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScopeRequest {
     pub is_batch: bool,
     pub pairs: Vec<MailboxPair>,
@@ -327,7 +336,7 @@ pub struct PreflightPlan {
 }
 
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IssueAnswer {
     pub issue_id: String,
     pub action: RemediationAction,
@@ -337,6 +346,7 @@ pub struct IssueAnswer {
 
 /// One entry for every issue whose `options` is not empty, or 409 `UNRESOLVED_ISSUES`.
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApproveRequest {
     pub resolutions: Vec<IssueAnswer>,
 }
@@ -489,6 +499,7 @@ pub struct SessionExpired {}
 
 #[cfg(test)]
 mod tests {
+    use serde::de::DeserializeOwned;
     use serde_json::{Value, json, to_value};
     use time::macros::datetime;
 
@@ -509,6 +520,39 @@ mod tests {
             throttled: false,
             reconcile: None,
         }
+    }
+
+    fn is_strict<T: DeserializeOwned>(good: Value) {
+        assert!(T::deserialize(&good).is_ok(), "{good}");
+        let mut more = good;
+        more["excludeFoldesr"] = json!([]);
+        assert!(T::deserialize(&more).is_err(), "{more}");
+    }
+
+    #[test]
+    fn a_request_with_an_unknown_field_is_refused() {
+        let connection = json!({ "auth": "ImapBasic", "settings": {} });
+        let pair = json!({ "sourceMailbox": "a", "destMailbox": "b" });
+        let answer = json!({ "issueId": "i1", "action": "None" });
+        is_strict::<RegisterRequest>(json!({ "code": "c", "email": "e", "password": "p" }));
+        is_strict::<LoginRequest>(json!({ "email": "e", "password": "p" }));
+        is_strict::<InviteRequest>(json!({ "email": "e" }));
+        is_strict::<ResetRequest>(json!({ "email": "e" }));
+        is_strict::<ResetConfirm>(json!({ "code": "c", "password": "p" }));
+        is_strict::<SetEndpointsRequest>(json!({ "from": "imap", "to": "graph" }));
+        is_strict::<SetModeRequest>(json!({ "mode": "migrate" }));
+        is_strict::<ConnectionRequest>(connection.clone());
+        is_strict::<MailboxPair>(pair.clone());
+        is_strict::<SourceConnection>(connection.clone());
+        is_strict::<ScopeRequest>(
+            json!({ "isBatch": true, "pairs": [pair], "sourceConnection": connection }),
+        );
+        is_strict::<IssueAnswer>(answer.clone());
+        is_strict::<ApproveRequest>(json!({ "resolutions": [answer] }));
+        // A new type needs a line above.
+        let types = include_str!("wire.rs").lines();
+        let types = types.filter(|line| line.starts_with("#[derive(Deserialize"));
+        assert_eq!(types.count(), 13);
     }
 
     /// Follows one name of the document through `$ref` and `allOf`. The required names, and all names.
