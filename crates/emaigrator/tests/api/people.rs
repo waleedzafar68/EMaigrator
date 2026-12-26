@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use emaigrator_core::{Account, RetentionSettings};
+use emaigrator_core::{Account, RetentionSettings, Settings};
 use emaigrator_engine::sweep;
 use emaigrator_testkit::database;
 use futures_util::future::join_all;
@@ -827,41 +827,62 @@ async fn an_answer_and_its_database_connection_are_free_after_60_seconds() {
     assert!(places.iter().all(Result::is_ok));
 }
 
+/// For the statements of the program `now()` stands still until `later` moves it, so a slow computer does not
+/// change what falls into one minute.
+async fn with_a_still_clock(change: impl FnOnce(&mut Settings)) -> TestApp {
+    let app = TestApp::start_with(|settings| {
+        // PostgreSQL looks into `pg_catalog` first, unless it is named.
+        let url = settings.database.url.expose_secret();
+        let url = format!("{url}&options[search_path]=clock,public,pg_catalog");
+        settings.database.url = url.into();
+        change(settings);
+    })
+    .await;
+    app.sql(
+        "create schema clock; create table clock.time as select now() as at;
+         create function clock.now() returns timestamptz language sql stable as 'select at from clock.time';
+         alter table auth_attempts alter window_start set default clock.now()",
+    )
+    .await;
+    app
+}
+
+async fn later(app: &TestApp, seconds: u32) {
+    let later = format!("update clock.time set at = at + interval '{seconds} seconds'");
+    app.sql(&later).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn g86_each_client_behind_the_proxy_has_its_own_limit() {
-    let app = behind_a_proxy().await;
+    let proxy = |settings: &mut Settings| settings.trusted_proxies = vec![PROXY.to_owned()];
+    let app = with_a_still_clock(proxy).await;
     let from = async |n: usize, header: &str| {
         app.sign_in(header, &format!("{n}@example.com"), WRONG)
             .await
+    };
+    let limited = async |n, header, wait: &str| {
+        let refused = from(n, header).await.refused(429, "RATE_LIMITED");
+        assert_eq!(refused.headers["retry-after"], wait);
     };
     for n in 0..10 {
         from(n, "203.0.113.7")
             .await
             .refused(401, "INVALID_CREDENTIALS");
     }
-    let limited = from(10, "203.0.113.7").await.refused(429, "RATE_LIMITED");
-    let wait: u64 = limited.headers["retry-after"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!((1..=60).contains(&wait), "{wait}");
-    let made_up = from(11, "198.51.100.9, 203.0.113.7").await;
-    made_up.refused(429, "RATE_LIMITED");
+    limited(10, "203.0.113.7", "60").await;
+    limited(11, "198.51.100.9, 203.0.113.7", "60").await;
     from(12, "198.51.100.9")
         .await
         .refused(401, "INVALID_CREDENTIALS");
     // Later in the same minute, and then in the next one.
-    app.sql("update auth_attempts set window_start = window_start - interval '40 seconds'")
-        .await;
-    from(13, "203.0.113.7").await.refused(429, "RATE_LIMITED");
-    app.sql("update auth_attempts set window_start = window_start - interval '20 seconds'")
-        .await;
+    later(&app, 59).await;
+    limited(13, "203.0.113.7", "1").await;
+    later(&app, 1).await;
     from(13, "203.0.113.7")
         .await
         .refused(401, "INVALID_CREDENTIALS");
 
-    let app = TestApp::start().await;
+    let app = with_a_still_clock(|_| {}).await;
     for n in 0..11 {
         let (from, email) = (format!("203.0.113.{n}"), format!("{n}@example.com"));
         let (status, code) = if n < 10 {
