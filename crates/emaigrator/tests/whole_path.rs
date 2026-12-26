@@ -284,12 +284,12 @@ async fn faults_on_the_way_fail_no_message() {
     // Message 3 gets the others. Message 2 has no Message-ID, and nobody finds its draft after a lost answer.
     fakes.graph.fault("POST /messages", 2, now);
     let wait = |after| Fault::StatusWithRetryAfter(429, after);
-    fakes.graph.fault("POST /messages", 1, wait("3".into()));
+    fakes.graph.fault("POST /messages", 1, wait("5".into()));
     let running = start(&fakes, &["run", "--json"], &[]);
     let imports = async |n| until(async || sent(&fakes, "POST", "/messages") >= n).await;
     imports(3).await;
-    // Within the 3 s. The date is so far ahead that the 10 s of a throttle without a wait of its own are too short.
-    let date = OffsetDateTime::now_utc() + Duration::from_secs(17);
+    // Within the 5 s. The date is so far ahead that the 10 s of a throttle without a wait of its own are too short.
+    let date = OffsetDateTime::now_utc() + Duration::from_secs(22);
     for fault in [
         wait(http_date(date)),
         Fault::Status(502),
@@ -299,7 +299,7 @@ async fn faults_on_the_way_fail_no_message() {
     }
     let ahead = || date.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp();
     imports(4).await;
-    assert!(ahead() > 11, "only {} s are left", ahead());
+    assert!(ahead() > 12, "only {} s are left", ahead());
     imports(5).await;
     assert!(ahead() <= 0, "{} s before the date", ahead());
 

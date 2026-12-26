@@ -1027,7 +1027,7 @@ async fn the_engine_settings_reach_the_engine() {
     let fakes = fakes().await;
     fakes.settings("[engine]\ncopies_per_mailbox = 3\n");
     fakes.mail(1..=3);
-    let slow = Fault::Delay(Duration::from_secs(1));
+    let slow = Fault::Delay(Duration::from_secs(3));
     fakes.graph.fault("POST /messages", 3, slow);
     cli(&fakes, &["run"], &[]).exits(0);
     assert_eq!(fakes.graph.most_open_requests(), 3);
