@@ -18,7 +18,8 @@ function AskForLink() {
         submit="Send a link"
         notice={asked
           ? "If this address has an account, there is a reset link for it. It works for 1 hour. "
-            + 'No mail? Ask the person who runs the server: the link is in the server output, after "Reset link:".'
+            + "No mail? Ask the person who runs the server. "
+            + 'Without a mail server the link is in the server output, after "Reset link:".'
           : undefined}
         work={({ email }) => requestReset({ email })}
         done={() => setAsked(true)}
@@ -36,6 +37,7 @@ function NewPassword({ code }: { code: string }) {
     <OpenPage title="Set a new password">
       <Form
         submit="Change password"
+        texts={{ NOT_FOUND: "This link was used already, or it is too old. Ask for a new one." }}
         work={({ password }) => resetPassword({ code, password })}
         done={() => navigate("/login", { replace: true, state: { notice: "Password changed. Sign in." } })}
       >

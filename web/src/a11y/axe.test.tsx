@@ -51,7 +51,7 @@ describe("axe a11y", () => {
     const { container } = await open("/invite");
     await userEvent.type(screen.getByLabelText("Email"), "second@example.com{Enter}");
     await userEvent.click(await screen.findByRole("button", { name: "Copy link" }));
-    await screen.findByRole("status");
+    await screen.findByText(/^The link is selected\./);
     expect(await axe(container)).toHaveNoViolations();
   });
 });

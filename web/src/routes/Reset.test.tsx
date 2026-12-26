@@ -21,7 +21,7 @@ describe("Reset", () => {
     const notice = await screen.findByRole("status");
     expect(notice).toHaveTextContent(
       "If this address has an account, there is a reset link for it. It works for 1 hour. "
-      + 'No mail? Ask the person who runs the server: the link is in the server output, after "Reset link:".',
+      + 'No mail? Ask the person who runs the server. Without a mail server the link is in the server output, after "Reset link:".',
     );
     // So a person hears it, and an Enter that is still held down sends no second request.
     expect(notice).toHaveFocus();
@@ -44,10 +44,26 @@ describe("Reset", () => {
     expect(password).toHaveAttribute("autocomplete", "new-password");
     expect(password).toHaveAccessibleDescription("At least 12 characters. Longer is better. Any characters are fine.");
     await userEvent.type(password, "correct horse battery staple{Enter}");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
-    expect(screen.getByRole("status")).toHaveTextContent("Password changed. Sign in.");
-    expect(screen.getByRole("status")).toHaveFocus();
+    // Not by the address: that changes before the page is drawn.
+    const notice = await screen.findByRole("status");
+    expect(notice).toHaveTextContent("Password changed. Sign in.");
+    expect(notice).toHaveFocus();
+    expect(router.state.location.pathname).toBe("/login");
     expect(calls).toEqual([["POST /auth/reset", { code: "abc", password: "correct horse battery staple" }]]);
+  });
+
+  it("shows its notice again after a refusal and a success", async () => {
+    let answer = () => new Response(null, { status: 202 });
+    fakeServer({ "POST /auth/reset-request": () => answer() });
+    await open("/reset");
+    await ask();
+    await screen.findByRole("status");
+    answer = () => refusal(429, "RATE_LIMITED", "Limited.");
+    await ask();
+    await screen.findByRole("alert");
+    answer = () => new Response(null, { status: 202 });
+    await ask();
+    expect(await screen.findByRole("status")).toHaveFocus();
   });
 
   it("says that a link is used or too old, and leads to a new one", async () => {
@@ -55,7 +71,7 @@ describe("Reset", () => {
     fakeServer({ "POST /auth/reset": () => refusal(404, "NOT_FOUND", old) });
     await open("/reset#code=abc");
     await userEvent.type(screen.getByLabelText("New password"), "correct horse battery staple{Enter}");
-    expect(await screen.findByRole("alert")).toHaveTextContent(old);
+    expect(await screen.findByRole("alert")).toHaveTextContent(new RegExp(`^${old}$`));
     const again = screen.getByRole("link", { name: "Ask for a new link" });
     expect(again).toHaveAttribute("href", "/reset");
     // The browser itself must open it, because only a new page forgets the code.

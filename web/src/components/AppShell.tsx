@@ -61,7 +61,14 @@ export function AppShell() {
         <main className="flex-1 overflow-auto p-4 md:p-6">
           {signOut.error ? (
             <div className="mb-6">
-              <ErrorAlert {...errorAlertProps(signOut.error)} message={`You are still signed in. ${signOut.error.message} Try to sign out again.`} />
+              <ErrorAlert
+                {...errorAlertProps(signOut.error)}
+                message={`You are still signed in. ${
+                  signOut.error.traceId
+                    ? "Try to sign out again. If it happens again, report the trace id under Technical details."
+                    : `${signOut.error.message} Try to sign out again.`
+                }`}
+              />
             </div>
           ) : null}
           {error ? (

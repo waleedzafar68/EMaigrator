@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { admin, fakeServer, json, open, refusal } from "../test/app";
 
-const link = "http://localhost:3000/register#invite=xyz";
+const link = "https://mail.example.com/register#invite=xyz";
 const expiresAt = "2027-01-11T09:00:00Z";
 
 async function make(answer = () => json(201, { link, expiresAt })) {
@@ -30,7 +30,7 @@ describe("Invite", () => {
 
     const copy = screen.getByRole("button", { name: "Copy link" });
     await user.click(copy);
-    expect(await screen.findByRole("status")).toHaveTextContent("Copied. Now send it to your colleague.");
+    expect(await screen.findByText("Copied. Now send it to your colleague.")).toHaveAttribute("role", "status");
     expect(await navigator.clipboard.readText()).toBe(link);
 
     // A browser has none on a page without https.
@@ -58,12 +58,16 @@ describe("Invite", () => {
     ["https://mail.example.com", false],
     ["https://localhost.example.com", false],
   ])("warns about a link that opens nowhere else: %s", async (origin, warns) => {
-    await make(() => json(201, { link: `${origin}/register#invite=xyz`, expiresAt }));
+    const user = await make(() => json(201, { link: `${origin}/register#invite=xyz`, expiresAt }));
     await screen.findByLabelText(/Invite link/);
-    const text = "This link opens only on the computer that runs the server. In its settings, set public_url to an "
-      + "address that your colleague can reach, and set listen so that the server answers there. Restart the server, "
+    const text = "This link opens only on the computer that runs the server. To reach it from other computers, put a proxy "
+      + "with https in front of it and set public_url in its settings to that https:// address. Restart the server, "
       + "then make a new link.";
     expect(screen.queryAllByRole("alert").map((alert) => alert.textContent)).toEqual(warns ? [text] : []);
+    // Nobody is told to send a link that does not open.
+    expect(screen.queryAllByText(/Copy this link now/)).toHaveLength(warns ? 0 : 1);
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
+    expect((await screen.findByText(/^Copied\./)).textContent).toBe(warns ? "Copied." : "Copied. Now send it to your colleague.");
   });
 
   it("shows the form only when it knows who is asking, or cannot know", async () => {
@@ -81,7 +85,7 @@ describe("Invite", () => {
     await screen.findByLabelText(/Invite link/);
     vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new DOMException("No.", "NotAllowedError"));
     await user.click(screen.getByRole("button", { name: "Copy link" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("The link is selected. Copy it (Ctrl+C or Cmd+C).");
+    expect(await screen.findByText("The link is selected. Copy it (Ctrl+C or Cmd+C).")).toHaveAttribute("role", "status");
   });
 
   it("marks an address that has an account", async () => {

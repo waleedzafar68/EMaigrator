@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { buttonVariants } from "../components/ui/button";
 
 const tokens = readFileSync(resolve(__dirname, "tokens.css"), "utf8");
+const styles = readFileSync(resolve(__dirname, "../index.css"), "utf8");
 
 describe("design tokens", () => {
   it("defines light accent + surfaces", () => {
@@ -33,6 +35,12 @@ describe("design tokens", () => {
         expect(bright / dark, `${theme} ${ground}`).toBeGreaterThanOrEqual(3);
       }
     }
+  });
+  it("follows the theme of the app, and names a colour for every border", () => {
+    expect(styles).toMatch(/^@custom-variant dark \(&:where\(\[data-theme="dark"\] \*\)\);$/m);
+    expect(styles).toMatch(/@layer base \{\s*\*, ::before, ::after, ::file-selector-button \{ border-color: var\(--border\); \}/);
+    expect(styles).toContain("--color-input: var(--input-border);");
+    expect(buttonVariants({ variant: "outline" }).split(" ")).toContain("border-input");
   });
   it("defines density-driven sizing vars and AA hit target", () => {
     expect(tokens).toMatch(/\[data-density="comfortable"\][\s\S]*--hit: 44px/);

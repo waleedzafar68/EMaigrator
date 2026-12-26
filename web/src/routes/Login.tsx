@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { login } from "../api/auth";
 import { Field, Form } from "../components/Field";
@@ -6,16 +7,20 @@ import { OpenPage } from "../components/OpenPage";
 export function Login() {
   const navigate = useNavigate();
   const state = useLocation().state as { notice?: string } | null;
+  const [tried, setTried] = useState(false);
   return (
     <OpenPage title="Sign in">
       <Form
         submit="Sign in"
-        notice={state?.notice}
+        notice={tried ? undefined : state?.notice}
         texts={{
           INVALID_CREDENTIALS:
             "Wrong email or password. After several wrong tries the right password is refused too, for up to 15 minutes.",
         }}
-        work={({ email, password }) => login({ email, password })}
+        work={({ email, password }) => {
+          setTried(true);
+          return login({ email, password });
+        }}
         done={() => navigate("/", { replace: true })}
       >
         <Field label="Email" name="email" type="email" autoComplete="username" />

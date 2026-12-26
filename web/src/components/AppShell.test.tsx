@@ -15,10 +15,10 @@ describe("AppShell", () => {
     await open("/");
     expect(await screen.findByText("admin@example.com")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("link", { name: "Invite" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Invite a colleague" })).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/invite");
     expect(screen.getByRole("link", { name: "Invite" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("link", { name: "Migrations" })).not.toHaveAttribute("aria-current");
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Invite a colleague");
     expect(document.title).toBe("Invite a colleague - EMaigrator");
     expect(calls.filter(([call]) => call === "GET /auth/me")).toHaveLength(1);
   });
@@ -84,12 +84,21 @@ describe("AppShell", () => {
     expect(calls.map(([call]) => call)).toContain("POST /auth/logout");
   });
 
+  it("names no trace id when a sign-out fails without one", async () => {
+    fakeServer({ "POST /auth/logout": () => new Response("<h1>Bad Gateway</h1>", { status: 502 }) });
+    await open("/");
+    await signOut();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "You are still signed in. The server gave an answer we cannot read (502). Try to sign out again.",
+    );
+  });
+
   it("stays when the sign-out fails, because the session is still good", async () => {
     fakeServer({ "POST /auth/logout": () => refusal(500, "INTERNAL", "Something went wrong on the server.") });
     await open("/");
     await signOut();
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "You are still signed in. Something went wrong on the server. Try to sign out again.",
+      "You are still signed in. Try to sign out again. If it happens again, report the trace id under Technical details.",
     );
     expect(router.state.location.pathname).toBe("/");
     expect(screen.getByRole("button", { name: /sign out/i })).toHaveFocus();

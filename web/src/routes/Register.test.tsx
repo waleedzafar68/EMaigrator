@@ -44,7 +44,8 @@ describe("Register", () => {
     // Never among the suggestions of the browser.
     expect(code).toHaveAttribute("autocomplete", "off");
     expect(code).toHaveAccessibleDescription(
-      'The part of your link after the = sign. For a new installation the link is in the server output, after "Setup link:".',
+      'Paste your whole link, or the part after the = sign. For a new installation the link is in the server output, '
+      + 'after "Setup link:".',
     );
     expect(screen.getByLabelText("Organization name (optional)")).toHaveAccessibleDescription("Only for a setup code.");
     await fill();
@@ -54,7 +55,8 @@ describe("Register", () => {
     await userEvent.type(code, " c0de ");
     await send();
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/^This code is not valid\. Check that you copied all of it, or ask for a new link\.$/);
+    expect(alert).toHaveTextContent(new RegExp("^This code is not valid\\. Check that you copied all of it\\. For a new installation, use the newest setup link "
+      + "in the server output\\. If you were invited, ask your admin for a new link\\.$"));
     expect(alert).toHaveFocus();
     expect(calls[0][1]).toMatchObject({ code: "c0de" });
 
@@ -134,16 +136,17 @@ describe("Register", () => {
     await open("/register");
     const code = screen.getByLabelText("Setup or invite code");
     await fill();
+    const empty = "There is no code in this text. Paste your whole link, or the part after the = sign.";
     for (const text of ["   ", "http://localhost:3000/register#setup= "]) {
       await userEvent.clear(code);
       await userEvent.type(code, text);
       await send();
-      expect(code).toHaveAccessibleDescription(expect.stringContaining("There is no code in this text."));
+      await waitFor(() => expect(code).toHaveAccessibleDescription(expect.stringContaining(empty)));
       expect(code).toHaveFocus();
     }
     expect(calls).toEqual([]);
     await userEvent.clear(code);
-    await userEvent.type(code, " http://localhost:3000/register?from=mail#invite=a-b_c ");
+    await userEvent.type(code, " http://localhost:3000/register?from=mail#invite=a-b _c ");
     await send();
     await waitFor(() => expect(calls).toHaveLength(1));
     expect(calls[0][1]).toMatchObject({ code: "a-b_c" });

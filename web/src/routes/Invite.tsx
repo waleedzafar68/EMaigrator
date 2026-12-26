@@ -40,7 +40,7 @@ function InviteLink({ link, expiresAt, email }: InviteResponse & { email: string
   async function copy() {
     try {
       await navigator.clipboard.writeText(link);
-      setSaid("Copied. Now send it to your colleague.");
+      setSaid(opensOnlyThere ? "Copied." : "Copied. Now send it to your colleague.");
     } catch {
       // Refused, or a page without https, which has no clipboard.
       const input = box.current?.querySelector("input");
@@ -55,13 +55,14 @@ function InviteLink({ link, expiresAt, email }: InviteResponse & { email: string
       {opensOnlyThere ? (
         <ErrorAlert
           message={
-            "This link opens only on the computer that runs the server. In its settings, set public_url to an "
-            + "address that your colleague can reach, and set listen so that the server answers there. Restart the "
+            "This link opens only on the computer that runs the server. To reach it from other computers, put a proxy "
+            + "with https in front of it and set public_url in its settings to that https:// address. Restart the "
             + "server, then make a new link."
           }
         />
-      ) : null}
-      <p className="text-sm">Copy this link now. It is not shown again.</p>
+      ) : (
+        <p className="text-sm">Copy this link now. It is not shown again.</p>
+      )}
       <Field
         label={`Invite link for ${email}`} name="link" readOnly required={false} autoFocus defaultValue={link}
         hint={`Valid until ${until}.`}

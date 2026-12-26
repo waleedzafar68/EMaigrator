@@ -9,7 +9,8 @@ const refused = {
   setup: 'This setup link is no longer valid. Use the newest one in the server output, after "Setup link:". '
     + "No link there? Restart the server. If there is an account already, sign in.",
   invite: "This link is no longer valid. Ask your admin for a new one.",
-  typed: "This code is not valid. Check that you copied all of it, or ask for a new link.",
+  typed: "This code is not valid. Check that you copied all of it. For a new installation, use the newest setup link "
+    + "in the server output. If you were invited, ask your admin for a new link.",
 };
 
 export function Register() {
@@ -28,8 +29,8 @@ export function Register() {
         submit="Create account"
         texts={{ REGISTRATION_CLOSED: refused[setup ? "setup" : invite ? "invite" : "typed"] }}
         work={async ({ code: typed = "", email, password, organizationName }) => {
-          // People paste the whole link too. A code holds no "=".
-          const code = fromLink || typed.slice(typed.lastIndexOf("=") + 1).trim();
+          // People paste the whole link too, with blanks where a terminal wrapped it. A code holds no "=".
+          const code = fromLink || typed.slice(typed.lastIndexOf("=") + 1).replace(/\s/g, "");
           if (!code) {
             const text = "There is no code in this text. Paste your whole link, or the part after the = sign.";
             throw new ApiError(400, text, { fields: { code: [text] } });
@@ -41,7 +42,10 @@ export function Register() {
         {fromLink ? null : (
           <Field
             label="Setup or invite code" name="code" autoComplete="off"
-            hint={'The part of your link after the = sign. For a new installation the link is in the server output, after "Setup link:".'}
+            hint={
+              "Paste your whole link, or the part after the = sign. "
+              + 'For a new installation the link is in the server output, after "Setup link:".'
+            }
           />
         )}
         <Field

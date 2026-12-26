@@ -1,5 +1,6 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { RouterProvider } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { router } from "../app/router";
 import { admin, fakeServer, json, open, refusal } from "../test/app";
@@ -42,6 +43,26 @@ describe("Login", () => {
     expect(alert).toHaveFocus();
     expect(router.state.location.pathname).toBe("/login");
     expect(screen.getByLabelText("Email")).toHaveValue("admin@example.com");
+  });
+
+  it("shows a notice until the first try, and never again", async () => {
+    let answer = () => refusal(401, "INVALID_CREDENTIALS", "Wrong.");
+    fakeServer({ "POST /auth/login": () => answer() });
+    await act(() => router.navigate("/login", { state: { notice: "Password changed. Sign in." } }));
+    render(<RouterProvider router={router} />);
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    await fill();
+    await signIn();
+    await screen.findByRole("alert");
+    // It would stand there only for a moment, between the answer and the next page.
+    const seen: string[] = [];
+    const watch = new MutationObserver(() => seen.push(document.body.textContent!));
+    watch.observe(document.body, { childList: true, subtree: true });
+    answer = () => json(200, admin);
+    await signIn();
+    await screen.findByRole("heading", { name: "Migrations" });
+    watch.disconnect();
+    expect(seen.filter((text) => text.includes("Password changed."))).toEqual([]);
   });
 
   it.each([
