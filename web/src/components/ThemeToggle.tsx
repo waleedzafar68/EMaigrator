@@ -15,7 +15,7 @@ export function ThemeToggle() {
       {OPTS.map((o) => (
         <button key={o.value} type="button" aria-label={o.label} aria-pressed={theme === o.value}
           onClick={() => { applyTheme(o.value); setTheme(o.value); }}
-          className={`flex h-8 w-9 items-center justify-center ${theme === o.value ? "text-accent" : "text-fg-muted"}`}>
+          className={`flex h-8 w-9 items-center justify-center rounded-[7px] ${theme === o.value ? "bg-accent-subtle text-accent-hover" : "text-fg-muted"}`}>
           {o.icon}
         </button>
       ))}

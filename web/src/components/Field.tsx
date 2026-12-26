@@ -33,7 +33,7 @@ export function Field({ label, hint, type, ...input }: ComponentProps<"input"> &
         {type === "password" ? (
           <button
             type="button"
-            aria-label={visible ? "Hide value" : "Show value"}
+            aria-label={`${visible ? "Hide" : "Show"} ${label.toLowerCase()}`}
             onClick={() => setVisible((v) => !v)}
             className="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-fg-muted hover:text-fg"
           >
@@ -57,7 +57,7 @@ export const NewPasswordField = ({ label }: { label: string }) => (
 function ownText(error: ApiError, texts: Partial<Record<ErrorCode, string>>): string | undefined {
   if (error.status === 429) {
     const { retryAfter: wait } = error;
-    return `Too many tries. Wait ${wait ? `${wait} second${wait === 1 ? "" : "s"}` : "a moment, then try again"}.`;
+    return `Too many tries. Wait ${wait ? `${wait} second${wait === 1 ? "" : "s"}` : "a moment"}, then try again.`;
   }
   return error.code ? texts[error.code] : undefined;
 }
@@ -74,13 +74,15 @@ export interface FormProps<T> {
   children: ReactNode;
 }
 
-/** Sends its fields. After a refusal the focus goes to the first wrong field, else to the message. */
+const focus = (element: HTMLElement | null) => element?.focus();
+
+/** Sends its fields. After a refusal the focus goes to the first wrong field, else to the message; and to a `notice`. */
 export function Form<T>({ submit, work, done, texts = {}, notice, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
   const form = useRef<HTMLFormElement>(null);
   const [sent, setSent] = useState<string[]>([]);
 
-  useEffect(() => { form.current?.querySelector("input")?.focus(); }, []);
+  useEffect(() => { form.current?.querySelector<HTMLElement>("[role=status], input")?.focus(); }, []);
   useEffect(() => {
     if (!error) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);
@@ -94,7 +96,7 @@ export function Form<T>({ submit, work, done, texts = {}, notice, children }: Fo
     void run(() => work(values), done);
   }
 
-  const wrong = error?.code === "EMAIL_TAKEN" ? { email: [error.message] } : (error?.fields ?? {});
+  const wrong = error?.code === "EMAIL_TAKEN" ? { email: [texts.EMAIL_TAKEN ?? error.message] } : (error?.fields ?? {});
   const elsewhere = Object.entries(wrong).filter(([name]) => !sent.includes(name));
   const isMarked = Object.keys(wrong).length > 0 && elsewhere.length === 0;
   const text = error && ownText(error, texts);
@@ -104,7 +106,7 @@ export function Form<T>({ submit, work, done, texts = {}, notice, children }: Fo
         <ErrorAlert {...(text ? { message: text } : errorAlertProps(error))} fields={Object.fromEntries(elsewhere)} />
       ) : null}
       {notice && !busy && !error ? (
-        <p role="status" className="flex items-start gap-2 rounded-[var(--radius)] border border-success-line bg-success-bg p-3 text-sm">
+        <p role="status" ref={focus} tabIndex={-1} className="flex items-start gap-2 rounded-[var(--radius)] border border-success-line bg-success-bg p-3 text-sm">
           <Check size={16} aria-hidden className="mt-0.5 shrink-0 text-success" />
           {notice}
         </p>

@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { router } from "../app/router";
@@ -18,14 +18,19 @@ describe("Reset", () => {
     const calls = fakeServer({ "POST /auth/reset-request": () => answer() });
     await open("/reset");
     await ask();
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      "If this address has an account, a link is on its way. No mail set up? The link is in the server log.",
+    const notice = await screen.findByRole("status");
+    expect(notice).toHaveTextContent(
+      "If this address has an account, there is a reset link for it. It works for 1 hour. "
+      + 'No mail? Ask the person who runs the server: the link is in the server output, after "Reset link:".',
     );
+    // So a person hears it, and an Enter that is still held down sends no second request.
+    expect(notice).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
     expect(calls).toEqual([["POST /auth/reset-request", { email: "admin@example.com" }]]);
 
     answer = () => refusal(429, "RATE_LIMITED", "Limited.", undefined, { "Retry-After": "42" });
     await ask();
-    expect(await screen.findByRole("alert")).toHaveTextContent("Too many tries. Wait 42 seconds.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many tries. Wait 42 seconds, then try again.");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
@@ -33,21 +38,31 @@ describe("Reset", () => {
     const calls = fakeServer({ "POST /auth/reset": () => new Response(null, { status: 204 }) });
     await open("/reset#code=abc");
     expect(window.location.hash).toBe("");
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect(document.title).toBe("Set a new password - EMaigrator");
     const password = screen.getByLabelText("New password");
     expect(password).toHaveAttribute("autocomplete", "new-password");
     expect(password).toHaveAccessibleDescription("At least 12 characters. Longer is better. Any characters are fine.");
     await userEvent.type(password, "correct horse battery staple{Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
     expect(screen.getByRole("status")).toHaveTextContent("Password changed. Sign in.");
+    expect(screen.getByRole("status")).toHaveFocus();
     expect(calls).toEqual([["POST /auth/reset", { code: "abc", password: "correct horse battery staple" }]]);
   });
 
   it("says that a link is used or too old, and leads to a new one", async () => {
-    fakeServer({ "POST /auth/reset": () => refusal(404, "NOT_FOUND", "There is nothing at this address.") });
+    const old = "This link was used already, or it is too old. Ask for a new one.";
+    fakeServer({ "POST /auth/reset": () => refusal(404, "NOT_FOUND", old) });
     await open("/reset#code=abc");
     await userEvent.type(screen.getByLabelText("New password"), "correct horse battery staple{Enter}");
-    expect(await screen.findByRole("alert")).toHaveTextContent(/^This link is used or too old\.$/);
-    expect(screen.getByRole("link", { name: "Ask for a new link" })).toHaveAttribute("href", "/reset");
+    expect(await screen.findByRole("alert")).toHaveTextContent(old);
+    const again = screen.getByRole("link", { name: "Ask for a new link" });
+    expect(again).toHaveAttribute("href", "/reset");
+    // The browser itself must open it, because only a new page forgets the code.
+    let isLeftToTheBrowser = false;
+    window.addEventListener("click", (event) => { isLeftToTheBrowser = !event.defaultPrevented; event.preventDefault(); }, { once: true });
+    fireEvent.click(again);
+    expect(isLeftToTheBrowser).toBe(true);
 
     // A new link in the same tab starts afresh.
     act(() => { window.location.hash = "#code=new"; });

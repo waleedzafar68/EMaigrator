@@ -36,15 +36,17 @@ describe("Login", () => {
     await fill();
     await signIn();
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/^Wrong email or password\.$/);
+    expect(alert).toHaveTextContent(
+      /^Wrong email or password\. After several wrong tries the right password is refused too, for up to 15 minutes\.$/,
+    );
     expect(alert).toHaveFocus();
     expect(router.state.location.pathname).toBe("/login");
     expect(screen.getByLabelText("Email")).toHaveValue("admin@example.com");
   });
 
   it.each([
-    ["42", "Too many tries. Wait 42 seconds."],
-    ["1", "Too many tries. Wait 1 second."],
+    ["42", "Too many tries. Wait 42 seconds, then try again."],
+    ["1", "Too many tries. Wait 1 second, then try again."],
     [null, "Too many tries. Wait a moment, then try again."],
   ])("says how long to wait: Retry-After %s", async (wait, text) => {
     const headers = wait ? { "Retry-After": wait } : undefined;
@@ -77,11 +79,11 @@ describe("Login", () => {
     expect(screen.getByLabelText("Email")).toHaveFocus();
   });
 
-  it("leads to the reset and to the first admin", async () => {
+  it("leads to the reset and to the page for a code", async () => {
     fakeServer({});
     await open("/login");
     expect(screen.getByRole("link", { name: "Forgot password?" })).toHaveAttribute("href", "/reset");
-    expect(screen.getByRole("link", { name: "New installation? Enter the setup code" })).toHaveAttribute("href", "/register");
+    expect(screen.getByRole("link", { name: "First time here? Enter your setup or invite code" })).toHaveAttribute("href", "/register");
   });
 
   it("has fields that a password manager knows, and shows the password on demand", async () => {
@@ -91,7 +93,10 @@ describe("Login", () => {
     expect(screen.getByLabelText("Email")).toHaveAttribute("autocomplete", "username");
     expect(password).toHaveAttribute("autocomplete", "current-password");
     expect(password).toHaveAttribute("type", "password");
-    await userEvent.click(screen.getByRole("button", { name: "Show value" }));
+    await userEvent.click(screen.getByRole("button", { name: "Show password" }));
     expect(password).toHaveAttribute("type", "text");
+    expect(screen.getByRole("button", { name: "Hide password" })).toBeInTheDocument();
+    // A browser may send a text that it checks to a service, and now the password is a text.
+    expect(password).toHaveAttribute("spellcheck", "false");
   });
 });

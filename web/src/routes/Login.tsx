@@ -11,7 +11,10 @@ export function Login() {
       <Form
         submit="Sign in"
         notice={state?.notice}
-        texts={{ INVALID_CREDENTIALS: "Wrong email or password." }}
+        texts={{
+          INVALID_CREDENTIALS:
+            "Wrong email or password. After several wrong tries the right password is refused too, for up to 15 minutes.",
+        }}
         work={({ email, password }) => login({ email, password })}
         done={() => navigate("/", { replace: true })}
       >
@@ -19,7 +22,7 @@ export function Login() {
         <Field label="Password" name="password" type="password" autoComplete="current-password" />
       </Form>
       <p className="text-sm"><Link to="/reset" className="text-accent-hover underline">Forgot password?</Link></p>
-      <p className="text-sm"><Link to="/register" className="text-accent-hover underline">New installation? Enter the setup code</Link></p>
+      <p className="text-sm"><Link to="/register" className="text-accent-hover underline">First time here? Enter your setup or invite code</Link></p>
     </OpenPage>
   );
 }

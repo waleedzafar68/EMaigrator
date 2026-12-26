@@ -11,11 +11,11 @@ export function RouteError() {
         message={
           unknown
             ? "There is no page at this address."
-            : "This page cannot be shown. Reload it, or go to the dashboard. Your migrations are not affected."
+            : "This page cannot be shown. Reload it, or go to your migrations. They are not affected."
         }
         technicalDetail={!unknown && error instanceof Error ? error.message : null}
       />
-      <Link to="/" className="text-accent hover:underline">Go to the dashboard</Link>
+      <Link to="/" className="text-accent-hover underline">Go to your migrations</Link>
     </div>
   );
 }

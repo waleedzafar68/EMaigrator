@@ -1,9 +1,11 @@
 import { useId, type ReactNode } from "react";
+import { useTitle } from "../lib/useTitle";
 import { Card, CardContent, CardHeader } from "./ui/card";
 
 /** The frame of a page that needs no session. */
 export function OpenPage({ title, children }: { title: string; children: ReactNode }) {
   const id = useId();
+  useTitle(title);
   return (
     <main aria-labelledby={id} className="flex min-h-screen items-center justify-center bg-bg p-4 text-fg">
       <Card className="w-full max-w-[400px]">

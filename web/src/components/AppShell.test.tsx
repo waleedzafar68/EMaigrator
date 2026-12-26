@@ -17,9 +17,16 @@ describe("AppShell", () => {
     await userEvent.click(screen.getByRole("link", { name: "Invite" }));
     expect(router.state.location.pathname).toBe("/invite");
     expect(screen.getByRole("link", { name: "Invite" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("link", { name: "Dashboard" })).not.toHaveAttribute("aria-current");
+    expect(screen.getByRole("link", { name: "Migrations" })).not.toHaveAttribute("aria-current");
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Invite a colleague");
+    expect(document.title).toBe("Invite a colleague - EMaigrator");
     expect(calls.filter(([call]) => call === "GET /auth/me")).toHaveLength(1);
+  });
+
+  it.each(["/invite/", "/Invite"])("has the heading of the page for invites at %s", async (address) => {
+    fakeServer({});
+    await open(address);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Invite a colleague");
   });
 
   it("shows no page for invites to a person who is no admin", async () => {
@@ -33,10 +40,23 @@ describe("AppShell", () => {
     fakeServer({ "GET /auth/me": () => refusal(500, "INTERNAL", "Something went wrong on the server.") });
     await open("/");
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Your account could not be loaded. Something went wrong on the server. Reload this page to try again.",
+      "Your account could not be loaded. Reload this page. If it happens again, report the trace id under Technical details.",
     );
+    await userEvent.click(screen.getByRole("button", { name: "Technical details" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("trace: 4f9c21a8");
     expect(router.state.location.pathname).toBe("/");
     expect(screen.getByRole("button", { name: /sign out/i })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["no server", () => { throw new TypeError("Failed to fetch"); }, "The server cannot be reached."],
+    ["a proxy", () => new Response("<h1>Bad Gateway</h1>", { status: 502 }), "The server gave an answer we cannot read (502)."],
+  ])("names no trace id when there is none: %s", async (_, answer, text) => {
+    fakeServer({ "GET /auth/me": answer });
+    await open("/");
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      `Your account could not be loaded. ${text} Reload this page to try again.`,
+    );
   });
 
   it("shows no error to a person who is signed out, on the way to sign-in", async () => {
@@ -68,8 +88,12 @@ describe("AppShell", () => {
     fakeServer({ "POST /auth/logout": () => refusal(500, "INTERNAL", "Something went wrong on the server.") });
     await open("/");
     await signOut();
-    expect(await screen.findByRole("alert")).toHaveTextContent("You are still signed in");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "You are still signed in. Something went wrong on the server. Try to sign out again.",
+    );
     expect(router.state.location.pathname).toBe("/");
     expect(screen.getByRole("button", { name: /sign out/i })).toHaveFocus();
+    await userEvent.click(screen.getByRole("button", { name: "Technical details" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("trace: 4f9c21a8");
   });
 });

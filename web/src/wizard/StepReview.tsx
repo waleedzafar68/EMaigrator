@@ -14,7 +14,7 @@ const ACTION_LABEL: Record<RemediationAction, string> = {
 };
 
 const resolutionSelectClass =
-  "ml-2 h-8 rounded-md border border-input bg-transparent px-2 text-sm shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
+  "ml-2 h-8 rounded-md border border-input bg-transparent px-2 text-sm shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50";
 
 // A labelled metric chip used in the Ready / summary card.
 function Metric({ icon, children }: { icon: React.ReactNode; children: React.ReactNode }) {

@@ -1,8 +1,9 @@
-import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, Outlet, useMatch, useNavigate } from "react-router-dom";
 import { LayoutDashboard, LogOut, Plus, UserPlus } from "lucide-react";
 import { logout } from "../api/auth";
 import { useAction } from "../lib/useAction";
 import { useMe } from "../lib/useMe";
+import { useTitle } from "../lib/useTitle";
 import { ErrorAlert } from "./ErrorAlert";
 import { errorAlertProps } from "./states/fromApiError";
 import { buttonVariants } from "./ui/button";
@@ -14,10 +15,12 @@ const navClass = ({ isActive }: { isActive: boolean }) =>
   }`;
 
 export function AppShell() {
-  const { pathname } = useLocation();
+  const title = useMatch("/invite") ? "Invite a colleague" : "Migrations";
   const navigate = useNavigate();
-  const { me, error } = useMe();
+  const account = useMe();
+  const { me, error } = account;
   const signOut = useAction();
+  useTitle(title);
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-fg md:flex-row">
@@ -30,11 +33,11 @@ export function AppShell() {
           EMaigrator
         </div>
         <nav className="flex flex-wrap gap-1 md:flex-col">
-          <NavLink to="/" className={navClass}><LayoutDashboard size={16} aria-hidden /> Dashboard</NavLink>
+          <NavLink to="/" className={navClass}><LayoutDashboard size={16} aria-hidden /> Migrations</NavLink>
           {me?.isAdmin ? <NavLink to="/invite" className={navClass}><UserPlus size={16} aria-hidden /> Invite</NavLink> : null}
         </nav>
         <div className="ml-auto flex min-w-0 flex-wrap items-center md:mt-auto md:ml-0 md:flex-col md:items-stretch">
-          {me ? <p className="px-3 text-sm break-all">{me.email}</p> : null}
+          {me ? <p className="hidden px-3 text-sm break-all md:block">{me.email}</p> : null}
           <button
             type="button"
             aria-disabled={signOut.busy}
@@ -47,10 +50,10 @@ export function AppShell() {
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="z-10 flex min-h-[58px] flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border bg-bg/80 px-4 py-2 backdrop-blur md:sticky md:top-0 md:px-6">
-          <h1 className="text-[length:var(--fs-h2)] font-semibold">{pathname === "/invite" ? "Invite a colleague" : "Migrations"}</h1>
+          <h1 className="text-[length:var(--fs-h2)] font-semibold">{title}</h1>
           <div className="flex flex-wrap items-center gap-3">
             <Link to="/migrations/new" className={buttonVariants({ size: "sm" })}>
-              <Plus size={16} aria-hidden /> New Migration
+              <Plus size={16} aria-hidden /> New migration
             </Link>
             <ThemeToggle />
           </div>
@@ -58,18 +61,22 @@ export function AppShell() {
         <main className="flex-1 overflow-auto p-4 md:p-6">
           {signOut.error ? (
             <div className="mb-6">
-              <ErrorAlert {...errorAlertProps(signOut.error)} message={`You are still signed in. ${signOut.error.message}`} />
+              <ErrorAlert {...errorAlertProps(signOut.error)} message={`You are still signed in. ${signOut.error.message} Try to sign out again.`} />
             </div>
           ) : null}
           {error ? (
             <div className="mb-6">
               <ErrorAlert
                 {...errorAlertProps(error)}
-                message={`Your account could not be loaded. ${error.message} Reload this page to try again.`}
+                message={`Your account could not be loaded. ${
+                  error.traceId
+                    ? "Reload this page. If it happens again, report the trace id under Technical details."
+                    : `${error.message} Reload this page to try again.`
+                }`}
               />
             </div>
           ) : null}
-          <Outlet context={me} />
+          <Outlet context={account} />
         </main>
       </div>
     </div>

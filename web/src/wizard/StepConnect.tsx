@@ -10,7 +10,7 @@ import { errorAlertProps } from "../components/states/fromApiError";
 import { imapDefaults, workmailHost, WORKMAIL_REGIONS, type WorkmailRegion } from "./connectPresets";
 
 const selectClass =
-  "mt-1.5 block h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
+  "mt-1.5 block h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50";
 
 const Req = () => <span className="text-error" aria-hidden> *</span>;
 
@@ -190,7 +190,7 @@ export function StepConnect() {
           </label>
           <label className="block text-sm font-medium">Service account JSON<Req />
             <textarea aria-label="Service account JSON" value={secret} onChange={(e) => setSecret(e.target.value)} rows={6}
-              className="mono mt-1.5 block w-full rounded-md border border-input bg-transparent p-3 text-xs shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30" />
+              className="mono mt-1.5 block w-full rounded-md border border-input bg-transparent p-3 text-xs shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50" />
           </label>
         </div>
       )}

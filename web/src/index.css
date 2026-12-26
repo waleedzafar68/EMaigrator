@@ -2,6 +2,14 @@
 @import "tw-animate-css";
 @import "./styles/tokens.css";
 
+/* The theme of the app, not that of the computer. */
+@custom-variant dark (&:where([data-theme="dark"] *));
+
+/* Without it a border that names no colour has that of the text. */
+@layer base {
+  *, ::before, ::after, ::file-selector-button { border-color: var(--border); }
+}
+
 @font-face { font-family: "Geist"; font-weight: 300 700; font-display: swap; src: local("Geist"); }
 @font-face { font-family: "Geist Mono"; font-weight: 400 600; font-display: swap; src: local("Geist Mono"); }
 
@@ -46,7 +54,7 @@
   --color-accent-foreground: var(--accent-fg);
   --color-destructive: var(--error);
   --color-destructive-foreground: #ffffff;
-  --color-input: var(--border);
+  --color-input: var(--input-border);
   --color-ring: var(--accent);
   --radius-sm: var(--radius-sm);
   --radius-md: var(--radius);

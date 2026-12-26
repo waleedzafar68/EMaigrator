@@ -139,7 +139,7 @@ describe("router", () => {
     });
   });
 
-  it.each(["/login", "/register", "/reset"])("leads to sign-in after a 401, and leaves a person alone at %s", async (address) => {
+  it.each(["/login", "/register", "/reset", "/register/"])("leads to sign-in after a 401, and leaves a person alone at %s", async (address) => {
     vi.stubGlobal("fetch", () => Promise.resolve(new Response("{}", { status: 401 })));
     render(<RouterProvider router={router} />);
     await act(() => router.navigate("/"));
@@ -171,6 +171,8 @@ describe("router", () => {
     render(<RouterProvider router={router} />);
     await act(() => router.navigate("/nope"));
     expect(await screen.findByRole("alert")).toHaveTextContent("There is no page at this address.");
-    expect(screen.getByRole("link", { name: "Go to the dashboard" })).toHaveAttribute("href", "/");
+    expect(screen.getByRole("link", { name: "Go to your migrations" })).toHaveAttribute("href", "/");
+    // Not that of the page before.
+    expect(document.title).toBe("EMaigrator");
   });
 });
