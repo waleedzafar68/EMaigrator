@@ -58,7 +58,8 @@ export const router = createBrowserRouter([
 
 // Any 401 leads to sign-in, but not away from a page that needs no session, for example after a wrong password.
 setUnauthorizedHandler(() => {
-  if (!/^\/(login|register|reset)\/?$/i.test(router.state.location.pathname)) {
-    void router.navigate("/login", { replace: true });
+  const { pathname, search } = router.state.location;
+  if (!/^\/(login|register|reset)\/?$/i.test(pathname)) {
+    void router.navigate("/login", { replace: true, state: { from: pathname + search } });
   }
 });

@@ -1,9 +1,10 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { RouterProvider } from "react-router-dom";
+import { createBrowserRouter, RouterProvider, type RouteObject } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { router } from "../app/router";
 import { admin, fakeServer, json, open, refusal } from "../test/app";
+import { aMigration } from "../test/fixtures";
 
 const signIn = () => userEvent.click(screen.getByRole("button", { name: "Sign in" }));
 
@@ -29,6 +30,51 @@ describe("Login", () => {
     answer!(json(200, admin));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     expect(router.state.historyAction).toBe("REPLACE");
+  });
+
+  it("puts the focus on the heading of the page after the sign-in", async () => {
+    fakeServer({ "POST /auth/login": () => json(200, admin), "GET /auth/me": () => json(200, admin) });
+    await open("/login");
+    await fill();
+    await signIn();
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Migrations" })).toHaveFocus());
+  });
+
+  it("leaves the focus alone when the page is opened by its address", async () => {
+    fakeServer({ "GET /auth/me": () => json(200, admin) });
+    window.history.replaceState(null, "", "/");
+    const fresh = createBrowserRouter(router.routes as RouteObject[]);
+    await act(async () => render(<RouterProvider router={fresh} />));
+    expect(screen.getByRole("heading", { level: 1, name: "Migrations" })).not.toHaveFocus();
+    fresh.dispose();
+  });
+
+  it("leads back to the page on which the session ended", async () => {
+    let isOver = false;
+    const job = aMigration();
+    const at = `/migrations/${job.id}`;
+    fakeServer({
+      "GET /auth/me": () => json(200, admin), "GET /providers": () => json(200, []), [`GET ${at}`]: () => json(200, job),
+      [`PATCH ${at}/mode`]: () => (isOver ? refusal(401, "UNAUTHENTICATED", "Sign in first.") : json(200, job)),
+      "POST /auth/login": () => json(200, admin),
+    });
+    await open(`${at}/mode?a=1`);
+    isOver = true;
+    await userEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    await fill();
+    await signIn();
+    await waitFor(() => expect(router.state.location.pathname + router.state.location.search).toBe(`${at}/mode?a=1`));
+    expect(await screen.findByRole("heading", { level: 2 })).toHaveFocus();
+  });
+
+  it.each(["https://evil.example/", "//evil.example/", "/\\evil.example/", "javascript:alert(1)", "", 7])("leads only to a page of this app, not to %s", async (from) => {
+    fakeServer({ "POST /auth/login": () => json(200, admin) });
+    await act(() => router.navigate("/login", { state: { from } }));
+    render(<RouterProvider router={router} />);
+    await fill();
+    await signIn();
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
   });
 
   it("says that a sign-in is wrong, and keeps the email", async () => {

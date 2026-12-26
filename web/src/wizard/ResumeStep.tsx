@@ -8,7 +8,10 @@ type Step = "mode" | "from-to" | "connect/from" | "connect/to" | "scope" | "revi
 export const isReady = (side: ConnectionView | null) => side?.testOk === true && side.hasSecret;
 
 /** Whether the settings can still be changed. */
-export const isOpen = ({ status }: Migration) => status === "Draft" || status === "AwaitingApproval";
+export const isOpen = ({ status }: Pick<Migration, "status">) => status === "Draft" || status === "AwaitingApproval";
+
+/** Whether it copies, or will go on to. */
+export const isLive = ({ status }: Pick<Migration, "status">) => status === "Running" || status === "Paused";
 
 /** Where a job goes on. A draft: the first step that is not done. */
 export function stepFor(m: Migration): Step {

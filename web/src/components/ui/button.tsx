@@ -9,8 +9,7 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        // Not bg-primary: white on it has a contrast of 3.7, and text needs 4.5.
-        default: "bg-accent-hover text-primary-foreground hover:bg-accent-hover/95",
+        default: "bg-primary text-primary-foreground hover:bg-accent-hover",
         destructive:
           "bg-destructive text-white hover:bg-destructive/95 focus-visible:ring-destructive/20 dark:bg-destructive/60 dark:hover:bg-destructive/70 dark:focus-visible:ring-destructive/40",
         outline:

@@ -23,6 +23,25 @@ describe("AppShell", () => {
     expect(calls.filter(([call]) => call === "GET /auth/me")).toHaveLength(1);
   });
 
+  it("reads who is signed in when a hidden tab comes back, and starts anew for another person", async () => {
+    let who = () => json(200, admin);
+    const calls = fakeServer({ "GET /auth/me": () => who(), "GET /migrations?limit=100": () => json(200, { items: [], nextAfter: null }) });
+    const lists = () => calls.filter(([call]) => call.startsWith("GET /migrations")).length;
+    await open("/");
+    await screen.findByText("admin@example.com");
+    const comeBack = () => act(async () => document.dispatchEvent(new Event("visibilitychange")));
+    who = () => refusal(500, "INTERNAL", "Something went wrong on the server.");
+    await comeBack();
+    expect(screen.getByText("admin@example.com")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const before = lists();
+    who = () => json(200, { ...admin, id: "u2", tenantId: "t2", email: "second@example.org", isAdmin: false });
+    await comeBack();
+    expect(screen.getByText("second@example.org")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Invite" })).not.toBeInTheDocument();
+    expect(lists()).toBeGreaterThan(before); // the list of the first person is gone at once
+  });
+
   it.each(["/invite/", "/Invite"])("has the heading of the page for invites at %s", async (address) => {
     fakeServer({});
     await open(address);

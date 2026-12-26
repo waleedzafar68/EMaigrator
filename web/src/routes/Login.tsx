@@ -6,7 +6,9 @@ import { OpenPage } from "../components/OpenPage";
 
 export function Login() {
   const navigate = useNavigate();
-  const state = useLocation().state as { notice?: string } | null;
+  const state = useLocation().state as { notice?: string; from?: unknown } | null;
+  // Where the session ended. Only a path of this app: a browser takes "//" and "/\" for another host.
+  const from = typeof state?.from === "string" && /^\/(?![/\\])/.test(state.from) ? state.from : "/";
   const [tried, setTried] = useState(false);
   return (
     <OpenPage title="Sign in">
@@ -21,7 +23,7 @@ export function Login() {
           setTried(true);
           return login({ email, password });
         }}
-        done={() => navigate("/", { replace: true })}
+        done={() => navigate(from, { replace: true })}
       >
         <Field label="Email" name="email" type="email" autoComplete="username" />
         <Field label="Password" name="password" type="password" autoComplete="current-password" />

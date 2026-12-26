@@ -1,4 +1,4 @@
-import type { Migration, Progress } from "../api/types";
+import type { MailboxProgress, Migration, Progress } from "../api/types";
 
 /** A job as `POST /migrations` answers it. */
 export function aMigration(change?: Partial<Migration>): Migration {
@@ -40,5 +40,13 @@ export function aProgress(change?: Partial<Progress>): Progress {
     throttled: false,
     reconcile: null,
     ...change,
+  };
+}
+
+export function aMailbox(change?: Partial<MailboxProgress>): MailboxProgress {
+  return {
+    id: "b1", source: "a@old.com", dest: "a@new.com", status: "Running", currentFolder: null,
+    total: 10, migrated: 5, skipped: 0, failed: 0, msgPerMin: 0, throttledUntil: null,
+    startedAt: null, finishedAt: null, error: null, ...change,
   };
 }

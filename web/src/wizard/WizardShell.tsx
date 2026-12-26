@@ -10,9 +10,10 @@ import { errorAlertProps } from "../components/states/fromApiError";
 import { Skeleton } from "../components/states/Skeleton";
 import { Button } from "../components/ui/button";
 import { useAction } from "../lib/useAction";
+import { useTitle } from "../lib/useTitle";
 import { isOpen } from "./ResumeStep";
 import { Stepper } from "./Stepper";
-import { stepsFor } from "./steps";
+import { STEPS, stepsFor } from "./steps";
 import type { Wizard } from "./useWizard";
 
 export function NewMigrationRedirect() {
@@ -93,6 +94,10 @@ function JobShell({ id }: { id: string }) {
     setProvidersError(null);
     setAttempt((n) => n + 1);
   }
+
+  const here = STEPS.find((s) => pathname.endsWith(`/${s.path}`));
+  // The run page names its job there. Not before the job is read: the frame around sets its own title at the start.
+  useTitle(fetched && here?.key !== "run" ? here?.label : undefined);
 
   const failed = error ?? (needsProviders && !providers ? providersError : null);
   const isUnknown = failed instanceof ApiError && failed.status === 404;

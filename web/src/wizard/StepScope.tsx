@@ -137,8 +137,10 @@ export function StepScope() {
         notice={notice}
         work={save}
         done={(job) => {
+          // The run page reads the job. Given to this step, it would lock it for a moment, and the lock takes the focus.
+          if (isRepair && !upload) return navigate(`/migrations/${id}/run`);
           setMigration(job);
-          if (!upload) return navigate(`/migrations/${id}/${isRepair ? "run" : "review"}`);
+          if (!upload) return navigate(`/migrations/${id}/review`);
           setNotice(`The file has ${count(job.mailboxCount, "pair")}. Check them below, then go on.`);
           setPairs(null); // the server is the only reader of the file
           setFile(null);

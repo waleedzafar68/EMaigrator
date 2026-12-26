@@ -1,3 +1,6 @@
+import type { Counts, Migration } from "../api/types";
+import { isLive, isOpen } from "./ResumeStep";
+
 /** "1 folder", "3,201 folders", "2 mailboxes" */
 export const count = (n: number, thing: string) =>
   `${n.toLocaleString()} ${thing}${n === 1 ? "" : thing.endsWith("x") ? "es" : "s"}`;
@@ -30,4 +33,29 @@ export function formatElapsed(seconds: number): string {
   const s = total % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+/** Which job it is, in the words of the person who made it. */
+export const nameOf = ({ isBatch, mailboxCount, connections: { from } }: Migration) =>
+  (!isBatch && from?.settings.accountEmail) || (mailboxCount ? count(mailboxCount, "mailbox") : "No mailbox yet");
+
+export const doneOf = ({ migrated, skipped, failed }: Counts) => migrated + skipped + failed;
+
+/** A copy goes by its messages, a check and repair by its folders. 100 percent: nothing is open any more. */
+export function howFar({ status, progress }: Migration) {
+  if (!progress || isOpen({ status }) || status === "PreFlight") return null; // nothing has begun
+  const { reconcile, total: messages } = progress;
+  const [done, total, thing] = reconcile ? [reconcile.foldersDone, reconcile.folderTotal, "folder"] : [doneOf(progress), messages, "message"];
+  if (total === 0 && isLive({ status })) return { percent: 0, text: `Counting the ${thing}s` };
+  const percent = total === 0 ? (status === "Completed" ? 100 : 0) : Math.floor((done * 100) / total);
+  return { percent: Math.min(percent, isLive({ status }) ? 99 : 100), text: `${done.toLocaleString()} of ${count(total, thing)}` };
+}
+
+/** "About 3 minutes left", "About 2 h 5 min left". `null` when nobody can know it. */
+export function timeLeft({ status, cancelling, progress }: Migration): string | null {
+  const open = progress ? progress.total - doneOf(progress) : 0;
+  if (status !== "Running" || cancelling || !progress?.msgPerMin || open <= 0) return null;
+  const minutes = Math.ceil(open / progress.msgPerMin);
+  if (minutes < 60) return `About ${count(minutes, "minute")} left`;
+  return `About ${Math.floor(minutes / 60).toLocaleString()} h${minutes % 60 ? ` ${minutes % 60} min` : ""} left`;
 }

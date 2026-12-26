@@ -21,14 +21,14 @@
 
 :root, [data-theme="light"] {
   color-scheme: light;
-  --accent: #0d9488; --accent-hover: #0f766e; --accent-fg: #ffffff;
+  --accent: #0f766e; --accent-hover: #115e59; --accent-fg: #ffffff;
   --accent-subtle: #f0fdfa; --accent-line: #99f6e4;
   --bg: #ffffff; --surface: #f8fafc; --surface-2: #f1f5f9; --surface-raised: #ffffff;
   --border: #e2e8f0; --border-strong: #cbd5e1; --input-border: #64748b;
   --fg: #0f172a; --fg-muted: #64748b; --fg-subtle: #94a3b8;
-  --success: #16a34a; --success-bg: #f0fdf4; --success-line: #bbf7d0;
-  --throttled: #d97706; --throttled-bg: #fffbeb; --throttled-line: #fde68a;
-  --warning: #ca8a04; --warning-bg: #fefce8; --warning-line: #fef08a;
+  --success: #15803d; --success-bg: #f0fdf4; --success-line: #bbf7d0;
+  --throttled: #b45309; --throttled-bg: #fffbeb; --throttled-line: #fde68a;
+  --warning: #a16207; --warning-bg: #fefce8; --warning-line: #fef08a;
   --error: #dc2626; --error-bg: #fef2f2; --error-line: #fecaca;
   --idle: #64748b; --idle-bg: #f1f5f9; --idle-line: #e2e8f0;
   --shadow-sm: 0 1px 2px rgba(15,23,42,0.06), 0 1px 1px rgba(15,23,42,0.04);

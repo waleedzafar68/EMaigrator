@@ -103,6 +103,29 @@ describe("StepScope", () => {
     else expect(screen.getByText(/^Copies .*carol@/)).toBeInTheDocument();
   });
 
+  it("leads straight to the heading of the run page when a check and repair starts", async () => {
+    fakeEventSource();
+    const page = await openStep("scope", { ...ready, mode: "reconcile" }, {
+      "PUT /scope": (save) => save({}),
+      "POST /reconcile": (save) => save({ status: "Running" }),
+      "GET /mailboxes": () => json(200, []),
+    });
+    const focused: string[] = [];
+    const note = (event: FocusEvent) => focused.push((event.target as HTMLElement).textContent!);
+    document.addEventListener("focusin", note);
+    const seen: string[] = [];
+    const watch = new MutationObserver(() => seen.push(document.body.textContent!));
+    watch.observe(document.body, { childList: true, subtree: true });
+    await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Checking and repairing your mail"));
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    watch.disconnect();
+    document.removeEventListener("focusin", note);
+    expect(page.step()).toBe("run");
+    expect(focused).toEqual(["Start check and repair", "Checking and repairing your mail"]);
+    expect(seen.filter((text) => text.includes("This migration has started"))).toEqual([]);
+  });
+
   it.each(["before", "after"])("locks the step that the person has gone to when the repair starts %s its read", async (order) => {
     const running = aMigration({ ...ready, mode: "reconcile", status: "Running" });
     let finish: (response: Response) => void = () => {};

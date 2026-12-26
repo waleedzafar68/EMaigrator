@@ -1,19 +1,29 @@
-import { render, screen } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import type { JobStatus, MailboxStatus } from "../api/types";
 import { StatusChip } from "./StatusChip";
 
+const WORDS: Record<JobStatus | MailboxStatus, string> = {
+  Draft: "Draft", PreFlight: "Scanning", AwaitingApproval: "Needs your approval", Running: "Copying", Paused: "Paused",
+  Completed: "Complete", Partial: "Needs your decision", Failed: "Failed", Cancelled: "Cancelled", Pending: "Not started",
+};
+
 describe("StatusChip", () => {
-  it("shows an icon and a text label (never color alone)", () => {
-    render(<StatusChip status="throttled" />);
-    const chip = screen.getByRole("status");
-    expect(chip).toHaveAccessibleName(/slowing to respect/i);
-    expect(chip.querySelector("svg")).not.toBeNull();
+  it.each(Object.entries(WORDS) as [JobStatus, string][])("%s is a text with an icon, and no live region", (status, text) => {
+    const { container } = render(<StatusChip status={status} />);
+    expect(container).toHaveTextContent(new RegExp(`^${text}$`));
+    expect(container.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(container.querySelector("[role], [aria-live]")).toBeNull();
   });
 
-  it("labels success as Migrated and error as Failed", () => {
-    const { rerender } = render(<StatusChip status="done" />);
-    expect(screen.getByText(/migrated|done/i)).toBeInTheDocument();
-    rerender(<StatusChip status="error" />);
-    expect(screen.getByText(/failed/i)).toBeInTheDocument();
+  it("names a check and repair, and a cancel that is under way", () => {
+    const { container, rerender } = render(<StatusChip status="Running" mode="reconcile" />);
+    expect(container).toHaveTextContent(/^Checking$/);
+    for (const status of ["Running", "Paused"] as const) {
+      rerender(<StatusChip status={status} mode="reconcile" cancelling />);
+      expect(container).toHaveTextContent(/^Cancelling$/);
+    }
+    rerender(<StatusChip status="Paused" mode="reconcile" />);
+    expect(container).toHaveTextContent(/^Paused$/);
   });
 });

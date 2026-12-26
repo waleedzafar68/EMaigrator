@@ -1,36 +1,35 @@
-import { AlertTriangle, Check, Circle, Play, RotateCcw, X } from "lucide-react";
-import type { JSX } from "react";
+import { AlertTriangle, Ban, Check, Circle, type LucideIcon, Pause, Pencil, Play, Search, X } from "lucide-react";
+import type { JobStatus, MailboxStatus, MigrationMode } from "../api/types";
 
-export type ChipStatus = "done" | "running" | "throttled" | "warning" | "error" | "queued";
+type Status = JobStatus | MailboxStatus;
 
-const MAP: Record<ChipStatus, { label: string; icon: JSX.Element; cls: string }> = {
-  done: { label: "Migrated", icon: <Check size={14} aria-hidden />, cls: "text-success" },
-  running: { label: "Running", icon: <Play size={14} aria-hidden />, cls: "text-accent" },
-  throttled: { label: "Slowing to respect limits", icon: <RotateCcw size={14} aria-hidden />, cls: "text-throttled" },
-  warning: { label: "Needs decision", icon: <AlertTriangle size={14} aria-hidden />, cls: "text-warning" },
-  error: { label: "Failed", icon: <X size={14} aria-hidden />, cls: "text-error" },
-  queued: { label: "Queued", icon: <Circle size={14} aria-hidden />, cls: "text-idle" },
+/** `bar`: the edge of its card on the dashboard. */
+const MAP: Record<Status, { text: string; Icon: LucideIcon; cls: string; bar: string }> = {
+  Draft: { text: "Draft", Icon: Pencil, cls: "text-idle", bar: "bg-idle" },
+  PreFlight: { text: "Scanning", Icon: Search, cls: "text-accent", bar: "bg-accent" },
+  AwaitingApproval: { text: "Needs your approval", Icon: AlertTriangle, cls: "text-warning", bar: "bg-warning" },
+  Pending: { text: "Not started", Icon: Circle, cls: "text-idle", bar: "bg-idle" },
+  Running: { text: "Copying", Icon: Play, cls: "text-accent", bar: "bg-accent" },
+  Paused: { text: "Paused", Icon: Pause, cls: "text-idle", bar: "bg-idle" },
+  Completed: { text: "Complete", Icon: Check, cls: "text-success", bar: "bg-success" },
+  Partial: { text: "Needs your decision", Icon: AlertTriangle, cls: "text-warning", bar: "bg-warning" },
+  Failed: { text: "Failed", Icon: X, cls: "text-error", bar: "bg-error" },
+  Cancelled: { text: "Cancelled", Icon: Ban, cls: "text-idle", bar: "bg-idle" },
 };
 
-export function StatusChip({ status }: { status: ChipStatus }) {
-  const { label, icon, cls } = MAP[status];
+interface Shown { status: Status; mode?: MigrationMode; cancelling?: boolean }
+
+export const statusText = ({ status, mode, cancelling }: Shown) =>
+  cancelling ? "Cancelling" : status === "Running" && mode === "reconcile" ? "Checking" : MAP[status].text;
+
+export const statusBar = (status: Status) => MAP[status].bar;
+
+export function StatusChip(shown: Shown) {
+  const { Icon, cls } = MAP[shown.status];
   return (
-    <span role="status" aria-label={label}
-      className={`inline-flex items-center gap-1.5 rounded-[4px] px-2 py-0.5 text-sm ${cls}`}>
-      {icon}
-      <span>{label}</span>
+    <span className={`inline-flex items-center gap-1.5 text-sm whitespace-nowrap ${cls}`}>
+      <Icon size={14} aria-hidden />
+      <span>{statusText(shown)}</span>
     </span>
   );
-}
-
-export function jobStatusToChip(status: string): ChipStatus {
-  switch (status) {
-    case "Completed": return "done";
-    case "Running": case "PreFlight": return "running";
-    case "Paused": case "Queued": case "AwaitingApproval": case "Draft": return "queued";
-    case "Partial": return "warning";
-    case "Failed": return "error";
-    case "Cancelled": return "error";
-    default: return "queued";
-  }
 }

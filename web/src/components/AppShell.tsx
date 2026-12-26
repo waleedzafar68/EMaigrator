@@ -1,4 +1,5 @@
-import { Link, NavLink, Outlet, useMatch, useNavigate } from "react-router-dom";
+import { Fragment, useEffect, useRef, useState } from "react";
+import { Link, NavLink, Outlet, useMatch, useNavigate, useNavigationType } from "react-router-dom";
 import { LayoutDashboard, LogOut, Plus, UserPlus } from "lucide-react";
 import { logout } from "../api/auth";
 import { useAction } from "../lib/useAction";
@@ -21,6 +22,12 @@ export function AppShell() {
   const { me, error } = account;
   const signOut = useAction();
   useTitle(title);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [isOpened] = useState(useNavigationType() === "POP");
+  // After a sign-in, whose button is gone. An address that is opened starts at its top, as everywhere.
+  useEffect(() => { if (!isOpened) heading.current?.focus(); }, [isOpened]);
+  const [person, setPerson] = useState({ id: me?.id, changes: 0 });
+  if (me && me.id !== person.id) setPerson({ id: me.id, changes: person.changes + (person.id ? 1 : 0) });
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-fg md:flex-row">
@@ -50,7 +57,7 @@ export function AppShell() {
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="z-10 flex min-h-[58px] flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border bg-bg/80 px-4 py-2 backdrop-blur md:sticky md:top-0 md:px-6">
-          <h1 className="text-[length:var(--fs-h2)] font-semibold">{title}</h1>
+          <h1 ref={heading} tabIndex={-1} className="text-[length:var(--fs-h2)] font-semibold outline-none!">{title}</h1>
           <div className="flex flex-wrap items-center gap-3">
             <Link to="/migrations/new" className={buttonVariants({ size: "sm" })}>
               <Plus size={16} aria-hidden /> New migration
@@ -83,7 +90,8 @@ export function AppShell() {
               />
             </div>
           ) : null}
-          <Outlet context={account} />
+          {/* Nothing of the person before stays on the page. */}
+          <Fragment key={person.changes}><Outlet context={account} /></Fragment>
         </main>
       </div>
     </div>

@@ -191,6 +191,23 @@ describe("StepReview", () => {
     expect(page.asked("GET ")).toBe(asked);
   });
 
+  it("takes no answer of the watching that comes after the person has left", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const scanning = { ...ready, status: "PreFlight" } as const;
+    let read = () => json(200, aMigration(scanning)) as Response | Promise<Response>;
+    let finish: (response: Response) => void = () => {};
+    const page = await openStep("review", scanning, { "GET ": () => read() });
+    read = () => new Promise((resolve) => { finish = resolve; });
+    await act(soon);
+    const answerLate = finish;
+    read = () => json(200, aMigration({ ...ready, status: "Cancelled" }));
+    await userEvent.click(screen.getByRole("link", { name: "Back" }));
+    await screen.findByText(/^This migration was cancelled/);
+    await act(async () => answerLate(json(200, aMigration(scanning))));
+    expect(page.step()).toBe("scope");
+    expect(screen.getByText(/^This migration was cancelled/)).toBeInTheDocument();
+  });
+
   it("stops asking for a job that is gone, and leads on", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let isFirst = true;

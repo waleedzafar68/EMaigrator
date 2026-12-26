@@ -36,10 +36,13 @@ describe("global states", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("trace: 4f9c21a8");
   });
 
-  it("ReconnectingIndicator only renders while reconnecting", () => {
-    const { rerender, queryByText } = render(<ReconnectingIndicator state="live" />);
-    expect(queryByText(/reconnecting/i)).toBeNull();
+  it("ReconnectingIndicator only shows while the connection is lost, and leaves the talking to the page", () => {
+    const { container, rerender } = render(<ReconnectingIndicator state="connecting" />);
+    expect(container).toBeEmptyDOMElement();
+    rerender(<ReconnectingIndicator state="live" />);
+    expect(container).toBeEmptyDOMElement();
     rerender(<ReconnectingIndicator state="reconnecting" />);
-    expect(screen.getByRole("status")).toHaveTextContent("Reconnecting…");
+    expect(container).toHaveTextContent("Connection lost. Showing the last known numbers.");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 });

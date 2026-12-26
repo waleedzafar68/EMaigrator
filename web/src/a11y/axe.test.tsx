@@ -1,24 +1,59 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
 import { axe } from "vitest-axe";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Dashboard } from "../routes/Dashboard";
-import * as api from "../api/migrations";
+import type { Migration } from "../api/types";
 import { admin, fakeServer, json, open, refusal } from "../test/app";
-import { fakeEventSource } from "../test/fakeEventSource";
-import { aMigration, aProgress } from "../test/fixtures";
+import { FakeEventSource, fakeEventSource } from "../test/fakeEventSource";
+import { aMailbox, aMigration, aProgress } from "../test/fixtures";
+import { authFailed, openStep, ready } from "../test/wizard";
 
 describe("axe a11y", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
   it("dashboard has no detectable violations", async () => {
-    fakeEventSource();
-    const running = aMigration({ status: "Running", from: "imap", to: "graph", mailboxCount: 218, progress: aProgress() });
-    vi.spyOn(api, "listMigrations").mockResolvedValue({ items: [running], nextAfter: null });
-    const { container, findByText } = render(<MemoryRouter><Dashboard /></MemoryRouter>);
-    await findByText(/218 mailboxes/i);
-    const results = await axe(container);
-    expect(results).toHaveNoViolations();
+    const [streams, calls] = [fakeEventSource(), { "GET /auth/me": () => json(200, admin) }];
+    const list = "GET /migrations?limit=100";
+    const items = (["Running", "AwaitingApproval", "Partial"] as const).map((status, i) => (
+      aMigration({ id: `m${3 - i}`, status, ...ready, progress: i ? null : aProgress({ msgPerMin: 5 }) })
+    ));
+    let answer = () => refusal(500, "INTERNAL", "Something went wrong on the server.");
+    fakeServer({ ...calls, [list]: () => answer() });
+    const { container } = await open("/");
+    await screen.findByRole("alert");
+    expect(await axe(container), "failed").toHaveNoViolations();
+    answer = () => json(200, { items, nextAfter: "m1" });
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findAllByRole("listitem");
+    expect(await axe(container), "cards").toHaveNoViolations();
+    await userEvent.click(screen.getByRole("button", { name: "List view" }));
+    act(() => streams[0].fail(FakeEventSource.CONNECTING));
+    expect(await axe(container), "list, reconnecting").toHaveNoViolations();
+    localStorage.clear();
+  });
+
+  it.each<[string, Partial<Migration>]>([
+    ["running", { status: "Running" }],
+    ["paused", { status: "Paused" }],
+    ["cancelling", { status: "Running", cancelling: true }],
+    ["finished", { status: "Completed" }],
+    ["finished with failures", { status: "Partial" }],
+    ["check and repair", {
+      status: "Running", mode: "reconcile",
+      progress: aProgress({ reconcile: { foldersDone: 1, folderTotal: 2, copied: 1, backfilled: 2, skipped: 3 } }),
+    }],
+  ])("the run page has no detectable violations: %s", async (_, job) => {
+    const streams = fakeEventSource();
+    const waits = new Date(Date.now() + 60_000).toISOString();
+    const { container } = await openStep("run", { ...ready, progress: aProgress({ msgPerMin: 5, throttled: true }), ...job }, {
+      "GET /mailboxes": () => json(200, [aMailbox({ throttledUntil: waits }), aMailbox({ id: "b2", source: "b@old.com", status: "Failed", error: authFailed })]),
+      "POST /pause": () => refusal(409, "INVALID_STATE", "This is not possible at this point of the migration."),
+    });
+    await screen.findByRole("table");
+    expect(await axe(container)).toHaveNoViolations();
+    act(() => streams[0].fail(FakeEventSource.CONNECTING));
+    const pause = screen.queryByRole("button", { name: "Pause" });
+    if (pause) await userEvent.click(pause);
+    expect(await axe(container), "reconnecting").toHaveNoViolations();
   });
 
   const wrong = (field: string) => () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { [field]: ["No."] });
