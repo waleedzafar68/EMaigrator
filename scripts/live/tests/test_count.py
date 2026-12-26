@@ -5,8 +5,10 @@ Every test starts from a mailbox that arrived complete, breaks one thing and wan
 import base64
 import collections
 import contextlib
+import hashlib
 import http.server
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -50,7 +52,7 @@ class Imap(socketserver.ThreadingTCPServer):
 
     def __init__(self, context):
         super().__init__(("127.0.0.1", 0), ImapSession)
-        self.context, self.log, self.faults = context, [], {}
+        self.context, self.log, self.faults, self.away, self.separator = context, [], {}, 0, "/"
         self.folders = {}  # name on the wire: [attributes, mails]
 
     def add(self, path, some=(), attributes=""):
@@ -74,6 +76,9 @@ class ImapSession(socketserver.StreamRequestHandler):
 
     def handle(self):
         server, folder = self.server, None
+        if server.away:
+            server.away -= 1
+            return
         self.say("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready")
         while True:
             line = self.rfile.readline().decode().rstrip("\r\n")
@@ -89,6 +94,9 @@ class ImapSession(socketserver.StreamRequestHandler):
                 self.say("+ go")
                 mime = self.rfile.read(int(words[-1][1:-1]))
                 self.rfile.readline()
+                if fault == "drop, and other mail comes in":
+                    server.folders[words[1]][1].append(mail("<news@example.com>"))
+                    return
             if fault == "drop":
                 return
             if fault and fault.startswith(("NO", "BAD")):
@@ -101,13 +109,13 @@ class ImapSession(socketserver.StreamRequestHandler):
                 continue
             if name == "LIST":
                 if words[2] == "":
-                    self.say('* LIST (\\Noselect) "/" ""')
+                    self.say(f'* LIST (\\Noselect) "{server.separator}" ""')
                 for wire, (attributes, _) in server.folders.items() if words[2] == "*" else ():
                     if fault == "literal":
-                        self.say(f'* LIST ({attributes}) "/" {{{len(wire)}}}')
+                        self.say(f'* LIST ({attributes}) "{server.separator}" {{{len(wire)}}}')
                         self.say(wire)
                     else:
-                        self.say(f'* LIST ({attributes}) "/" "{wire}"')
+                        self.say(f'* LIST ({attributes}) "{server.separator}" "{wire}"')
             elif name == "EXAMINE":
                 folder = server.folders[words[1]][1]
                 self.say(f"* {len(folder)} EXISTS")
@@ -120,7 +128,8 @@ class ImapSession(socketserver.StreamRequestHandler):
                     if str(101 + n) not in wanted or fault == "short" and str(101 + n) == wanted[-1]:
                         continue
                     head = m.mime.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
-                    self.say(f"* {n + 1} FETCH (UID {101 + n} INTERNALDATE \"{m.date}\" RFC822.SIZE {len(m.mime)} "
+                    date = "" if fault == "no date" else f'INTERNALDATE "{m.date}" '
+                    self.say(f"* {n + 1} FETCH (UID {101 + n} {date}RFC822.SIZE {len(m.mime)} "
                              f"BODY[HEADER] {{{len(head)}}}")
                     self.say(head + f" FLAGS ({m.flags} \\Recent))\r\n".encode())
                     self.say(f"* {n + 1} FETCH (FLAGS ({m.flags}))")  # news that nobody asked for
@@ -161,6 +170,8 @@ class Graph(http.server.ThreadingHTTPServer):
             found = [Folder(path)]
             self.folders += found
         return found[0]
+
+    attached = ()
 
     def children(self, path):
         return [f for f in self.folders if f.path[:-1] == path]
@@ -208,9 +219,12 @@ class GraphCall(http.server.BaseHTTPRequestHandler):
             items = []
             for n, m in enumerate(ids[parts[0]].mails):
                 found = re.search(rb"^Message-ID: (.*)\r$", m.mime, re.M)
-                item = {"id": f"m{n}", "isRead": "\\Seen" in m.flags, "hasAttachments": False,
+                item = {"id": f"m{n}", "isRead": "\\Seen" in m.flags,
+                        "hasAttachments": any(one.encode() in m.mime for one in server.attached),
                         "receivedDateTime": count.datetime.datetime.fromtimestamp(
-                            count.received(m.date), count.datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                            count.received(m.date or DATE), count.datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                if not m.date:
+                    del item["receivedDateTime"]
                 if found:
                     item["internetMessageId"] = found[1].decode()
                 items.append(item)
@@ -220,7 +234,9 @@ class GraphCall(http.server.BaseHTTPRequestHandler):
             items = [{"id": names[f], "displayName": f.path[-1], "childFolderCount": len(server.children(f.path)),
                       "totalItemCount": len(f.mails), **f.more} for f in server.children(above)]
         body, end = {"value": items[skip:skip + server.page]}, skip + server.page
-        if end < len(items) and fault != "last page lost":
+        if fault == "the same link again":
+            body["@odata.nextLink"], body["value"] = server.url + self.path, []
+        elif end < len(items) and fault != "last page lost":
             host = "https://localhost:1" if fault == "other host" else server.url
             body["@odata.nextLink"] = f"{host}{url.path}?{urllib.parse.urlencode({**query, '$skip': end})}"
         self.reply(200, body, cut=fault == "cut")
@@ -270,6 +286,10 @@ class Case(unittest.TestCase):
             self.assertNotIn(private, shown)
         return shown
 
+    def stopped(self):
+        """The folders that the last command named before it stopped."""
+        return json.loads((self.dir / "stopped.json").read_text(encoding="utf-8"))["folders"]
+
 
 class Compare(Case):
     """Numbers: 01 is the Inbox, 02 Sent Items, 03 Grüße, 04 Projekte (no mail), 05 2024 below it, 06 without ids."""
@@ -289,13 +309,13 @@ class Compare(Case):
         self.imap.add(["large"], mails("large", 1))
         self.imap.add(["Shared"], attributes="\\Noselect")
 
-    def compare(self, code, *lines):
+    def compare(self, code, *lines, result="RESULT: NOT the same"):
         self.run_count("source")
         self.run_count("dest")
         shown = self.run_count("compare", code=code)
         for line in lines:
             self.assertIn(line + "\n", shown)
-        self.assertIn("RESULT: the same" if code == 0 else "RESULT: NOT the same", shown)
+        self.assertIn("RESULT: the same" if code == 0 else result, shown.splitlines()[-1])
         # Every other folder is right: exactly what was broken is shown.
         wrong = [line for line in shown.splitlines()
                  if line.startswith("folder-") and not re.search(r"missing 0, extra 0$", line)]
@@ -306,7 +326,7 @@ class Compare(Case):
         shown = self.compare(0, "all       source 25, destination 25, missing 0, extra 0")
         self.assertIn("folders without a partner 0", shown)
         self.assertIn("left out: folder large, source 1, destination 0", shown)
-        self.assertIn("other read mark 0, other received date 0", shown)
+        self.assertIn("got one at the destination 0\nother read mark 0, other received date 0\n", shown)
         self.assertIn("empty folders only at the destination 3", shown)
         self.assertIn("folder-06 source 4, destination 4, missing 0, extra 0", shown)
         # Only reading commands went to the source.
@@ -368,9 +388,29 @@ class Compare(Case):
         del self.graph.at("Zettel").mails[0]
         self.compare(1, "folder-06 source 4, destination 3, missing 1, extra 0")
 
-    def test_an_id_that_only_one_side_has(self):
-        self.graph.at("Zettel").mails[0] = mail("<made-up@example.com>")
+    def test_a_message_without_an_id_that_gets_one(self):
+        folder = self.graph.at("Zettel").mails
+        folder[0] = mail("<made-up@example.com>")
+        self.compare(0, "messages without a Message-ID that got one at the destination 1")
+        folder[1] = mail("<made-up-2@example.com>", flags="")
+        self.compare(1, "messages without a Message-ID that got one at the destination 2",
+                     "other read mark 1, other received date 0", result="RESULT: every message is there")
+        # One too many stays one too many.
+        folder.append(mail("<made-up-3@example.com>"))
+        self.compare(1, "folder-06 source 4, destination 5, missing 0, extra 1")
+
+    def test_other_ids_do_not_pass_for_a_message_without_an_id(self):
+        folder = self.graph.at("Zettel").mails
+        folder[0] = mail("<made-up@example.com>", date="05-Jan-2026 10:00:02 +0300")
         self.compare(1, "folder-06 source 4, destination 4, missing 1, extra 1")
+        folder[0] = mail("<twice@example.com>")  # a third copy
+        self.compare(1, "folder-06 source 4, destination 4, missing 1, extra 1")
+        folder[0] = mail("<made-up@example.com>", date="")
+        self.compare(1, "folder-06 source 4, destination 4, missing 1, extra 1")
+        del folder[0]
+        self.graph.at("Inbox").mails += [mail("<made-up@example.com>")]  # another folder
+        self.compare(1, "folder-01 source 8, destination 9, missing 0, extra 1",
+                     "folder-06 source 4, destination 3, missing 1, extra 0")
 
     def test_the_last_page_of_messages_lost(self):
         self.graph.fault = lambda path, skip: "last page lost" if path.endswith("/messages") and skip == 3 else None
@@ -454,10 +494,78 @@ class Compare(Case):
         self.graph.at("Settings").mails += mails("i", 1)
         self.compare(1, "folder-07 source 0, destination 1, missing 0, extra 1, no folder at the source")
 
-    def test_other_read_marks_and_dates_are_shown(self):
+    def differ(self, read, date):
+        shown = self.compare(1, f"other read mark {read}, other received date {date}", result=(
+            f"RESULT: every message is there, but read marks differ for {read} and received dates for {date}."))
+        self.assertIn("missing 0, extra 0", shown)
+
+    def test_other_read_marks_and_dates_are_not_the_same(self):
         inbox = self.graph.at("Inbox").mails
-        inbox[0], inbox[1] = inbox[0]._replace(flags=""), inbox[1]._replace(date="06-Jan-2026 10:00:00 +0300")
-        self.assertIn("other read mark 1, other received date 1", self.compare(0))
+        good = inbox[:]
+        inbox[0] = good[0]._replace(flags="")
+        self.differ(1, 0)
+        inbox[1] = good[1]._replace(date="06-Jan-2026 10:00:00 +0300")
+        self.differ(1, 1)
+        inbox[0] = good[0]
+        for date in ("05-Jan-2026 10:00:02 +0300", "05-Jan-2026 10:00:00 +0000", "05-Jan-2026 09:00:00 +0300", ""):
+            inbox[1] = good[1]._replace(date=date)
+            self.differ(0, 1)
+        # The same moment, and one second beside it.
+        for date in ("05-Jan-2026 07:00:00 +0000", " 5-Jan-2026 10:00:01 +0300", "04-Jan-2026 23:00:00 -0800"):
+            inbox[1] = good[1]._replace(date=date)
+            self.compare(0)
+
+    def test_dates_of_messages_with_the_same_id_or_none(self):
+        folder = self.graph.at("Zettel").mails
+        for at in (0, 3):
+            good = folder[at]
+            folder[at] = good._replace(date="06-Jan-2026 10:00:00 +0300")
+            self.differ(0, 1)
+            folder[at] = good._replace(flags="")
+            self.differ(1, 0)
+            folder[at] = good
+        # One copy is lost, and the other one has a wrong date. Then the other way round.
+        folder[3] = folder[3]._replace(date="06-Jan-2026 10:00:00 +0300")
+        lost = folder.pop(2)
+        self.compare(1, "folder-06 source 4, destination 3, missing 1, extra 0",
+                     "other read mark 0, other received date 1")
+        folder += [lost._replace(date="07-Jan-2026 10:00:00 +0300"), lost._replace(date="08-Jan-2026 10:00:00 +0300")]
+        self.compare(1, "folder-06 source 4, destination 5, missing 0, extra 1",
+                     "other read mark 0, other received date 2")
+        folder[2:] = [lost, good]
+        # The order at the destination says nothing.
+        self.imap.folders["Zettel"][1][2] = mail("<twice@example.com>", date="01-Jan-2026 10:00:00 +0300")
+        folder.append(folder.pop(2)._replace(date="01-Jan-2026 10:00:00 +0300"))
+        self.compare(0)
+
+    def test_compare_wants_the_later_count_of_the_destination(self):
+        self.run_count("source")
+        self.run_count("dest")
+        for older, name in (("2026-01-01 10:00:00 UTC", "dest"), ("2026-01-01 09:59:59 UTC", "source")):
+            count.save(self.dir, name + ".json", {**json.loads((self.dir / f"{name}.json").read_text()),
+                                                  "counted": older})
+            self.assertEqual("dest.json is older" in self.run_count("compare", code=3 if name == "dest" else 0),
+                             name == "dest")
+
+    def test_two_source_folders_with_one_path(self):
+        for wire, names in (("Projekte//2024", ["Projekte/2024", "Projekte//2024"]),
+                            ("Grüße", ["Gr&APwA3w-e", "Grüße"])):
+            self.imap.folders[wire] = ["", mails("second", 4)]
+            self.assertIn("two folders have the same path", self.run_count("source", code=3))
+            self.assertEqual(self.stopped(), names)
+            del self.imap.folders[wire]
+        self.compare(0)
+
+    def test_standard_folders_in_other_words(self):
+        for name, target in (("Spam", "Junk Email"), ("Entwürfe", "Drafts"), ("Entwu\u0308rfe", "Drafts"),
+                             ("BIN", "Deleted Items")):
+            self.imap.add([name], mails("w", 2))
+            self.graph.at(target).mails += mails("w", 2)
+            self.compare(0)
+            self.graph.at(target).mails.clear()
+            del self.imap.folders[count.to_utf7(name).decode()]
+        self.imap.folders["Sent Messages"] = self.imap.folders.pop("Sent")
+        self.compare(0)
 
     def test_nothing_at_both_sides_is_no_result(self):
         self.imap.folders, self.graph.folders = {}, [Folder([name]) for name in STANDARD.values()]
@@ -472,7 +580,50 @@ class Compare(Case):
         self.assertEqual(rows[2]["names"], [[["Grüße"]], [["Grüße"]]])
         for file in self.dir.iterdir():
             self.assertEqual(file.stat().st_mode & 0o777, 0o600)
-            self.assertNotIn("example.com", file.read_text(encoding="utf-8"))
+
+    def test_a_person_finds_the_message(self):
+        inbox, notes = self.graph.at("Inbox").mails, self.graph.at("Zettel").mails
+        inbox[2] = mail("<other@example.com>")
+        inbox[3], inbox[4] = inbox[3]._replace(flags=""), inbox[4]._replace(date="")
+        del notes[0]
+        self.compare(1, "folder-01 source 8, destination 8, missing 1, extra 1",
+                     "folder-06 source 4, destination 3, missing 1, extra 0")
+        rows = json.loads((self.dir / "compare.json").read_text(encoding="utf-8"))
+        found = {what: [m["messageId"] for m in rows[0][what]]
+                 for what in ("missing", "extra", "other_read_mark", "other_date")}
+        # As `report.csv` writes it: without the angle brackets.
+        self.assertEqual(found, {"missing": ["i3@example.com"], "extra": ["other@example.com"],
+                                 "other_read_mark": ["i4@example.com"], "other_date": ["i5@example.com"]})
+        self.assertEqual(rows[0]["missing"][0]["date"], "2026-01-05T07:00:00Z")
+        self.assertEqual(rows[0]["missing"][0]["sha256"], hashlib.sha256(b"<i3@example.com>").hexdigest())
+        self.assertEqual([m["messageId"] for m in rows[5]["missing"]], ["subject: hunter2"])
+
+    def test_spaces_around_an_id_do_not_count(self):
+        self.imap.folders["INBOX"][1][0] = mail("  <i1@example.com>  ")
+        self.compare(0)
+
+    def test_the_numbers_for_the_record(self):
+        big = mail("<big@example.com>", flags="\\Flagged", body="x" * 1_460_000)
+        self.imap.folders["INBOX"][1].append(big)
+        self.graph.at("Inbox").mails.append(big)
+        self.graph.attached = {"i1@example.com", "big@example.com"}
+        shown = self.run_count("source")
+        self.assertIn("source: folders 7, messages 27, megabytes 1.5\n  of these for compare: folders 6, messages 26,",
+                      shown)
+        self.assertIn("read 26, without a Message-ID 2, with the Message-ID of another one 1", shown)
+        self.assertIn("destination: folders 9, messages 26\n  read 25, with attachments 2, without a Message-ID 2",
+                      self.run_count("dest"))
+
+    def test_the_folder_numbers_are_the_ones_of_source(self):
+        self.graph.folders.remove(self.graph.at("Grüße"))
+        self.run_count("source")
+        file = json.loads((self.dir / "source.json").read_text(encoding="utf-8"))
+        for folder in file["folders"]:
+            if "nr" in folder:
+                folder["nr"] += 40
+        count.save(self.dir, "source.json", file)
+        self.run_count("dest")
+        self.assertIn("folder-43 source 2, destination 0", self.run_count("compare", code=1))
 
 
 class Broken(Compare):
@@ -494,8 +645,26 @@ class Broken(Compare):
             with self.subTest(fault):
                 self.graph.fault = messages(fault)
                 self.no_result("dest", text)
+                self.run_count("dest", code=3)
+                self.assertEqual(self.stopped(), [["Inbox"]])
         self.graph.fault = lambda path, skip: 503 if path.endswith("/childFolders") else None
         self.no_result("dest", "503 SomeCode, 3 times")
+        self.graph.fault = lambda path, skip: "the same link again" if path.endswith("/messages") else None
+        self.no_result("dest", "leads nowhere")
+        self.graph.fault = lambda path, skip: None
+        self.run_count("dest")
+        self.assertFalse((self.dir / "stopped.json").exists())
+
+    def test_dest_with_folders_that_have_no_end(self):
+        real, made = count.Graph.pages, itertools.count()
+
+        def pages(graph, path):
+            # Each folder has one below it, for ever.
+            found = [{"id": f"x{next(made)}", "displayName": "x", "childFolderCount": 1}]
+            return found if "childFolders" in path or path.startswith("/mailFolders?") else real(graph, path)
+
+        with mock.patch.object(count.Graph, "pages", pages):
+            self.no_result("dest", "the folders have no end")
 
     def test_dest_goes_on_after_a_short_fault(self):
         faults = [429, 503, 429, 504]
@@ -524,6 +693,7 @@ class Broken(Compare):
             ("UID FETCH", [None, "BAD hunter2"], "FETCH was refused"),
             ("UID FETCH", [None, "drop"], "the connection ended at FETCH"),
             ("UID FETCH", [None, "short"], "FETCH left out a message"),
+            ("UID FETCH", [None, "no date"], "an answer to FETCH has a part missing"),
             ("UID SEARCH", [None, "short"], "says one number and lists another"),
             ("UID SEARCH", ["NO hunter2"], "SEARCH was refused"),
             ("EXAMINE", [None, "NO [NOPERM] hunter2"], "opening a folder was refused [NOPERM]"),
@@ -539,13 +709,30 @@ class Broken(Compare):
     def test_source_that_changed_and_source_that_did_not(self):
         self.assertIn("other messages 0, with other flags 0", self.run_count("source"))
         some = self.imap.folders["INBOX"][1]
-        some[0] = some[0]._replace(flags="")
-        self.imap.folders["Sent"][1].pop()
-        self.assertIn("other messages 1, with other flags 1", self.run_count("source"))
+        good = some[0]
+        some[0] = good._replace(flags="")
+        self.assertIn("other messages 0, with other flags 1", self.run_count("source"))
+        some[0] = good
+        self.run_count("source")
+        for other in (good._replace(date="05-Jan-2026 10:00:09 +0300"), good._replace(mime=good.mime + b"x")):
+            some[0] = other
+            self.assertIn("other messages 1, with other flags 0", self.run_count("source"))
+            some[0] = good
+            self.run_count("source")
+        del self.imap.folders["Projekte/2024"]
+        self.assertIn("other messages 1, with other flags 0", self.run_count("source"))
 
     def test_folder_names_as_literals(self):
         self.imap.faults = {"LIST": ["literal"]}
         self.assertIn("folders 7, messages 26", self.run_count("source"))
+
+    def test_a_stop_at_the_source_names_the_folder(self):
+        self.imap.faults = {"EXAMINE": [None, None, "NO [NOPERM] hunter2"]}
+        self.assertIn("refused [NOPERM]. stopped.json in LIVE_DIR names the folder", self.run_count("source", code=3))
+        self.assertEqual(self.stopped(), [["Grüße"]])
+        self.assertEqual((self.dir / "stopped.json").stat().st_mode & 0o777, 0o600)
+        self.run_count("source")
+        self.assertFalse((self.dir / "stopped.json").exists())
 
 
 # The cases of `Compare` run once.
@@ -585,21 +772,48 @@ class Make(Case):
         self.run_count("make", "--test-mailbox")
         self.assertEqual(self.imap.folders, first)
 
-    def test_a_second_start_changes_nothing(self):
+    def once(self, held=None):
+        """Every message of the set is there once."""
+        self.assertEqual(self.held(), held or self.FULL)
+        ids = [re.search(rb"Message-ID: (\S+)", m.mime)[1] for _, some in self.imap.folders.values() for m in some]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_a_second_start_puts_in_what_is_not_there(self):
+        self.assertIn("before the first message: 0 of 15 of the set are there. Other messages in the Inbox 2, in the "
+                      "other folders of the set 0", self.run_count("make", "--test-mailbox"))
+        complete = json.dumps(self.held())
+        shown = self.run_count("make", "--test-mailbox")
+        self.assertIn("before the first message: 15 of 15", shown)
+        self.assertIn("main: put 0 messages, 0.0 megabytes into 3 folders in 0.0 minutes, 14 were there before", shown)
+        self.assertEqual(json.dumps(self.held()), complete)
+        # A few are gone, a folder too, and somebody else's mail came in: it stays and passes for none of the set.
+        gone = [self.imap.folders["INBOX"][1].pop(at) for at in (6, 3)]
+        self.imap.folders["Gr&APwA3w-e"][1][:] = mails("own", 3)
+        del self.imap.folders["Gr&APwA3w-e/V 1.2"]
+        shown = self.run_count("make", "--test-mailbox")
+        self.assertIn("5 of 15 of the set are there. Other messages in the Inbox 2, in the other folders of the set 3",
+                      shown)
+        self.assertIn("main: put 10 messages", shown)
+        self.once({**self.FULL, "Gr&APwA3w-e": 6})
+        for one in gone:
+            self.assertIn(one, self.imap.folders["INBOX"][1])
+
+    def test_a_message_of_the_set_that_is_there_twice(self):
         self.run_count("make", "--test-mailbox")
-        self.assertIn("already there", self.run_count("make", "--test-mailbox", code=3))
-        self.assertEqual(self.held(), self.FULL)
-        # Only mail of the set in the Inbox.
-        inbox = self.imap.folders["INBOX"]
-        self.imap.folders = {"INBOX": inbox}
-        self.assertIn("already there", self.run_count("make", "--test-mailbox", code=3))
-        self.assertEqual(self.held(), {"INBOX": 8})
-        # Mail of the owner in one of the other folders.
-        self.imap.folders = {}
-        self.imap.add(["INBOX"])
-        self.imap.add(["Grüße"], mails("own", 1))
-        self.assertIn("already there", self.run_count("make", "--test-mailbox", code=3))
-        self.assertEqual(self.held(), {"INBOX": 0, "Gr&APwA3w-e": 1})
+        self.imap.folders["Gr&APwA3w-e"][1] *= 2
+        self.assertIn("twice. Nothing was changed", self.run_count("make", "--test-mailbox", code=3))
+        self.assertEqual(self.stopped(), [["Grüße"]])
+
+    def test_a_folder_of_the_set_that_cannot_be_used(self):
+        self.imap.add(["Grüße"], attributes="\\Noselect")
+        self.assertIn("cannot hold mail. Nothing was changed", self.run_count("make", "--test-mailbox", code=3))
+        self.assertEqual(self.held(), {"INBOX": 2, "Gr&APwA3w-e": 0})
+
+    def test_a_server_that_splits_a_name_of_the_set(self):
+        self.imap.separator = "."
+        self.assertIn("splits a folder name of the set. Nothing was changed",
+                      self.run_count("make", "--test-mailbox", code=3))
+        self.assertEqual(self.held(), {"INBOX": 2})
 
     def test_empty_folders_of_the_set_are_used(self):
         self.imap.add(["Grüße"])
@@ -613,22 +827,60 @@ class Make(Case):
     def test_a_lost_connection_doubles_and_loses_nothing(self):
         self.imap.faults = {"APPEND": [None, "drop", None, "land and drop", None, "drop", "drop"]}
         self.run_count("make", "--test-mailbox")
-        self.assertEqual(self.held(), self.FULL)
-        ids = [re.search(rb"Message-ID: (\S+)", m.mime)[1] for _, some in self.imap.folders.values() for m in some]
-        self.assertEqual(len(ids), len(set(ids)))
+        self.once()
+
+    def test_a_server_that_is_away_for_a_moment(self):
+        real = count.time.sleep
+
+        def sleep(seconds):
+            # The first wait is after the lost connection: then nobody answers twice.
+            self.imap.away, count.time.sleep = 1, real
+
+        self.imap.faults = {"APPEND": [None, "drop"]}
+        with mock.patch.object(count.time, "sleep", sleep):
+            self.run_count("make", "--test-mailbox")
+        self.assertEqual(self.imap.away, 0)
+        self.once()
+
+    def test_other_mail_does_not_pass_for_a_lost_message(self):
+        self.imap.faults = {"APPEND": [None, None, "drop, and other mail comes in"]}
+        self.run_count("make", "--test-mailbox")
+        self.once({**self.FULL, "INBOX": 9})
+
+    def test_a_refusal_that_passes(self):
+        self.imap.faults = {"APPEND": [None, "NO [UNAVAILABLE] hunter2", "NO hunter2"]}
+        self.run_count("make", "--test-mailbox")
+        self.once()
+
+    def test_a_refusal_that_stays_stops_and_the_next_start_goes_on(self):
+        self.imap.faults = {"APPEND": [None] * 7 + ["NO [OVERQUOTA] hunter2"] * 3}
+        shown = self.run_count("make", "--test-mailbox", code=3)
+        self.assertIn("refused [OVERQUOTA], 3 times. stopped.json in LIVE_DIR names the folder. 7 messages of main were "
+                      "put. Start make again", shown)
+        self.assertEqual(self.stopped(), [["Grüße"]])
+        self.assertIn("7 of 15 of the set are there", self.run_count("make", "--test-mailbox"))
+        self.once()
+
+    def test_the_end_is_counted(self):
+        real = count.read_folder
+
+        def short(server, name):
+            found = real(server, name)
+            return found[:-1] if name.endswith(b"1.2") else found
+
+        with mock.patch.object(count, "read_folder", short):
+            self.assertIn("does not hold every message of the set once", self.run_count("make", "--test-mailbox", code=3))
+        self.assertEqual(self.stopped(), [["Grüße", "V 1.2"]])
 
     def test_the_large_message_may_be_refused(self):
-        for faults, text in ((["NO [TOOBIG] hunter2"], "refused [TOOBIG]"), (["drop"] * 3, "ended at APPEND")):
+        for faults, text in ((["NO [TOOBIG] hunter2"], "refused [TOOBIG]. "), (["NO hunter2"] * 3, "refused, 3 times"),
+                             (["drop"] * 3, "ended at APPEND")):
             self.imap.folders = {}
             self.imap.add(["INBOX"])
             self.imap.faults = {"APPEND": [None] * 14 + faults}
             shown = self.run_count("make", "--test-mailbox")
             self.assertRegex(shown, "large: not accepted. .*" + re.escape(text))
             self.assertEqual(self.held(), {**self.FULL, "INBOX": 6, "large": 0})
-
-    def test_a_refusal_in_the_main_set_stops(self):
-        self.imap.faults = {"APPEND": [None, None, "NO [OVERQUOTA] hunter2"]}
-        self.assertIn("refused [OVERQUOTA], after 2 messages", self.run_count("make", "--test-mailbox", code=3))
 
 
 class RealSets(unittest.TestCase):
@@ -702,7 +954,19 @@ class Outside(Case):
             self.assertEqual(self.start("source", **env)[0], 2)
         self.assertEqual(self.start("dest", COUNT_TEST_GRAPH="https://graph.example.com")[0], 2)
 
+    def test_the_test_authority_is_never_trusted_for_a_real_server(self):
+        with mock.patch.object(count.ssl, "create_default_context") as made:
+            count.tls(None)
+            made.assert_called_once_with(cafile=None)
+
+    def test_only_known_regions(self):
+        for region in ("eu-central-1", "x.example.com/"):
+            code, text = self.start("source", LIVE_WORKMAIL_REGION=region)
+            self.assertEqual((code, "LIVE_WORKMAIL_REGION is none of" in text), (2, True), text)
+
     def test_live_dir_is_private_and_outside_every_repository(self):
+        with mock.patch.dict(os.environ, LIVE_DIR=os.path.relpath(self.dir)):
+            self.assertIn("full path", self.run_count("source", code=2))
         self.dir.chmod(0o750)
         self.assertIn("read by others", self.run_count("source", code=2))
         self.dir.chmod(0o700)
