@@ -96,6 +96,19 @@ describe("StepConnect", () => {
     expect(page.sent()[0]).toEqual(["PUT /connection/from", { auth: "ImapBasic", settings: { ...settings, port: "1143", security: "implicit" } }]);
   });
 
+  it("keeps the port and the encryption together after a look at the other server", async () => {
+    const page = await openStep("connect/from", ready, { "PUT /connection/from": (save) => save({}) });
+    await userEvent.click(screen.getByRole("radio", { name: "Other IMAP server" }));
+    await userEvent.selectOptions(screen.getByLabelText("Encryption"), "starttls");
+    await userEvent.click(screen.getByRole("radio", { name: "Amazon WorkMail" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Other IMAP server" }));
+    expect(screen.getByLabelText("Encryption")).toHaveValue("starttls");
+    expect(screen.getByLabelText("Port")).toHaveValue("143");
+    await userEvent.type(screen.getByLabelText("Server"), "mail.example.com");
+    await test();
+    expect(page.sent()[0][1]).toMatchObject({ settings: { port: "143", security: "starttls" } });
+  });
+
   it("says when the password is deleted, and nothing about it when it is kept", async () => {
     const page = await openStep("connect/from", ready);
     expect(screen.getByText(/never stores/)).toHaveTextContent(

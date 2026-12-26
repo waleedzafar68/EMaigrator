@@ -1,7 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { IssueType, RemediationAction } from "../api/types";
+import type { IssueType, Migration, RemediationAction } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { aMigration } from "../test/fixtures";
@@ -155,6 +155,42 @@ describe("StepReview", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it.each<[string, Partial<Migration>]>([["first", ready], ["next", waiting]])("goes on asking when the read after the %s scan is lost", async (_, job) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let scanNo = 1;
+    let isLost = false;
+    const page = await openStep("review", job, {
+      "GET ": () => {
+        if (isLost) throw new TypeError("Failed to fetch");
+        return json(200, aMigration({ ...job, ...(scanNo > 1 ? { status: "AwaitingApproval" } : {}) }));
+      },
+      "GET /preflight": () => json(200, aPlan({ scanNo })),
+      "POST /preflight": () => { isLost = true; scanNo += 1; return new Response(null, { status: 202 }); },
+    });
+    if (job === waiting) await userEvent.click(await screen.findByRole("button", { name: "Scan again" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The server cannot be reached. This page goes on asking.");
+    expect(screen.getByText(/Reading the folders/)).toBeInTheDocument();
+    await act(soon);
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    isLost = false;
+    await act(soon);
+    expect(await screen.findByText("3,201 messages")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(page.sent()).toEqual([["POST /preflight", undefined]]);
+  });
+
+  it("ends the watching when the person leaves the page", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const page = await openStep("review", { ...ready, status: "PreFlight" });
+    await act(soon);
+    await userEvent.click(screen.getByRole("link", { name: "Migrations" }));
+    await waitFor(() => expect(screen.queryByText(/Reading the folders/)).not.toBeInTheDocument());
+    const asked = page.asked("GET ");
+    expect(asked).toBeGreaterThan(1);
+    for (let i = 0; i < 4; i += 1) await act(soon);
+    expect(page.asked("GET ")).toBe(asked);
+  });
+
   it("stops asking for a job that is gone, and leads on", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let isFirst = true;
@@ -168,6 +204,7 @@ describe("StepReview", () => {
     });
     await act(soon);
     expect(screen.getByRole("link", { name: "See where this migration is now" })).toBeInTheDocument();
+    expect(screen.queryByText(/Reading the folders/)).not.toBeInTheDocument();
     await act(soon);
     expect(page.asked("GET ")).toBe(2);
   });

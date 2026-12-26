@@ -22,6 +22,8 @@ export class ApiError extends Error {
 }
 
 const BASE = "/api/v1";
+/** The server ends its longest work after 3 minutes and says so. */
+const LIMIT = 190_000;
 
 let onUnauthorized: (() => void) | null = null;
 
@@ -39,6 +41,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   try {
     res = await fetch(`${BASE}${path}`, {
       ...init,
+      signal: init.signal ?? AbortSignal.timeout(LIMIT),
       credentials: "include", // httpOnly auth cookie; no token in localStorage
       headers: {
         // The browser names the type of a FormData itself, because only it knows the boundary.

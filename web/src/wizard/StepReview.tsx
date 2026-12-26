@@ -62,9 +62,15 @@ export function StepReview() {
 
   const readJob = useCallback(() => run(() => getMigration(id), setMigration), [run, id, setMigration]);
   const scan = useCallback(
-    () => run(() => startPreflight(id).then(() => getMigration(id)), (job) => {
+    () => run(async () => {
+      await startPreflight(id);
+      return getMigration(id).catch((failure: ApiError) => {
+        setLost(failure); // the scan runs, so this is no failure of it
+        return null;
+      });
+    }, (job) => {
       setIsDue(false);
-      setMigration(job);
+      if (job) setMigration(job);
     }),
     [run, id, setMigration],
   );
@@ -81,7 +87,7 @@ export function StepReview() {
   }, [migration, run, id, setMigration]);
   // Each answer is a new job and each lost one a new error, so this looks again until the scan has ended.
   useEffect(() => {
-    if (migration.status !== "PreFlight" || lost?.status === 404) return;
+    if ((migration.status !== "PreFlight" && !lost) || lost?.status === 404) return;
     let active = true;
     const timer = setTimeout(() => {
       getMigration(id).then((job) => {
@@ -114,8 +120,8 @@ export function StepReview() {
   const shown = status === "AwaitingApproval" ? plan : null;
   const answerTo = (issue: PreflightIssue) => answers[issue.id] ?? firstAnswer(issue);
   const missing = shown && missingIn(shown.issues, answerTo);
-  const isIdle = status === "Draft" && !isDue && !busy;
-  const isScanning = !error && !shown && !isIdle;
+  const isIdle = status === "Draft" && !isDue && !busy && !lost;
+  const isScanning = !error && !shown && !isIdle && lost?.status !== 404;
 
   return (
     <div className="space-y-5">
@@ -129,7 +135,7 @@ export function StepReview() {
           </>
         ) : shown ? `The scan has ended. ${shown.issues.length ? count(shown.issues.length, "note") : "No issues found"}.${missing ? ` ${missing.text}.` : ""}` : null}
       </p>
-      {isScanning && lost ? (
+      {lost ? (
         <ErrorAlert {...errorAlertProps(lost)} message={lost.status === 404 ? lost.message : `${lost.message} This page goes on asking.`}>
           {wayOut(lost, migration)}
         </ErrorAlert>

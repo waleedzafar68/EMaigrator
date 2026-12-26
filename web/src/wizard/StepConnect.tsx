@@ -58,6 +58,7 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
   const [preset, setPreset] = useState(settings.preset ?? "workmail");
   const [region, setRegion] = useState(settings.region ?? "");
   const [port, setPort] = useState(settings.port ?? IMAP_PORT);
+  const [security, setSecurity] = useState(settings.security ?? "implicit");
   const [secret, setSecret] = useState("");
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
   const [isEdited, setEdited] = useState(false);
@@ -129,9 +130,10 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
                   <Field label="Server" name="host" autoComplete="off" defaultValue={settings.host} />
                   <Field label="Port" name="port" inputMode="numeric" autoComplete="off" value={port} onChange={(e) => setPort(e.target.value)} />
                   <SelectField
-                    label="Encryption" name="security" defaultValue={settings.security}
+                    label="Encryption" name="security" value={security}
                     options={[["implicit", "TLS from the start (port 993)"], ["starttls", "STARTTLS (port 143)"]]}
                     onChange={({ target: { value } }) => {
+                      setSecurity(value);
                       if (Object.values(PORTS).includes(port)) setPort(PORTS[value as keyof typeof PORTS]);
                     }}
                   />

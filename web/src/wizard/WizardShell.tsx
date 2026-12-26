@@ -77,14 +77,15 @@ function JobShell({ id }: { id: string }) {
   const isFresh = fetched?.visit === visit;
   const needsProviders = /\/(from-to|scope)\/?$/.test(pathname);
   const isDrawn = !error && isFresh && (!needsProviders || providers !== null);
+  const isLocked = isDrawn && takesNoChange(fetched.migration, pathname);
 
-  // The button that led here is gone, and the focus with it.
+  // The button that led here is gone, or the lock closed the fields, and the focus went with them.
   useEffect(() => {
     const top = isDrawn ? page.current?.querySelector<HTMLElement>("[data-lock], h2") : null;
     if (!top) return;
     top.tabIndex = -1;
     top.focus();
-  }, [isDrawn, visit]);
+  }, [isDrawn, isLocked, visit]);
 
   function retry() {
     page.current?.focus();
@@ -102,7 +103,7 @@ function JobShell({ id }: { id: string }) {
         : <Button type="button" variant="outline" size="sm" onClick={retry}>Try again</Button>}
     </ErrorAlert>
   ) : isDrawn && fetched ? (
-    <Step job={fetched.migration} pathname={pathname} context={{ migration: fetched.migration, setMigration, providers: providers ?? [] }} />
+    <Step job={fetched.migration} isLocked={isLocked} context={{ migration: fetched.migration, setMigration, providers: providers ?? [] }} />
   ) : <Skeleton label="Loading" />;
 
   if (error || !fetched) return <div ref={page} tabIndex={-1} className="mx-auto max-w-[760px] outline-none!">{step}</div>;
@@ -157,10 +158,12 @@ function JobShell({ id }: { id: string }) {
   );
 }
 
+const takesNoChange = (job: Migration, pathname: string) =>
+  !isOpen(job) && /\/(mode|from-to|connect\/from|connect\/to|scope)\/?$/.test(pathname);
+
 /** A job that takes no change shows its settings, but locked. */
-function Step({ job, pathname, context }: { job: Migration; pathname: string; context: Wizard }) {
-  const changesSettings = /\/(mode|from-to|connect\/from|connect\/to|scope)\/?$/.test(pathname);
-  if (!changesSettings || isOpen(job)) return <Outlet context={context} />;
+function Step({ job, isLocked, context }: { job: Migration; isLocked: boolean; context: Wizard }) {
+  if (!isLocked) return <Outlet context={context} />;
   return (
     <div className="space-y-6">
       <p data-lock className="flex items-start gap-2 rounded-[var(--radius)] border border-border bg-surface p-3 text-sm">

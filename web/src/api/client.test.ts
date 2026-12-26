@@ -19,6 +19,7 @@ async function refusal(work: Promise<unknown>): Promise<ApiError> {
 describe("apiFetch", () => {
   beforeEach(() => localStorage.clear());
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -94,6 +95,26 @@ describe("apiFetch", () => {
     const body = new ReadableStream({ start: (stream) => stream.error(new TypeError("network error")) });
     answers(body, { status: 200 });
     expect(await refusal(apiFetch("/x"))).toMatchObject({ status: 0, message: "The server cannot be reached." });
+  });
+
+  it.each(["the answer", "its end"])("ends a request that waits for %s, after the longest time of the server", async (what) => {
+    vi.useFakeTimers();
+    // The fake clock does not reach the real AbortSignal.timeout.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((time) => {
+      const limit = new AbortController();
+      setTimeout(() => limit.abort(new DOMException("too slow", "TimeoutError")), time);
+      return limit.signal;
+    });
+    vi.stubGlobal("fetch", (_: string, { signal }: RequestInit) => {
+      const silence = new Promise<never>((_, reject) => { signal?.addEventListener("abort", () => reject(signal.reason as Error)); });
+      return what === "the answer" ? silence : Promise.resolve({ status: 200, text: () => silence });
+    });
+    const ended = vi.fn();
+    void apiFetch("/x", { method: "POST" }).catch(ended);
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(ended).not.toHaveBeenCalled(); // the server answers a slow test after 3 minutes itself
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(ended.mock.calls[0]?.[0]).toMatchObject({ status: 0, message: "The server cannot be reached." });
   });
 
   it("passes an abort of the caller on as it is", async () => {

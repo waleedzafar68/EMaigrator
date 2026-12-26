@@ -118,7 +118,7 @@ describe("StepScope", () => {
     await userEvent.click(screen.getByRole("link", { name: "Task" }));
     await act(async () => finish(json(200, running)));
     await act(async () => answer(json(200, { ...running, status: "Draft" })));
-    expect(await screen.findByText(/^This migration has started/)).toBeInTheDocument();
+    expect((await screen.findByText(/^This migration has started/)).closest("p")).toHaveFocus();
     expect(page.step()).toBe("mode");
   });
 
