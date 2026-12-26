@@ -36,19 +36,20 @@ describe("apiFetch", () => {
   });
 
   it("g66_the_server_text_and_fields_reach_the_user", async () => {
-    const row = "duplicate source mailbox 'a@old.com' at row 3.";
+    const row = "Row 3: the source mailbox a@old.com is there twice.";
+    const text = "The file has mistakes. Correct it, then choose it again.";
     answers(
-      JSON.stringify({ code: "INVALID_CSV", message: "The file has mistakes.", traceId: "4f9c21a8", fields: { pairs: [row] } }),
+      JSON.stringify({ code: "INVALID_CSV", message: text, traceId: "4f9c21a8", fields: { pairs: [row] } }),
       { status: 400, headers: JSON_TYPE },
     );
     const refused = await refusal(apiFetch("/migrations/m1/scope"));
     expect(refused).toMatchObject({
-      status: 400, code: "INVALID_CSV", message: "The file has mistakes.", traceId: "4f9c21a8",
+      status: 400, code: "INVALID_CSV", message: text, traceId: "4f9c21a8",
       fields: { pairs: [row] }, jobStatus: null, retryAfter: null,
     });
     render(createElement(ErrorAlert, errorAlertProps(refused)));
-    expect(screen.getByRole("alert")).toHaveTextContent("The file has mistakes.");
-    expect(screen.getByRole("listitem")).toHaveTextContent(`pairs: ${row}`);
+    expect(screen.getByRole("alert")).toHaveTextContent(text);
+    expect(screen.getByRole("listitem").textContent).toBe(row);
     await userEvent.click(screen.getByRole("button", { name: "Technical details" }));
     expect(screen.getByRole("alert")).toHaveTextContent("4f9c21a8");
 

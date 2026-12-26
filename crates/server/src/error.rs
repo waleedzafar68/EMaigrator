@@ -90,7 +90,7 @@ impl Code {
         match self {
             Self::ValidationFailed => "Check the highlighted fields.",
             Self::InvalidJson => "The request does not have the form that the server expects.",
-            Self::InvalidCsv => "The file has mistakes.",
+            Self::InvalidCsv => "The file has mistakes. Correct it, then choose it again.",
             Self::InvalidSide => "The side of a connection is from or to.",
             Self::InvalidFormat => "The format of a report is csv or pdf.",
             Self::Unauthenticated => "Sign in first.",
@@ -98,11 +98,11 @@ impl Code {
             Self::RegistrationClosed => "Registration is closed. Ask an admin for an invite link.",
             Self::Forbidden => "This request is not allowed.",
             Self::NotFound => "There is nothing at this address.",
-            Self::InvalidState => "The migration is in a state that does not allow this.",
+            Self::InvalidState => "This is not possible at this point of the migration.",
             Self::DataDeleted => "The data of this migration was deleted. Start a new one.",
             // The store has one code for both.
             Self::ConnectionNotTested => {
-                "Test both connections. If both are tested, a password is missing: passwords are deleted \
+                "A connection must be tested again, or its password typed again. Passwords are deleted \
                  when a run ends, and after 30 days in a job that waits."
             }
             Self::NoMailboxes => "Choose at least one mailbox first.",

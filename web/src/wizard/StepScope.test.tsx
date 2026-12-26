@@ -93,10 +93,10 @@ describe("StepScope", () => {
   });
 
   it("api_new_21_wrong_csv_rows_block_the_step", async () => {
-    const pairs = ["duplicate source mailbox 'a@old.com' at row 3."];
+    const pairs = ["Row 3: the source mailbox a@old.com is there twice."];
     const page = await openStep("scope", { ...ready, excludeFolders: [["Archive"]] }, {
       "GET /providers": batch,
-      "PUT /scope": () => refusal(400, "INVALID_CSV", "The file has mistakes.", { pairs }),
+      "PUT /scope": () => refusal(400, "INVALID_CSV", "The file has mistakes. Correct it, then choose it again.", { pairs }),
     });
     await userEvent.click(screen.getByRole("radio", { name: /^Many mailboxes/ }));
     const file = csv();
@@ -159,10 +159,10 @@ describe("StepScope", () => {
   it("says why a repair did not start, with the way on", async () => {
     const page = await openStep("scope", { ...ready, mode: "reconcile" }, {
       "PUT /scope": (save) => save({}),
-      "POST /reconcile": () => refusal(409, "CONNECTION_NOT_TESTED", "Test both connections."),
+      "POST /reconcile": () => refusal(409, "CONNECTION_NOT_TESTED", "A connection must be tested again, or its password typed again."),
     });
     await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Test both connections.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("A connection must be tested again, or its password typed again.");
     expect(screen.getByRole("link", { name: "Connect the source" })).toHaveAttribute("href", expect.stringMatching(/\/connect\/from$/));
     expect(page.step()).toBe("scope");
   });

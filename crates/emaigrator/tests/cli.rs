@@ -1428,9 +1428,7 @@ async fn reading_commands_never_change_the_schema() {
         "Connection FAILED — error: IMAP_AUTH_FAILED.\n"
     );
     assert!(
-        refused
-            .err
-            .contains("Check the user name and the password."),
+        refused.err.contains("Check the username and the password."),
         "{refused:?}"
     );
 }

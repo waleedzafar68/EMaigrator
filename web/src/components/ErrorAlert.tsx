@@ -15,6 +15,7 @@ export interface ErrorAlertProps {
 export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, children }: ErrorAlertProps) {
   const [open, setOpen] = useState(false);
   const reasons = Object.entries(fields).flatMap(([name, texts]) => {
+    if (name === "pairs") return texts; // each says itself which row it is about
     const words = name.replace(/^.*\./, "").replace(/[A-Z]/g, " $&").toLowerCase();
     return texts.map((text) => `${words}: ${text}`);
   });

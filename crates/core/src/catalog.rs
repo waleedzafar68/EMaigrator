@@ -44,7 +44,7 @@ const fn rule(
 /// The order matters: a special rule stands before the general one that would also match it.
 #[rustfmt::skip]
 pub static ERROR_RULES: &[ErrorRule] = &[
-    rule(r"^imap:(auth-failed|not-authenticated)$", "IMAP_AUTH_FAILED", "The mail server refused the sign-in.", "Check the user name and the password. WorkMail needs the full email address as the user name.", Nothing, Blocker, WORKMAIL),
+    rule(r"^imap:(auth-failed|not-authenticated)$", "IMAP_AUTH_FAILED", "The mail server refused the sign-in.", "Check the username and the password. WorkMail needs the full email address as the username, and the right region.", Nothing, Blocker, WORKMAIL),
     rule(r"^imap:tls-handshake-failed$", "IMAP_TLS_FAILED", "A secure connection to the mail server could not be set up.", "Check the host name and the port. For a private certificate authority, set imap.extra_ca_file.", Nothing, Blocker, WORKMAIL),
     rule(r"^imap:host-blocked$", "IMAP_HOST_BLOCKED", "This server address is not allowed.", "Use a public host name. For a server in your own network, add its name to imap.allowed_private_hosts.", Nothing, Blocker, CONFIG),
     rule(r"^imap:config$", "IMAP_SETTINGS_INVALID", "The connection settings are not complete.", "Open the connection step, complete every field and test again.", Nothing, Blocker, WORKMAIL),

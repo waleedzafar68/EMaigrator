@@ -554,7 +554,7 @@ fn wrong_filters(scope: &ScopeRequest) -> FieldErrors {
     }
     let range = scope.since.zip(scope.before);
     if range.is_some_and(|(since, before)| since >= before) {
-        wrong("before", "Use a time after since.");
+        wrong("before", "Choose a time after “Only mail since”.");
     }
     let now = OffsetDateTime::now_utc();
     let fits = |until| until > now && until <= now + time::Duration::days(14);

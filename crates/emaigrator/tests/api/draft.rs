@@ -287,14 +287,14 @@ async fn api_new_14_json_pairs_get_the_same_checks_as_a_csv() {
     let before = desk.rows().await;
     let good = pair("a@old.com", "a@new.com");
     for (pairs, text) in [
-        (vec![pair("a@old.com", "")], "Blank mailbox value at row 1."),
+        (vec![pair("a@old.com", "")], "Row 1: a mailbox is missing."),
         (
             vec![pair("alice", "a@new.com")],
-            "Invalid mailbox address at row 1.",
+            "Row 1: a mailbox address is not valid.",
         ),
         (
             vec![good.clone(), good],
-            "duplicate source mailbox 'a@old.com' at row 2.",
+            "Row 2: the source mailbox a@old.com is there twice.",
         ),
     ] {
         let refused = desk.put("/scope", &batch(&pairs)).await.names(&["pairs"]);
@@ -399,6 +399,8 @@ async fn a_finished_job_takes_only_a_new_secret() {
         let asked = app.imap.commands().len();
         let test = desk.at(Method::POST, "/connection/from/test");
         let refused = send(test).await.refused(409, "INVALID_STATE");
+        let why = "This is not possible at this point of the migration.";
+        assert_eq!(refused["message"], why);
         assert_eq!(refused["status"], status);
         assert_eq!(app.imap.commands().len(), asked);
         assert_eq!(desk.rows().await, before);
@@ -678,8 +680,10 @@ async fn a_csv_upload_replaces_the_mailboxes() {
         .upload(&[("file", &twice)])
         .await
         .refused(400, "INVALID_CSV");
-    let text = "duplicate source mailbox 'a@old.com' at row 3.";
+    let text = "Row 3: the source mailbox a@old.com is there twice.";
     assert_eq!(refused["fields"], json!({ "pairs": [text] }));
+    let text = "The file has mistakes. Correct it, then choose it again.";
+    assert_eq!(refused["message"], text);
     let mut many = HEAD.to_owned();
     for n in 0..10_001 {
         writeln!(many, "{n}@o.c,a@n.c").unwrap();
@@ -985,7 +989,11 @@ async fn since_after_before_is_400() {
             .as_object_mut()
             .unwrap()
             .extend(more.as_object().unwrap().clone());
-        desk.put("/scope", &scope).await.names(fields);
+        let refused = desk.put("/scope", &scope).await.names(fields);
+        if more.get("since").is_some() && more.get("before").is_some() {
+            let text = "Choose a time after “Only mail since”.";
+            assert_eq!(refused["fields"]["before"], json!([text]));
+        }
     }
     assert_eq!(desk.rows().await, before);
 

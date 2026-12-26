@@ -136,7 +136,7 @@ describe("StepReview", () => {
     const refusals = [
       refusal(409, "PLAN_CHANGED", "The folders were scanned again."),
       refusal(409, "UNRESOLVED_ISSUES", "Choose an action for every problem first.", { i2: ["Two folders would get this name."] }),
-      refusal(409, "CONNECTION_NOT_TESTED", "Test both connections."),
+      refusal(409, "CONNECTION_NOT_TESTED", "A connection must be tested again, or its password typed again."),
     ];
     const page = await openStep("review", { ...waiting, connections: { from: { ...workmail, hasSecret: false }, to: m365 } }, {
       "GET /preflight": () => json(200, aPlan({ scanNo, issues: two })),

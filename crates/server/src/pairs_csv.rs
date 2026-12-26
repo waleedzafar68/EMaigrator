@@ -146,7 +146,7 @@ pub fn check(pairs: Vec<RawPair>) -> Result<Vec<Pair>, Vec<String>> {
         // CONTRACTS section 3, "Same address". Also for a row with another mistake: the next upload would show it.
         let first = seen.insert(source.to_ascii_lowercase());
         let error = if source.is_empty() || dest.is_empty() {
-            format!("Blank mailbox value at row {row}.")
+            format!("Row {row}: a mailbox is missing.")
         } else {
             match (Account::parse(source), Account::parse(dest)) {
                 (Ok(source), Ok(dest)) if first => {
@@ -158,8 +158,8 @@ pub fn check(pairs: Vec<RawPair>) -> Result<Vec<Pair>, Vec<String>> {
                     });
                     continue;
                 }
-                (Ok(_), Ok(_)) => format!("duplicate source mailbox '{source}' at row {row}."),
-                _ => format!("Invalid mailbox address at row {row}."),
+                (Ok(_), Ok(_)) => format!("Row {row}: the source mailbox {source} is there twice."),
+                _ => format!("Row {row}: a mailbox address is not valid."),
             }
         };
         errors.push(error);
@@ -215,22 +215,22 @@ mod tests {
         );
         refused(
             format!("{H}\na@old.com,\n"),
-            &["Blank mailbox value at row 2."],
+            &["Row 2: a mailbox is missing."],
         );
         refused(
             format!("{H}\na@old.com,a@new.com\na@old.com,c@new.com\n"),
-            &["duplicate source mailbox 'a@old.com' at row 3."],
+            &["Row 3: the source mailbox a@old.com is there twice."],
         );
         let empty = "CSV is empty; expected a header 'source_mailbox,destination_mailbox'.";
         refused("", &[empty]);
         refused(format!("{H}\n"), &["CSV contains no mailbox pairs."]);
         refused(
             format!("{H}\nalice,a@new.com\n"),
-            &["Invalid mailbox address at row 2."],
+            &["Row 2: a mailbox address is not valid."],
         );
         refused(
             format!("{H}\nA@old.com,x@n.com\na@OLD.com,y@n.com\n"),
-            &["duplicate source mailbox 'a@OLD.com' at row 3."],
+            &["Row 3: the source mailbox a@OLD.com is there twice."],
         );
         is(
             "destination_mailbox,note,source_mailbox\nd@n.com,hi,s@o.com\n",
@@ -268,19 +268,19 @@ mod tests {
             refused(
                 lines.join(end),
                 &[
-                    "Invalid mailbox address at row 4.",
-                    "Blank mailbox value at row 9.",
-                    "duplicate source mailbox 'D@o.c' at row 11.",
-                    "Blank mailbox value at row 12.",
-                    "Invalid mailbox address at row 14.",
-                    "duplicate source mailbox 'X@o.c' at row 15.",
+                    "Row 4: a mailbox address is not valid.",
+                    "Row 9: a mailbox is missing.",
+                    "Row 11: the source mailbox D@o.c is there twice.",
+                    "Row 12: a mailbox is missing.",
+                    "Row 14: a mailbox address is not valid.",
+                    "Row 15: the source mailbox X@o.c is there twice.",
                 ],
             );
         }
         // Not UTF-8. The other columns may hold anything.
         let mut file = format!("{H},note\n").into_bytes();
         file.extend(b"a@o.c,a@n.c,M\xfcller\nm\xfcller@o.c,b@n.c\n");
-        refused(file, &["Invalid mailbox address at row 3."]);
+        refused(file, &["Row 3: a mailbox address is not valid."]);
     }
 
     #[test]
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(read(rows(99)).unwrap_err().len(), 99);
         let errors = read(rows(200)).unwrap_err();
         assert_eq!(errors.len(), 100);
-        assert_eq!(errors[99], "Invalid mailbox address at row 101.");
+        assert_eq!(errors[99], "Row 101: a mailbox address is not valid.");
         // A file of 5 MiB can have two million rows.
         let many = read_csv(rows(MOST_PAIRS * 2).as_bytes()).ok().unwrap();
         assert_eq!(many.len(), MOST_PAIRS + 1);
@@ -305,7 +305,7 @@ mod tests {
         refused(file, &[&open(2)]);
         // Every row is looked at, also after such a one.
         let file = format!("{H},note\r\na@o.c,a@n.c,\"two\r\nlines\"\r\nb@o.c,b@n.c,\"x\r\n");
-        refused(file, &[&open(2), &open(4), "Blank mailbox value at row 3."]);
+        refused(file, &[&open(2), &open(4), "Row 3: a mailbox is missing."]);
         refused(format!("{H},\"note\na@o.c,a@n.c,\n"), &[&open(1)]);
         let closed = format!("{H},note\na@o.c,a@n.c,5\" wide\nb@o.c,b@n.c,\"5\"\" wide\"\n");
         is(closed, &["a@o.c a@n.c", "b@o.c b@n.c"]);
@@ -333,7 +333,7 @@ mod tests {
         // The line counts.
         refused(
             format!("sep=;\n{}\na;b\n", H.replace(',', ";")),
-            &["Invalid mailbox address at row 3."],
+            &["Row 3: a mailbox address is not valid."],
         );
         // Below the header it is a row like any other.
         is(format!("{H}\nsep=a@o.c,a@n.c\n"), &["sep=a@o.c a@n.c"]);

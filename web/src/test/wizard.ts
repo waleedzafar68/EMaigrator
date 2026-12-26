@@ -26,14 +26,14 @@ export const ready: Partial<Migration> = {
 
 export const authFailed: Explained = {
   code: "IMAP_AUTH_FAILED", detail: "imap:no:AUTHENTICATIONFAILED", diagnosis: "The mail server refused the sign-in.",
-  suggestion: "Check the address and the password.", helpUrl: "https://emaigrator.com/docs/connectors/workmail-imap/",
+  suggestion: "Check the username and the password. WorkMail needs the full email address as the username, and the right region.", helpUrl: "https://emaigrator.com/docs/connectors/workmail-imap/",
 };
 
 export function anIssue(change?: Partial<PreflightIssue>): PreflightIssue {
   return {
     id: "i1", issueType: "IllegalFolderName", severity: "Warning", mailboxId: "b1", path: ["Rechnungen: 2024"], count: 12,
     recommendedAction: "SanitizeFolderName", options: ["SanitizeFolderName", "RenameFolder"],
-    description: "The name has characters that the destination does not take.", ...change,
+    description: "The folder name contains a character that the destination does not allow: :", ...change,
   };
 }
 

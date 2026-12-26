@@ -318,11 +318,25 @@ fn own_issues(source: &FolderPath, path: &FolderPath, limits: &Limits, merge: bo
     let faulty = |name: &String| is_faulty(name, limits);
     let illegal = path.segments().iter().any(faulty);
     if illegal {
-        let mut names = path.segments().iter();
-        let text = if names.any(|name| name.contains(limits.illegal)) {
-            "Folder name contains characters the destination does not allow."
-        } else {
-            "Folder name is empty."
+        let mut found = Vec::new();
+        for sign in path.segments().iter().flat_map(|name| name.chars()) {
+            if limits.illegal.contains(&sign) && !found.contains(&sign) {
+                found.push(sign);
+            }
+        }
+        let shown = found.iter().map(|&sign| match sign {
+            sign if sign.is_control() => format!("U+{:04X}", u32::from(sign)),
+            sign => sign.to_string(),
+        });
+        let shown = shown.collect::<Vec<_>>().join(" ");
+        let text = match found.len() {
+            0 => "Folder name is empty.".to_owned(),
+            1 => format!(
+                "The folder name contains a character that the destination does not allow: {shown}"
+            ),
+            _ => format!(
+                "The folder name contains characters that the destination does not allow: {shown}"
+            ),
         };
         // A rename changes the last name only.
         let parents = &path.segments()[..depth - 1];
@@ -331,7 +345,7 @@ fn own_issues(source: &FolderPath, path: &FolderPath, limits: &Limits, merge: bo
         } else {
             &[SanitizeFolderName, RenameFolder]
         };
-        add(IssueType::IllegalFolderName, options, text.to_owned());
+        add(IssueType::IllegalFolderName, options, text);
     }
 
     let reserved = !merge && limits.is_reserved(path);
@@ -1209,12 +1223,24 @@ mod tests {
             ("a/", "Folder name is empty."),
             (
                 " /b:c",
-                "Folder name contains characters the destination does not allow.",
+                "The folder name contains a character that the destination does not allow: :",
+            ),
+            (
+                "a\\b:/c:?",
+                "The folder name contains characters that the destination does not allow: \\ : ?",
             ),
         ] {
             let issues = analyze(ProviderId::Graph, &[named(&[name])]).issues;
             assert_eq!(issues[0].description, text, "{name:?}");
         }
+        // One that nobody can see is written as its code, and `/` stands here inside of one name.
+        let mut unseen = named(&["x"]);
+        unseen.folders[0].folder.path = FolderPath(vec!["a/b\t".to_owned()]);
+        let issues = analyze(ProviderId::Imap, &[unseen]).issues;
+        assert_eq!(
+            issues[0].description,
+            "The folder name contains characters that the destination does not allow: / U+0009"
+        );
     }
 
     #[test]
