@@ -14,11 +14,11 @@ export const refusal = (
 ) => json(status, { code, message, traceId: "4f9c21a8", fields }, headers);
 
 /** Answers by "METHOD /path". A call without an answer never ends. Returns the calls, with their bodies. */
-export function fakeServer(answers: Record<string, () => Response>) {
+export function fakeServer(answers: Record<string, () => Response | Promise<Response>>) {
   const calls: [string, unknown][] = [];
   vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
     const call = `${init.method ?? "GET"} ${url.replace("/api/v1", "")}`;
-    calls.push([call, init.body && JSON.parse(init.body as string)]);
+    calls.push([call, typeof init.body === "string" ? JSON.parse(init.body) : init.body]);
     return answers[call] ? Promise.resolve(answers[call]()) : new Promise(() => {});
   });
   return calls;

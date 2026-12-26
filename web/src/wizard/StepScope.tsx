@@ -1,263 +1,226 @@
-import { useState } from "react";
-import { useNavigate, useOutletContext } from "react-router-dom";
-import { AlertTriangle, Check, ChevronRight, Loader2, ShieldCheck, User, Users } from "lucide-react";
-import type { MailboxPair, Migration, MigrationMode, ScopeRequest } from "../api/types";
-import { reconcile } from "../api/migrations";
-import { Button } from "../components/ui/button";
-import { Input } from "../components/ui/input";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { getMailboxes, putScope, reconcile } from "../api/migrations";
+import type { FolderPath, MailboxPair, ScopeRequest } from "../api/types";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { AreaField, Choices, Field, Form } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
-import { useDraft } from "./useDraft";
-import { parsePairsCsv } from "./csv";
+import { Skeleton } from "../components/states/Skeleton";
+import { Button } from "../components/ui/button";
+import { useAction } from "../lib/useAction";
+import { count } from "./format";
+import { isOpen } from "./ResumeStep";
+import { useWizard } from "./useWizard";
+import { wayOut } from "./wayOut";
 
-interface ScopeCtx { migration: Migration; canBatch: boolean; mode?: MigrationMode; }
+const MOST_ROWS = 200;
+const FOLDERS = "One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it.";
+
+const lines = (folders: FolderPath[]) => folders.map((path) => path.join("/")).join("\n");
+const paths = (text: string): FolderPath[] =>
+  text.split("\n").map((line) => line.trim().split("/").filter(Boolean)).filter((path) => path.length > 0);
+
+/** The day of a date field as a time. A saved time that the person left alone keeps its hour. */
+const instant = (day: string, saved: string | null) =>
+  day === (saved?.slice(0, 10) ?? "") ? saved : day ? `${day}T00:00:00Z` : null;
 
 export function StepScope() {
-  // `mode` defaults to migrate so a context that doesn't supply it stays on the full-migration path.
-  const { migration, canBatch, mode = "migrate" } = useOutletContext<ScopeCtx>();
-  const { saveScope } = useDraft(migration.id);
+  const { migration, setMigration, providers } = useWizard();
+  const { id, connections, keepSecretsUntil } = migration;
   const navigate = useNavigate();
-  const isReconcile = mode === "reconcile";
-  const [isBatch, setIsBatch] = useState(false);
-  const [pairs, setPairs] = useState<MailboxPair[]>([]);
-  const [csvErrors, setCsvErrors] = useState<string[]>([]);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [newSource, setNewSource] = useState("");
-  const [newDest, setNewDest] = useState("");
-  const [since, setSince] = useState("");
-  const [before, setBefore] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<unknown>(null);
+  const isRepair = migration.mode === "reconcile";
+  const canBatch = [migration.from, migration.to].every((side) => providers.find((p) => p.id === side)?.canBatch);
+  const [isBatch, setIsBatch] = useState(migration.isBatch);
+  /** null: the saved ones are not read yet. */
+  const [pairs, setPairs] = useState<MailboxPair[] | null>(migration.isBatch ? null : []);
+  const [file, setFile] = useState<File | null>(null);
+  const [notice, setNotice] = useState<string>();
+  const [typed, setTyped] = useState({ sourceMailbox: "", destMailbox: "" });
+  const { run, error } = useAction();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const firstInput = useRef<HTMLInputElement>(null);
 
-  async function onCsv(file: File) {
-    const text = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsText(file);
-    });
-    const { pairs: p, errors } = parsePairsCsv(text);
-    setPairs(p);
-    setCsvErrors(errors);
+  const readPairs = useCallback(
+    () => run(() => getMailboxes(id), (all) => setPairs(all.map(({ source, dest }) => ({ sourceMailbox: source, destMailbox: dest })))),
+    [run, id],
+  );
+  useEffect(() => { if (!pairs) void readPairs(); }, [pairs, readPairs]);
+
+  const upload = isBatch ? file : null;
+  const isHalfTyped = Boolean(typed.sourceMailbox.trim() || typed.destMailbox.trim());
+  const missing = !isBatch || upload ? null
+    : !pairs ? "The saved pairs are not read yet."
+    : isHalfTyped ? "Add the pair that you typed, or clear it."
+    : pairs.length === 0 ? "Choose a CSV file or add a pair to continue."
+    : null;
+
+  function addPair() {
+    const pair = { sourceMailbox: typed.sourceMailbox.trim(), destMailbox: typed.destMailbox.trim() };
+    if (!pair.sourceMailbox || !pair.destMailbox) return;
+    setPairs((all) => [...(all ?? []), pair]);
+    setTyped({ sourceMailbox: "", destMailbox: "" });
+    firstInput.current?.focus();
   }
 
-  // A date-only input is widened to an explicit UTC instant so the API's DateTimeOffset binder accepts it.
-  const toInstant = (d: string) => new Date(`${d}T00:00:00Z`).toISOString();
-
-  async function onContinue() {
-    setSaving(true);
-    setError(null);
-    try {
-      const scope: ScopeRequest = { isBatch, pairs };
-      if (since) scope.since = toInstant(since);
-      if (before) scope.before = toInstant(before);
-      await saveScope(scope);
-      if (isReconcile) {
-        // Reconcile has no approval gate — persist scope, kick the reconcile, and watch it run live.
-        await reconcile(migration.id);
-        navigate(`/migrations/${migration.id}/run`);
-      } else {
-        navigate(`/migrations/${migration.id}/review`);
-      }
-    } catch (e) {
-      setError(e); // surface the reason — never a silent dead Continue
-    } finally {
-      setSaving(false);
+  async function save(values: Record<string, string>) {
+    const scope: ScopeRequest = {
+      isBatch,
+      pairs: isBatch && !upload ? (pairs ?? []) : [],
+      includeFolders: paths(values.includeFolders),
+      excludeFolders: paths(values.excludeFolders),
+      since: instant(values.since, migration.since),
+      before: instant(values.before, migration.before),
+      storeSubjects: "storeSubjects" in values,
+      // Not on this page. The server refuses a time that has passed.
+      keepSecretsUntil: keepSecretsUntil && Date.parse(keepSecretsUntil) > Date.now() ? keepSecretsUntil : null,
+    };
+    if (upload) {
+      const form = new FormData();
+      form.append("file", upload);
+      form.append("scope", JSON.stringify(scope));
+      return putScope(id, form);
     }
+    const job = await putScope(id, scope);
+    return isRepair ? reconcile(id) : job;
   }
 
-  const continueDisabled = saving || (isBatch && pairs.length === 0);
+  const pairInput = (side: keyof MailboxPair & keyof typeof typed, label: string) => (
+    <Field
+      // No key for the server: only the list below is sent.
+      name="" label={label} required={false} autoComplete="off" value={typed[side]}
+      ref={side === "sourceMailbox" ? firstInput : undefined}
+      onChange={(e) => setTyped((t) => ({ ...t, [side]: e.target.value }))}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault(); // or the whole step is sent
+        addPair();
+      }}
+    />
+  );
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-[length:var(--fs-h1)] font-semibold">
-          {isReconcile ? "What should we reconcile?" : "What should we migrate?"}
-        </h2>
-        <p className="mt-1 text-sm text-fg-muted">Choose how many mailboxes this run covers.</p>
-      </div>
-
-      {isReconcile ? (
-        <div className="flex items-start gap-2 rounded-[var(--radius)] border border-accent-line bg-accent-subtle px-4 py-3 text-sm">
-          <ShieldCheck size={16} aria-hidden className="mt-0.5 text-accent" />
-          <p className="text-fg-muted">
-            Reconcile compares the source against the <span className="font-medium text-fg">live destination</span> and
-            copies only what's missing (and backfills missing attachments). It is non-destructive and never duplicates —
-            safe to re-run.
+      <h2 className="text-[length:var(--fs-h1)] font-semibold">
+        {isRepair ? "What do you want to check and repair?" : "What do you want to copy?"}
+      </h2>
+      <Form
+        submit={isRepair && !upload ? "Start check and repair" : "Continue"}
+        waiting={isRepair && !upload ? "Starting…" : "Saving…"}
+        button={{ className: "w-auto", disabled: missing !== null }}
+        notice={notice}
+        work={save}
+        done={(job) => {
+          setMigration(job);
+          if (!upload) return navigate(`/migrations/${id}/${isRepair ? "run" : "review"}`);
+          setNotice(`The file has ${count(job.mailboxCount, "pair")}. Check them below, then go on.`);
+          setPairs(null); // the server is the only reader of the file
+          setFile(null);
+          fileInput.current!.value = "";
+        }}
+        wayOut={(refused) => wayOut(refused, migration)}
+      >
+        <Choices
+          name="isBatch" label="Mailboxes" value={isBatch ? "many" : "one"} onChange={(value) => setIsBatch(value === "many")}
+          choices={[
+            { value: "one", title: "One mailbox", text: "The two accounts that you connected." },
+            { value: "many", title: "Many mailboxes", text: "A list of pairs, typed or from a CSV file.", disabled: !canBatch },
+          ]}
+        />
+        {canBatch ? null : (
+          <p className="text-sm text-fg-muted">
+            Each mailbox of this source has its own password, so one migration takes one mailbox. Make one migration for each mailbox.
           </p>
-        </div>
-      ) : null}
-
-      <div role="group" aria-label="Scope mode" className="grid grid-cols-2 gap-2 sm:max-w-md">
-        <button
-          type="button"
-          aria-pressed={!isBatch}
-          onClick={() => setIsBatch(false)}
-          className={`flex items-start gap-2.5 rounded-[var(--radius)] border p-3 text-left transition-colors ${
-            !isBatch ? "border-accent bg-accent-subtle ring-1 ring-accent" : "border-border hover:bg-surface-2"
-          }`}
-        >
-          <User size={16} aria-hidden className="mt-0.5 text-accent" />
-          <span>
-            <span className="block text-sm font-medium">Single</span>
-            <span className="block text-xs text-fg-muted">One mailbox</span>
-          </span>
-        </button>
-        <button
-          type="button"
-          aria-pressed={isBatch}
-          disabled={!canBatch}
-          onClick={() => setIsBatch(true)}
-          className={`flex items-start gap-2.5 rounded-[var(--radius)] border p-3 text-left transition-colors disabled:opacity-40 ${
-            isBatch ? "border-accent bg-accent-subtle ring-1 ring-accent" : "border-border hover:bg-surface-2"
-          }`}
-        >
-          <Users size={16} aria-hidden className="mt-0.5 text-accent" />
-          <span>
-            <span className="block text-sm font-medium">Batch</span>
-            <span className="block text-xs text-fg-muted">Many mailboxes (CSV)</span>
-          </span>
-        </button>
-      </div>
-      {!canBatch ? (
-        <p className="text-sm text-fg-muted">To migrate multiple mailboxes, reconnect using admin access.</p>
-      ) : null}
-
-      {isBatch ? (
-        <div className="space-y-4">
-          <label className="block text-sm font-medium">
-            Import CSV <span className="font-normal text-fg-muted">(source_mailbox, destination_mailbox)</span>
-            <input aria-label="Import CSV" type="file" accept=".csv,text/csv"
-              onChange={(e) => e.target.files?.[0] && void onCsv(e.target.files[0])}
-              className="mt-1.5 block w-full text-sm text-fg-muted file:mr-3 file:rounded-[var(--radius-sm)] file:border-0 file:bg-surface-2 file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-fg hover:file:bg-border" />
-          </label>
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="text-sm font-medium">
-              Source mailbox
-              <Input aria-label="New source mailbox" value={newSource} onChange={(e) => setNewSource(e.target.value)} className="mt-1.5 w-56" />
-            </label>
-            <label className="text-sm font-medium">
-              Destination mailbox
-              <Input aria-label="New destination mailbox" value={newDest} onChange={(e) => setNewDest(e.target.value)} className="mt-1.5 w-56" />
-            </label>
-            <Button type="button" variant="outline" size="sm"
-              onClick={() => {
-                const s = newSource.trim();
-                const d = newDest.trim();
-                if (!s || !d) return;
-                setPairs((p) => [...p, { sourceMailbox: s, destMailbox: d }]);
-                setNewSource("");
-                setNewDest("");
-              }}>
-              Add pair
-            </Button>
-          </div>
-          {csvErrors.length ? <ul className="space-y-0.5 text-sm text-error">{csvErrors.map((e) => <li key={e}>{e}</li>)}</ul> : null}
-          {pairs.length ? (
-            <div className="overflow-x-auto rounded-[var(--radius)] border border-border">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-border bg-surface text-left text-xs font-medium tracking-wide text-fg-muted uppercase">
-                    <th className="px-3 py-2">From</th><th className="px-3 py-2">To</th><th className="px-3 py-2">Status</th>
-                  </tr>
-                </thead>
-                <tbody>{pairs.map((p, i) => {
-                  const valid = Boolean(p.sourceMailbox && p.destMailbox);
-                  return (
-                    <tr key={i} className="border-b border-border last:border-0">
-                      <td className="mono px-3 py-2">{p.sourceMailbox}</td>
-                      <td className="mono px-3 py-2">{p.destMailbox}</td>
-                      <td className="px-3 py-2">
-                        {valid ? (
-                          <span className="inline-flex items-center gap-1.5 text-success"><Check size={14} aria-hidden />valid</span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 text-warning"><AlertTriangle size={14} aria-hidden />incomplete</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}</tbody>
-              </table>
-            </div>
-          ) : null}
-        </div>
-      ) : (
-        <p className="text-sm text-fg-muted">Migrating one mailbox. Confirm and continue.</p>
-      )}
-
-      <label className="block text-sm font-medium">
-        Only mail since <span className="font-normal text-fg-muted">(optional — limits a migrate or reconcile to a recent window)</span>
-        <Input aria-label="Since date" type="date" value={since} onChange={(e) => setSince(e.target.value)} className="mt-1.5 w-48" />
-      </label>
-
-      {isReconcile ? (
-        <>
-          <label className="block text-sm font-medium">
-            And before <span className="font-normal text-fg-muted">(optional — upper bound of the reconcile window)</span>
-            <Input aria-label="Before date" type="date" value={before} onChange={(e) => setBefore(e.target.value)} className="mt-1.5 w-48" />
-          </label>
-
-          <fieldset className="space-y-2">
-            <legend className="text-sm font-medium">Match by</legend>
-            <div role="radiogroup" aria-label="Match by" className="grid grid-cols-2 gap-2 sm:max-w-md">
-              <button
-                type="button"
-                role="radio"
-                aria-checked
-                className="rounded-[var(--radius)] border border-accent bg-accent-subtle p-3 text-left text-sm ring-1 ring-accent"
-              >
-                <span className="block font-medium">Metadata</span>
-                <span className="block text-xs text-fg-muted">Message-ID + attachment list</span>
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={false}
-                disabled
-                title="Coming soon"
-                className="rounded-[var(--radius)] border border-border p-3 text-left text-sm opacity-40"
-              >
-                <span className="block font-medium">Content hash</span>
-                <span className="block text-xs text-fg-muted">Coming soon</span>
-              </button>
-            </div>
-          </fieldset>
-        </>
-      ) : (
-        <div>
-          <button type="button" className="inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg" aria-expanded={showAdvanced}
-            onClick={() => setShowAdvanced((s) => !s)}>
-            <ChevronRight size={14} aria-hidden className={`transition-transform ${showAdvanced ? "rotate-90" : ""}`} />
-            Advanced
-          </button>
-          {showAdvanced ? (
-            <div className="mt-3 space-y-3">
-              <label className="block text-sm font-medium">Include folders<Input aria-label="Include folders" className="mt-1.5" /></label>
-              <label className="block text-sm font-medium">Exclude folders<Input aria-label="Exclude folders" className="mt-1.5" /></label>
-            </div>
-          ) : null}
-        </div>
-      )}
-
-      {error ? <ErrorAlert {...errorAlertProps(error)} /> : null}
-
-      <div className="space-y-1.5">
-        <Button type="button" disabled={continueDisabled} onClick={() => void onContinue()}>
-          {saving ? (
-            <span className="inline-flex items-center gap-1.5">
-              <Loader2 size={15} aria-hidden className="animate-spin" />
-              {isReconcile ? "Starting…" : "Saving…"}
-            </span>
-          ) : isReconcile ? (
-            "Start reconcile / repair"
-          ) : (
-            "Continue"
-          )}
-        </Button>
-        {isBatch && pairs.length === 0 ? (
-          <p className="text-xs text-fg-muted">Add at least one valid mailbox pair to continue.</p>
+        )}
+        {!isBatch && connections.from && connections.to ? (
+          <p className="text-sm [overflow-wrap:anywhere]">
+            Copies {connections.from.settings.accountEmail} to {connections.to.settings.accountEmail}.
+          </p>
         ) : null}
-      </div>
+
+        {isBatch ? (
+          <div className="space-y-4 rounded-[var(--radius)] border border-border p-3">
+            <Field
+              ref={fileInput} name="file" label="CSV file" type="file" accept=".csv,text/csv" required={false}
+              hint="Two columns: source_mailbox and destination_mailbox. Up to 5 MiB and 10,000 pairs. Continue reads the file. Its pairs replace the list below."
+              // Empty first, or a browser says nothing when the same file is chosen again after it was corrected.
+              onClick={(e) => {
+                e.currentTarget.value = "";
+                setFile(null);
+              }}
+              onChange={(e) => {
+                setFile(e.target.files?.[0] ?? null);
+                setNotice(undefined);
+              }}
+            />
+            <div className="grid items-end gap-3 sm:grid-cols-[1fr_1fr_auto]">
+              {pairInput("sourceMailbox", "Source mailbox")}
+              {pairInput("destMailbox", "Destination mailbox")}
+              <Button type="button" variant="outline" onClick={addPair}>Add pair</Button>
+            </div>
+            {error ? (
+              <ErrorAlert {...errorAlertProps(error)}>
+                <Button type="button" variant="outline" size="sm" onClick={() => void readPairs()}>Try again</Button>
+              </ErrorAlert>
+            ) : !pairs ? <Skeleton label="Loading the pairs" /> : null}
+            {pairs?.length ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-border text-left text-xs text-fg-muted">
+                      <th className="py-2 pr-3">From</th><th className="py-2 pr-3">To</th><th><span className="sr-only">Remove</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pairs.slice(0, MOST_ROWS).map((pair, i) => (
+                      <tr key={i} className="border-b border-border last:border-0">
+                        <td className="mono py-1 pr-3 [overflow-wrap:anywhere]">{pair.sourceMailbox}</td>
+                        <td className="mono py-1 pr-3 [overflow-wrap:anywhere]">{pair.destMailbox}</td>
+                        <td className="text-right">
+                          <Button
+                            type="button" variant="ghost" size="sm" aria-label={`Remove ${pair.sourceMailbox}`}
+                            onClick={() => {
+                              setPairs(pairs.filter((_, at) => at !== i));
+                              firstInput.current?.focus();
+                            }}
+                          >
+                            Remove
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {pairs.length > MOST_ROWS ? (
+                  <p className="mt-2 text-sm text-fg-muted">The first {MOST_ROWS} of {count(pairs.length, "pair")}. All are part of the migration.</p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field
+            label="Only mail since" name="since" type="date" max="9999-12-31" required={false} defaultValue={migration.since?.slice(0, 10)}
+            hint="Optional. This day is included. Days begin at 0:00 UTC."
+          />
+          <Field
+            label="Only mail before" name="before" type="date" max="9999-12-31" required={false} defaultValue={migration.before?.slice(0, 10)}
+            hint="Optional. This day is not included."
+          />
+        </div>
+        <AreaField label="Include folders" name="includeFolders" defaultValue={lines(migration.includeFolders)} hint={`Optional. Empty means all folders. ${FOLDERS}`} />
+        <AreaField label="Exclude folders" name="excludeFolders" defaultValue={lines(migration.excludeFolders)} hint={`Optional. ${FOLDERS}`} />
+        <label className="flex items-start gap-2.5 text-sm">
+          <input type="checkbox" name="storeSubjects" defaultChecked={migration.storeSubjects} className="mt-0.5 size-4 shrink-0 accent-accent-hover" />
+          Store message subjects in the log (off by default)
+        </label>
+        {isRepair && isOpen(migration) ? (
+          <p className="rounded-[var(--radius)] border border-warning-line bg-warning-bg p-3 text-sm">
+            Copying begins at once, without a scan and without a review. If the destination does not take the name of a folder, the name is changed.
+          </p>
+        ) : null}
+        {missing ? <p className="text-xs text-fg-muted">{missing}</p> : null}
+      </Form>
     </div>
   );
 }

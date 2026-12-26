@@ -1,10 +1,14 @@
-import { Navigate, useOutletContext } from "react-router-dom";
+import { Navigate } from "react-router-dom";
 import type { ConnectionView, Migration } from "../api/types";
-import { Skeleton } from "../components/states/Skeleton";
+import { useWizard } from "./useWizard";
 
 type Step = "mode" | "from-to" | "connect/from" | "connect/to" | "scope" | "review" | "run" | "results";
 
-const isReady = (side: ConnectionView | null) => side?.testOk === true && side.hasSecret;
+/** Tested, and the password is still there. */
+export const isReady = (side: ConnectionView | null) => side?.testOk === true && side.hasSecret;
+
+/** Whether the settings can still be changed. */
+export const isOpen = ({ status }: Migration) => status === "Draft" || status === "AwaitingApproval";
 
 /** Where a job goes on. A draft: the first step that is not done. */
 export function stepFor(m: Migration): Step {
@@ -30,7 +34,6 @@ export function stepFor(m: Migration): Step {
 }
 
 export function ResumeStep() {
-  const { migration, isFresh } = useOutletContext<{ migration: Migration; isFresh: boolean }>();
-  if (!isFresh) return <Skeleton label="Loading" />;
+  const { migration } = useWizard();
   return <Navigate to={stepFor(migration)} replace />;
 }

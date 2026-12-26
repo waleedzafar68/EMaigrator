@@ -74,6 +74,8 @@
   --color-idle-line: var(--idle-line);
 }
 
+/* Else the header, which stays on top, covers what gets the focus. */
+html { scroll-padding-top: 5rem; }
 html, body { background: var(--bg); color: var(--fg); font-family: var(--font-sans); }
 body { font-size: calc(16px * var(--body-scale)); }
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }

@@ -167,12 +167,18 @@ describe("router", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("says that an unknown address has no page", async () => {
+  it("g68_an_unknown_address_shows_a_page", async () => {
     render(<RouterProvider router={router} />);
-    await act(() => router.navigate("/nope"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("There is no page at this address.");
+    for (const address of ["/nope", `/migrations/${id}/nope`, `/migrations/${id}/connect/nope`]) {
+      await act(() => router.navigate(address));
+      expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Go to your migrations" })).toHaveAttribute("href", "/");
+      expect(document.title).toBe("Page not found - EMaigrator");
+    }
+
+    vi.mocked(api.getMigration).mockRejectedValue(new ApiError(404, "There is nothing at this address.", { code: "NOT_FOUND" }));
+    await act(() => router.navigate(`/migrations/${id}/run`));
+    expect(await screen.findByRole("alert")).toHaveTextContent("This migration does not exist or belongs to someone else.");
     expect(screen.getByRole("link", { name: "Go to your migrations" })).toHaveAttribute("href", "/");
-    // Not that of the page before.
-    expect(document.title).toBe("EMaigrator");
   });
 });

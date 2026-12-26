@@ -4,6 +4,7 @@ import { AppShell } from "../components/AppShell";
 import { Dashboard } from "../routes/Dashboard";
 import { Invite } from "../routes/Invite";
 import { Login } from "../routes/Login";
+import { NotFound } from "../routes/NotFound";
 import { Register } from "../routes/Register";
 import { Reset } from "../routes/Reset";
 import { Results } from "../routes/Results";
@@ -40,7 +41,8 @@ export const router = createBrowserRouter([
               { index: true, element: <ResumeStep /> },
               { path: "mode", element: <StepMode /> },
               { path: "from-to", element: <StepFromTo /> },
-              { path: "connect/:side", element: <StepConnect /> },
+              { path: "connect/from", element: <StepConnect key="from" side="from" /> },
+              { path: "connect/to", element: <StepConnect key="to" side="to" /> },
               { path: "scope", element: <StepScope /> },
               { path: "review", element: <StepReview /> },
               { path: "run", element: <StepRun /> },
@@ -51,6 +53,7 @@ export const router = createBrowserRouter([
       },
     ],
   },
+  { path: "*", element: <NotFound /> },
 ]);
 
 // Any 401 leads to sign-in, but not away from a page that needs no session, for example after a wrong password.

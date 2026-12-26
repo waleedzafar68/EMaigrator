@@ -9,7 +9,7 @@ export function canAdvanceTo(target: number, maxReached: number): boolean {
 
 const MODE_LABEL: Record<MigrationMode, string> = {
   migrate: "Full migration",
-  reconcile: "Reconcile / repair",
+  reconcile: "Check and repair",
 };
 
 export function Stepper({
@@ -26,9 +26,9 @@ export function Stepper({
   mode?: MigrationMode;
 }) {
   return (
-    <div className="mb-10">
+    <div className="isolate mb-10">
       {mode ? (
-        <p className="mb-3 text-xs font-medium uppercase tracking-wide text-fg-subtle">{MODE_LABEL[mode]}</p>
+        <p className="mb-3 text-xs font-medium uppercase tracking-wide text-fg-muted">{MODE_LABEL[mode]}</p>
       ) : null}
       <ol className="flex" aria-label="Migration steps">
       {steps.map((s, i) => {
@@ -44,7 +44,7 @@ export function Stepper({
               done
                 ? "border-accent bg-accent text-accent-fg"
                 : isCurrent
-                  ? "border-2 border-accent bg-accent-subtle text-accent"
+                  ? "border-2 border-accent bg-accent-subtle text-accent-hover"
                   : reachable
                     ? "border-border bg-surface text-fg-muted"
                     : "border-border bg-surface text-fg-subtle",
@@ -83,7 +83,7 @@ export function Stepper({
             {reachable && !isCurrent ? (
               <Link
                 to={`/migrations/${migrationId}/${s.path}`}
-                className="relative z-10 flex flex-col items-center gap-2 rounded-md px-1 hover:opacity-80"
+                className="relative z-10 flex flex-col items-center gap-2 rounded-md px-1 hover:underline"
               >
                 {inner}
               </Link>

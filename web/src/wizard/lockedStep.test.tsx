@@ -1,0 +1,36 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fakeEventSource } from "../test/fakeEventSource";
+import { m365, openStep, ready, workmail } from "../test/wizard";
+
+describe("a step of a job that takes no change", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["mode", "from-to", "connect/from", "connect/to", "scope"])("%s shows its values, locked, and leads on", async (step) => {
+    fakeEventSource();
+    const page = await openStep(step, { ...ready, status: "Running" });
+    expect(screen.getByText(/^This migration has started/)).toBeInTheDocument();
+    for (const control of page.container.querySelectorAll("fieldset input, fieldset select, fieldset textarea, fieldset button")) {
+      expect(control).toBeDisabled();
+    }
+    await userEvent.click(screen.getByRole("link", { name: "See where it is now" }));
+    await waitFor(() => expect(page.step()).toBe("run"));
+  });
+
+  it("does not ask for a password that nobody can type", async () => {
+    await openStep("connect/from", { ...ready, status: "Completed", connections: { from: { ...workmail, hasSecret: false }, to: m365 } });
+    expect(screen.getByLabelText("Password")).toBeDisabled();
+    expect(screen.queryByText(/Type it again|Test the connection/)).not.toBeInTheDocument();
+  });
+
+  it("is open for a draft and for a plan that waits", async () => {
+    const page = await openStep("scope", { ...ready, status: "AwaitingApproval" });
+    expect(screen.queryByText(/^This migration has started/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+    page.unmount();
+    await openStep("scope", { ...ready, status: "PreFlight" });
+    expect(screen.getByText(/^The folders are being scanned/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Exclude folders")).toBeDisabled();
+  });
+});

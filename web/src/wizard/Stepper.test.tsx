@@ -19,7 +19,7 @@ describe("Stepper", () => {
         <Stepper current={0} maxReached={0} migrationId="m1" steps={stepsFor("reconcile")} mode="reconcile" />
       </MemoryRouter>,
     );
-    expect(screen.getByText("Reconcile / repair")).toBeInTheDocument();
+    expect(screen.getByText("Check and repair")).toBeInTheDocument();
     // Reconcile omits the Review & plan step.
     expect(screen.queryByText("Review & plan")).not.toBeInTheDocument();
   });

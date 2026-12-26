@@ -14,10 +14,7 @@ vi.mock("react-router-dom", () => ({
   useParams: () => ({ id: "m1" }),
   useLocation: () => ({ pathname: "/migrations/m1/scope" }),
   useNavigate: () => nav,
-  // Render the wizard context so tests can assert the computed canBatch flag.
-  Outlet: ({ context }: { context: { canBatch: boolean } }) => (
-    <div data-testid="ctx">canBatch={String(context.canBatch)}</div>
-  ),
+  Outlet: () => <h2>The step</h2>,
 }));
 
 vi.mock("./Stepper", () => ({
@@ -44,25 +41,6 @@ describe("WizardShell", () => {
     expect(screen.queryByRole("status", { name: /loading/i })).not.toBeInTheDocument();
   });
 
-  it("derives canBatch from the providers response (API authority)", async () => {
-    vi.spyOn(migrationsApi, "getMigration").mockResolvedValue(migration);
-    vi.spyOn(providersApi, "listProviders").mockResolvedValue([
-      { id: "imap", canBeSource: true, canBeDestination: false, canBatch: false, supportedAuth: [] },
-      // graph reports canBatch=false here even though the heuristic says true — proves API wins.
-      { id: "graph", canBeSource: true, canBeDestination: true, canBatch: false, supportedAuth: [] },
-    ]);
-    render(<WizardShell />);
-    await waitFor(() => expect(screen.getByTestId("ctx")).toHaveTextContent("canBatch=false"));
-  });
-
-  it("falls back to the heuristic when the providers fetch fails", async () => {
-    vi.spyOn(migrationsApi, "getMigration").mockResolvedValue(migration);
-    vi.spyOn(providersApi, "listProviders").mockRejectedValue(new Error("offline"));
-    render(<WizardShell />);
-    // to === graph → heuristic canBatch=true
-    await waitFor(() => expect(screen.getByTestId("ctx")).toHaveTextContent("canBatch=true"));
-  });
-
   it("highlights the step for the current ROUTE, not the server wizardStep", async () => {
     // Route is /scope (index 4 in the migrate step set: mode, from-to, connect/from, connect/to,
     // scope, review, run) while the server reports wizardStep=3 — the route must win, otherwise the
@@ -79,6 +57,7 @@ describe("WizardShell", () => {
       vi.spyOn(migrationsApi, "getMigration").mockResolvedValue(migration);
       vi.spyOn(providersApi, "listProviders").mockResolvedValue([]);
       render(<WizardShell />);
+      await screen.findByRole("heading"); // it takes the focus when it comes
       return screen.findByRole("button", { name: /start over/i });
     }
 

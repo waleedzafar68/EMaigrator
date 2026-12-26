@@ -1,17 +1,18 @@
 import { AlertTriangle, ChevronRight } from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import type { Explained } from "../api/types";
 
 export interface ErrorAlertProps {
   message: string;
   /** What is wrong with each field that the page does not mark itself, by its name in the request. */
   fields?: Record<string, string[]>;
-  helpLabel?: string;
-  helpHref?: string;
   technicalDetail?: string | null;
   traceId?: string | null;
+  /** What to do next, below the message. */
+  children?: ReactNode;
 }
 
-export function ErrorAlert({ message, fields = {}, helpLabel, helpHref, technicalDetail, traceId }: ErrorAlertProps) {
+export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, children }: ErrorAlertProps) {
   const [open, setOpen] = useState(false);
   const reasons = Object.entries(fields).flatMap(([name, texts]) => {
     const words = name.replace(/^.*\./, "").replace(/[A-Z]/g, " $&").toLowerCase();
@@ -22,14 +23,14 @@ export function ErrorAlert({ message, fields = {}, helpLabel, helpHref, technica
     <div role="alert" tabIndex={-1} className="rounded-[6px] border border-[color:var(--throttled-line)] bg-[color:var(--throttled-bg)] p-3 text-sm">
       <div className="flex items-start gap-2">
         <AlertTriangle size={16} className="mt-0.5 shrink-0 text-throttled" aria-hidden />
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
           <p className="text-fg">{message}</p>
           {reasons.length ? (
             <ul className="list-disc space-y-0.5 pl-4 text-fg">
               {reasons.map((reason, i) => <li key={i} className="first-letter:uppercase">{reason}</li>)}
             </ul>
           ) : null}
-          {helpHref ? <a href={helpHref} className="text-accent">{helpLabel ?? "Learn more"}</a> : null}
+          {children}
           {hasTech ? (
             <div>
               <button
@@ -42,7 +43,7 @@ export function ErrorAlert({ message, fields = {}, helpLabel, helpHref, technica
                 Technical details
               </button>
               {open ? (
-                <pre className="mono mt-1 whitespace-pre-wrap rounded bg-surface-2 p-2 text-fg-muted">
+                <pre className="mono mt-1 whitespace-pre-wrap rounded bg-surface-2 p-2 text-fg">
                   {technicalDetail}
                   {traceId ? `\ntrace: ${traceId}` : ""}
                 </pre>
@@ -52,5 +53,21 @@ export function ErrorAlert({ message, fields = {}, helpLabel, helpHref, technica
         </div>
       </div>
     </div>
+  );
+}
+
+export const HelpLink = ({ href, children }: { href: string; children: ReactNode }) => (
+  <a href={href} target="_blank" rel="noreferrer" className="text-sm text-accent-hover underline">{children} (new tab)</a>
+);
+
+/** What a mail server refused, and what to do about it. `guide` when the server names no page for it. */
+export function ExplainedAlert({ error, guide, children }: { error: Explained; guide?: string; children?: ReactNode }) {
+  const href = error.helpUrl ?? guide;
+  return (
+    <ErrorAlert message={error.diagnosis} technicalDetail={`${error.code} ${error.detail}`}>
+      <p>{error.suggestion}</p>
+      {href ? <HelpLink href={href}>Read the guide</HelpLink> : null}
+      {children}
+    </ErrorAlert>
   );
 }

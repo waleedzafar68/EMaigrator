@@ -1,3 +1,7 @@
+/** "1 folder", "3,201 folders", "2 mailboxes" */
+export const count = (n: number, thing: string) =>
+  `${n.toLocaleString()} ${thing}${n === 1 ? "" : thing.endsWith("x") ? "es" : "s"}`;
+
 export function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
@@ -7,6 +11,7 @@ export function formatBytes(bytes: number): string {
 
 export function formatDuration(seconds: number): string {
   const mins = Math.round(seconds / 60);
+  if (mins < 1) return "less than a minute";
   if (mins < 60) return `~${mins} min`;
   const h = Math.floor(mins / 60);
   const m = mins % 60;

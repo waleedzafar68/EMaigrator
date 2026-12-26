@@ -3,6 +3,7 @@ import { Check, Eye, EyeOff } from "lucide-react";
 import type { ApiError } from "../api/client";
 import type { ErrorCode } from "../api/types";
 import { useAction } from "../lib/useAction";
+import { cn } from "../lib/utils";
 import { ErrorAlert } from "./ErrorAlert";
 import { errorAlertProps } from "./states/fromApiError";
 import { Button } from "./ui/button";
@@ -10,12 +11,33 @@ import { Input } from "./ui/input";
 
 const Wrong = createContext<Record<string, string[]>>({});
 
-/** `name` as in the request: a `Form` shows what the server says about it here. */
-export function Field({ label, hint, type, ...input }: ComponentProps<"input"> & { name: string; label: string; hint?: string }) {
+interface Labels {
+  /** As in the request: a `Form` shows what the server says about it here. */
+  name: string;
+  label: string;
+  hint?: string;
+}
+
+/** What each control says about itself and about its error. */
+function useLabels(name: string, hint?: string) {
   const id = useId();
-  const [visible, setVisible] = useState(false);
-  const errors = useContext(Wrong)[input.name];
+  const errors = useContext(Wrong)[name];
   const described = [hint && `${id}-hint`, errors && `${id}-error`].filter(Boolean).join(" ");
+  return {
+    id,
+    aria: { "aria-invalid": errors ? true : undefined, "aria-describedby": described || undefined },
+    notes: (
+      <>
+        {hint ? <p id={`${id}-hint`} className="text-xs text-fg-muted">{hint}</p> : null}
+        {errors ? <p id={`${id}-error`} role="alert" className="text-sm text-error">{errors.join(" ")}</p> : null}
+      </>
+    ),
+  };
+}
+
+export function Field({ label, hint, type, ...input }: ComponentProps<"input"> & Labels) {
+  const [visible, setVisible] = useState(false);
+  const { id, aria, notes } = useLabels(input.name, hint);
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-sm font-medium">{label}</label>
@@ -25,8 +47,7 @@ export function Field({ label, hint, type, ...input }: ComponentProps<"input"> &
           type={visible ? "text" : type}
           required
           spellCheck={false}
-          aria-invalid={errors ? true : undefined}
-          aria-describedby={described || undefined}
+          {...aria}
           {...input}
           className={type === "password" ? "pr-10" : undefined}
         />
@@ -41,9 +62,69 @@ export function Field({ label, hint, type, ...input }: ComponentProps<"input"> &
           </button>
         ) : null}
       </div>
-      {hint ? <p id={`${id}-hint`} className="text-xs text-fg-muted">{hint}</p> : null}
-      {errors ? <p id={`${id}-error`} role="alert" className="text-sm text-error">{errors.join(" ")}</p> : null}
+      {notes}
     </div>
+  );
+}
+
+const box =
+  "block w-full rounded-md border border-input bg-bg px-3 text-sm shadow-xs outline-none transition-[color,box-shadow] "
+  + "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive";
+
+export function SelectField({ label, hint, options, ...select }: ComponentProps<"select"> & Labels & { options: [value: string, text: string][] }) {
+  const { id, aria, notes } = useLabels(select.name, hint);
+  return (
+    <div className="space-y-1.5">
+      <label htmlFor={id} className="text-sm font-medium">{label}</label>
+      <select id={id} {...aria} {...select} className={`${box} h-9`}>
+        {options.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+      </select>
+      {notes}
+    </div>
+  );
+}
+
+export function AreaField({ label, hint, ...area }: ComponentProps<"textarea"> & Labels) {
+  const { id, aria, notes } = useLabels(area.name, hint);
+  return (
+    <div className="space-y-1.5">
+      <label htmlFor={id} className="text-sm font-medium">{label}</label>
+      <textarea id={id} rows={3} spellCheck={false} {...aria} {...area} className={`${box} mono py-2`} />
+      {notes}
+    </div>
+  );
+}
+
+export interface Choice<T extends string> { value: T; title: string; text?: string; disabled?: boolean }
+
+/** One of few, each on a card of its own. */
+export function Choices<T extends string>({ name, label, choices, value, onChange }: Labels & {
+  choices: Choice<T>[]; value: T | null; onChange: (value: T) => void;
+}) {
+  const { aria, notes } = useLabels(name);
+  return (
+    <fieldset role="radiogroup" tabIndex={-1} {...aria} className="min-w-0 space-y-2 outline-none">
+      <legend className="mb-1.5 text-sm font-medium">{label}</legend>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {choices.map((choice) => (
+          <label
+            key={choice.value}
+            className="group flex items-start gap-2.5 rounded-[var(--radius)] border border-input p-3 has-checked:border-accent has-checked:bg-accent-subtle has-checked:ring-1 has-checked:ring-accent has-enabled:cursor-pointer has-enabled:not-has-checked:hover:bg-surface-2"
+          >
+            <input
+              type="radio" name={name} value={choice.value} disabled={choice.disabled} required
+              checked={value === choice.value} onChange={() => onChange(choice.value)}
+              className="mt-0.5 size-4 shrink-0 accent-accent-hover"
+            />
+            <span className="min-w-0">
+              <span className="block text-sm font-medium group-has-disabled:text-fg-muted">{choice.title}</span>
+              {choice.text ? <span className="block text-xs text-fg-muted group-has-checked:text-fg">{choice.text}</span> : null}
+            </span>
+          </label>
+        ))}
+      </div>
+      {notes}
+    </fieldset>
   );
 }
 
@@ -71,13 +152,18 @@ export interface FormProps<T> {
   /** In place of the server's text. */
   texts?: Partial<Record<ErrorCode, string>>;
   notice?: string;
+  /** What leads on from a refusal, below its text. */
+  wayOut?: (error: ApiError) => ReactNode;
+  /** On the button while it works. */
+  waiting?: string;
+  button?: ComponentProps<typeof Button>;
   children: ReactNode;
 }
 
 const focus = (element: HTMLElement | null) => element?.focus();
 
 /** Sends its fields. After a refusal the focus goes to the first wrong field, else to the message; and to a `notice`. */
-export function Form<T>({ submit, work, done, texts = {}, notice, children }: FormProps<T>) {
+export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", button, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
   const form = useRef<HTMLFormElement>(null);
   const [sent, setSent] = useState<string[]>([]);
@@ -103,7 +189,9 @@ export function Form<T>({ submit, work, done, texts = {}, notice, children }: Fo
   return (
     <form ref={form} onSubmit={onSubmit} className="space-y-4">
       {error && !isMarked ? (
-        <ErrorAlert {...(text ? { message: text } : errorAlertProps(error))} fields={Object.fromEntries(elsewhere)} />
+        <ErrorAlert {...(text ? { message: text } : errorAlertProps(error))} fields={Object.fromEntries(elsewhere)}>
+          {wayOut?.(error)}
+        </ErrorAlert>
       ) : null}
       {notice && !busy && !error ? (
         <p role="status" ref={focus} tabIndex={-1} className="flex items-start gap-2 rounded-[var(--radius)] border border-success-line bg-success-bg p-3 text-sm">
@@ -112,8 +200,8 @@ export function Form<T>({ submit, work, done, texts = {}, notice, children }: Fo
         </p>
       ) : null}
       <Wrong value={wrong}>{children}</Wrong>
-      <Button type="submit" size="lg" aria-disabled={busy} className="w-full aria-disabled:opacity-50">
-        {busy ? "Please wait…" : submit}
+      <Button type="submit" size="lg" aria-disabled={busy} {...button} className={cn("w-full aria-disabled:opacity-50", button?.className)}>
+        {busy ? waiting : submit}
       </Button>
     </form>
   );

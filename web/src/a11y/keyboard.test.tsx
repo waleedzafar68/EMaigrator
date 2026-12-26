@@ -1,15 +1,15 @@
-import { render } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
-import { StepFromTo } from "../wizard/StepFromTo";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openStep } from "../test/wizard";
 
-vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn(), useOutletContext: () => ({ migration: { id: "m1" } }) }));
-vi.mock("../wizard/useDraft", () => ({ useDraft: () => ({ saveEndpoints: vi.fn(), migration: { id: "m1" } }) }));
+describe("keyboard nav in the wizard", () => {
+  afterEach(() => vi.unstubAllGlobals());
 
-describe("keyboard nav on From & To", () => {
-  it("tabs to the provider radios", async () => {
-    render(<StepFromTo />);
+  it("starts at the heading of the step, so that Tab leads to its first field", async () => {
+    await openStep("from-to", {});
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
     await userEvent.tab();
-    expect(document.activeElement?.getAttribute("role")).toBe("radio");
+    expect(screen.getAllByRole("radio")[0]).toHaveFocus();
   });
 });

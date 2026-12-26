@@ -1,6 +1,6 @@
 import type { ProviderId } from "../api/types";
 
-const NAME: Record<ProviderId, string> = { imap: "WorkMail", graph: "Microsoft 365", gmail: "Google" };
+const NAME: Record<ProviderId, string> = { imap: "WorkMail or IMAP", graph: "Microsoft 365", gmail: "Google" };
 
 export function providerName(p: ProviderId | null): string {
   return p ? NAME[p] : "—";
