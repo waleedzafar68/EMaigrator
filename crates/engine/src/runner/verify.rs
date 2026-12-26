@@ -287,10 +287,9 @@ async fn save(unit: &Unit<'_>, checked: &Checked) -> R<()> {
         number(checked.source_count),
         number(checked.migrated - checked.lost.len()),
         number(missing),
-        hold.run_no()
+        hold.run_no(),
+        checked.since
     );
     hold.db(save.execute(&mut *tx)).await?;
-    let date = sqlx::query_file!("src/sql/date_verify.sql", checked.folder, checked.since);
-    hold.db(date.execute(&mut *tx)).await?;
     hold.db(tx.commit()).await
 }
