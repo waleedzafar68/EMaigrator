@@ -3,7 +3,7 @@ import { useState } from "react";
 
 export interface ErrorAlertProps {
   message: string;
-  /** What is wrong with each field of the request. */
+  /** What is wrong with each field that the page does not mark itself, by its name in the request. */
   fields?: Record<string, string[]>;
   helpLabel?: string;
   helpHref?: string;
@@ -13,17 +13,20 @@ export interface ErrorAlertProps {
 
 export function ErrorAlert({ message, fields = {}, helpLabel, helpHref, technicalDetail, traceId }: ErrorAlertProps) {
   const [open, setOpen] = useState(false);
-  const reasons = Object.values(fields).flat();
+  const reasons = Object.entries(fields).flatMap(([name, texts]) => {
+    const words = name.replace(/^.*\./, "").replace(/[A-Z]/g, " $&").toLowerCase();
+    return texts.map((text) => `${words}: ${text}`);
+  });
   const hasTech = Boolean(technicalDetail || traceId);
   return (
-    <div role="alert" className="rounded-[6px] border border-[color:var(--throttled-line)] bg-[color:var(--throttled-bg)] p-3 text-sm">
+    <div role="alert" tabIndex={-1} className="rounded-[6px] border border-[color:var(--throttled-line)] bg-[color:var(--throttled-bg)] p-3 text-sm">
       <div className="flex items-start gap-2">
-        <AlertTriangle size={16} className="mt-0.5 text-throttled" aria-hidden />
+        <AlertTriangle size={16} className="mt-0.5 shrink-0 text-throttled" aria-hidden />
         <div className="space-y-1">
           <p className="text-fg">{message}</p>
           {reasons.length ? (
             <ul className="list-disc space-y-0.5 pl-4 text-fg">
-              {reasons.map((reason, i) => <li key={i}>{reason}</li>)}
+              {reasons.map((reason, i) => <li key={i} className="first-letter:uppercase">{reason}</li>)}
             </ul>
           ) : null}
           {helpHref ? <a href={helpHref} className="text-accent">{helpLabel ?? "Learn more"}</a> : null}

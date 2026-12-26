@@ -2,7 +2,10 @@ import { createBrowserRouter } from "react-router-dom";
 import { setUnauthorizedHandler } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { Dashboard } from "../routes/Dashboard";
+import { Invite } from "../routes/Invite";
 import { Login } from "../routes/Login";
+import { Register } from "../routes/Register";
+import { Reset } from "../routes/Reset";
 import { Results } from "../routes/Results";
 import { ResumeStep } from "../wizard/ResumeStep";
 import { NewMigrationRedirect, WizardShell } from "../wizard/WizardShell";
@@ -16,6 +19,8 @@ import { RouteError } from "./RouteError";
 
 export const router = createBrowserRouter([
   { path: "/login", element: <Login />, errorElement: <RouteError /> },
+  { path: "/register", element: <Register />, errorElement: <RouteError /> },
+  { path: "/reset", element: <Reset />, errorElement: <RouteError /> },
   {
     path: "/",
     element: <AppShell />,
@@ -26,6 +31,7 @@ export const router = createBrowserRouter([
         errorElement: <RouteError />,
         children: [
           { index: true, element: <Dashboard /> },
+          { path: "invite", element: <Invite /> },
           { path: "migrations/new", element: <NewMigrationRedirect /> },
           {
             path: "migrations/:id",
@@ -47,9 +53,9 @@ export const router = createBrowserRouter([
   },
 ]);
 
-// Any API 401 sends the user to the login page (unless they're already there — e.g. a failed login).
+// Any 401 leads to sign-in, but not away from a page that needs no session, for example after a wrong password.
 setUnauthorizedHandler(() => {
-  if (router.state.location.pathname !== "/login") {
-    void router.navigate("/login");
+  if (!/^\/(login|register|reset)\/?$/i.test(router.state.location.pathname)) {
+    void router.navigate("/login", { replace: true });
   }
 });

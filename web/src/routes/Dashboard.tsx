@@ -136,7 +136,7 @@ export function Dashboard() {
                 className="relative flex flex-col gap-3 overflow-hidden rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm transition-colors hover:border-border-strong"
               >
                 <span aria-hidden className={`absolute inset-y-0 left-0 w-1 ${ACCENT_BAR[chip]}`} />
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
                   <div className="min-w-0">
                     <ProviderRoute from={m.from} to={m.to} />
                     <div className="mt-1 text-sm text-fg-muted">
@@ -171,8 +171,8 @@ export function Dashboard() {
           {items.map((m) => {
             const a = actionFor(m);
             return (
-              <li key={m.id} className="flex items-center justify-between gap-4 px-4 py-3">
-                <div className="min-w-0 flex-1">
+              <li key={m.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">
+                <div className="min-w-0 basis-full md:flex-1 md:basis-0">
                   <ProviderRoute from={m.from} to={m.to} />
                   <div className="text-sm text-fg-muted">
                     {m.mailboxCount} mailboxes

@@ -25,5 +25,7 @@ describe("AuditTable", () => {
     render(<AuditTable entries={all.map((status, i) => ({ ...entry, id: String(i), status }))} />);
     expect(screen.getAllByText("Archive/2024")).toHaveLength(5);
     for (const status of all) expect(screen.getByText(status.toLowerCase())).toBeInTheDocument();
+    // On a narrow screen it scrolls by itself, also by keyboard.
+    expect(screen.getByRole("region", { name: "Audit log" })).toHaveAttribute("tabindex", "0");
   });
 });

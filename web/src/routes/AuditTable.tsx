@@ -30,7 +30,7 @@ export function AuditTable({ entries }: { entries: AuditEntry[] }) {
     );
   }
   return (
-    <div className="overflow-x-auto rounded-[var(--radius)] border border-border">
+    <div role="region" aria-label="Audit log" tabIndex={0} className="overflow-x-auto rounded-[var(--radius)] border border-border">
       <table className="w-full text-sm">
         <thead>
           <tr className="border-b border-border bg-surface text-left text-xs font-medium tracking-wide text-fg-muted uppercase">

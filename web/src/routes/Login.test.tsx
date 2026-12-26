@@ -1,36 +1,97 @@
-import { render, screen } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
-import * as auth from "../api/auth";
-import { ApiError } from "../api/client";
-import { Login } from "./Login";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { router } from "../app/router";
+import { admin, fakeServer, json, open, refusal } from "../test/app";
 
-const nav = vi.fn();
-vi.mock("react-router-dom", () => ({ useNavigate: () => nav }));
+const signIn = () => userEvent.click(screen.getByRole("button", { name: "Sign in" }));
 
-afterEach(() => vi.restoreAllMocks());
+async function fill() {
+  await userEvent.type(screen.getByLabelText("Email"), "admin@example.com");
+  await userEvent.type(screen.getByLabelText("Password"), "wrong");
+}
 
-it("registers with a code, which signs in, and shows what the server refuses", async () => {
-  const login = vi.spyOn(auth, "login");
-  const register = vi.spyOn(auth, "register").mockRejectedValueOnce(
-    new ApiError(400, "Check the highlighted fields.", { fields: { password: ["This password is too common."] } }),
-  );
-  render(<Login />);
-  await userEvent.click(screen.getByRole("button", { name: "Create one" }));
-  await userEvent.type(screen.getByLabelText("Setup or invite code"), "c0de");
-  await userEvent.type(screen.getByLabelText("Email"), "a@example.com");
-  await userEvent.type(screen.getByLabelText("Password"), "long enough 1");
-  await userEvent.click(screen.getByRole("button", { name: "Create account" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Check the highlighted fields. This password is too common.",
-  );
-  expect(nav).not.toHaveBeenCalled();
+describe("Login", () => {
+  afterEach(() => vi.unstubAllGlobals());
 
-  register.mockResolvedValue({ id: "u1", tenantId: "t1", email: "a@example.com", isAdmin: true });
-  await userEvent.click(screen.getByRole("button", { name: "Create account" }));
-  expect(register).toHaveBeenLastCalledWith({
-    code: "c0de", email: "a@example.com", password: "long enough 1", organizationName: "",
+  it("signs in once for a double click, and leads to the dashboard", async () => {
+    let answer: (response: Response) => void;
+    const fetch = vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; }));
+    vi.stubGlobal("fetch", fetch);
+    await open("/login");
+    await fill();
+    const button = screen.getByRole("button", { name: "Sign in" });
+    await userEvent.dblClick(button);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveFocus();
+    answer!(json(200, admin));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(router.state.historyAction).toBe("REPLACE");
   });
-  expect(login).not.toHaveBeenCalled();
-  expect(nav).toHaveBeenCalledWith("/", { replace: true });
+
+  it("says that a sign-in is wrong, and keeps the email", async () => {
+    fakeServer({ "POST /auth/login": () => refusal(401, "INVALID_CREDENTIALS", "The email address or the password is wrong.") });
+    await open("/login");
+    await fill();
+    await signIn();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/^Wrong email or password\.$/);
+    expect(alert).toHaveFocus();
+    expect(router.state.location.pathname).toBe("/login");
+    expect(screen.getByLabelText("Email")).toHaveValue("admin@example.com");
+  });
+
+  it.each([
+    ["42", "Too many tries. Wait 42 seconds."],
+    ["1", "Too many tries. Wait 1 second."],
+    [null, "Too many tries. Wait a moment, then try again."],
+  ])("says how long to wait: Retry-After %s", async (wait, text) => {
+    const headers = wait ? { "Retry-After": wait } : undefined;
+    fakeServer({ "POST /auth/login": () => refusal(429, "RATE_LIMITED", "Limited.", undefined, headers) });
+    await open("/login");
+    await fill();
+    await signIn();
+    expect((await screen.findByRole("alert")).textContent).toBe(text);
+  });
+
+  it("shows the trace id of an error of the server", async () => {
+    const text = "Something went wrong on the server. Quote the trace id when you report it.";
+    fakeServer({ "POST /auth/login": () => refusal(500, "INTERNAL", text) });
+    await open("/login");
+    await fill();
+    await signIn();
+    expect(await screen.findByRole("alert")).toHaveTextContent(text);
+    await userEvent.click(screen.getByRole("button", { name: "Technical details" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("trace: 4f9c21a8");
+  });
+
+  it("names a field that the page does not have", async () => {
+    const fields = { email: ["Not an address."], deviceName: ["Too long."] };
+    fakeServer({ "POST /auth/login": () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", fields) });
+    await open("/login");
+    await fill();
+    await signIn();
+    expect(await screen.findByText("device name: Too long.")).toBeInTheDocument();
+    expect(screen.getAllByText(/Not an address\./)).toHaveLength(1);
+    expect(screen.getByLabelText("Email")).toHaveFocus();
+  });
+
+  it("leads to the reset and to the first admin", async () => {
+    fakeServer({});
+    await open("/login");
+    expect(screen.getByRole("link", { name: "Forgot password?" })).toHaveAttribute("href", "/reset");
+    expect(screen.getByRole("link", { name: "New installation? Enter the setup code" })).toHaveAttribute("href", "/register");
+  });
+
+  it("has fields that a password manager knows, and shows the password on demand", async () => {
+    fakeServer({});
+    await open("/login");
+    const password = screen.getByLabelText("Password");
+    expect(screen.getByLabelText("Email")).toHaveAttribute("autocomplete", "username");
+    expect(password).toHaveAttribute("autocomplete", "current-password");
+    expect(password).toHaveAttribute("type", "password");
+    await userEvent.click(screen.getByRole("button", { name: "Show value" }));
+    expect(password).toHaveAttribute("type", "text");
+  });
 });

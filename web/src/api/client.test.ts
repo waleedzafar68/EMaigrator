@@ -48,7 +48,7 @@ describe("apiFetch", () => {
     });
     render(createElement(ErrorAlert, errorAlertProps(refused)));
     expect(screen.getByRole("alert")).toHaveTextContent("The file has mistakes.");
-    expect(screen.getByRole("listitem")).toHaveTextContent(row);
+    expect(screen.getByRole("listitem")).toHaveTextContent(`pairs: ${row}`);
     await userEvent.click(screen.getByRole("button", { name: "Technical details" }));
     expect(screen.getByRole("alert")).toHaveTextContent("4f9c21a8");
 

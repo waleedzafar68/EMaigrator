@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as auth from "../api/auth";
 import { ApiError, apiFetch } from "../api/client";
 import * as api from "../api/migrations";
 import * as providers from "../api/providers";
@@ -10,6 +11,7 @@ import { fakeEventSource } from "../test/fakeEventSource";
 import { aMigration } from "../test/fixtures";
 import { router } from "./router";
 
+vi.mock("../api/auth");
 vi.mock("../api/migrations");
 vi.mock("../api/providers");
 
@@ -26,7 +28,8 @@ function connection(change?: Partial<ConnectionView>): ConnectionView {
 describe("router", () => {
   beforeEach(() => {
     fakeEventSource();
-    // The steps ask for more than this test is about.
+    // The frame and the steps ask for more than this test is about.
+    vi.mocked(auth.getMe).mockImplementation(never);
     vi.mocked(api.startPreflight).mockImplementation(never);
     vi.mocked(api.getResults).mockImplementation(never);
     vi.mocked(api.getAudit).mockImplementation(never);
@@ -136,15 +139,18 @@ describe("router", () => {
     });
   });
 
-  it("leads to sign-in after a 401, and stays there", async () => {
+  it.each(["/login", "/register", "/reset"])("leads to sign-in after a 401, and leaves a person alone at %s", async (address) => {
     vi.stubGlobal("fetch", () => Promise.resolve(new Response("{}", { status: 401 })));
     render(<RouterProvider router={router} />);
     await act(() => router.navigate("/"));
     await act(() => expect(apiFetch("/x")).rejects.toMatchObject({ status: 401 }));
     expect(router.state.location.pathname).toBe("/login");
+    // Back must not lead to the page that needs a session, which would lead here again.
+    expect(router.state.historyAction).toBe("REPLACE");
+    await act(() => router.navigate(address));
     const { key } = router.state.location;
     await act(() => expect(apiFetch("/x")).rejects.toMatchObject({ status: 401 }));
-    expect(router.state.location.key).toBe(key);
+    expect(router.state.location).toMatchObject({ pathname: address, key });
   });
 
   it("shows a page that breaks as an error, inside the frame of the app", async () => {
