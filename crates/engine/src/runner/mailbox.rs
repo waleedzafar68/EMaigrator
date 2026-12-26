@@ -3,7 +3,7 @@
 //! A `MailError` that leaves a step ends the whole claim, and its class alone says how: see `run`.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -30,7 +30,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Engine, LeaseGuard, Rate, Timing, retry_wait, server_away, sql_state};
+use super::{
+    Engine, LeaseGuard, Rate, Timing, retry_wait, server_away, sql_state, verify::verify_mailbox,
+};
 use crate::{
     Counts, SecretError, Store, StoreError,
     control::{self, End, Ended, lowercase, ring},
@@ -148,30 +150,30 @@ struct Shown {
     throttled_until: Option<OffsetDateTime>,
 }
 
-struct Progress {
+pub(super) struct Progress {
     counts: Counts,
     rate: Rate,
-    folder: Option<FolderPath>,
+    pub(super) folder: Option<FolderPath>,
     throttled_until: Option<OffsetDateTime>,
 }
 
 /// One claimed mailbox before its ends are open: the lease, the reasons to stop, and the progress.
 pub(super) struct Hold {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     lease: Leased,
-    mailbox: Uuid,
+    pub(super) mailbox: Uuid,
     stop: CancellationToken,
     /// The first error that ends this claim. Messages in progress end first, no new one begins.
     halted: OnceLock<MailError>,
     /// When the wish of the user was last read.
     asked: Mutex<Instant>,
-    progress: Mutex<Progress>,
+    pub(super) progress: Mutex<Progress>,
     /// This claim made a row Migrated.
     copied: AtomicBool,
     ended: CancellationToken,
 }
 
-fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -200,17 +202,17 @@ impl Hold {
         &self.engine.timing
     }
 
-    fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &PgPool {
         self.engine.store.pool()
     }
 
-    fn run_no(&self) -> i32 {
+    pub(super) fn run_no(&self) -> i32 {
         self.lease.run_no
     }
 
     /// Every query of a claim goes through here. The heartbeat has a connection of its own, so the
     /// lease alone does not end a query whose connection went silent.
-    fn db<T, E: Into<StoreError>>(
+    pub(super) fn db<T, E: Into<StoreError>>(
         &self,
         query: impl Future<Output = Result<T, E>>,
     ) -> impl Future<Output = R<T>> {
@@ -220,7 +222,7 @@ impl Hold {
     }
 
     /// The only way to write `ledger`, `folders` or `mailboxes`.
-    async fn fenced(&self) -> R<PgTransaction<'_>> {
+    pub(super) async fn fenced(&self) -> R<PgTransaction<'_>> {
         let tx = self.db(queue::fenced(self.pool(), &self.lease)).await?;
         tx.ok_or_else(interrupted)
     }
@@ -277,7 +279,7 @@ impl Hold {
 
     /// A request that is about no single message: a read, or a folder that is made. It may be dropped
     /// at any moment, so a pause ends it within `poll`. When it fails for the fourth time, the mailbox waits.
-    async fn call<T, F>(&self, request: impl Fn() -> F) -> R<T>
+    pub(super) async fn call<T, F>(&self, request: impl Fn() -> F) -> R<T>
     where
         F: Future<Output = R<T>>,
     {
@@ -428,21 +430,23 @@ impl Hold {
 
 /// What one claim holds: the lease, both open ends, the settings of the job.
 pub(super) struct Unit<'h> {
-    hold: &'h Hold,
-    from: Box<dyn MailSource>,
-    to: Box<dyn MailDestination>,
-    settings: JobSettings,
+    pub(super) hold: &'h Hold,
+    pub(super) from: Box<dyn MailSource>,
+    pub(super) to: Box<dyn MailDestination>,
+    /// Opens `to` once more.
+    pub(super) dest: Endpoint,
+    pub(super) settings: JobSettings,
     /// Filled by the first call of `find_moved`.
     moved: OnceCell<Entries>,
 }
 
-struct JobSettings {
+pub(super) struct JobSettings {
     tenant: TenantId,
     mode: Mode,
     to: ProviderId,
-    include: Vec<FolderPath>,
-    exclude: Vec<FolderPath>,
-    window: Window,
+    pub(super) include: Vec<FolderPath>,
+    pub(super) exclude: Vec<FolderPath>,
+    pub(super) window: Window,
     store_subjects: bool,
     source: Account,
     dest: Account,
@@ -457,9 +461,9 @@ pub(super) struct Route {
 
 /// What a destination folder holds, by migration key. `others`: the ids of the entries without a key.
 #[derive(Default)]
-struct Entries {
-    keys: HashMap<MigrationKey, DestId>,
-    others: HashSet<DestId>,
+pub(super) struct Entries {
+    pub(super) keys: HashMap<MigrationKey, DestId>,
+    pub(super) others: HashSet<DestId>,
 }
 
 async fn work(hold: &Hold) -> R<()> {
@@ -495,6 +499,7 @@ async fn work(hold: &Hold) -> R<()> {
     let unit = Unit {
         from: hold.call(|| connectors.source(&source)).await?,
         to: hold.call(|| connectors.destination(&dest)).await?,
+        dest,
         hold,
         settings,
         moved: OnceCell::new(),
@@ -503,7 +508,8 @@ async fn work(hold: &Hold) -> R<()> {
     if unit.settings.enumerated_run != Some(hold.run_no()) {
         unit.list(&mut dests).await?;
     }
-    unit.copy(&mut dests).await
+    unit.copy(&mut dests).await?;
+    verify_mailbox(&unit, &dests).await
 }
 
 async fn settings(hold: &Hold) -> R<JobSettings> {
@@ -608,12 +614,7 @@ impl Unit<'_> {
             match hold.call(|| self.list_folder(row.id, folder)).await {
                 // Only `list_messages` answers so in there.
                 Err(error) if error.class == ErrorClass::Rejected => {
-                    tracing::warn!(folder = row.id, code = %error.code, "a folder is left out");
-                    let mut tx = hold.fenced().await?;
-                    let refused = ledger::folder_refused(&mut tx, row.id, run, &error.code);
-                    hold.db(refused).await?;
-                    hold.count(&mut tx).await?;
-                    hold.db(tx.commit()).await?;
+                    self.leave_out(row.id, &error.code).await?;
                 }
                 listed => listed?,
             }
@@ -621,6 +622,17 @@ impl Unit<'_> {
         let mut tx = hold.fenced().await?;
         hold.db(ledger::mailbox_listed(&mut tx, hold.mailbox, run))
             .await?;
+        hold.db(tx.commit()).await
+    }
+
+    /// The source refuses to list this folder. The others go on.
+    pub(super) async fn leave_out(&self, folder: i64, code: &ErrorCode) -> R<()> {
+        let hold = self.hold;
+        tracing::warn!(folder, %code, "a folder is left out");
+        let mut tx = hold.fenced().await?;
+        let refused = ledger::folder_refused(&mut tx, folder, hold.run_no(), code);
+        hold.db(refused).await?;
+        hold.count(&mut tx).await?;
         hold.db(tx.commit()).await
     }
 
@@ -746,12 +758,17 @@ impl Unit<'_> {
 
 /// Steps 3 and 4: mail that is already there, and the copy.
 impl Unit<'_> {
+    pub(super) async fn folders(&self) -> R<Vec<FolderRow>> {
+        let hold = self.hold;
+        let folders =
+            async { ledger::folders(&mut *hold.pool().acquire().await?, hold.mailbox).await };
+        hold.db(folders).await
+    }
+
     async fn copy(&self, dests: &mut HashMap<i64, Folder>) -> R<()> {
         let hold = self.hold;
         lock(&hold.progress).rate = Rate::new(Instant::now());
-        let folders =
-            async { ledger::folders(&mut *hold.pool().acquire().await?, hold.mailbox).await };
-        for row in hold.db(folders).await? {
+        for row in self.folders().await? {
             self.copy_folder(row, dests).await?;
         }
         Ok(())
@@ -773,10 +790,13 @@ impl Unit<'_> {
             return Ok(());
         }
         lock(&hold.progress).folder = Some(folder.source.clone());
-        let dest = match dests.remove(&id) {
-            Some(dest) => dest,
+        let dest = match dests.entry(id) {
+            Entry::Occupied(known) => known.get().clone(),
             // An earlier claim listed the folder.
-            None => hold.call(|| self.to.ensure_folder(&folder.dest)).await?,
+            Entry::Vacant(place) => {
+                let dest = hold.call(|| self.to.ensure_folder(&folder.dest)).await?;
+                place.insert(dest).clone()
+            }
         };
         let route = Route {
             source: Folder {
@@ -793,7 +813,7 @@ impl Unit<'_> {
         let here = if route.dest.count == Some(0) {
             Entries::default()
         } else {
-            hold.call(|| self.entries(&route.dest, false)).await?
+            hold.call(|| entries(&*self.to, &route.dest, false)).await?
         };
         while let Some(last) = rows.last().map(|row| row.id) {
             self.copy_page(id, &route, &here, rows).await?;
@@ -853,39 +873,45 @@ impl Unit<'_> {
         hold.halted.get().map_or(Ok(()), |error| Err(error.clone()))
     }
 
-    /// Reads a whole destination folder. `others`: also the ids of the entries without a key.
-    async fn entries(&self, folder: &Folder, others: bool) -> R<Entries> {
-        let mut found = Entries::default();
-        let mut entries = self.to.list_entries(folder, false);
-        while let Some(entry) = entries.next().await {
-            match entry {
-                Ok(entry) => match entry.key {
-                    Some(key) => _ = found.keys.insert(key, entry.id),
-                    None if others => _ = found.others.insert(entry.id),
-                    None => {}
-                },
-                Err(error) if error.class == ErrorClass::Gone => break,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(found)
-    }
-
-    /// `entries` of every destination folder that holds mail. A draft may be half a message.
+    /// `entries` of every destination folder that may hold a message of ours.
     async fn all_entries(&self) -> R<Entries> {
         let hold = self.hold;
         let others = self.settings.mode == Mode::Reconcile;
         let mut all = Entries::default();
         for folder in hold.call(|| self.to.list_folders()).await? {
-            let holds_mail = folder.selectable && folder.count != Some(0);
-            if holds_mail && folder.role != FolderRole::Drafts {
-                let found = hold.call(|| self.entries(&folder, others)).await?;
+            if may_hold_moved(&folder) {
+                let found = hold.call(|| entries(&*self.to, &folder, others));
+                let found = found.await?;
                 all.keys.extend(found.keys);
                 all.others.extend(found.others);
             }
         }
         Ok(all)
     }
+}
+
+/// Reads a whole destination folder. `others`: also the ids of the entries without a key.
+pub(super) async fn entries(to: &dyn MailDestination, folder: &Folder, others: bool) -> R<Entries> {
+    let mut found = Entries::default();
+    let mut entries = to.list_entries(folder, false);
+    while let Some(entry) = entries.next().await {
+        match entry {
+            Ok(entry) => match entry.key {
+                Some(key) => _ = found.keys.insert(key, entry.id),
+                None if others => _ = found.others.insert(entry.id),
+                None => {}
+            },
+            // The folder vanished, and with it what was listed so far.
+            Err(error) if error.class == ErrorClass::Gone => return Ok(Entries::default()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
+}
+
+/// Whether to look here for a message that the user moved. A draft may be half a message.
+pub(super) fn may_hold_moved(folder: &Folder) -> bool {
+    folder.selectable && folder.count != Some(0) && folder.role != FolderRole::Drafts
 }
 
 /// Where the destination has this migration key or, for a done row, this id, when its own folder does not have it: the user moved the message.

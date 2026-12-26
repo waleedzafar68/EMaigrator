@@ -581,9 +581,15 @@ pub async fn end_mailbox(store: &Store, lease: &Leased, end: End<'_>) -> R<Ended
         (_, End::Failed(code)) => (None, Some((M::Failed, Some(code.clone())))),
         (_, End::Done) if !open => {
             let refused = ledger::folder_error(&mut tx, mailbox).await?;
-            let whole = counts.failed == 0 && refused.is_none();
+            let (missing, changed) = ledger::verify_result(&mut tx, mailbox).await?;
+            let whole = counts.failed == 0 && refused.is_none() && missing == 0;
             let status = if whole { M::Completed } else { M::Partial };
-            (None, Some((status, refused)))
+            let found = if missing > 0 {
+                Some("engine:missing-at-destination")
+            } else {
+                changed.then_some("engine:source-changed")
+            };
+            (None, Some((status, refused.or(found.map(ErrorCode::new)))))
         }
         (_, End::Done | End::GiveBack | End::Retry { .. }) => (None, Some((M::Cancelled, None))),
     };

@@ -1769,6 +1769,24 @@ async fn list_entries_reads_every_page() {
     assert_eq!(stream.try_next().await, Ok(None));
 }
 
+/// The user may delete a folder at any time, and that is no fault of the mailbox.
+#[tokio::test]
+async fn list_entries_of_a_deleted_folder_says_that_it_is_gone() {
+    let setup = Setup::new().await;
+    let mailbox: &dyn MailDestination = &setup.mailbox;
+    let gone = folder("AAMkGone=", FolderRole::None);
+    let mut entries = mailbox.list_entries(&gone, false);
+    let answer = entries.try_next().await;
+    assert_error(answer, "graph:404:ErrorItemNotFound", ErrorClass::Gone);
+    drop(entries);
+
+    // Any other refusal is still one.
+    setup.fake.fault("GET *", 1, Fault::Status(403));
+    let mut entries = mailbox.list_entries(&setup.to, false);
+    let error = entries.try_next().await.unwrap_err();
+    assert_ne!(error.class, ErrorClass::Gone);
+}
+
 #[tokio::test]
 async fn attachments_are_listed_past_the_first_page() {
     let setup = Setup::new().await;

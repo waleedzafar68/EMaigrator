@@ -531,7 +531,13 @@ impl GraphMailbox {
                         return Ok(Some((entry, (next, items, pages))));
                     }
                     let Some(path) = next else { return Ok(None) };
-                    let (page, _) = self.page(&path, &mut pages).await?;
+                    let page = self.page(&path, &mut pages).await;
+                    let (page, _) = page.map_err(|mut error| {
+                        if is_lost(&error) {
+                            error.class = ErrorClass::Gone;
+                        }
+                        error
+                    })?;
                     (next, items) = (page.next_link, page.value.into_iter());
                 }
             },

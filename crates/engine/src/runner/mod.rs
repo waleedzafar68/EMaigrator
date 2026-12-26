@@ -3,6 +3,7 @@
 mod lease;
 mod mailbox;
 mod preflight;
+mod verify;
 
 use std::{collections::VecDeque, future::pending, io::ErrorKind, sync::Arc, time::Duration};
 

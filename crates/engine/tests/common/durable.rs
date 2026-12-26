@@ -25,7 +25,7 @@ use uuid::Uuid;
 ///
 /// Stop points, in the order of a run: `source`, `list:<folder>`, `open:<n>`, `entry:<n>` (before the
 /// first request for message n), `drafted:<n>` (the draft exists), `noted:<n>` (the ledger has its id),
-/// `filed:<n>` (complete and in its folder).
+/// `filed:<n>` (complete and in its folder), `check:<folder>` (listed again after the copy).
 #[derive(Clone)]
 pub struct Durable {
     /// Never the pool of the `Store`.
@@ -161,7 +161,11 @@ impl MailSource for Mailbox {
         _: ListQuery,
     ) -> BoxStream<'a, Result<ListItem, MailError>> {
         let listed = async move {
-            self.ends.stop(&format!("list:{}", folder.native)).await;
+            let step = "select case when bool_and(enumerated_run = 1) then 'check' else 'list' end
+                        from mailboxes";
+            let step = sqlx::query_scalar::<_, String>(step).fetch_one(&self.ends.pool);
+            let step = step.await.unwrap();
+            self.ends.stop(&format!("{step}:{}", folder.native)).await;
             let numbers = self.ends.numbers(&folder.native);
             let twin = *numbers.start() + 1;
             stream::iter(numbers).map(move |n| {

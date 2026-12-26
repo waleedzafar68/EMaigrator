@@ -397,6 +397,38 @@ async fn a_second_run_copies_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_check_finds_what_the_user_moved_and_names_what_is_lost() {
+    for lost in [false, true] {
+        let fakes = fakes().await;
+        lead_mailbox(&fakes);
+        let now = Fault::Delay(Duration::ZERO);
+        fakes.graph.fault("POST /move", 19, now);
+        // The user acts while the last message is on its way, so after the copy and before the check.
+        let held = Fault::Delay(Duration::from_secs(5));
+        fakes.graph.fault("POST /move", 1, held);
+        let running = start(&fakes, &["run"], &[]);
+        until(async || sent(&fakes, "POST", "/move") == 20).await;
+        let inbox = fakes.graph.folder(NEW, &["Inbox"]);
+        // One goes to a folder that was not there, and one to a folder that was empty.
+        fakes.graph.move_message(NEW, &inbox[0].id, &["New"]);
+        fakes.graph.move_message(NEW, &inbox[1].id, &["Junk Email"]);
+        if lost {
+            fakes.graph.remove(NEW, &["Inbox"], &inbox[2].id);
+        }
+        let (exit, code, numbers) = if lost {
+            (6, "engine:missing-at-destination", "20 19 1")
+        } else {
+            (0, "", "20 20 0")
+        };
+        running.end().exits(exit);
+        let stored = "select coalesce(error_code, '') from mailboxes";
+        assert_eq!(fakes.sql(stored).await, code);
+        let sums = "select concat_ws(' ', sum(source_count), sum(dest_found), sum(dest_missing)) from folders";
+        assert_eq!(fakes.sql(sums).await, numbers);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_body_reaches_the_database() {
     let fakes = fakes().await;
     lead_mailbox(&fakes);

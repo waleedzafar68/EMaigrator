@@ -2017,6 +2017,60 @@ async fn a_refused_folder_makes_the_mailbox_partial() {
     assert_eq!(mailbox.error_code, Some(refused));
 }
 
+/// The code is the first that fits. New mail at the source alone leaves the mailbox Completed.
+#[tokio::test]
+async fn the_check_decides_how_a_mailbox_ends() {
+    use MailboxStatus::{Completed, Partial};
+    let (refused, lost, new) = (
+        "imap:command-no",
+        "engine:missing-at-destination",
+        "engine:source-changed",
+    );
+    // A refused folder, a missing copy, new mail, a failed message.
+    for (case, status, expected) in [
+        ([false, false, false, false], Completed, None),
+        ([false, false, true, false], Completed, Some(new)),
+        ([false, true, false, false], Partial, Some(lost)),
+        ([false, true, true, false], Partial, Some(lost)),
+        ([true, true, true, true], Partial, Some(refused)),
+        ([true, false, true, false], Partial, Some(refused)),
+        ([false, false, true, true], Partial, Some(new)),
+        ([false, false, false, true], Partial, None),
+    ] {
+        let db = db().await;
+        let job = approved(&db, &[A]).await;
+        let lease = claim(&db).await.unwrap();
+        let (_, rows) = seed(&db, &lease, 1).await;
+        migrated(&db, &lease, rows[0]).await;
+        sql(&db, "update mailboxes set status = 'Running'").await;
+        for (is_so, change) in case.into_iter().zip([
+            "update folders set error_code = 'imap:command-no'",
+            "update folders set dest_missing = 1",
+            include_str!("../src/sql/note_source_changed.sql"),
+            "update ledger set status = 'Failed', error_code = 'imap:bad-body'",
+        ]) {
+            let mailbox = db.store.mailboxes(db.me, job).await.unwrap().remove(0).id;
+            if is_so {
+                sql(&db, &change.replace("$1", &format!("'{mailbox}'"))).await;
+            }
+        }
+        let ended = end(&db, &lease, End::Done).await;
+        let how = if status == Completed {
+            JobStatus::Completed
+        } else {
+            JobStatus::Partial
+        };
+        assert_eq!(ended, closed(status, Some(how)), "{case:?}");
+        let mailbox = db.store.mailboxes(db.me, job).await.unwrap().remove(0);
+        let stored = mailbox.error_code.as_ref().map(ErrorCode::as_str);
+        assert_eq!(stored, expected, "{case:?}");
+        // A note that comes late leaves an ended mailbox as it is.
+        let note = include_str!("../src/sql/note_source_changed.sql");
+        let id = format!("'{}'", mailbox.id);
+        assert_eq!(sql(&db, &note.replace("$1", &id)).await, 0);
+    }
+}
+
 #[tokio::test]
 async fn fail_dead_closes_what_dead_work_left_open_in_this_run_only() {
     use MailboxStatus as M;

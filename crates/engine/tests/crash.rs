@@ -323,6 +323,7 @@ const STATE: &str = "select concat_ws('; ',
          else ' with an unknown id' end, ', ')
      from ledger where status = 'Writing'),
     (select 'listed: ' || count(*) from folders where enumerated_run = 1),
+    (select 'checked: ' || nullif(count(*), 0) from folders where verified_run = 1),
     (select 'mailbox ' || status || case when enumerated_run = 1 then ' and listed' else '' end
      from mailboxes),
     (select 'item ' || state || ', attempt ' || attempt from work where kind = 'mailbox'),
@@ -356,8 +357,9 @@ struct Crash {
 
 const LISTED: &str = "listed: 2; mailbox Running and listed; item leased, attempt 0; job Running";
 
-fn crashes() -> [Crash; 10] {
+fn crashes() -> [Crash; 12] {
     let copied = format!("20 Migrated; {LISTED}");
+    let checked = |folders| copied.replace("listed: 2", &format!("listed: 2; checked: {folders}"));
     let writing = |id: &str| format!("4 Migrated, 15 Pending, 1 Writing; row 5 {id}; {LISTED}");
     let crash = |at, state: String, left, by_child, writes| Crash {
         at,
@@ -403,17 +405,19 @@ fn crashes() -> [Crash; 10] {
             5,
             1,
         ),
+        crash("check:1", copied.clone(), (20, 20, 0), 20, 1),
+        crash("check:2", checked(1), (20, 20, 0), 20, 1),
         Crash {
             lock: Some("begin; select 1 from jobs for update"),
-            ..crash("lock_job", copied.clone(), (20, 20, 0), 20, 1)
+            ..crash("lock_job", checked(2), (20, 20, 0), 20, 1)
         },
         Crash {
             lock: Some("select pg_advisory_lock(42)"),
-            ..crash("commit", copied, (20, 20, 0), 20, 1)
+            ..crash("commit", checked(2), (20, 20, 0), 20, 1)
         },
         crash(
             "end",
-            "20 Migrated; listed: 2; mailbox Completed and listed; item done, attempt 0; job Completed"
+            "20 Migrated; listed: 2; checked: 2; mailbox Completed and listed; item done, attempt 0; job Completed"
                 .into(),
             (20, 20, 0),
             20,
@@ -485,8 +489,8 @@ async fn crash_and_finish(point: &str, crash: Crash) {
         idle.stop().await;
         assert_eq!(ask::<String>(&db, rows).await, before);
     }
-    // Folder 1 was listed before the kill: a worker that lists it again stops there for ever.
-    let trap = (crash.at == "list:2").then(|| "list:1".to_owned());
+    // The dead worker was done with folder 1: a worker that reads it again in this step stops there for ever.
+    let trap = crash.at.strip_suffix(":2").map(|step| format!("{step}:1"));
     let next = Durable {
         stop_at: trap,
         ..durable(&db.pool, 20)
@@ -500,6 +504,13 @@ async fn crash_and_finish(point: &str, crash: Crash) {
     let rows: i64 = ask(&db, "select count(*) from ledger").await;
     assert_eq!((rows, ask::<i64>(&db, MIGRATED).await), (20, 20), "{point}");
     assert_eq!(at_home(&db).await, [12, 8], "{point}");
+    let numbers = "select string_agg(concat_ws(' ', source_count, dest_found, dest_missing), ', ' order by id)
+                   from folders where verified_run = 1";
+    assert_eq!(
+        ask::<String>(&db, numbers).await,
+        "12 12 0, 8 8 0",
+        "{point}"
+    );
     let writes = "select attempts from ledger where source_ref = '5'";
     assert_eq!(ask::<i32>(&db, writes).await, crash.writes, "{point}");
 }
@@ -792,6 +803,7 @@ async fn wrk_new_16_raw_count_sees_a_duplicate() {
         blind: true,
         ..durable(&db.pool, 20)
     };
-    assert_eq!(finish(&db, job, blind).await, JobStatus::Completed);
+    // It lists nothing, so the check finds none of the copies.
+    assert_eq!(finish(&db, job, blind).await, JobStatus::Partial);
     assert_eq!(totals(&db.pool).await, (21, 20, 0));
 }

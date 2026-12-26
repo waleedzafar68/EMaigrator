@@ -42,6 +42,7 @@ GMAIL_REQUEST_REFUSED: gmail:400:invalidArgument
 GMAIL_SETTINGS_INVALID: gmail:config
 SOURCE_MESSAGE_GONE: engine:source-gone imap:message-gone
 MISSING_AT_DESTINATION: engine:missing-at-destination
+SOURCE_CHANGED: engine:source-changed
 MAILBOX_GAVE_UP: engine:worker-gave-up
 SERVER_UNREACHABLE: engine:unreachable
 FOLDER_PLAN_FAILED: engine:folder-plan-failed

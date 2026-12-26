@@ -30,6 +30,7 @@ pub struct FolderRow {
     pub role: FolderRole,
     pub dest: FolderPath,
     pub enumerated_run: Option<i32>,
+    pub verified_run: Option<i32>,
     pub error: Option<ErrorCode>,
 }
 
@@ -164,6 +165,7 @@ struct FolderColumns {
     role: String,
     dest_path: JsonValue,
     enumerated_run: Option<i32>,
+    verified_run: Option<i32>,
     error_code: Option<String>,
 }
 
@@ -178,6 +180,7 @@ impl TryFrom<FolderColumns> for FolderRow {
             role: word(row.role)?,
             dest: decode(row.dest_path)?,
             enumerated_run: row.enumerated_run,
+            verified_run: row.verified_run,
             error: row.error_code.map(|code| ErrorCode::new(&code)),
         })
     }
@@ -188,7 +191,7 @@ fn without_nul(text: &str) -> String {
     text.replace('\0', "")
 }
 
-fn occurrence(stored: i32) -> sqlx::Result<u32> {
+pub(crate) fn occurrence(stored: i32) -> sqlx::Result<u32> {
     u32::try_from(stored).map_err(|error| sqlx::Error::Decode(error.into()))
 }
 
@@ -421,6 +424,18 @@ pub async fn folder_error(c: &mut PgConnection, mailbox: Uuid) -> sqlx::Result<O
         .fetch_optional(c)
         .await?;
     Ok(code.flatten().map(|code| ErrorCode::new(&code)))
+}
+
+/// What the last check of the mailbox found: how many copies are missing, and whether the source has mail that no run listed.
+pub async fn verify_result(c: &mut PgConnection, mailbox: Uuid) -> sqlx::Result<(i32, bool)> {
+    let found = sqlx::query_file!("src/sql/verify_result.sql", mailbox)
+        .fetch_one(c)
+        .await?;
+    // `coalesce` is never null, but `sqlx` cannot see that.
+    Ok((
+        found.missing.unwrap_or_default(),
+        found.source_changed.unwrap_or_default(),
+    ))
 }
 
 /// 1,000 at a time, after the row `after`.

@@ -180,7 +180,10 @@ async fn a_new_claim_lists_only_what_is_missing() {
         fake.fail(call, 1, away.clone());
     }
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
-    let journal = fake.journal();
+    let mut journal = fake.journal();
+    // After the last write each folder is read once more, for the check.
+    let last = journal.iter().rposition(|call| call.starts_with("write"));
+    journal.truncate(last.unwrap());
     let times = |name| journal.iter().filter(|call| *call == name).count();
     assert_eq!(times("source a@old.example.com"), 3);
     assert_eq!(times("list_folders"), 2);

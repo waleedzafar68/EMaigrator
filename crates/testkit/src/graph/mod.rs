@@ -285,6 +285,15 @@ impl FakeGraph {
         });
     }
 
+    /// As a person does it. Makes the folder `to` when it is not there.
+    pub fn move_message(&self, address: &str, message_id: &str, to: &[&str]) {
+        self.mailbox(address, |mailbox| {
+            let to = mailbox.ensure(to);
+            let at = sure(mailbox.position(message_id, true).ok(), "no such message");
+            sure(mailbox.move_to(at, &to).ok(), "no such folder");
+        });
+    }
+
     /// The JSON bodies of the matching requests, in order.
     pub fn json_bodies(&self, matching: &str) -> Vec<Value> {
         let state = self.shared.lock();

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare note_source_changed(uuid)\nupdate mailboxes set error_code = 'engine:source-changed' where id = $1 and status = 'Running'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "116d68e2dbade71846bc4236f352f211787562fcf040c6828fdc4c3774068364"
+}

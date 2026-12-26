@@ -11,11 +11,11 @@ use async_trait::async_trait;
 use emaigrator_connectors::{ConnectionSpec, ConnectorFactory, Endpoint, ImapTls};
 use emaigrator_core::{
     Access, Account, Attachments, Attempt, AuthMethod, DatabaseSettings, DestEntry, DestId,
-    EngineSettings, ErrorCode, Flags, Folder, FolderPath, IdentityFields, IdentityKey, Issue,
-    ItemKind, JobStatus, ListItem, ListQuery, MailDestination, MailError, MailSource, MessageMeta,
-    MigrationKey, Opened, Part, Plan, Probe, ProviderId, RawMessage, RetentionSettings, SecretMode,
-    SecretSettings, Side, SourceCaps, SourceRef, TenantId, WriteJournal, WriteRequest, Written,
-    known_role,
+    EngineSettings, ErrorClass, ErrorCode, Flags, Folder, FolderPath, IdentityFields, IdentityKey,
+    Issue, ItemKind, JobStatus, ListItem, ListQuery, MailDestination, MailError, MailSource,
+    MessageMeta, MigrationKey, Opened, Part, Plan, Probe, ProviderId, RawMessage,
+    RetentionSettings, SecretMode, SecretSettings, Side, SourceCaps, SourceRef, TenantId,
+    WriteJournal, WriteRequest, Written, known_role,
 };
 use emaigrator_engine::{
     Engine, KeyWrapper, LEASE, NewConnection, Pair, Scope, SecretError, Store, Timing, control,
@@ -394,7 +394,10 @@ struct World {
     written: Vec<(String, Flags, Vec<String>)>,
     ids: u32,
     pace: std::time::Duration,
+    after_writes: Vec<(usize, Act)>,
 }
+
+type Act = Box<dyn FnOnce(&Fake) + Send>;
 
 impl World {
     fn place(&mut self, account: &str, folder: &[&str]) -> &mut Place {
@@ -426,6 +429,13 @@ impl World {
             }
             _ => Ok(()),
         }
+    }
+}
+
+fn folder_gone() -> MailError {
+    MailError {
+        class: ErrorClass::Gone,
+        code: ErrorCode::new("imap:folder-not-found"),
     }
 }
 
@@ -499,6 +509,17 @@ impl Fake {
         self.world().place(account, folder).selectable = false;
     }
 
+    /// Makes the folder. It is listed with `selectable` false, and `list_messages` of it is `Rejected`, `imap:command-no`.
+    pub fn cannot_select(&self, account: &str, folder: &[&str]) {
+        self.put_container(account, folder);
+        let refused = MailError {
+            class: ErrorClass::Rejected,
+            code: ErrorCode::new("imap:command-no"),
+        };
+        let call = format!("list_messages {}", folder.join("/"));
+        self.fail(&call, usize::MAX, refused);
+    }
+
     /// The first message n of the folder.
     pub fn remove(&self, account: &str, folder: &[&str], n: u32) {
         self.take(account, folder, n);
@@ -526,6 +547,12 @@ impl Fake {
 
     pub fn fail(&self, call: &str, times: usize, error: MailError) {
         self.world().faults.insert(call.to_owned(), (times, error));
+    }
+
+    /// `act` runs once, inside the `count`th successful `write`, before that call returns. After the last write of a run
+    /// only the verify step is left, so a change made here is a change between the copy and the check.
+    pub fn after_writes(&self, count: usize, act: impl FnOnce(&Fake) + Send + 'static) {
+        self.world().after_writes.push((count, Box::new(act)));
     }
 
     /// The time that each item of `list_messages` takes.
@@ -577,6 +604,7 @@ impl Fake {
         Open {
             fake: self.clone(),
             account: at.mailbox.as_str().to_owned(),
+            kept: Mutex::default(),
         }
     }
 
@@ -606,6 +634,8 @@ impl Fake {
 struct Open {
     fake: Fake,
     account: String,
+    /// A destination reads its folders once, as that of Microsoft 365 does.
+    kept: Mutex<Option<Vec<Folder>>>,
 }
 
 #[async_trait]
@@ -644,7 +674,9 @@ impl Open {
 
     fn items(&self, folder: &Folder) -> Vec<Result<ListItem, MailError>> {
         let mut world = self.fake.world();
-        let place = world.native(&self.account, &folder.native).unwrap();
+        let Some(place) = world.native(&self.account, &folder.native) else {
+            return vec![Err(folder_gone())];
+        };
         let messages: Vec<_> = place.held.iter().map(|held| held.msg.clone()).collect();
         let mut items = Vec::new();
         for msg in messages {
@@ -687,16 +719,19 @@ impl Open {
         items
     }
 
-    fn entries(&self, folder: &Folder) -> Vec<DestEntry> {
+    fn entries(&self, folder: &Folder) -> Result<Vec<Result<DestEntry, MailError>>, MailError> {
         let mut world = self.fake.world();
-        let place = world.native(&self.account, &folder.native).unwrap();
+        let end = world.fault(&format!("end of list_entries {}", folder.path));
+        let place = world.native(&self.account, &folder.native);
+        let place = place.ok_or_else(folder_gone)?;
         let entry = |held: &Held| DestEntry {
             id: held.id.clone(),
             message_id: held.msg.message_id.clone(),
             key: held.key,
             attachments: Attachments::Unknown,
         };
-        place.held.iter().map(entry).collect()
+        let entries = place.held.iter().map(entry).map(Ok);
+        Ok(entries.chain(end.err().map(Err)).collect())
     }
 }
 
@@ -747,7 +782,7 @@ impl MailSource for Open {
         let found = held.find(|held| held.msg.n.to_string() == at.0);
         let msg = &found
             .ok_or_else(|| MailError {
-                class: emaigrator_core::ErrorClass::Gone,
+                class: ErrorClass::Gone,
                 code: ErrorCode::new("imap:message-gone"),
             })?
             .msg;
@@ -765,14 +800,20 @@ impl MailDestination for Open {
         self.fake
             .call("list_folders at the destination".to_owned())
             .await?;
-        Ok(self.folders())
+        let mut kept = self.kept.lock().unwrap();
+        Ok(kept.get_or_insert_with(|| self.folders()).clone())
     }
 
     async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError> {
         self.fake.call(format!("ensure_folder {path}")).await?;
         let names: Vec<_> = path.segments().iter().map(String::as_str).collect();
-        let mut world = self.fake.world();
-        Ok(world.place(&self.account, &names).folder())
+        let mut kept = self.kept.lock().unwrap();
+        let kept = kept.get_or_insert_with(|| self.folders());
+        let folder = self.fake.world().place(&self.account, &names).folder();
+        if kept.iter().all(|known| known.native != folder.native) {
+            kept.push(folder.clone());
+        }
+        Ok(folder)
     }
 
     async fn write(
@@ -818,6 +859,13 @@ impl MailDestination for Open {
         );
         world.written.push(line);
         world.fault(&format!("answer to write {}", meta.at.0))?;
+        let count = world.written.len();
+        let due = world.after_writes.extract_if(.., |(at, _)| *at == count);
+        let due: Vec<_> = due.collect();
+        drop(world);
+        for (_, act) in due {
+            act(&self.fake);
+        }
         Ok(Written::Created(id))
     }
 
@@ -828,11 +876,12 @@ impl MailDestination for Open {
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         stream::once(async move {
             let name = format!("list_entries {}", folder.path);
-            self.fake.call(name).await.map(|()| self.entries(folder))
+            self.fake.call(name).await?;
+            self.entries(folder)
         })
         .flat_map(|listed| {
             let entries = match listed {
-                Ok(entries) => entries.into_iter().map(Ok).collect(),
+                Ok(entries) => entries,
                 Err(error) => vec![Err(error)],
             };
             stream::iter(entries)

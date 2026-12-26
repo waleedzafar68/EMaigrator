@@ -253,7 +253,8 @@ async fn g20_only_messages_inside_the_window_are_copied() {
     assert_eq!(fake.mail_in(NEW, INBOX), ids(2..=3));
     assert_eq!(first(&db, job).await.counts, counts(2, 2, 0, 0));
     let queries = fake.queries();
-    assert_eq!(queries.len(), 1);
+    // The listing, and the check at the end.
+    assert_eq!(queries.len(), 2);
     for query in queries {
         assert_eq!(query.window.since, Some(start));
         assert_eq!(query.window.before, Some(end));
