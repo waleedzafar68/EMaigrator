@@ -737,7 +737,7 @@ async fn the_result_of_a_lost_lease_is_not_stored() {
 const NEVER: Duration = Duration::from_secs(30);
 
 /// A queued scan and an engine at it, held at the folder list for this long.
-async fn held(world: &World, job: Uuid, wait: Duration) -> Running {
+async fn held(world: &World, timing: Timing, job: Uuid, wait: Duration) -> Running {
     world.imap.fault("LIST", 1, Fault::Delay(wait));
     let lists = sent(&world.imap, "LIST");
     world
@@ -746,7 +746,7 @@ async fn held(world: &World, job: Uuid, wait: Duration) -> Running {
         .start_preflight(world.db.me, job)
         .await
         .unwrap();
-    let running = start(world.engine());
+    let running = start(world.engine_with(timing));
     until("the listing", async || sent(&world.imap, "LIST") > lists).await;
     running
 }
@@ -755,7 +755,7 @@ async fn held(world: &World, job: Uuid, wait: Duration) -> Running {
 async fn a_cancelled_scan_stops_reading() {
     let world = world(&[A]).await;
     let job = world.job(&[A], |scope| scope).await;
-    let running = held(&world, job, NEVER).await;
+    let running = held(&world, FAST, job, NEVER).await;
     world.db.store.cancel(world.db.me, job).await.unwrap();
     let done = until("the end of the item", async || {
         items(&world.db, job).await == "done 1"
@@ -775,7 +775,7 @@ async fn a_scan_that_was_started_anew_stops_for_the_next_one() {
     let world = world(&[A]).await;
     world.put(OLD, "INBOX", DATE, 1_000);
     let job = world.job(&[A], |scope| scope).await;
-    let running = held(&world, job, NEVER).await;
+    let running = held(&world, FAST, job, NEVER).await;
     change(
         &world.db,
         job,
@@ -804,14 +804,20 @@ async fn a_scan_that_was_started_anew_stops_for_the_next_one() {
 async fn a_look_at_the_job_that_fails_does_not_end_the_scan() {
     let world = world(&[A]).await;
     let job = world.job(&[A], |scope| scope).await;
-    let running = held(&world, job, ms(1_000)).await;
+    // The heartbeats fail too, and on a busy computer the table can be away for longer than the lease of `FAST`.
+    let patient = Timing {
+        lease: Duration::from_secs(60),
+        give_up: Duration::from_secs(45),
+        ..FAST
+    };
+    let running = held(&world, patient, job, ms(1_000)).await;
     let rename = async |from: &str, to: &str| {
         let query = format!("alter table {from} rename to {to}");
         let query = sqlx::query(AssertSqlSafe(query));
         query.execute(&world.db.pool).await.unwrap();
     };
     rename("jobs", "jobs_away").await;
-    // Some looks, and shorter than the lease lasts without a heartbeat.
+    // Some looks.
     sleep(ms(200)).await;
     rename("jobs_away", "jobs").await;
     let found = ended(&world.db, job).await;

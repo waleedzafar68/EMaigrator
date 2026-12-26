@@ -564,6 +564,20 @@ async fn a_vanished_message_is_skipped() {
     assert_eq!(first(&db, job).await.counts, counts(3, 2, 1, 0));
 }
 
+/// Nobody knows whether it is gone, so the user must hear of it.
+#[tokio::test]
+async fn a_message_that_cannot_be_read_for_now_is_not_gone() {
+    let (db, fake, job) = one_job(1..=3).await;
+    fake.fail("open Inbox 2", 4, transient());
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Partial);
+    let failed = "Failed graph:503:serviceUnavailable";
+    assert_eq!(row(&db, job, 2).await, failed);
+    let mailbox = first(&db, job).await;
+    assert_eq!(mailbox.status, MailboxStatus::Partial);
+    assert_eq!(mailbox.counts, counts(3, 2, 0, 1));
+    assert_eq!(times(&fake, "open Inbox 2"), 4);
+}
+
 #[tokio::test]
 async fn pause_during_the_last_message_leaves_the_job_paused() {
     let (db, fake, job) = one_job(1..=3).await;
