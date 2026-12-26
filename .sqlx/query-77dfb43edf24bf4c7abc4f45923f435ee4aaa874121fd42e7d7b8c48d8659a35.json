@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare claim(uuid, text, double precision, uuid)\n-- $1 token, $2 owner, $3 lease seconds, $4 only this job (or null). An expired lease of a paused job is claimable: read the wish first.\nwith next as materialized (\n    select w.id from work w\n    where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))\n      and w.attempt < w.max_attempts\n      and ($4::uuid is null or w.job_id = $4)\n      and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)\n    order by w.priority, w.run_at\n    for update skip locked limit 1\n)\nupdate work w\nset state = 'leased', lease_token = $1, lease_owner = $2,\n    lease_until = now() + make_interval(secs => $3), attempt = w.attempt + 1\nfrom next where w.id = next.id\nreturning w.id, w.kind, w.lane, w.job_id, w.mailbox_id, w.run_no, w.attempt, w.lease_token\n",
+  "query": "-- prepare claim_small(uuid, text, double precision)\n-- $1 token, $2 owner, $3 lease seconds. Scans and mail only, so they never wait behind long mailboxes. Scans first: a person waits for them, and many mails can wait for one mail server.\nwith next as materialized (\n    select w.id from work w\n    where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))\n      and w.attempt < w.max_attempts and w.kind <> 'mailbox'\n      and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)\n    order by w.kind = 'email', w.priority, w.run_at\n    for update skip locked limit 1\n)\nupdate work w\nset state = 'leased', lease_token = $1, lease_owner = $2,\n    lease_until = now() + make_interval(secs => $3), attempt = w.attempt + 1\nfrom next where w.id = next.id\nreturning w.id, w.kind, w.lane, w.job_id, w.mailbox_id, w.run_no, w.attempt, w.lease_token\n",
   "describe": {
     "columns": [
       {
@@ -96,8 +96,7 @@
       "Left": [
         "Uuid",
         "Text",
-        "Float8",
-        "Uuid"
+        "Float8"
       ]
     },
     "nullable": [
@@ -111,5 +110,5 @@
       true
     ]
   },
-  "hash": "e5924b0d70ac60618cd1279d84a71efd39fae86c0fa74704df5206cb6f7c4c1e"
+  "hash": "77dfb43edf24bf4c7abc4f45923f435ee4aaa874121fd42e7d7b8c48d8659a35"
 }

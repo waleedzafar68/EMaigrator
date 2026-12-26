@@ -1,10 +1,11 @@
 -- prepare claim(uuid, text, double precision, uuid)
 -- $1 token, $2 owner, $3 lease seconds, $4 only this job (or null). An expired lease of a paused job is claimable: read the wish first.
+-- Mail only for one job: a mail server that does not answer must not take the place of a mailbox.
 with next as materialized (
     select w.id from work w
     where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))
       and w.attempt < w.max_attempts
-      and ($4::uuid is null or w.job_id = $4)
+      and (w.job_id = $4 or ($4::uuid is null and w.kind <> 'email'))
       and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)
     order by w.priority, w.run_at
     for update skip locked limit 1

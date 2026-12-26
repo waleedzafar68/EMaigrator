@@ -129,6 +129,11 @@ select pg_temp.ok((select status = 'Partial' and finished_at is not null from jo
 select pg_temp.ok((select count(*) = 0 from credentials), 'secrets are gone with the end of the job');
 select pg_temp.ok((select count(*) = 1 from work where kind = 'email' and priority = -10), 'one mail for one run');
 insert into work (id, kind, lane, job_id, mailbox_id, run_no, max_attempts, priority) values (gen_random_uuid(), 'mailbox', 'probe', :J, :M1, 1, 300, -99);
+execute is_leased(:J) \gset l_
+select pg_temp.ok(:'l_exists', 'a run of one job waits for the first try of its mail');
+execute claim(:B, 'w2', 60, null) \gset n_
+select pg_temp.ok(:'n_kind' = 'mailbox', 'the place of a mailbox takes no mail');
+update work set state = 'ready', lease_token = null, lease_until = null, lease_owner = null, attempt = 0 where lane = 'probe';
 execute claim_small(:A, 'w1', 60) \gset m_
 select pg_temp.ok(:'m_kind' = 'email', 'claim_small takes the mail and leaves the mailbox');
 execute claim_small(:B, 'w1', 60);

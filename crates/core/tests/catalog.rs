@@ -49,6 +49,7 @@ SERVER_UNREACHABLE: engine:unreachable
 FOLDER_PLAN_FAILED: engine:folder-plan-failed
 SECRET_UNREADABLE: engine:secret-unreadable
 MESSAGE_CRASHED: engine:message-crashed
+MAIL_NOT_SENT: smtp:451 smtp:550 smtp:unreachable
 ";
 
 fn rule(code: &str) -> Option<&'static ErrorRule> {
@@ -104,7 +105,7 @@ fn f3_every_rule_says_what_happened_and_what_to_do() {
             for sentence in text.split(". ") {
                 assert!(sentence.split_whitespace().count() <= 25, "{code}: {text}");
             }
-            for raw in ["@", "imap:", "graph:", "gmail:", "engine:"] {
+            for raw in ["@", "imap:", "graph:", "gmail:", "engine:", "smtp:"] {
                 assert!(!text.contains(raw), "{code}: {text}");
             }
         }

@@ -154,7 +154,7 @@ fn matches(pattern: &str, line: &str) -> bool {
 }
 
 /// A test authority and a certificate of it for `localhost`, made anew for each server.
-fn certificate() -> Result<(String, ServerConfig), Box<dyn std::error::Error>> {
+pub(crate) fn certificate() -> Result<(String, ServerConfig), Box<dyn std::error::Error>> {
     // Short, because macOS refuses a certificate that is valid for years.
     let valid = |mut params: CertificateParams, name: &str| {
         params.not_before = OffsetDateTime::now_utc() - Duration::days(1);
@@ -184,7 +184,7 @@ fn certificate() -> Result<(String, ServerConfig), Box<dyn std::error::Error>> {
     Ok((ca.pem(), config))
 }
 
-async fn listen() -> (TcpListener, u16) {
+pub(crate) async fn listen() -> (TcpListener, u16) {
     let listener = sure(
         TcpListener::bind("127.0.0.1:0").await.ok(),
         "no local port is free",

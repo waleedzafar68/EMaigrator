@@ -13,7 +13,7 @@ use axum::{
 };
 use axum_extra::extract::cookie::CookieJar;
 use emaigrator_core::Account;
-use emaigrator_engine::{LoginError, StoreError, User, password_problem, sql_state};
+use emaigrator_engine::{LoginError, Mail, StoreError, User, password_problem, sql_state};
 use ipnet::IpNet;
 use secrecy::{ExposeSecret, SecretString};
 use time::{Duration, OffsetDateTime};
@@ -167,7 +167,7 @@ pub(crate) async fn reset_request(
     let email = email(&body.email)?;
     tokio::spawn(async move {
         match timeout(ANSWER_TIME, app.store.request_reset(&email)).await {
-            Ok(Ok(Some(code))) => give_out(&app, &code),
+            Ok(Ok(Some(code))) => give_out(&app, email, &code).await,
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
                 tracing::error!(code = sql_state(&error), "no reset link: {error}");
@@ -178,12 +178,28 @@ pub(crate) async fn reset_request(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// For the person who runs the server, as long as there is no mailer. On standard error and never in a span, so no
-/// trace export has it. Whoever collects the output of the container gets it too.
-fn give_out(app: &AppState, code: &SecretString) {
+/// By mail, once. A program that stops meanwhile sends none, and the person asks again. Without a mailer the link
+/// is for the person who runs the server: on standard error and never in a span, so no trace export has it. Whoever
+/// collects the output of the container gets it too.
+async fn give_out(app: &AppState, to: Account, code: &SecretString) {
     let (url, code) = (&app.settings.public_url, code.expose_secret());
-    // Nobody is left to tell when it cannot be written.
-    let _ = writeln!(stderr(), "Reset link: {url}/reset#code={code}");
+    let link = format!("{url}/reset#code={code}");
+    let Some(mailer) = &app.mailer else {
+        // Nobody is left to tell when it cannot be written.
+        let _ = writeln!(stderr(), "Reset link: {link}");
+        return;
+    };
+    let mail = Mail {
+        to,
+        subject: "Reset your EMaigrator password".to_owned(),
+        text: format!(
+            "Open this link within one hour to choose a new password:\n\n{link}\n\n\
+             If you did not ask for it, ignore this mail. Your password stays as it is.\n"
+        ),
+    };
+    if let Err(error) = mailer.send(mail).await {
+        tracing::error!(code = %error.code, "no reset link: the mail was not sent");
+    }
 }
 
 /// Ends every session of the user.

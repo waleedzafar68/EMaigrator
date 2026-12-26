@@ -89,6 +89,7 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^engine:folder-plan-failed$", "FOLDER_PLAN_FAILED", "A folder name still breaks a rule of the destination.", "Run the pre-flight check again and choose another name for the folder.", Nothing, Blocker, PREFLIGHT),
     rule(r"^engine:secret-unreadable$", "SECRET_UNREADABLE", "The stored password could not be opened.", "Enter the password again. After a change of the master key, add the old key to secrets.previous_keys.", Nothing, Blocker, SECRETS),
     rule(r"^engine:message-crashed$", "MESSAGE_CRASHED", "The program made an error while it worked on this message.", "Run again. If the same message fails again, copy it by hand and report the problem.", Skip, Warning, ISSUES),
+    rule(r"^smtp:", "MAIL_NOT_SENT", "The mail server did not take the message.", "Check the [smtp] settings.", Retry, Info, CONFIG),
 ];
 
 /// `None`: the caller shows `UNKNOWN_ERROR`.

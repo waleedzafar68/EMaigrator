@@ -1,5 +1,6 @@
 //! Claims work and does it. Every way out of a mailbox ends in a stored state or in an expired lease.
 
+mod email;
 mod lease;
 mod mailbox;
 mod preflight;
@@ -49,11 +50,9 @@ const MINUTE: Duration = Duration::from_secs(60);
 pub struct Engine {
     store: Store,
     connectors: Arc<dyn ConnectorFactory>,
-    #[expect(dead_code, reason = "06.5 sends the mail")]
     mailer: Option<Arc<dyn Mailer>>,
     settings: EngineSettings,
     retention: RetentionSettings,
-    #[expect(dead_code, reason = "06.5 writes it into the mail")]
     public_url: String,
     timing: Timing,
     /// `<host name>:<process id>`, for people only.
@@ -108,6 +107,9 @@ impl Engine {
     /// Claims work until `stop`. Then finishes the message in progress, releases every lease and returns within 25 s.
     /// `Err`: no round has worked for ten leases. The process must start again.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) -> R<()> {
+        if self.mailer.is_none() {
+            tracing::info!("without an [smtp] section no mail is sent when a run ends");
+        }
         // Both loops in a box, because every caller would else hold a copy of their size.
         let mut work = Box::pin(self.in_time(&stop, self.work(None, &stop)));
         // Only here: a command for one job deletes no old record (OPS-NEW-15).
@@ -303,13 +305,6 @@ impl Engine {
     async fn give_back(&self, leased: &Leased) -> R<()> {
         let mut conn = self.store.pool().acquire().await?;
         queue::release(&mut conn, leased).await?;
-        Ok(())
-    }
-
-    /// Without a mailer there is nothing to do. 06.5 adds the sending.
-    async fn email(&self, leased: &Leased) -> R<()> {
-        let mut conn = self.store.pool().acquire().await?;
-        queue::complete(&mut conn, leased).await?;
         Ok(())
     }
 

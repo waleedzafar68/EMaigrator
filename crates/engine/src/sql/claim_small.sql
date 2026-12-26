@@ -1,11 +1,11 @@
 -- prepare claim_small(uuid, text, double precision)
--- $1 token, $2 owner, $3 lease seconds. Scans and mail only, so they never wait behind long mailboxes.
+-- $1 token, $2 owner, $3 lease seconds. Scans and mail only, so they never wait behind long mailboxes. Scans first: a person waits for them, and many mails can wait for one mail server.
 with next as materialized (
     select w.id from work w
     where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))
       and w.attempt < w.max_attempts and w.kind <> 'mailbox'
       and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)
-    order by w.priority, w.run_at
+    order by w.kind = 'email', w.priority, w.run_at
     for update skip locked limit 1
 )
 update work w

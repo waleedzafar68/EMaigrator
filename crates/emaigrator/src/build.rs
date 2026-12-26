@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use emaigrator_connectors::{BaseUrls, Connectors};
 use emaigrator_core::Settings;
-use emaigrator_engine::{Engine, Store, StoreError, key_wrapper};
+use emaigrator_engine::{Engine, Store, StoreError, key_wrapper, smtp_mailer};
 use emaigrator_server::AppState;
 
 #[derive(thiserror::Error, Debug)]
@@ -20,6 +20,8 @@ pub enum BuildError {
 
 /// `main`, the command line and every end-to-end test call it. `urls` is the only thing a test may change.
 pub async fn build(settings: Settings, urls: BaseUrls) -> Result<AppState, BuildError> {
+    let mailer = settings.smtp.as_ref().map(smtp_mailer).transpose();
+    let mailer = mailer.map_err(|error| BuildError::Settings(error.to_string()))?;
     let keys = key_wrapper(&settings.secrets)
         .await
         .map_err(|error| BuildError::Secrets(error.to_string()))?;
@@ -35,7 +37,6 @@ pub async fn build(settings: Settings, urls: BaseUrls) -> Result<AppState, Build
             other => BuildError::Database(other.to_string()),
         })?;
     let connectors = connectors(&settings, urls)?;
-    let mailer = None;
     let engine = Engine::new(
         store.clone(),
         connectors,

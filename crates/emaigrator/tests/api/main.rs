@@ -6,5 +6,6 @@ mod common;
 mod control;
 mod draft;
 mod events;
+mod finish_mail;
 mod people;
 mod support;

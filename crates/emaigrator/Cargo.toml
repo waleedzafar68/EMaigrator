@@ -47,6 +47,7 @@ base64 = "0.23.1"
 csv = "1.4.0"
 emaigrator-testkit.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+mail-parser = "1.0.6"
 reqwest = { workspace = true, features = ["cookies", "json"] }
 tokio = { version = "1.55.0", features = ["process", "test-util"] }
 uuid = { version = "1.30.0", features = ["v7"] }
