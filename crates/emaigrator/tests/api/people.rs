@@ -398,7 +398,7 @@ async fn a_code_of_another_kind_is_refused_and_stays_good() {
     // A weak password does not use the code up either.
     let weak = app.reset(reset, "password1234").await;
     let weak = weak.refused(400, "VALIDATION_FAILED").body;
-    let common = "This password is on a list of common passwords.";
+    let common = "This password is on a list of common passwords. Choose another one.";
     assert_eq!(weak["fields"], json!({ "password": [common] }));
 
     app.register(&invite, "second@example.com", PASSWORD)
@@ -410,7 +410,7 @@ async fn a_code_of_another_kind_is_refused_and_stays_good() {
 #[tokio::test(flavor = "multi_thread")]
 async fn g75_length_and_a_common_password_list_are_the_only_rules() {
     let app = TestApp::start().await;
-    let common = "This password is on a list of common passwords.";
+    let common = "This password is on a list of common passwords. Choose another one.";
     for (password, text) in [
         ("password1234", common),
         ("Password1234", common),

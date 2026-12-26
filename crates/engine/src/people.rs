@@ -71,7 +71,7 @@ pub fn password_problem(password: &SecretString) -> Option<&'static str> {
     let common = COMMON
         .lines()
         .any(|line| line.eq_ignore_ascii_case(password));
-    common.then_some("This password is on a list of common passwords.")
+    common.then_some("This password is on a list of common passwords. Choose another one.")
 }
 
 /// A new code or token, and what the table holds of it.
