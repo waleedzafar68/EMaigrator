@@ -10,7 +10,10 @@ use axum_extra::extract::{Query, QueryRejection};
 use emaigrator_engine::{Event, JobProgress, SessionToken, Store, StoreError};
 use futures_util::stream::{self, BoxStream, StreamExt};
 use serde::Deserialize;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::{Instant, timeout, timeout_at},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -30,6 +33,10 @@ const ASK: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(10);
 /// Between two comments, because proxies close a silent connection.
 const COMMENT: Duration = Duration::from_secs(15);
+/// Streams that may be open in this process: half of its connections. The rest is for everything else.
+static PLACES: Semaphore = Semaphore::const_new(256);
+/// For a page that finds no place.
+const TRY_AGAIN: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,6 +52,7 @@ pub(crate) struct Followed {
     (status = 200, body = StreamEvents, content_type = "text/event-stream",
         description = "Each event has a name and its data: one field of this type."),
     (status = 401, body = ApiErrorBody), (status = 404, body = ApiErrorBody),
+    (status = 429, body = ApiErrorBody),
 ))]
 pub(crate) async fn events(
     SignedIn { user, token }: SignedIn,
@@ -54,6 +62,11 @@ pub(crate) async fn events(
     let Ok(Query(Followed { migration_id: jobs })) = query else {
         return Err(ApiError::new(Code::NotFound));
     };
+    let place = PLACES.try_acquire().map_err(|_| ApiError {
+        message: "Too many pages follow the migrations at the moment.".to_owned(),
+        retry_after: Some(TRY_AGAIN),
+        ..ApiError::new(Code::RateLimited)
+    })?;
     let jobs = (!jobs.is_empty()).then_some(jobs);
     let mut events = app.store.events(access(&user), jobs);
     // Before the answer starts, so a job that is not there is still 404.
@@ -63,6 +76,7 @@ pub(crate) async fn events(
         token,
         events,
         asked: Instant::now(),
+        _place: place,
     };
     let rest = stream::unfold(Some(open), async |open| open?.next().await);
     let all = stream::iter([event(first)]).chain(rest);
@@ -79,6 +93,7 @@ struct Open {
     events: BoxStream<'static, Result<Event, StoreError>>,
     /// When the session was last known to be open.
     asked: Instant,
+    _place: SemaphorePermit<'static>,
 }
 
 type Sent = Result<sse::Event, axum::Error>;
@@ -122,6 +137,7 @@ fn event(event: Event) -> Sent {
                     id: view.job.id,
                     status: view.job.status,
                     mode: view.job.mode,
+                    cancelling: view.job.cancelling,
                     progress: wire::progress(view),
                 });
             let migrations = migrations.collect();
@@ -132,6 +148,7 @@ fn event(event: Event) -> Sent {
             let changed = ProgressEvent {
                 migration_id: view.job.id,
                 mode: view.job.mode,
+                cancelling: view.job.cancelling,
                 progress: wire::progress(&view),
                 mailbox: mailbox.as_ref().map(wire::mailbox),
             };

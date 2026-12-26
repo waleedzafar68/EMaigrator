@@ -52,7 +52,7 @@ describe("openEvents", () => {
 
   it("hands each event to its handler", () => {
     close = openEvents(null, on);
-    const progress = { migrationId: "a", mode: "migrate", progress: aProgress(), mailbox: null } as const;
+    const progress = { migrationId: "a", mode: "migrate", cancelling: false, progress: aProgress(), mailbox: null } as const;
     streams[0].send("snapshot", snapshot);
     streams[0].send("progress", progress);
     streams[0].send("status", { migrationId: "a", status: "Completed" });
@@ -113,6 +113,20 @@ describe("openEvents", () => {
     streams[1].send("snapshot", snapshot);
     expect(on.link).toHaveBeenLastCalledWith("live");
     expect(signIn).not.toHaveBeenCalled();
+  });
+
+  // 429 when too many streams are open: the browser gives up and hides the status.
+  it("polls every 10 s and tries every 3 s while the server refuses the stream", async () => {
+    close = openEvents(null, on);
+    for (let tries = 1; tries <= 10; tries++) {
+      streams.at(-1)?.fail(CLOSED);
+      await wait(3 * SECOND - 1);
+      expect(streams).toHaveLength(tries);
+      await wait(1);
+    }
+    expect(on.poll).toHaveBeenCalledTimes(3);
+    streams[10].send("snapshot", snapshot);
+    expect(on.link).toHaveBeenLastCalledWith("live");
   });
 
   it("goes on when /auth/me never answers", async () => {

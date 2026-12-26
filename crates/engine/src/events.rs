@@ -5,7 +5,7 @@
 //! a slow browser or a change that another process made.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::ErrorKind,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -25,7 +25,7 @@ use crate::{
     JobView, Mailbox, Store, StoreError,
     jobs::{only, read_mailboxes, word},
     runner::{sql_state, within},
-    view::read_views,
+    view::read_each_view,
 };
 
 type R<T> = Result<T, StoreError>;
@@ -137,6 +137,8 @@ async fn listen(pool: &PgPool, bell: &Notify) {
 async fn look(pool: &PgPool, bell: &Notify, mut new: mpsc::UnboundedReceiver<Follower>) {
     let mut followers: Vec<Follower> = Vec::new();
     let mut seen = HashMap::new();
+    // Kept while nobody follows: their pages come back every few seconds.
+    let mut unreadable = HashSet::new();
     loop {
         followers.extend(std::iter::from_fn(|| new.try_recv().ok()));
         followers.retain(|follower| !follower.to.is_closed());
@@ -148,7 +150,8 @@ async fn look(pool: &PgPool, bell: &Notify, mut new: mpsc::UnboundedReceiver<Fol
             followers.push(first);
         }
         let next = Instant::now() + POLL;
-        if let Err(error) = within(LOOK, look_once(pool, &mut followers, &mut seen)).await {
+        let look = look_once(pool, &mut followers, &mut seen, &mut unreadable);
+        if let Err(error) = within(LOOK, look).await {
             let code = sql_state(&error);
             tracing::warn!(code, "the event streams end: {error}");
             // Each page opens a new one, and says until then that it has no connection.
@@ -169,10 +172,12 @@ fn runs(status: JobStatus) -> bool {
 }
 
 /// One snapshot of the database: separate reads could pair an old count with a new status.
+/// A job that cannot be read ends the streams that follow it. `unreadable`: those that the log already names.
 async fn look_once(
     pool: &PgPool,
-    followers: &mut [Follower],
+    followers: &mut Vec<Follower>,
     seen: &mut HashMap<Uuid, Arc<Seen>>,
+    unreadable: &mut HashSet<Uuid>,
 ) -> R<()> {
     let snapshot = "begin isolation level repeatable read, read only";
     let mut tx = pool.begin_with(snapshot).await?;
@@ -202,7 +207,8 @@ async fn look_once(
                 continue;
             }
             let before = seen.get(&row.id);
-            let is_running = runs(word(row.status)?);
+            // A status that nobody knows fails in the view too.
+            let is_running = word(row.status).is_ok_and(runs);
             // Every other change raises the version, so an old job costs nothing.
             let same = before.filter(|seen| !is_running && seen.view.job.version == row.version);
             if same.is_none()
@@ -216,26 +222,49 @@ async fn look_once(
     let changed = now.iter().filter(|(_, same)| same.is_none());
     let changed: Vec<_> = changed.map(|(id, _)| *id).collect();
     let mut mailboxes: HashMap<Uuid, Vec<Mailbox>> = HashMap::new();
+    let mut broken = HashSet::new();
     for (job, mailbox) in read_mailboxes(&mut tx, &with_mailboxes).await? {
-        mailboxes.entry(job).or_default().push(mailbox);
+        match mailbox {
+            Ok(mailbox) => mailboxes.entry(job).or_default().push(mailbox),
+            Err(_) => _ = broken.insert(job),
+        }
     }
-    for view in read_views(&mut tx, &changed).await? {
-        let mailboxes = mailboxes.remove(&view.job.id).unwrap_or_default();
-        now.insert(view.job.id, Some(Arc::new(Seen { view, mailboxes })));
+    for view in read_each_view(&mut tx, &changed)
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        let id = view.job.id;
+        let mailboxes = mailboxes.remove(&id).unwrap_or_default();
+        if !broken.contains(&id) {
+            now.insert(id, Some(Arc::new(Seen { view, mailboxes })));
+        }
     }
     tx.commit().await?;
-    *seen = now
-        .into_iter()
-        .filter_map(|(id, seen)| Some((id, seen?)))
-        .collect();
-    for (follower, list) in followers.iter().zip(lists) {
+    seen.clear();
+    for (id, now) in now {
+        if let Some(now) = now {
+            unreadable.remove(&id);
+            seen.insert(id, now);
+        } else if unreadable.insert(id) {
+            // Without the value: it can be the name of a folder or an address.
+            tracing::warn!(job = %id, "a job cannot be read, so its event streams end");
+        }
+    }
+    let mut lists = lists.into_iter();
+    followers.retain(|follower| {
+        let list = lists.next().unwrap_or_default();
+        let jobs: Look = list.iter().map(|id| seen.get(id).cloned()).collect();
         // Later, a job that is gone is only forgotten.
         let is_first = follower.to.borrow().is_none();
         let named = follower.jobs.as_ref().map_or(0, Vec::len);
         let missing = is_first && list.len() < named;
-        let jobs = || list.iter().filter_map(|id| seen.get(id).cloned()).collect();
-        follower.to.send_replace((!missing).then(jobs));
-    }
+        let is_readable = jobs.is_some();
+        if is_readable {
+            follower.to.send_replace(jobs.filter(|_| !missing));
+        }
+        is_readable
+    });
     Ok(())
 }
 
@@ -340,8 +369,9 @@ fn news(before: Option<&Seen>, now: &Seen) -> Vec<Event> {
 /// What a page shows of a job and no mailbox row may tell: a wait that is over, a folder that is done.
 fn sums(view: &JobView) -> impl PartialEq {
     let folders = (view.folders_done, view.folders_total, view.backfilled);
+    // `None` in the other mode, so a change of the mode is one too.
     let folders = (view.job.mode == Mode::Reconcile).then_some(folders);
-    (view.job.mode, view.counts, view.throttled, folders)
+    (view.counts, view.throttled, view.job.cancelling, folders)
 }
 
 impl Store {

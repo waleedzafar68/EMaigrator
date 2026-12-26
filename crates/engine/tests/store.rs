@@ -11,12 +11,13 @@ use std::{
 };
 
 use async_trait::async_trait;
-use common::{Db, Log, PlainKey, db, settings, store, tenant};
+use common::{Db, Log, PlainKey, approved, db, settings, store, tenant};
 use emaigrator_core::{Access, FolderPath, JobStatus, MailboxStatus, Mode, TenantId};
-use emaigrator_engine::{Counts, Job, KeyWrapper, Page, SecretError, Store, StoreError};
+use emaigrator_engine::{Counts, Event, Job, KeyWrapper, Page, SecretError, Store, StoreError};
 use emaigrator_testkit::database;
+use futures_util::StreamExt;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -509,4 +510,83 @@ async fn database_password_wins_over_the_address() {
         .await
         .unwrap();
     assert_eq!(user.unwrap(), role);
+}
+
+/// A value that this version of the program does not know, for example of a newer one.
+#[tokio::test]
+async fn a_job_that_cannot_be_read_ends_only_its_own_streams() {
+    let db = db().await;
+    let pair = &[("a@old.example.com", "x@new.example.com")];
+    let (good, bad) = (approved(&db, pair).await, approved(&db, pair).await);
+    let log = Log::default();
+    let _guard = log.catch();
+    let limit = Duration::from_secs(60);
+    let open = |jobs| db.store.events(db.me, jobs);
+    let run = async |statement: String| {
+        let done = sqlx::raw_sql(AssertSqlSafe(statement));
+        done.execute(&db.pool).await.unwrap();
+    };
+    let mut other = open(Some(vec![good]));
+    let first = timeout(limit, other.next()).await.unwrap();
+    assert!(matches!(first, Some(Ok(Event::Snapshot(_)))), "{first:?}");
+    let mut copied = 0;
+    for (n, (breaks, heals)) in [
+        (
+            "update jobs set include_folders = '[5]'",
+            "update jobs set include_folders = '[]'",
+        ),
+        (
+            "update mailboxes set current_folder = '5'",
+            "update mailboxes set current_folder = null",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let of_bad = if breaks.contains("jobs") {
+            "id"
+        } else {
+            "job_id"
+        };
+        let mut streams = [
+            open(Some(vec![bad])),
+            open(Some(vec![good, bad])),
+            open(None),
+        ];
+        for stream in &mut streams {
+            let first = timeout(limit, stream.next()).await.unwrap();
+            assert!(matches!(first, Some(Ok(Event::Snapshot(_)))), "{first:?}");
+        }
+        run(format!(
+            "{breaks} where {of_bad} = '{bad}'; select pg_notify('em_events', '')"
+        ))
+        .await;
+        for stream in &mut streams {
+            let end = timeout(limit, stream.next()).await.unwrap();
+            assert!(matches!(end, Some(Err(StoreError::Database(_)))), "{end:?}");
+        }
+        // The page tries again and again.
+        for _ in 0..3 {
+            let first = timeout(limit, open(Some(vec![bad])).next()).await.unwrap();
+            assert!(
+                matches!(first, Some(Err(StoreError::Database(_)))),
+                "{first:?}"
+            );
+        }
+        copied += 1;
+        run(format!("update mailboxes set migrated = {copied} where job_id = '{good}'; select pg_notify('em_events', '')")).await;
+        let next = timeout(limit, other.next()).await.unwrap();
+        assert!(
+            matches!(&next, Some(Ok(Event::Progress(now))) if now.view.counts.migrated == copied),
+            "{next:?}"
+        );
+        let text = log.text();
+        assert_eq!(text.matches("cannot be read").count(), n + 1, "{text}");
+        assert_eq!(text.matches(&format!("job={bad}")).count(), n + 1, "{text}");
+        assert!(!text.contains("the event streams end"), "{text}");
+
+        run(format!("{heals} where {of_bad} = '{bad}'")).await;
+        let first = timeout(limit, open(Some(vec![bad])).next()).await.unwrap();
+        assert!(matches!(first, Some(Ok(Event::Snapshot(_)))), "{first:?}");
+    }
 }

@@ -10,7 +10,10 @@
 
 use std::time::{Duration, Instant};
 
-use axum::{body::Body, http::Request};
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
 use emaigrator::commands::serve::serve;
 use emaigrator_core::{Access, Account};
 use emaigrator_server::router;
@@ -348,6 +351,18 @@ async fn every_action_reaches_a_second_stream() {
     app.press(&client, job, "cancel").await;
     assert_eq!(stream.status().await, "Cancelled");
 
+    // A worker holds the mailbox of this one, so the cancel waits for it.
+    let mut stream = app.stream(&second, &only(other)).await;
+    let shown = stream.data("snapshot").await;
+    assert_eq!(shown["migrations"][0]["cancelling"], false);
+    app.press(&client, other, "cancel").await;
+    let event = stream.data("progress").await;
+    assert_eq!(event["cancelling"], true);
+    assert_eq!(event["mailbox"], json!(null));
+    let mut stream = app.stream(&second, &only(other)).await;
+    let shown = stream.data("snapshot").await;
+    assert_eq!(shown["migrations"][0]["cancelling"], true);
+
     let job = app.job_ready_to_scan(&client).await;
     let mut stream = app.stream(&second, &only(job)).await;
     stream.data("snapshot").await;
@@ -478,6 +493,85 @@ async fn a_question_without_an_answer_ends_the_stream() {
     stream.data("snapshot").await;
     app.change("alter table sessions rename to elsewhere").await;
     assert_eq!(stream.next().await, None);
+}
+
+/// Without a limit the stream would go on in silence, and hold a connection to the database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_takes_too_long_ends_the_stream() {
+    let app = TestApp::start().await;
+    let client = app.admin().await;
+    let mut stream = app.stream(&client, "").await;
+    stream.data("snapshot").await;
+    let mut lock = app.pool.begin().await.unwrap();
+    let locked = sqlx::raw_sql("lock table sessions in access exclusive mode");
+    locked.execute(&mut *lock).await.unwrap();
+    // The server of the database may end the transaction that waits, but not before the limit of 10 s.
+    let since = Instant::now();
+    assert_eq!(stream.next().await, None);
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(25), "{took:?}");
+    lock.rollback().await.unwrap();
+}
+
+/// Without sockets: 256 of them would need more file handles than some systems give to a process.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_most_256_streams_are_open() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let (_, token) = app.colleague().await;
+    let (_, ended) = app.colleague().await;
+    let (job, _) = app.run_of(&admin, 1).await;
+    let routes = TowerToHyperService::new(router(app.state.clone()));
+    let open = async |token: &str, query: &str| {
+        let request = Request::get(format!("/api/v1/events{query}"))
+            .header(header::COOKIE, format!("emaigrator={token}"))
+            .body(Body::empty());
+        routes.call(request.unwrap()).await.unwrap()
+    };
+    let is_full = async || {
+        let answer = open(&token, "").await;
+        assert_eq!(answer.status(), 429);
+        assert_eq!(answer.headers()[header::RETRY_AFTER], "10");
+        let body = to_bytes(answer.into_body(), 1 << 16).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "RATE_LIMITED");
+    };
+    let mut others = join_all((0..255).map(|_| open(&token, ""))).await;
+    assert!(others.iter().all(|answer| answer.status() == 200));
+
+    // The last place is free again after a refusal, after a client that leaves, and after the end of a session.
+    assert_eq!(open(&token, &only(Uuid::now_v7())).await.status(), 404);
+    let last = open(&token, "").await;
+    assert_eq!(last.status(), 200);
+    is_full().await;
+    drop(last);
+    let mut last = open(&ended, "").await.into_body().into_data_stream();
+    is_full().await;
+    app.change(&format!(
+        "delete from sessions where token_hash = sha256('{ended}')"
+    ))
+    .await;
+    let end = async { while last.next().await.is_some() {} };
+    timeout(LONG, end).await.unwrap();
+    let mut last = open(&token, &only(job))
+        .await
+        .into_body()
+        .into_data_stream();
+    is_full().await;
+    // And after an error.
+    app.change(&format!(
+        "update jobs set include_folders = '[5]', version = version + 1 where id = '{job}'"
+    ))
+    .await;
+    let end = async { while last.next().await.is_some() {} };
+    timeout(LONG, end).await.unwrap();
+    app.change("update jobs set include_folders = '[]', version = version + 1")
+        .await;
+    others.push(open(&token, "").await);
+    assert_eq!(others[255].status(), 200);
+    is_full().await;
+    // Everything else goes on.
+    app.read(&admin, "").await;
 }
 
 /// The server stops asking a stream for more while the browser does not read, also in the middle of a question.
@@ -664,6 +758,21 @@ async fn a_sum_that_changes_by_itself_is_told() {
     let event = stream.data("progress").await;
     assert_eq!(event["progress"]["reconcile"]["foldersDone"], 1);
     assert_eq!(event["mailbox"], json!(null));
+    app.change(&format!(
+        "update folders set enumerated_run = 1, backfilled = 3; {RING}"
+    ))
+    .await;
+    let event = stream.data("progress").await;
+    assert_eq!(event["progress"]["reconcile"]["backfilled"], 3);
+
+    let job = app.draft(&client).await;
+    let mut stream = app.stream(&client, &only(job)).await;
+    stream.data("snapshot").await;
+    app.change(&format!(
+        "update jobs set mode = 'reconcile', version = version + 1 where id = '{job}'; {RING}"
+    ))
+    .await;
+    assert_eq!(stream.data("progress").await["mode"], "reconcile");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -691,6 +800,23 @@ async fn many_changed_mailboxes_are_one_event() {
     app.change(&(copied(ids[20], 2) + RING)).await;
     let event = stream.data("progress").await;
     assert_eq!(of_mailbox(&event), (ids[20], [2, 10]));
+}
+
+/// Mail that was under way at the pause still arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_counts_of_a_paused_job_go_on() {
+    let app = TestApp::start().await;
+    let client = app.admin().await;
+    let (job, a, _) = app.two(&client).await;
+    let mut stream = app.stream(&client, &only(job)).await;
+    stream.data("snapshot").await;
+    app.change(&format!(
+        "update jobs set status = 'Paused', version = version + 1 where id = '{job}'; {RING}"
+    ))
+    .await;
+    assert_eq!(stream.status().await, "Paused");
+    app.change(&(copied(a, 7) + RING)).await;
+    assert_eq!(of_mailbox(&stream.data("progress").await), (a, [7, 10]));
 }
 
 /// However often the workers ring.
@@ -757,22 +883,30 @@ async fn a_stream_opened_while_the_job_ends_tells_the_end() {
 async fn nothing_but_a_new_run_follows_the_end() {
     let app = TestApp::start().await;
     let client = app.admin().await;
-    let (job, _, _) = app.two(&client).await;
-    app.change(&format!(
-        "update jobs set status = 'Partial', mode = 'reconcile', finished_at = now() where id = '{job}';
-         insert into folders (mailbox_id, source_path, native, dest_path, reconciled_run)
-             select id, '[\"A\"]', 'A', '[\"A\"]', 1 from mailboxes where job_id = '{job}'"
-    ))
-    .await;
+    let mut jobs = Vec::new();
+    for status in ["Completed", "Failed", "Cancelled", "Partial"] {
+        let (job, _, _) = app.two(&client).await;
+        app.change(&format!(
+            "update jobs set status = '{status}', mode = 'reconcile', finished_at = now() where id = '{job}';
+             insert into folders (mailbox_id, source_path, native, dest_path, reconciled_run)
+                 select id, '[\"A\"]', 'A', '[\"A\"]', 1 from mailboxes where job_id = '{job}'"
+        ))
+        .await;
+        jobs.push(job);
+    }
+    let mut all = app.stream(&client, "").await;
+    all.data("snapshot").await;
+    let job = jobs[3];
     let mut stream = app.stream(&client, &only(job)).await;
     let shown = stream.data("snapshot").await;
     assert_eq!(shown["migrations"][0]["status"], "Partial");
     assert_eq!(of_job(&shown["migrations"][0]), [5, 20]);
     app.change(&format!(
-        "delete from folders; update jobs set version = version + 1 where id = '{job}'; {RING}"
+        "delete from folders; update jobs set version = version + 1; {RING}"
     ))
     .await;
-    stream.is_quiet(2).await;
+    all.is_quiet(2).await;
+    stream.is_quiet(1).await;
 
     let run = |run_no: i32, status: &str, migrated: i32| {
         format!(
@@ -923,6 +1057,15 @@ async fn a_long_list_of_ids_and_a_long_list_of_jobs() {
     let mut named = app.stream(&client, &query).await;
     let expected: Vec<_> = (1..=1000).rev().map(id).collect();
     assert_eq!(ids(&named.data("snapshot").await), expected);
+
+    // A new job does not push the oldest one out.
+    app.change(&format!(
+        "insert into jobs (id, tenant_id, status, mode) select '{}', tenant_id, 'Draft', 'migrate' from users; {RING}",
+        id(5001)
+    ))
+    .await;
+    let event = all.data("status").await;
+    assert_eq!(event, json!({ "migrationId": id(5001), "status": "Draft" }));
 
     // The job 4500 is too old for the stream without a filter, and the first one is named twice.
     app.change(&format!(

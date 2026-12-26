@@ -787,6 +787,7 @@ export interface components {
             throttled: boolean;
         };
         ProgressEvent: {
+            cancelling: boolean;
             mailbox: components["schemas"]["MailboxProgress"] | null;
             /** Format: uuid */
             migrationId: string;
@@ -877,6 +878,7 @@ export interface components {
             migrations: components["schemas"]["SnapshotMigration"][];
         };
         SnapshotMigration: {
+            cancelling: boolean;
             /** Format: uuid */
             id: string;
             mode: components["schemas"]["MigrationMode"];
@@ -1208,6 +1210,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

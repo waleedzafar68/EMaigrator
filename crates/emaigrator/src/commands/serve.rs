@@ -1,6 +1,12 @@
 //! `emaigrator serve`: the web server and the engine in one process.
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context as Task, Poll, ready},
+    time::Duration,
+};
 
 use axum::{Extension, Router, extract::ConnectInfo, serve::Listener};
 use emaigrator_engine::StoreError;
@@ -12,7 +18,12 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use secrecy::ExposeSecret;
-use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpListener,
+    task::JoinSet,
+    time::{Sleep, sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{Context, migrate, unless};
@@ -23,6 +34,9 @@ const LAST_REQUESTS: Duration = Duration::from_secs(5);
 
 /// Open connections. A process has 1024 file handles on many systems, and the engine needs some.
 const CONNECTIONS: usize = 512;
+
+/// For a client that takes nothing, although data waits for it. Else it would keep its place for ever.
+const STUCK: Duration = Duration::from_secs(60);
 
 pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
     match start(context).await {
@@ -119,13 +133,85 @@ where
             accepted = listener.accept(), if connections.len() < CONNECTIONS => accepted,
         };
         let service = router.clone().layer(Extension(ConnectInfo(peer)));
-        let connection =
-            server.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
+        let connection = server.serve_connection(
+            TokioIo::new(Taken::by(stream)),
+            TowerToHyperService::new(service),
+        );
         connections.spawn(open.watch(connection));
     }
     drop(listener);
     // Those that are still open end with `connections`.
     let _ = timeout(LAST_REQUESTS, open.shutdown()).await;
+}
+
+/// A connection that fails when a write has waited for `STUCK`.
+/// shortcut: a client's system makes room in big steps, and between two steps nobody here sees that it reads. So one with
+/// less than about 4 KB/s can be cut off too. When that hurts somebody, make `STUCK` longer.
+struct Taken<S> {
+    stream: S,
+    /// While a write waits.
+    limit: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> Taken<S> {
+    fn by(stream: S) -> Self {
+        Self {
+            stream,
+            limit: None,
+        }
+    }
+
+    fn in_time<T>(&mut self, cx: &mut Task<'_>, write: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if write.is_ready() {
+            self.limit = None;
+            return write;
+        }
+        let limit = self.limit.get_or_insert_with(|| Box::pin(sleep(STUCK)));
+        ready!(limit.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Taken<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Task<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Taken<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Task<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let write = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        self.in_time(cx, write)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Task<'_>,
+        parts: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let write = Pin::new(&mut self.stream).poll_write_vectored(cx, parts);
+        self.in_time(cx, write)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Task<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Task<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
@@ -152,7 +238,7 @@ mod tests {
 
     use super::*;
 
-    /// `/peer`, `/json`, and `/events`, which never ends.
+    /// `/peer`, `/json`, `/events`, which never ends, and `/big`, which always has more.
     fn serve_on<L>(listener: L) -> (CancellationToken, JoinHandle<()>)
     where
         L: Listener<Addr = SocketAddr>,
@@ -163,10 +249,15 @@ mod tests {
             let first = stream::iter([Ok::<_, Infallible>("first")]);
             Body::from_stream(first.chain(stream::pending()))
         };
+        let big = async || {
+            let bytes = stream::repeat_with(|| Ok::<_, Infallible>("x".repeat(10_000)));
+            Body::from_stream(bytes)
+        };
         let router = Router::new()
             .route("/peer", get(peer))
             .route("/json", post(async |_: ApiJson<String>| ()))
-            .route("/events", get(events));
+            .route("/events", get(events))
+            .route("/big", get(big));
         let told = stop.clone();
         let web = tokio::spawn(async move { listen(router, listener, &told).await });
         (stop, web)
@@ -289,6 +380,38 @@ mod tests {
         let mut text = String::new();
         client.read_to_string(&mut text).await.unwrap();
         assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_takes_nothing_for_60_s_is_cut_off() {
+        let (sender, waiting) = mpsc::unbounded_channel();
+        let (_stop, _web) = serve_on(Memory(waiting));
+        let ask = async |path: &str| {
+            let (mut client, server) = duplex(4096);
+            sender.send(server).unwrap();
+            let head = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            client
+        };
+        // Takes one byte in 50 s, for 10 minutes, and then nothing any more.
+        let mut client = ask("/big").await;
+        for _ in 0..12 {
+            sleep(Duration::from_secs(50)).await;
+            client.read_u8().await.unwrap();
+        }
+        sleep(Duration::from_secs(59)).await;
+        client.write_all(b"x").await.unwrap();
+        sleep(Duration::from_secs(2)).await;
+        client.write_all(b"x").await.unwrap_err();
+
+        // Nothing waits for this one, so it stays.
+        let mut quiet = ask("/events").await;
+        let mut seen = vec![0; 4096];
+        while !seen.windows(5).any(|part| part == b"first") {
+            assert_ne!(quiet.read(&mut seen).await.unwrap(), 0);
+        }
+        sleep(Duration::from_secs(3600)).await;
+        quiet.write_all(b"x").await.unwrap();
     }
 
     #[test]

@@ -27,7 +27,7 @@ const inFolder = (...currentFolder: string[]): MailboxProgress => ({
 });
 
 function sendProgress(mode: MigrationMode, progress: Progress, mailbox: MailboxProgress | null = null) {
-  act(() => streams[0].send("progress", { migrationId: "m1", mode, progress, mailbox }));
+  act(() => streams[0].send("progress", { migrationId: "m1", mode, cancelling: false, progress, mailbox }));
 }
 
 const reconciling = aProgress({
@@ -64,7 +64,7 @@ describe("StepRun", () => {
     act(() => streams[0].fail(FakeEventSource.CONNECTING));
     expect(screen.getByText(/reconnecting/i)).toBeInTheDocument();
     act(() => streams[0].send("snapshot", {
-      migrations: [{ id: "m1", status: "Running", mode: "migrate", progress: aProgress({ total: 20, migrated: 12 }) }],
+      migrations: [{ id: "m1", status: "Running", mode: "migrate", cancelling: false, progress: aProgress({ total: 20, migrated: 12 }) }],
     }));
     expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
     expect(screen.getByText("12 / 20")).toBeInTheDocument();
@@ -87,7 +87,7 @@ describe("StepRun", () => {
   it("takes the status from the snapshot", () => {
     show();
     act(() => streams[0].send("snapshot", {
-      migrations: [{ id: "m1", status: "Paused", mode: "migrate", progress: aProgress() }],
+      migrations: [{ id: "m1", status: "Paused", mode: "migrate", cancelling: false, progress: aProgress() }],
     }));
     expect(screen.getByRole("button", { name: /resume/i })).toBeInTheDocument();
   });

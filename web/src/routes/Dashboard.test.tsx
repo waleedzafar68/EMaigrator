@@ -57,12 +57,12 @@ describe("Dashboard", () => {
     expect(streams.map((stream) => stream.url)).toEqual(["/api/v1/events"]);
 
     act(() => streams[0].send("snapshot", {
-      migrations: [{ id: "r1", status: "Running", mode: "migrate", progress: aProgress({ percent: 60 }) }],
+      migrations: [{ id: "r1", status: "Running", mode: "migrate", cancelling: false, progress: aProgress({ percent: 60 }) }],
     }));
     expect(screen.getByText("60%")).toBeInTheDocument();
 
     act(() => streams[0].send("progress", {
-      migrationId: "r1", mode: "migrate", progress: aProgress({ percent: 100 }), mailbox: null,
+      migrationId: "r1", mode: "migrate", cancelling: false, progress: aProgress({ percent: 100 }), mailbox: null,
     }));
     expect(screen.getByText("100%")).toBeInTheDocument();
     act(() => streams[0].send("status", { migrationId: "r1", status: "Completed" }));
@@ -78,7 +78,7 @@ describe("Dashboard", () => {
     await renderDash(running);
     await screen.findByText("218 mailboxes");
     act(() => streams[0].send("progress", {
-      migrationId: "other", mode: "migrate", progress: aProgress({ percent: 1 }), mailbox: null,
+      migrationId: "other", mode: "migrate", cancelling: false, progress: aProgress({ percent: 1 }), mailbox: null,
     }));
     expect(screen.getByText("58%")).toBeInTheDocument();
   });

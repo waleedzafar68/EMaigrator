@@ -229,36 +229,40 @@ pub(crate) async fn read_jobs(
         .collect::<Result<_, _>>()?)
 }
 
-/// Each with its job, in the order of the list. Knows no tenant: the caller has checked the ids.
+/// Each with its job, in the order of the list. Knows no tenant: the caller has checked the ids. The inner error is of
+/// one mailbox, with a value that this program does not know.
 pub(crate) async fn read_mailboxes(
     conn: &mut PgConnection,
     jobs: &[Uuid],
-) -> Result<Vec<(Uuid, Mailbox)>, StoreError> {
+) -> Result<Vec<(Uuid, Result<Mailbox, sqlx::Error>)>, StoreError> {
     let rows = sqlx::query_file!("src/sql/mailboxes_of.sql", jobs)
         .fetch_all(conn)
         .await?;
     let mailboxes = rows.into_iter().map(|row| {
-        let mailbox = Mailbox {
-            id: row.id,
-            source: word(row.source_account)?,
-            dest: word(row.dest_account)?,
-            status: word(row.status)?,
-            counts: Counts {
-                total: row.total,
-                migrated: row.migrated,
-                skipped: row.skipped,
-                failed: row.failed,
-            },
-            msgs_per_min: row.msgs_per_min,
-            current_folder: row.current_folder.map(decode).transpose()?,
-            throttled_until: row.throttled_until,
-            error_code: row.error_code.map(|code| ErrorCode::new(&code)),
-            started_at: row.started_at,
-            finished_at: row.finished_at,
+        let job = row.job_id;
+        let read = || {
+            Ok(Mailbox {
+                id: row.id,
+                source: word(row.source_account)?,
+                dest: word(row.dest_account)?,
+                status: word(row.status)?,
+                counts: Counts {
+                    total: row.total,
+                    migrated: row.migrated,
+                    skipped: row.skipped,
+                    failed: row.failed,
+                },
+                msgs_per_min: row.msgs_per_min,
+                current_folder: row.current_folder.map(decode).transpose()?,
+                throttled_until: row.throttled_until,
+                error_code: row.error_code.map(|code| ErrorCode::new(&code)),
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+            })
         };
-        Ok((row.job_id, mailbox))
+        (job, read())
     });
-    Ok(mailboxes.collect::<Result<_, sqlx::Error>>()?)
+    Ok(mailboxes.collect())
 }
 
 const INSTALL: i64 = 0x454d_6967_7261_7465;
@@ -332,7 +336,8 @@ impl Store {
         // `NotFound` for a job of another tenant. The statement below has no tenant of its own.
         self.job(access, job).await?;
         let mut conn = self.pool().acquire().await?;
-        let mailboxes = read_mailboxes(&mut conn, &[job]).await?;
-        Ok(mailboxes.into_iter().map(|(_, mailbox)| mailbox).collect())
+        let mailboxes = read_mailboxes(&mut conn, &[job]).await?.into_iter();
+        let mailboxes = mailboxes.map(|(_, mailbox)| mailbox);
+        Ok(mailboxes.collect::<Result<_, _>>()?)
     }
 }

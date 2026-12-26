@@ -481,6 +481,7 @@ pub struct SnapshotMigration {
     pub id: Uuid,
     pub status: JobStatus,
     pub mode: Mode,
+    pub cancelling: bool,
     pub progress: Progress,
 }
 
@@ -489,6 +490,7 @@ pub struct SnapshotMigration {
 pub struct ProgressEvent {
     pub migration_id: Uuid,
     pub mode: Mode,
+    pub cancelling: bool,
     pub progress: Progress,
     #[schema(required)]
     pub mailbox: Option<MailboxProgress>,
@@ -889,6 +891,7 @@ mod tests {
         let event = ProgressEvent {
             migration_id: id,
             mode: Mode::Migrate,
+            cancelling: false,
             progress: some_progress(),
             mailbox: None,
         };

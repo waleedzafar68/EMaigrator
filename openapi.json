@@ -335,6 +335,15 @@
                 }
               }
             }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -2829,10 +2838,14 @@
         "required": [
           "migrationId",
           "mode",
+          "cancelling",
           "progress",
           "mailbox"
         ],
         "properties": {
+          "cancelling": {
+            "type": "boolean"
+          },
           "mailbox": {
             "oneOf": [
               {
@@ -3177,9 +3190,13 @@
           "id",
           "status",
           "mode",
+          "cancelling",
           "progress"
         ],
         "properties": {
+          "cancelling": {
+            "type": "boolean"
+          },
           "id": {
             "type": "string",
             "format": "uuid"

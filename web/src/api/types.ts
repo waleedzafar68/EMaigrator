@@ -130,8 +130,8 @@ export interface PageOf<T> { items: T[]; nextAfter: string | null }
 
 // ---------- GET /api/v1/events ----------
 export interface StreamEvents {
-  snapshot: { migrations: { id: string; status: JobStatus; mode: MigrationMode; progress: Progress }[] };
-  progress: { migrationId: string; mode: MigrationMode; progress: Progress; mailbox: MailboxProgress | null };
+  snapshot: { migrations: { id: string; status: JobStatus; mode: MigrationMode; cancelling: boolean; progress: Progress }[] };
+  progress: { migrationId: string; mode: MigrationMode; cancelling: boolean; progress: Progress; mailbox: MailboxProgress | null };
   status: { migrationId: string; status: JobStatus };
   preflight: { migrationId: string; state: "done" | "failed"; error: Explained | null };
   "session-expired": Record<string, never>;

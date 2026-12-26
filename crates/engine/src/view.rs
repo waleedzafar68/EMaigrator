@@ -57,6 +57,15 @@ struct Connection {
 /// Newest first. Knows no tenant: the caller has checked the ids. One statement, so the state of a job and its counts
 /// are of the same moment.
 pub(crate) async fn read_views(conn: &mut PgConnection, jobs: &[Uuid]) -> R<Vec<JobView>> {
+    let views = read_each_view(conn, jobs).await?.into_iter();
+    Ok(views.collect::<Result<_, _>>()?)
+}
+
+/// Like `read_views`. The inner error is of one job, with a value that this program does not know.
+pub(crate) async fn read_each_view(
+    conn: &mut PgConnection,
+    jobs: &[Uuid],
+) -> R<Vec<Result<JobView, sqlx::Error>>> {
     let rows = sqlx::query_file!("src/sql/job_view.sql", jobs)
         .fetch_all(conn)
         .await?;
@@ -114,7 +123,7 @@ pub(crate) async fn read_views(conn: &mut PgConnection, jobs: &[Uuid]) -> R<Vec<
             connections: connections.collect(),
         })
     });
-    Ok(views.collect::<Result<_, sqlx::Error>>()?)
+    Ok(views.collect())
 }
 
 impl Store {
