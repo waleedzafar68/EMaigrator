@@ -426,16 +426,26 @@ pub async fn folder_error(c: &mut PgConnection, mailbox: Uuid) -> sqlx::Result<O
     Ok(code.flatten().map(|code| ErrorCode::new(&code)))
 }
 
-/// What the last check of the mailbox found: how many copies are missing, and whether the source has mail that no run listed.
-pub async fn verify_result(c: &mut PgConnection, mailbox: Uuid) -> sqlx::Result<(i32, bool)> {
+/// What the check of this run found.
+pub struct VerifyResult {
+    /// Copies that are at no place of the destination.
+    pub missing: i32,
+    /// A folder has no number, though the source lets us read it.
+    pub unchecked: bool,
+    /// The source has mail that this run did not list.
+    pub source_changed: bool,
+}
+
+pub async fn verify_result(c: &mut PgConnection, mailbox: Uuid) -> sqlx::Result<VerifyResult> {
     let found = sqlx::query_file!("src/sql/verify_result.sql", mailbox)
         .fetch_one(c)
         .await?;
     // `coalesce` is never null, but `sqlx` cannot see that.
-    Ok((
-        found.missing.unwrap_or_default(),
-        found.source_changed.unwrap_or_default(),
-    ))
+    Ok(VerifyResult {
+        missing: found.missing.unwrap_or_default(),
+        unchecked: found.unchecked.unwrap_or_default(),
+        source_changed: found.source_changed.unwrap_or_default(),
+    })
 }
 
 /// 1,000 at a time, after the row `after`.

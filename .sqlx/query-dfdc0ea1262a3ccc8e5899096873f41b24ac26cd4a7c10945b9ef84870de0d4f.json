@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare save_verify(bigint, int, int, int, int)\nupdate folders set source_count = $2, dest_found = $3, dest_missing = $4, verified_run = $5, verified_at = now() where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dfdc0ea1262a3ccc8e5899096873f41b24ac26cd4a7c10945b9ef84870de0d4f"
+}

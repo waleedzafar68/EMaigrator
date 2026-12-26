@@ -429,6 +429,30 @@ async fn the_check_finds_what_the_user_moved_and_names_what_is_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_source_folder_that_vanishes_during_the_check_is_not_called_complete() {
+    let fakes = fakes().await;
+    lead_mailbox(&fakes);
+    fakes
+        .graph
+        .fault("POST /move", 19, Fault::Delay(Duration::ZERO));
+    let held = Fault::Delay(Duration::from_secs(5));
+    fakes.graph.fault("POST /move", 1, held);
+    let running = start(&fakes, &["run"], &[]);
+    until(async || sent(&fakes, "POST", "/move") == 20).await;
+    // Only the check is left, and it begins with INBOX.
+    let gone = "NO [NONEXISTENT] hunter2";
+    fakes.imap.answer("EXAMINE", 1, gone);
+    fakes.imap.append(OLD, "INBOX", "", DATE, &lead_message(21));
+    let inbox = fakes.graph.folder(NEW, &["Inbox"]);
+    fakes.graph.remove(NEW, &["Inbox"], &inbox[0].id);
+    running.end().exits(0);
+    let stored = "select coalesce(error_code, '') from mailboxes";
+    assert_eq!(fakes.sql(stored).await, "engine:source-changed");
+    let numbers = "select concat_ws(' ', source_count, dest_found, dest_missing) from folders order by id limit 1";
+    assert_eq!(fakes.sql(numbers).await, "0 9 0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_body_reaches_the_database() {
     let fakes = fakes().await;
     lead_mailbox(&fakes);

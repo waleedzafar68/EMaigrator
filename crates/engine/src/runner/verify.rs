@@ -4,10 +4,11 @@
 use std::collections::{HashMap, HashSet};
 
 use emaigrator_core::{
-    DestId, ErrorClass, Folder, FolderPath, IdentityKey, ListItem, ListQuery, MailError,
+    DestId, ErrorClass, ErrorCode, Folder, FolderPath, IdentityKey, ListItem, ListQuery, MailError,
     MigrationKey, SourceRef, in_scope, standard_folder,
 };
 use futures_util::{StreamExt, TryStreamExt};
+use time::OffsetDateTime;
 
 use super::mailbox::{Entries, Unit, entries, lock, may_hold_moved, wanted};
 use crate::ledger::{self, FolderRow};
@@ -23,11 +24,15 @@ struct Lost {
 
 struct Checked {
     folder: i64,
+    /// Before the first listing.
+    since: OffsetDateTime,
     source_count: usize,
-    /// The source holds a message that this run neither copied nor reported.
+    /// The source holds a message that this run neither copied nor reported, or the folder vanished.
     has_new: bool,
     migrated: usize,
     lost: Vec<Lost>,
+    /// The own destination folder, when it refused its listing: its native name and the code.
+    refused: Option<(String, ErrorCode)>,
 }
 
 impl Checked {
@@ -41,6 +46,28 @@ impl Checked {
 
 /// `dests`: the destination folders that this claim knows, by the id of the row of `folders`.
 pub(super) async fn verify_mailbox(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
+    forget_old(unit).await?;
+    check(unit, dests).await?;
+    // A server may have named a wait of hours in the middle. Only once more, because the check of a very large
+    // mailbox may itself take hours and must end.
+    if forget_old(unit).await? > 0 {
+        check(unit, dests).await?;
+    }
+    Ok(())
+}
+
+/// Takes back the numbers that say nothing about now. Returns how many folders had some.
+async fn forget_old(unit: &Unit<'_>) -> R<u64> {
+    let hold = unit.hold;
+    let mut tx = hold.fenced().await?;
+    let forget = sqlx::query_file!("src/sql/forget_verify.sql", hold.mailbox, hold.run_no());
+    let old = hold.db(forget.execute(&mut *tx)).await?;
+    hold.db(tx.commit()).await?;
+    Ok(old.rows_affected())
+}
+
+/// Counts every folder that has no number of this run.
+async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
     let (hold, settings) = (unit.hold, &unit.settings);
     let mut source = hold.call(|| unit.from.list_folders()).await?;
     source.retain(|folder| in_scope(&folder.path, &settings.include, &settings.exclude));
@@ -56,9 +83,11 @@ pub(super) async fn verify_mailbox(unit: &Unit<'_>, dests: &HashMap<i64, Folder>
             continue;
         }
         lock(&hold.progress).folder = Some(row.source.clone());
+        let since = sqlx::query_file_scalar!("src/sql/server_time.sql").fetch_one(hold.pool());
+        let since = hold.db(since).await?;
         let live = match now {
             Some(folder) => hold.call(|| live_refs(unit, &folder)).await,
-            None => Ok(HashSet::new()),
+            None => Ok(Some(HashSet::new())),
         };
         let live = match live {
             Err(error) if error.class == ErrorClass::Rejected => {
@@ -67,7 +96,9 @@ pub(super) async fn verify_mailbox(unit: &Unit<'_>, dests: &HashMap<i64, Folder>
             }
             live => live?,
         };
-        let mut checked = compare(unit, &row, &live).await?;
+        let vanished = live.is_none();
+        let mut checked = compare(unit, &row, since, &live.unwrap_or_default()).await?;
+        checked.has_new |= vanished;
         if !checked.lost.is_empty() {
             let mut dest = dests.get(&row.id);
             if dest.is_none() {
@@ -79,7 +110,13 @@ pub(super) async fn verify_mailbox(unit: &Unit<'_>, dests: &HashMap<i64, Folder>
                 dest = all.find(|folder| folder.selectable && is_at(folder, &row.dest));
             }
             if let Some(dest) = dest {
-                checked.find_in(&hold.call(|| entries(&*unit.to, dest, true)).await?);
+                match hold.call(|| entries(&*unit.to, dest, true)).await {
+                    // The look for moved mail reads it again.
+                    Err(error) if refuses(&error) => {
+                        checked.refused = Some((dest.native.clone(), error.code));
+                    }
+                    there => checked.find_in(&there?),
+                }
             }
         }
         if checked.lost.is_empty() {
@@ -94,7 +131,8 @@ pub(super) async fn verify_mailbox(unit: &Unit<'_>, dests: &HashMap<i64, Folder>
         let has_mail = match hold.call(|| live_refs(unit, &folder)).await {
             // Nobody knows, and the next run will say why.
             Err(error) if error.class == ErrorClass::Rejected => true,
-            live => !live?.is_empty(),
+            // Its mail may be under another name now.
+            live => live?.is_none_or(|live| !live.is_empty()),
         };
         if has_mail {
             let mut tx = hold.fenced().await?;
@@ -110,18 +148,47 @@ pub(super) async fn verify_mailbox(unit: &Unit<'_>, dests: &HashMap<i64, Folder>
     // check is found too. Opened again, because a connector keeps the folders that it has read.
     let connectors = &hold.engine.connectors;
     let to = hold.call(|| connectors.destination(&unit.dest)).await?;
-    for folder in hold.call(|| to.list_folders()).await? {
-        if may_hold_moved(&folder) {
-            let there = hold.call(|| entries(&*to, &folder, true)).await?;
-            for checked in &mut incomplete {
-                checked.find_in(&there);
+    let folders = hold.call(|| to.list_folders()).await?;
+    let mut all_read = true;
+    for folder in folders.iter().filter(|folder| may_hold_moved(folder)) {
+        match hold.call(|| entries(&*to, folder, true)).await {
+            Err(error) if refuses(&error) => {
+                pass_over(&error.code);
+                all_read = false;
+            }
+            there => {
+                let there = there?;
+                for checked in &mut incomplete {
+                    checked.find_in(&there);
+                }
             }
         }
     }
     for checked in &incomplete {
-        save(unit, checked).await?;
+        // The drafts are not among the folders above.
+        let own = checked.refused.as_ref().filter(|(native, _)| {
+            let mut others = folders.iter().filter(|folder| !may_hold_moved(folder));
+            others.any(|folder| folder.native == *native)
+        });
+        if let Some((_, code)) = own {
+            pass_over(code);
+        }
+        // The copy may be in a folder that nobody could read. Then the folder has no number.
+        if checked.lost.is_empty() || (all_read && own.is_none()) {
+            save(unit, checked).await?;
+        }
     }
     Ok(())
+}
+
+/// The destination does not let us read this one folder. Any other error is about the whole mailbox.
+fn refuses(error: &MailError) -> bool {
+    use ErrorClass::{Fatal, Gone, Rejected};
+    matches!(error.class, Rejected | Gone | Fatal)
+}
+
+fn pass_over(code: &ErrorCode) {
+    tracing::warn!(%code, "a destination folder is passed over");
 }
 
 /// Whether this destination folder is the one that `ensure_folder` gives for the path. A mailbox shows its standard
@@ -133,8 +200,9 @@ fn is_at(folder: &Folder, path: &FolderPath) -> bool {
     }
 }
 
-/// Every message of this source folder that the job may copy, as the source lists it now.
-async fn live_refs(unit: &Unit<'_>, folder: &Folder) -> R<HashSet<SourceRef>> {
+/// Every message of this source folder that the job may copy, as the source lists it now. `None`: the folder vanished
+/// since the list of folders was read.
+async fn live_refs(unit: &Unit<'_>, folder: &Folder) -> R<Option<HashSet<SourceRef>>> {
     let window = unit.settings.window;
     let query = ListQuery {
         window,
@@ -147,16 +215,20 @@ async fn live_refs(unit: &Unit<'_>, folder: &Folder) -> R<HashSet<SourceRef>> {
             Ok(ListItem::Message(meta)) if !wanted(&meta, window) => {}
             Ok(ListItem::Message(meta)) => _ = live.insert(meta.at),
             Ok(ListItem::Unreadable { at, .. }) => _ = live.insert(at),
-            // The folder vanished, and with it what was listed so far.
-            Err(error) if error.class == ErrorClass::Gone => return Ok(HashSet::new()),
+            Err(error) if error.class == ErrorClass::Gone => return Ok(None),
             Err(error) => return Err(error),
         }
     }
-    Ok(live)
+    Ok(Some(live))
 }
 
 /// The rows of the folder against what the source holds. Every copy counts as lost until it is found.
-async fn compare(unit: &Unit<'_>, folder: &FolderRow, live: &HashSet<SourceRef>) -> R<Checked> {
+async fn compare(
+    unit: &Unit<'_>,
+    folder: &FolderRow,
+    since: OffsetDateTime,
+    live: &HashSet<SourceRef>,
+) -> R<Checked> {
     let hold = unit.hold;
     let (mut known, mut lost) = (HashSet::new(), Vec::new());
     let read = async {
@@ -184,11 +256,13 @@ async fn compare(unit: &Unit<'_>, folder: &FolderRow, live: &HashSet<SourceRef>)
     hold.db(read).await?;
     Ok(Checked {
         folder: folder.id,
+        since,
         source_count: live.len(),
         // By reference: equal totals would hide one that came and one that went.
         has_new: known.len() < live.len(),
         migrated: lost.len(),
         lost,
+        refused: None,
     })
 }
 
@@ -216,5 +290,7 @@ async fn save(unit: &Unit<'_>, checked: &Checked) -> R<()> {
         hold.run_no()
     );
     hold.db(save.execute(&mut *tx)).await?;
+    let date = sqlx::query_file!("src/sql/date_verify.sql", checked.folder, checked.since);
+    hold.db(date.execute(&mut *tx)).await?;
     hold.db(tx.commit()).await
 }

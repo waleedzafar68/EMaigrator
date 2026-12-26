@@ -366,6 +366,7 @@ struct Place {
     path: FolderPath,
     native: String,
     selectable: bool,
+    counted: bool,
     held: Vec<Held>,
 }
 
@@ -377,7 +378,7 @@ impl Place {
             role: known_role(self.path.name()),
             selectable: self.selectable,
             hidden: false,
-            count: Some(self.held.len() as u64),
+            count: self.counted.then_some(self.held.len() as u64),
         }
     }
 }
@@ -409,6 +410,7 @@ impl World {
                 native: path.to_string(),
                 path,
                 selectable: true,
+                counted: true,
                 held: vec![],
             });
             places.len() - 1
@@ -500,6 +502,7 @@ impl Fake {
             native: format!("{path} twin"),
             path,
             selectable: true,
+            counted: true,
             held: messages.into_iter().map(held).collect(),
         });
     }
@@ -507,6 +510,11 @@ impl Fake {
     /// A folder that holds only other folders.
     pub fn put_container(&self, account: &str, folder: &[&str]) {
         self.world().place(account, folder).selectable = false;
+    }
+
+    /// The server does not say how many messages the folder holds.
+    pub fn hide_count(&self, account: &str, folder: &[&str]) {
+        self.world().place(account, folder).counted = false;
     }
 
     /// Makes the folder. It is listed with `selectable` false, and `list_messages` of it is `Rejected`, `imap:command-no`.

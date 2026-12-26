@@ -37,6 +37,7 @@ const NEW: &str = A.1;
 const INBOX: &[&str] = &["Inbox"];
 const MISSING: Option<&str> = Some("engine:missing-at-destination");
 const CHANGED: Option<&str> = Some("engine:source-changed");
+const NOT_CHECKED: Option<&str> = Some("engine:not-checked");
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -283,6 +284,15 @@ async fn g55_moved_by_the_user_is_still_found() {
     ends(&db, &fake, job, JobStatus::Completed, None).await;
     assert_eq!(row(&db, job, INBOX).await, "10 10 0");
 
+    // Into a folder whose number of messages nobody knows.
+    let (db, fake, job) = ten().await;
+    fake.after_writes(10, |fake| {
+        fake.move_to(NEW, INBOX, 1, &["Projects"]);
+        fake.hide_count(NEW, &["Projects"]);
+    });
+    ends(&db, &fake, job, JobStatus::Completed, None).await;
+    assert_eq!(row(&db, job, INBOX).await, "10 10 0");
+
     // From two folders into one.
     let folders: &[(&[&str], _)] = &[(&["A"], msgs(1..=2)), (&["B"], msgs(3..=4))];
     let (db, fake, job) = job_with(folders).await;
@@ -350,6 +360,14 @@ async fn g55_a_new_folder_at_the_source_is_noticed() {
     ends(&db, &fake, job, JobStatus::Completed, CHANGED).await;
     assert_eq!(row(&db, job, INBOX).await, "10 10 0");
 
+    // The server does not say how many messages it holds.
+    let (db, fake, job) = ten().await;
+    fake.after_writes(10, |fake| {
+        fake.put(OLD, &["Later"], msgs([11]));
+        fake.hide_count(OLD, &["Later"]);
+    });
+    ends(&db, &fake, job, JobStatus::Completed, CHANGED).await;
+
     let (db, fake) = (common::db().await, Fake::new());
     fake.put(OLD, INBOX, msgs(1..=10));
     let later = FolderPath(vec!["later".to_owned()]);
@@ -398,6 +416,8 @@ async fn a_folder_that_the_source_has_no_more_is_counted_too() {
     fake.remove_folder(OLD, &["B"]);
     drop(block);
     assert_eq!(run.end(&db, job).await, JobStatus::Completed);
+    // It was in the list a moment ago, so its mail may be somewhere else now.
+    assert_eq!(code(&mailbox(&db, job).await), CHANGED);
     assert_eq!(row(&db, job, &["B"]).await, "0 2 0");
 
     // Page 1 came, and before page 2 the folder was gone with all that it held.
@@ -407,8 +427,45 @@ async fn a_folder_that_the_source_has_no_more_is_counted_too() {
         fake.fail("list_messages B before 5", usize::MAX, gone);
         fake.remove(NEW, &["B"], 4);
     });
-    ends(&db, &fake, job, JobStatus::Completed, None).await;
+    ends(&db, &fake, job, JobStatus::Completed, CHANGED).await;
     assert_eq!(row(&db, job, &["B"]).await, "0 1 0");
+}
+
+#[tokio::test]
+async fn a_source_folder_that_is_renamed_during_the_check_is_a_change() {
+    let folders: &[(&[&str], _)] = &[(&["A"], msgs(1..=3)), (&["B"], msgs(4..=5))];
+    for lost in [true, false] {
+        let (db, fake, job) = job_with(folders).await;
+        let block = hold_after(&fake, 5, "list_messages B");
+        let run = start(&db, &fake);
+        let block = held(&block).await;
+        for n in 4..=5 {
+            fake.move_to(OLD, &["B"], n, &["B of 2026"]);
+        }
+        fake.remove_folder(OLD, &["B"]);
+        if lost {
+            fake.remove(NEW, &["B"], 4);
+        } else {
+            fake.put(OLD, &["B of 2026"], msgs([6]));
+        }
+        drop(block);
+        assert_eq!(run.end(&db, job).await, JobStatus::Completed);
+        assert_eq!(code(&mailbox(&db, job).await), CHANGED, "{lost}");
+        let numbers = if lost { "0 1 0" } else { "0 2 0" };
+        assert_eq!(row(&db, job, &["B"]).await, numbers);
+    }
+
+    // One that came after the listing, and so has no row.
+    let (db, fake, job) = ten().await;
+    fake.after_writes(10, |fake| fake.put(OLD, &["Later"], msgs([11])));
+    let block = hold_after(&fake, 10, "list_messages Later");
+    let run = start(&db, &fake);
+    let block = held(&block).await;
+    fake.move_to(OLD, &["Later"], 11, &["Later still"]);
+    fake.remove_folder(OLD, &["Later"]);
+    drop(block);
+    assert_eq!(run.end(&db, job).await, JobStatus::Completed);
+    assert_eq!(code(&mailbox(&db, job).await), CHANGED);
 }
 
 #[tokio::test]
@@ -454,6 +511,14 @@ async fn a_refused_folder_is_left_out_of_the_check() {
         assert_eq!(row(&db, job, &["B"]).await, "none");
         assert_eq!(times(&fake, "list_messages B"), 1);
     }
+
+    // The claim that ends the run is not the one that was refused.
+    let (db, fake, job) = job_with(folders).await;
+    fake.fail("list_messages B", 1, refused());
+    fake.after_writes(3, |fake| fake.fail("list_messages A", 1, away()));
+    ends(&db, &fake, job, JobStatus::Partial, no).await;
+    assert_eq!(row(&db, job, &["A"]).await, "3 3 0");
+    assert_eq!(row(&db, job, &["B"]).await, "none");
 
     // Only the check is refused, once in the middle of the folder.
     for call in ["list_messages B", "list_messages B before 5"] {
@@ -704,16 +769,94 @@ async fn drafts_with_another_name_are_still_the_drafts() {
     assert_eq!(row(&db, job, &["Drafts"]).await, "2 2 0");
 }
 
-/// Page 1 came, and before page 2 the folder was gone with all that it held.
+/// Page 1 came, and before page 2 the folder was gone. Its mail may be under another name now.
 #[tokio::test]
-async fn a_folder_that_vanishes_during_its_listing_holds_nothing() {
+async fn a_folder_that_vanishes_during_its_listing_is_not_checked() {
     let (db, fake, job) = ten().await;
     fake.after_writes(10, |fake| {
         let gone = error(ErrorClass::Gone, "graph:404:ErrorItemNotFound");
         fake.fail("end of list_entries Inbox", usize::MAX, gone);
     });
+    ends(&db, &fake, job, JobStatus::Partial, NOT_CHECKED).await;
+    assert_eq!(row(&db, job, INBOX).await, "none");
+}
+
+/// A destination folder that refuses its listing says nothing about the others.
+#[tokio::test]
+async fn a_destination_folder_that_refuses_its_listing_is_passed_over() {
+    let folders: &[(&[&str], _)] = &[(&["A"], msgs(1..=3)), (&["B"], msgs(4..=5))];
+    let refusals = [
+        error(ErrorClass::Rejected, "graph:400:ErrorInvalidRequest"),
+        error(ErrorClass::Fatal, "graph:403:ErrorAccessDenied"),
+        error(ErrorClass::Gone, "graph:404:ErrorItemNotFound"),
+    ];
+    for refusal in refusals {
+        let what = refusal.code.to_string();
+        // The own folder, for good: its copies may be there or not.
+        let (db, fake, job) = job_with(folders).await;
+        let no = refusal.clone();
+        fake.after_writes(5, |fake| fake.fail("list_entries A", usize::MAX, no));
+        ends(&db, &fake, job, JobStatus::Partial, NOT_CHECKED).await;
+        assert_eq!(row(&db, job, &["A"]).await, "none", "{what}");
+        assert_eq!(row(&db, job, &["B"]).await, "2 2 0", "{what}");
+        // It opens again.
+        fake.fail("list_entries A", 0, refusal.clone());
+        rerun(&db, job).await;
+        ends(&db, &fake, job, JobStatus::Completed, None).await;
+        assert_eq!(row(&db, job, &["A"]).await, "3 3 0", "{what}");
+
+        // The own folder, once: the look for moved mail reads it again.
+        let (db, fake, job) = job_with(folders).await;
+        let no = refusal.clone();
+        fake.after_writes(5, |fake| fake.fail("list_entries A", 1, no));
+        ends(&db, &fake, job, JobStatus::Completed, None).await;
+        assert_eq!(row(&db, job, &["A"]).await, "3 3 0", "{what}");
+
+        // Another folder: a lost copy may be in it.
+        for lost in [true, false] {
+            let (db, fake, job) = job_with(folders).await;
+            fake.put(NEW, &["Closed"], msgs([9]));
+            let no = refusal.clone();
+            fake.after_writes(5, move |fake| {
+                fake.fail("list_entries Closed", usize::MAX, no);
+                if lost {
+                    fake.remove(NEW, &["A"], 1);
+                }
+            });
+            let (how, why, numbers) = if lost {
+                (JobStatus::Partial, NOT_CHECKED, "none")
+            } else {
+                (JobStatus::Completed, None, "3 3 0")
+            };
+            ends(&db, &fake, job, how, why).await;
+            assert_eq!(row(&db, job, &["A"]).await, numbers, "{what}");
+            assert_eq!(row(&db, job, &["B"]).await, "2 2 0", "{what}");
+        }
+
+        // Without the list of folders nobody can look anywhere.
+        let (db, fake, job) = job_with(folders).await;
+        let no = refusal.clone();
+        fake.after_writes(5, |fake| {
+            fake.remove(NEW, &["A"], 1);
+            fake.fail("list_folders at the destination", 1, no);
+        });
+        ends(&db, &fake, job, JobStatus::Failed, Some(&what)).await;
+    }
+}
+
+/// Nobody looks for moved mail in the drafts, so their refusal hides no copy of another folder.
+#[tokio::test]
+async fn a_missing_copy_goes_before_a_folder_that_is_not_checked() {
+    let folders: &[(&[&str], _)] = &[(&["A"], msgs(1..=3)), (&["Drafts"], msgs(4..=5))];
+    let (db, fake, job) = job_with(folders).await;
+    fake.after_writes(5, |fake| {
+        let no = error(ErrorClass::Fatal, "graph:403:ErrorAccessDenied");
+        fake.fail("list_entries Drafts", usize::MAX, no);
+        fake.remove(NEW, &["A"], 1);
+    });
     ends(&db, &fake, job, JobStatus::Partial, MISSING).await;
-    assert_eq!(row(&db, job, INBOX).await, "10 0 10");
+    assert_eq!(row(&db, job, &["A"]).await, "3 2 1");
+    assert_eq!(row(&db, job, &["Drafts"]).await, "none");
 }
 
 #[tokio::test]
@@ -835,6 +978,106 @@ async fn pause_and_stop_end_the_check_and_the_next_claim_finishes_it() {
     }
 }
 
+/// The numbers of folder `A` are two hours old.
+async fn age(db: &Db, job: Uuid) {
+    let age = "update folders set verified_at = now() - interval '2 hours'
+               where verified_run = 1 and source_path = '[\"A\"]'
+               and mailbox_id = (select id from mailboxes where job_id = $1)";
+    let aged = sqlx::query(age).bind(job).execute(&db.pool).await.unwrap();
+    assert_eq!(aged.rows_affected(), 1);
+}
+
+#[tokio::test]
+async fn numbers_older_than_an_hour_are_counted_again() {
+    type Change = fn(&Fake);
+    let nothing: Change = |_| {};
+    let new: Change = |fake| fake.put(OLD, &["A"], msgs([6]));
+    let lost: Change = |fake| {
+        new_and_lost(fake);
+    };
+    let refuse: Change = |fake| fake.fail("list_messages A", 1, refused());
+    let closed: Change = |fake| {
+        let no = error(ErrorClass::Rejected, "graph:400:ErrorInvalidRequest");
+        fake.fail("list_entries A", usize::MAX, no);
+    };
+    let (done, partial) = (JobStatus::Completed, JobStatus::Partial);
+    let refusal = Some("imap:command-no");
+    for (old, change, how, why, numbers) in [
+        (false, nothing, done, None, "3 3 0"),
+        (true, nothing, done, None, "3 3 0"),
+        (true, new, done, CHANGED, "4 3 0"),
+        (true, lost, partial, MISSING, "4 2 1"),
+        // Without a new number the old one is gone too.
+        (true, refuse, partial, refusal, "none"),
+        (true, closed, partial, NOT_CHECKED, "none"),
+    ] {
+        let folders: &[(&[&str], _)] = &[(&["A"], msgs(1..=3)), (&["B"], msgs(4..=5))];
+        let (db, fake, job) = job_with(folders).await;
+        let block = hold_after(&fake, 5, "list_messages B");
+        let run = start(&db, &fake);
+        let block = held(&block).await;
+        db.store.pause(db.me, job).await.unwrap();
+        until("held", async || item(&db, job).await == "held").await;
+        run.stop().await;
+        drop(block);
+        assert_eq!(row(&db, job, &["A"]).await, "3 3 0");
+        if old {
+            age(&db, job).await;
+        }
+        change(&fake);
+        let asked = times(&fake, "list_messages A");
+        let passes = times(&fake, "list_folders");
+        db.store.resume(db.me, job).await.unwrap();
+        ends(&db, &fake, job, how, why).await;
+        assert_eq!(times(&fake, "list_folders") - passes, 1, "{why:?}");
+        assert_eq!(row(&db, job, &["A"]).await, numbers, "{why:?}");
+        assert_eq!(row(&db, job, &["B"]).await, "2 2 0", "{why:?}");
+        let again = times(&fake, "list_messages A") - asked;
+        assert_eq!(again, usize::from(old), "{why:?}");
+    }
+}
+
+fn new_and_lost(fake: &Fake) {
+    fake.put(OLD, &["A"], msgs([6]));
+    fake.remove(NEW, &["A"], 1);
+}
+
+/// A server may name a wait of hours, and the claim lives on.
+#[tokio::test]
+async fn numbers_that_grew_old_in_the_same_claim_are_counted_again() {
+    let folders: &[(&[&str], _)] = &[(&["A"], msgs(1..=3)), (&["B"], msgs(4..=5))];
+    let (db, fake, job) = job_with(folders).await;
+    let block = hold_after(&fake, 5, "list_messages B");
+    let run = start(&db, &fake);
+    let block = held(&block).await;
+    age(&db, job).await;
+    new_and_lost(&fake);
+    drop(block);
+    assert_eq!(run.end(&db, job).await, JobStatus::Partial);
+    assert_eq!(code(&mailbox(&db, job).await), MISSING);
+    assert_eq!(row(&db, job, &["A"]).await, "4 2 1");
+    assert_eq!(times(&fake, "list_messages B"), 2);
+    assert_eq!(fake.sign_ins().len(), 1);
+}
+
+/// The wait may also come between the two listings of one folder.
+#[tokio::test]
+async fn the_age_of_a_number_begins_before_its_first_listing() {
+    let (db, fake, job) = ten().await;
+    let block = hold_after(&fake, 10, "list_entries Inbox");
+    let run = start(&db, &fake);
+    let block = held(&block).await;
+    let read = "select now()::text from jobs where id = $1";
+    let read = ask(&db, job, read).await;
+    drop(block);
+    assert_eq!(run.end(&db, job).await, JobStatus::Completed);
+    let is_before = format!(
+        "select (verified_at < '{read}')::text from folders
+         where mailbox_id = (select id from mailboxes where job_id = $1)"
+    );
+    assert_eq!(ask(&db, job, &is_before).await, "true");
+}
+
 #[tokio::test]
 async fn a_run_after_one_that_was_cancelled_in_the_check_counts_every_folder() {
     let folders: &[(&[&str], _)] = &[(&["A"], msgs(1..=3)), (&["B"], msgs(4..=5))];
@@ -859,37 +1102,53 @@ async fn a_run_after_one_that_was_cancelled_in_the_check_counts_every_folder() {
 
 #[tokio::test]
 async fn a_worker_that_lost_its_lease_in_the_check_stores_nothing() {
-    let (db, fake, job) = ten().await;
-    let block = hold_after(&fake, 10, "list_messages Inbox");
-    // Only the fence can stop this worker: it asks nobody for 30 s.
-    let timing = Timing {
-        lease: ms(60_000),
-        heartbeat: ms(30_000),
-        give_up: ms(45_000),
-        poll: ms(30_000),
-        ..FAST
-    };
-    let stop = CancellationToken::new();
-    let worker = engine_on(&db.store, &fake, EngineSettings::default(), timing);
-    let worker = tokio::spawn(worker.run(stop.clone()));
-    let block = held(&block).await;
-    let taken =
-        "update work set lease_token = gen_random_uuid() where job_id = $1 and kind = 'mailbox'";
-    let taken = sqlx::query(taken).bind(job).execute(&db.pool).await;
-    assert_eq!(taken.unwrap().rows_affected(), 1);
-    fake.put(OLD, INBOX, msgs([11]));
-    let read = times(&fake, "list_entries Inbox");
-    drop(block);
-    // A stop ends the reads, so it comes after the last one. Then only the numbers are left to store.
-    until("the last read", async || {
-        times(&fake, "list_entries Inbox") > read
-    })
-    .await;
-    stop.cancel();
-    worker.await.unwrap().unwrap();
-    assert_eq!(row(&db, job, INBOX).await, "none");
-    assert_eq!(code(&mailbox(&db, job).await), None);
-    assert_eq!(item(&db, job).await, "leased");
+    // A folder with a row, and one that came after the listing.
+    for folder in ["Inbox", "Later"] {
+        let (db, fake, job) = ten().await;
+        let call = ["list_messages Inbox", "list_messages Later"][usize::from(folder == "Later")];
+        fake.after_writes(10, |fake| fake.put(OLD, &["Later"], vec![]));
+        let block = hold_after(&fake, 10, call);
+        fake.after_writes(10, move |fake| {
+            fake.put(OLD, &[folder], msgs([11]));
+        });
+        // Only the fence can stop this worker: it asks nobody for 30 s.
+        let timing = Timing {
+            lease: ms(60_000),
+            heartbeat: ms(30_000),
+            give_up: ms(45_000),
+            poll: ms(30_000),
+            ..FAST
+        };
+        let log = Log::default();
+        let guard = log.catch();
+        let stop = CancellationToken::new();
+        let worker = engine_on(&db.store, &fake, EngineSettings::default(), timing);
+        let worker = tokio::spawn(worker.run(stop.clone()));
+        let block = held(&block).await;
+        let before = (
+            row(&db, job, INBOX).await,
+            code(&mailbox(&db, job).await).map(str::to_owned),
+        );
+        let taken = "update work set lease_token = gen_random_uuid() where job_id = $1 and kind = 'mailbox'";
+        let taken = sqlx::query(taken).bind(job).execute(&db.pool).await;
+        assert_eq!(taken.unwrap().rows_affected(), 1);
+        drop(block);
+        // A stop would end the reads, so it comes after the claim.
+        until("the end of the claim", async || {
+            log.text().contains("the lease was lost at the end")
+        })
+        .await;
+        stop.cancel();
+        worker.await.unwrap().unwrap();
+        drop(guard);
+        let after = (
+            row(&db, job, INBOX).await,
+            code(&mailbox(&db, job).await).map(str::to_owned),
+        );
+        assert_eq!(after, before, "{folder}");
+        assert_eq!(after.1, None, "{folder}");
+        assert_eq!(item(&db, job).await, "leased");
+    }
 }
 
 /// The wait is longer than the lease.
@@ -946,6 +1205,9 @@ async fn the_log_of_the_check_names_nobody() {
         fake.put(OLD, &["Secret"], msgs([8]));
         fake.fail("list_messages Lawyer", 1, refused());
         fake.fail("list_messages Doctor", 1, away());
+        fake.put(NEW, &["Judge"], msgs([9]));
+        let no = error(ErrorClass::Fatal, "graph:403:ErrorAccessDenied");
+        fake.fail("list_entries Judge", usize::MAX, no);
     });
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Partial);
     drop(guard);
@@ -956,10 +1218,15 @@ async fn the_log_of_the_check_names_nobody() {
         .lines()
         .filter(|line| line.contains("a folder is left out"));
     assert_eq!(left_out.count(), 1, "{text}");
+    let mut passed_over = text.lines().filter(|line| line.contains("is passed over"));
+    let line = passed_over.next().unwrap();
+    assert!(line.contains("graph:403:ErrorAccessDenied"), "{line}");
+    assert_eq!(passed_over.next(), None);
     let names = [
         "Salaries",
         "Lawyer",
         "Doctor",
+        "Judge",
         "Secret",
         "example.com",
         "Subject",

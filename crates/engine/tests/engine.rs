@@ -181,9 +181,19 @@ async fn a_new_claim_lists_only_what_is_missing() {
     }
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     let mut journal = fake.journal();
-    // After the last write each folder is read once more, for the check.
     let last = journal.iter().rposition(|call| call.starts_with("write"));
-    journal.truncate(last.unwrap());
+    let check = journal.split_off(last.unwrap() + 1);
+    // The check reads each folder once at both ends.
+    assert_eq!(
+        check,
+        [
+            "list_folders",
+            "list_messages Inbox",
+            "list_entries Inbox",
+            "list_messages Projects",
+            "list_entries Projects",
+        ]
+    );
     let times = |name| journal.iter().filter(|call| *call == name).count();
     assert_eq!(times("source a@old.example.com"), 3);
     assert_eq!(times("list_folders"), 2);

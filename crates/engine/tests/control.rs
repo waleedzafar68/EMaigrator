@@ -106,7 +106,7 @@ fn closed(mailbox: MailboxStatus, job: Option<JobStatus>) -> Ended {
     Ended::Closed { mailbox, job }
 }
 
-/// `count` messages of the folder `Inbox`. Returns the folder and the rows.
+/// `count` messages of the folder `Inbox`, which counts as checked. Returns the folder and the rows.
 async fn seed(db: &Db, lease: &Leased, count: u32) -> (i64, Vec<i64>) {
     let mut tx = queue::fenced(db.store.pool(), lease)
         .await
@@ -146,6 +146,9 @@ async fn seed(db: &Db, lease: &Leased, count: u32) -> (i64, Vec<i64>) {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let checked = "update folders set verified_run = $1, verified_at = now() where id = $2";
+    let checked = sqlx::query(checked).bind(lease.run_no).bind(folder);
+    checked.execute(&db.pool).await.unwrap();
     (folder, rows.iter().map(|row| row.id).collect())
 }
 
@@ -2021,21 +2024,50 @@ async fn a_refused_folder_makes_the_mailbox_partial() {
 #[tokio::test]
 async fn the_check_decides_how_a_mailbox_ends() {
     use MailboxStatus::{Completed, Partial};
-    let (refused, lost, new) = (
+    let (refused, lost, unknown, new) = (
         "imap:command-no",
         "engine:missing-at-destination",
+        "engine:not-checked",
         "engine:source-changed",
     );
-    // A refused folder, a missing copy, new mail, a failed message.
+    // A refused folder, a missing copy, a folder without a number, one with an old number, new mail, a failed message.
     for (case, status, expected) in [
-        ([false, false, false, false], Completed, None),
-        ([false, false, true, false], Completed, Some(new)),
-        ([false, true, false, false], Partial, Some(lost)),
-        ([false, true, true, false], Partial, Some(lost)),
-        ([true, true, true, true], Partial, Some(refused)),
-        ([true, false, true, false], Partial, Some(refused)),
-        ([false, false, true, true], Partial, Some(new)),
-        ([false, false, false, true], Partial, None),
+        ([false, false, false, false, false, false], Completed, None),
+        (
+            [false, false, false, false, true, false],
+            Completed,
+            Some(new),
+        ),
+        (
+            [false, true, false, false, false, false],
+            Partial,
+            Some(lost),
+        ),
+        ([false, true, true, false, true, false], Partial, Some(lost)),
+        (
+            [false, false, true, false, false, false],
+            Partial,
+            Some(unknown),
+        ),
+        (
+            [false, false, true, false, true, true],
+            Partial,
+            Some(unknown),
+        ),
+        // Of a run before this one: it says nothing.
+        (
+            [false, false, false, true, false, false],
+            Partial,
+            Some(unknown),
+        ),
+        ([true, true, true, true, true, true], Partial, Some(refused)),
+        (
+            [true, false, false, false, true, false],
+            Partial,
+            Some(refused),
+        ),
+        ([false, false, false, false, true, true], Partial, Some(new)),
+        ([false, false, false, false, false, true], Partial, None),
     ] {
         let db = db().await;
         let job = approved(&db, &[A]).await;
@@ -2046,6 +2078,10 @@ async fn the_check_decides_how_a_mailbox_ends() {
         for (is_so, change) in case.into_iter().zip([
             "update folders set error_code = 'imap:command-no'",
             "update folders set dest_missing = 1",
+            "insert into folders (mailbox_id, source_path, native, dest_path)
+             values ($1, '[\"New\"]', 'New', '[\"New\"]')",
+            "insert into folders (mailbox_id, source_path, native, dest_path, verified_run, dest_missing)
+             values ($1, '[\"Old\"]', 'Old', '[\"Old\"]', 0, 1)",
             include_str!("../src/sql/note_source_changed.sql"),
             "update ledger set status = 'Failed', error_code = 'imap:bad-body'",
         ]) {

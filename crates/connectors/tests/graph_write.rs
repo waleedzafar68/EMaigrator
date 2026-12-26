@@ -1780,6 +1780,20 @@ async fn list_entries_of_a_deleted_folder_says_that_it_is_gone() {
     assert_error(answer, "graph:404:ErrorItemNotFound", ErrorClass::Gone);
     drop(entries);
 
+    // The same when it goes after page 1.
+    for at in 0..1001 {
+        let raw = message(Some(&format!("<{at}@example.com>")), "s", "hello", &[]);
+        setup.fake.add_message(USER, &TARGET, &raw, RECEIVED, 9);
+    }
+    let mut entries = mailbox.list_entries(&setup.to, false);
+    for _ in 0..1000 {
+        entries.try_next().await.unwrap().unwrap();
+    }
+    setup.fake.fault("GET *", 1, Fault::Status(404));
+    let answer = entries.try_next().await;
+    assert_error(answer, "graph:404:ErrorItemNotFound", ErrorClass::Gone);
+    drop(entries);
+
     // Any other refusal is still one.
     setup.fake.fault("GET *", 1, Fault::Status(403));
     let mut entries = mailbox.list_entries(&setup.to, false);

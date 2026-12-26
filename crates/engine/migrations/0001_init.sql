@@ -139,6 +139,7 @@ create table folders (
     enumerated_run int,
     reconciled_run int,
     verified_run   int,
+    verified_at    timestamptz,                        -- when the three numbers were counted; a check that goes on later counts old ones again
     source_count   int,                                -- counted at the source by the verify pass
     dest_found     int,                                -- of our ledger rows, how many the destination still has
     dest_missing   int,

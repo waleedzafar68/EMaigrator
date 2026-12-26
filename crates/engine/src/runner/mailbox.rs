@@ -813,7 +813,7 @@ impl Unit<'_> {
         let here = if route.dest.count == Some(0) {
             Entries::default()
         } else {
-            hold.call(|| entries(&*self.to, &route.dest, false)).await?
+            or_gone(hold.call(|| entries(&*self.to, &route.dest, false)).await)?
         };
         while let Some(last) = rows.last().map(|row| row.id) {
             self.copy_page(id, &route, &here, rows).await?;
@@ -881,7 +881,7 @@ impl Unit<'_> {
         for folder in hold.call(|| self.to.list_folders()).await? {
             if may_hold_moved(&folder) {
                 let found = hold.call(|| entries(&*self.to, &folder, others));
-                let found = found.await?;
+                let found = or_gone(found.await)?;
                 all.keys.extend(found.keys);
                 all.others.extend(found.others);
             }
@@ -890,20 +890,24 @@ impl Unit<'_> {
     }
 }
 
+/// The folder vanished, and with it what was listed so far.
+fn or_gone(found: R<Entries>) -> R<Entries> {
+    match found {
+        Err(error) if error.class == ErrorClass::Gone => Ok(Entries::default()),
+        found => found,
+    }
+}
+
 /// Reads a whole destination folder. `others`: also the ids of the entries without a key.
 pub(super) async fn entries(to: &dyn MailDestination, folder: &Folder, others: bool) -> R<Entries> {
     let mut found = Entries::default();
     let mut entries = to.list_entries(folder, false);
     while let Some(entry) = entries.next().await {
-        match entry {
-            Ok(entry) => match entry.key {
-                Some(key) => _ = found.keys.insert(key, entry.id),
-                None if others => _ = found.others.insert(entry.id),
-                None => {}
-            },
-            // The folder vanished, and with it what was listed so far.
-            Err(error) if error.class == ErrorClass::Gone => return Ok(Entries::default()),
-            Err(error) => return Err(error),
+        let entry = entry?;
+        match entry.key {
+            Some(key) => _ = found.keys.insert(key, entry.id),
+            None if others => _ = found.others.insert(entry.id),
+            None => {}
         }
     }
     Ok(found)
