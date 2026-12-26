@@ -78,7 +78,7 @@ export function SelectField({ label, hint, options, ...select }: ComponentProps<
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-sm font-medium">{label}</label>
-      <select id={id} {...aria} {...select} className={`${box} h-9`}>
+      <select id={id} {...aria} {...select} className={`${box} h-9 pr-1`}>
         {options.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
       </select>
       {notes}

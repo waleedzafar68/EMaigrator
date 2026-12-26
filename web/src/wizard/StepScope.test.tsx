@@ -122,7 +122,7 @@ describe("StepScope", () => {
   it("takes nothing that is typed while it saves, and keeps the focus", async () => {
     let finish = () => {};
     const page = await openStep("scope", ready, {
-      "PUT /scope": () => new Promise((resolve) => { finish = () => resolve(refusal(500, "INTERNAL", "No.")); }),
+      "PUT /scope": () => new Promise((resolve) => { finish = () => resolve(refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { before: ["No."] })); }),
     });
     await userEvent.type(screen.getByLabelText("Only mail since"), "2024-01-01");
     await userEvent.keyboard("{Enter}");
@@ -133,7 +133,8 @@ describe("StepScope", () => {
     expect(page.sent()).toHaveLength(1);
     await act(async () => finish());
     expect(screen.getByLabelText("Exclude folders")).toBeEnabled();
-    expect(screen.getByRole("alert")).toHaveFocus();
+    expect(screen.getByRole("alert")).toHaveTextContent(/^No\.$/); // at its field, not a second time above
+    expect(screen.getByLabelText("Only mail before")).toHaveFocus();
   });
 
   it("sends the dates and the choice about subjects, and shows them again", async () => {
