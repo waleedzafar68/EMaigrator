@@ -1,7 +1,8 @@
 //! Folder paths, folder roles and the one scope filter.
 
-use std::fmt;
+use std::{fmt, sync::LazyLock};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::lower;
@@ -151,4 +152,17 @@ pub fn in_scope(path: &FolderPath, include: &[FolderPath], exclude: &[FolderPath
         })
     };
     (include.is_empty() || listed(include)) && !listed(exclude)
+}
+
+/// Whether a name holds a character that breaks a line, cannot be seen or turns the text after it around, or shows
+/// nothing at all. Joiners, direction marks and variation selectors are allowed, because people have them in names.
+pub fn has_unseen(name: &str) -> bool {
+    static UNSEEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        let anywhere =
+            r"[\p{Cc}\p{Zl}\p{Zp}\x{200B}\x{2060}\x{FEFF}\x{202A}-\x{202E}\x{2066}-\x{2069}]";
+        // The last one is the empty pattern of Braille.
+        let nothing = r"\A[\s\p{Default_Ignorable_Code_Point}\x{2800}]*\z";
+        Regex::new(&format!("{anywhere}|{nothing}")).ok()
+    });
+    UNSEEN.as_ref().is_none_or(|unseen| unseen.is_match(name))
 }

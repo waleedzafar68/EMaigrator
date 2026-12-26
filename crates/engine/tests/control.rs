@@ -315,12 +315,18 @@ async fn g12_pause_resume_and_cancel_are_stored_in_the_job_row() {
     let item = "select state from work where kind = 'mailbox'";
     assert_eq!(ask(&db, item).await, "held");
     let resumed = db.store.resume(db.me, job).await.unwrap();
-    assert_eq!(resumed.status, JobStatus::Running);
+    assert_eq!(
+        (resumed.status, resumed.cancelling),
+        (JobStatus::Running, false)
+    );
     assert_eq!(ask(&db, WISH).await, "Running,run");
 
     let lease = claim(&db).await.unwrap();
     let cancelled = db.store.cancel(db.me, job).await.unwrap();
-    assert_eq!(cancelled.status, JobStatus::Running);
+    assert_eq!(
+        (cancelled.status, cancelled.cancelling),
+        (JobStatus::Running, true)
+    );
     assert_eq!(ask(&db, WISH).await, "Running,cancel");
     let heard = queue::heartbeat(db.store.pool(), &lease, LEASE).await;
     assert_eq!(heard.unwrap(), Some(Wish::Cancel));
@@ -658,7 +664,7 @@ async fn wrk_new_7_cancel_closes_idle_mailboxes_and_allows_a_later_run() {
     let ended = end(&db, &lease, End::GiveBack).await;
     assert_eq!(ended, closed(M::Cancelled, Some(JobStatus::Cancelled)));
     let done = db.store.job(db.me, job).await.unwrap();
-    assert!(done.finished_at.is_some());
+    assert!(done.finished_at.is_some() && !done.cancelling);
 
     db.store.rerun(db.me, job).await.unwrap();
     assert_eq!(ask(&db, WISH).await, "Running,run");
@@ -1326,16 +1332,13 @@ async fn a_new_name_counts_for_the_folder_of_its_own_mailbox() {
         issues,
         ..Plan::default()
     };
-    let unused = Resolution {
-        new_name: Some("unused".into()),
-        ..answer("i3", SanitizeFolderName)
-    };
+    let below = answer("i3", SanitizeFolderName);
     // The bad name stands at i1. The answer below it and the other mailbox are not to blame.
-    let answers = [rename("i1", "x:y"), rename("i2", "Two"), unused.clone()];
+    let answers = [rename("i1", "x:y"), rename("i2", "Two"), below.clone()];
     let bad = check_answers(ProviderId::Graph, &plan, &answers).unwrap_err();
     assert_eq!(bad.wrong.keys().collect::<Vec<_>>(), ["i1"]);
 
-    let answers = vec![rename("i1", "One"), rename("i2", "Two"), unused];
+    let answers = vec![rename("i1", "One"), rename("i2", "Two"), below];
     db.store.approve(db.me, job, 1, answers).await.unwrap();
     let mut stored = fixes(&db, job).await;
     stored.sort();
@@ -1388,6 +1391,15 @@ fn a_clash_names_the_answers_that_caused_it() {
     let issues = vec![about("i1", &["a:b"]), about("i2", &["a:b"])];
     let answers = [rename("i1", "x:y"), rename("i2", "x:y")];
     assert_eq!(blamed(ProviderId::Graph, issues, &answers), ["i1", "i2"]);
+
+    // Both new names move the folder below. The nearest one is named.
+    let issues = vec![
+        about("i1", &["P"]),
+        about("i2", &["P", "Q"]),
+        about("i3", &["X", "Y"]),
+    ];
+    let answers = [rename("i1", "X"), rename("i2", "Y"), clean("i3")];
+    assert_eq!(blamed(ProviderId::Graph, issues, &answers), ["i2"]);
 
     // Nobody was asked about the long parent, so the answer below it is named.
     let long = "p".repeat(300);

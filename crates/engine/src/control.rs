@@ -10,7 +10,7 @@ use std::{
 
 use emaigrator_core::{
     Access, Action, ErrorCode, Folder, FolderFix, FolderPath, FolderRole, Issue, IssueType,
-    JobStatus, MailboxStatus, Mode, Plan, ProviderId, RemediationAction, allowed_from,
+    JobStatus, MailboxStatus, Mode, Plan, ProviderId, RemediationAction, allowed_from, has_unseen,
     resolve_destinations,
 };
 use sqlx::{
@@ -91,9 +91,13 @@ pub fn check_answers(
             let mut new_name = None;
             if answer.action == RemediationAction::RenameFolder {
                 let name = answer.new_name.as_deref().unwrap_or_default().trim();
-                // PostgreSQL takes no NUL.
-                if name.is_empty() || name.contains('\0') {
+                if name.is_empty() {
                     break 'check Err("This folder needs a new name.");
+                }
+                if has_unseen(name) {
+                    break 'check Err(
+                        "The new name has a character that cannot be seen, for example a line break. Type the name again.",
+                    );
                 }
                 let folder = (issue.mailbox_id, &issue.path);
                 if merged.contains(&folder) {
@@ -103,6 +107,10 @@ pub fn check_answers(
                     break 'check Err("This folder has two different new names.");
                 }
                 new_name = Some(name.to_owned());
+            } else if answer.new_name.is_some() {
+                break 'check Err(
+                    "This action takes no new name. Leave the name out, or rename the folder.",
+                );
             }
             let fix = FolderFix {
                 source: issue.path.clone(),

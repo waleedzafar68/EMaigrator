@@ -74,6 +74,9 @@ pub(crate) async fn approve(
         Ok(_) => shown(&app, access, id).await,
         Err(StoreError::NotReady("UNRESOLVED_ISSUES")) => {
             let job = app.store.job(access, id).await?;
+            if job.status != JobStatus::AwaitingApproval {
+                return Err(StoreError::InvalidState(job.status).into());
+            }
             // Scanned again since the refusal: the ids are about other folders now.
             if job.preflight_no != body.scan_no {
                 return Err(ApiError::new(Code::PlanChanged));
@@ -84,7 +87,7 @@ pub(crate) async fn approve(
     }
 }
 
-/// Why the store refused these answers, by issue id. No field: the plan is gone by now.
+/// Why the store refused these answers, by issue id.
 fn unresolved(job: &Job, answers: &[Resolution]) -> ApiError {
     let checked = job.to.zip(job.plan.as_ref());
     let bad = checked.and_then(|(to, plan)| check_answers(to, plan, answers).err());

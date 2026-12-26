@@ -626,6 +626,8 @@ export interface components {
         Migration: {
             /** Format: date-time */
             before: string | null;
+            /** @description The user has cancelled a run, and the mail in progress still ends. The status stays Running or Paused until then. */
+            cancelling: boolean;
             connections: components["schemas"]["Connections"];
             /** Format: date-time */
             createdAt: string;
@@ -685,6 +687,8 @@ export interface components {
             items: {
                 /** Format: date-time */
                 before: string | null;
+                /** @description The user has cancelled a run, and the mail in progress still ends. The status stays Running or Paused until then. */
+                cancelling: boolean;
                 connections: components["schemas"]["Connections"];
                 /** Format: date-time */
                 createdAt: string;

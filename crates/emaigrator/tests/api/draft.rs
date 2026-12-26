@@ -1544,6 +1544,7 @@ async fn a_job_and_its_mailbox_are_shown_with_every_field() {
             "reconcile": { "foldersDone": 1, "folderTotal": 1, "copied": 1, "backfilled": 1, "skipped": 1 },
         },
         "error": null, "createdAt": day(4), "startedAt": day(5), "finishedAt": day(6), "dataDeletedAt": null,
+        "cancelling": false,
     });
     assert_eq!(shown, expected);
 

@@ -4,8 +4,8 @@ use bytes::Bytes;
 use emaigrator_core::{
     Account, AttachmentMeta, Attachments, AuthMethod, Flags, FolderPath, FolderRole,
     IdentityFields, IdentityKey, ItemKind, MessageMeta, MigrationKey, Opened, RawMessage,
-    SourceRef, TenantId, bracketed_message_id, in_scope, known_role, missing_attachments,
-    standard_folder,
+    SourceRef, TenantId, bracketed_message_id, has_unseen, in_scope, known_role,
+    missing_attachments, standard_folder,
 };
 use time::{OffsetDateTime, macros::datetime};
 use uuid::Uuid;
@@ -394,5 +394,64 @@ fn standard_folder_vectors() {
         (&[], (None, 0)),
     ] {
         assert_eq!(standard_folder(&path(segments)), expected, "{segments:?}");
+    }
+}
+
+#[test]
+fn a_name_without_a_character_that_nobody_sees() {
+    for name in [
+        "Plans of Q1",
+        "Größe / 100 % ©",
+        "Cafe\u{301}",
+        "a\u{a0}b\u{3000}c",
+        "Планы",
+        "計画",
+        "계획",
+        "แผนงาน",
+        "العربية ٢٠٢٤",
+        // With a mark for the direction of text: Hebrew, Arabic.
+        "תוכניות (Q1)\u{200f}",
+        "\u{200e}Q1 תוכניות",
+        "\u{61c}٢٠٢٤ العربية",
+        // With a zero-width non-joiner: "books", and the same without its end.
+        "کتاب\u{200c}ها",
+        "کتاب\u{200c}",
+        // With a zero-width joiner: Hindi, inside and at the end.
+        "क\u{94d}\u{200d}ष",
+        "क\u{94d}\u{200d}",
+        // Mongolian with a vowel separator and a variation selector.
+        "\u{182c}\u{180b}\u{1820}\u{180e}\u{1820}",
+        "👩🏽\u{200d}💻 ❤\u{fe0f} 1\u{fe0f}\u{20e3}",
+        "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+        "葛\u{e0100}城",
+    ] {
+        assert!(!has_unseen(name), "{}", name.escape_unicode());
+    }
+    for unseen in [
+        '\0', '\t', '\n', '\r', '\u{7f}', '\u{85}', '\u{200b}', '\u{2028}', '\u{2029}', '\u{202a}',
+        '\u{202e}', '\u{2060}', '\u{2066}', '\u{2069}', '\u{feff}',
+    ] {
+        for name in [
+            format!("Plans{unseen}"),
+            format!("{unseen}Plans"),
+            format!("Plans{unseen}of Q1"),
+        ] {
+            assert!(has_unseen(&name), "{}", name.escape_unicode());
+        }
+    }
+    // Nothing in the whole name can be seen.
+    for name in [
+        "",
+        " ",
+        "\u{a0}\u{3000}",
+        "\u{ad}",
+        "\u{200d}",
+        "\u{200f} \u{200e}",
+        "\u{2800}",
+        "\u{3164}",
+        "\u{fe0f}",
+        "\u{e0067}",
+    ] {
+        assert!(has_unseen(name), "{}", name.escape_unicode());
     }
 }

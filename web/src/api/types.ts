@@ -79,6 +79,8 @@ export interface Migration {
   connections: { from: ConnectionView | null; to: ConnectionView | null };
   progress: Progress | null; error: Explained | null;
   createdAt: string; startedAt: string | null; finishedAt: string | null;
+  /** The user has cancelled a run, and the mail in progress still ends. The status stays Running or Paused until then. */
+  cancelling: boolean;
   dataDeletedAt: string | null; // not null: no re-run, no reconcile
 }
 export interface SetEndpointsRequest { from: ProviderId; to: ProviderId }

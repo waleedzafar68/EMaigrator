@@ -2206,7 +2206,8 @@
           "createdAt",
           "startedAt",
           "finishedAt",
-          "dataDeletedAt"
+          "dataDeletedAt",
+          "cancelling"
         ],
         "properties": {
           "before": {
@@ -2215,6 +2216,10 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "cancelling": {
+            "type": "boolean",
+            "description": "The user has cancelled a run, and the mail in progress still ends. The status stays Running or Paused until then."
           },
           "connections": {
             "$ref": "#/components/schemas/Connections"
@@ -2465,7 +2470,8 @@
                 "createdAt",
                 "startedAt",
                 "finishedAt",
-                "dataDeletedAt"
+                "dataDeletedAt",
+                "cancelling"
               ],
               "properties": {
                 "before": {
@@ -2474,6 +2480,10 @@
                     "null"
                   ],
                   "format": "date-time"
+                },
+                "cancelling": {
+                  "type": "boolean",
+                  "description": "The user has cancelled a run, and the mail in progress still ends. The status stays Running or Paused until then."
                 },
                 "connections": {
                   "$ref": "#/components/schemas/Connections"

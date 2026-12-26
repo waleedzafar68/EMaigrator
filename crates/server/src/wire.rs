@@ -253,6 +253,8 @@ pub struct Migration {
     #[serde(with = "rfc3339::option")]
     #[schema(required)]
     pub data_deleted_at: Option<OffsetDateTime>,
+    /// The user has cancelled a run, and the mail in progress still ends. The status stays Running or Paused until then.
+    pub cancelling: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -690,6 +692,7 @@ impl From<JobView> for Migration {
             started_at: job.started_at,
             finished_at: job.finished_at,
             data_deleted_at: job.data_deleted_at,
+            cancelling: job.cancelling,
         }
     }
 }
@@ -844,6 +847,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             data_deleted_at: None,
+            cancelling: false,
         };
         let folder = FolderResult {
             mailbox_id: id,
@@ -955,6 +959,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             data_deleted_at: None,
+            cancelling: false,
         };
         JobView {
             job,

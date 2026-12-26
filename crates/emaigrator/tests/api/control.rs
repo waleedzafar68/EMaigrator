@@ -96,6 +96,17 @@ impl Desk<'_> {
         self.ask(Method::GET, path, &json!(null)).await
     }
 
+    /// The job as the list shows it.
+    async fn listed(&self) -> Value {
+        let url = format!("{}/api/v1/migrations", self.app.url);
+        let list = self.client.get(url).send().await.unwrap();
+        let list: Value = list.json().await.unwrap();
+        let mut all = list["items"].as_array().unwrap().iter();
+        all.find(|shown| shown["id"] == json!(self.id))
+            .unwrap()
+            .clone()
+    }
+
     async fn approve_scan(&self, number: i32, answers: &Value) -> Answer {
         let body = json!({ "scanNo": number, "resolutions": answers });
         self.ask(Method::POST, "/approve", &body).await
@@ -383,7 +394,16 @@ async fn a_cancel_that_waits_for_a_mailbox_wins() {
         if status == "Paused" {
             assert_eq!(desk.post("/pause").await.is(200)["status"], "Paused");
         }
-        assert_eq!(desk.post("/cancel").await.is(200)["status"], status);
+        assert_eq!(desk.get("").await.is(200)["cancelling"], false);
+        let cancelling = |shown: &Value| {
+            assert_eq!(
+                (&shown["status"], &shown["cancelling"]),
+                (&json!(status), &json!(true))
+            );
+        };
+        cancelling(&desk.post("/cancel").await.is(200));
+        cancelling(&desk.get("").await.is(200));
+        cancelling(&desk.listed().await);
         let before = desk.rows().await;
         for path in ["/pause", "/resume", "/rerun"] {
             desk.post(path).await.invalid(status);
@@ -393,7 +413,8 @@ async fn a_cancel_that_waits_for_a_mailbox_wins() {
         // The other worker is gone. This one closes the mailbox.
         desk.sql("update work set lease_until = now() where job_id = $job")
             .await;
-        desk.until("Cancelled").await;
+        assert_eq!(desk.until("Cancelled").await["cancelling"], false);
+        assert_eq!(desk.listed().await["cancelling"], false);
         desk.post("/cancel").await.invalid("Cancelled");
     }
 }
@@ -583,7 +604,7 @@ async fn api_new_4_an_approval_of_an_older_plan_is_refused() {
 
 /// The approval sees what is committed while it waits, and so do the texts of its refusal.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_scan_that_ends_during_an_approval_is_seen() {
+async fn a_change_during_an_approval_is_seen() {
     let app = TestApp::start().await;
     let first = ready(&app).await;
     let again = "update jobs set preflight_no = 2 where id = $1";
@@ -602,27 +623,35 @@ async fn a_scan_that_ends_during_an_approval_is_seen() {
     approval.refused(409, "PLAN_CHANGED");
     assert_eq!(desk.runs().await, "0");
 
-    // The store refuses the answers of plan 1. Plan 2 is there before the route reads the job for the texts.
-    let desk = first.another().await;
-    desk.planned(&["Q1: Plans".to_owned()]).await;
-    let mut holder = app.pool.begin().await.unwrap();
-    let hold = sqlx::query("lock table credentials in access exclusive mode");
-    hold.execute(&mut *holder).await.unwrap();
-    // Not from the pool: its two connections are the holder and the one that counts.
-    let mut other = app.pool.connect_options().connect().await.unwrap();
-    let scan = async {
-        app.waiting(1).await;
-        let scan = again.replace("$1", &format!("'{}'", desk.id));
-        let scan = format!("begin; lock table jobs in access exclusive mode; {scan}; commit");
-        let done = sqlx::raw_sql(AssertSqlSafe(scan));
-        done.execute(&mut other).await.unwrap();
-    };
-    let release = async {
-        app.waiting(2).await;
-        holder.commit().await.unwrap();
-    };
-    let (approval, (), ()) = tokio::join!(desk.approve(&none), scan, release);
-    approval.refused(409, "PLAN_CHANGED");
+    // The store refuses the answers of plan 1. Something else is there before the route reads the job for the texts.
+    let edit = "update jobs set status = 'Draft', plan = null where id = $1";
+    for between in [again, edit] {
+        let desk = first.another().await;
+        desk.planned(&["Q1: Plans".to_owned()]).await;
+        let mut holder = app.pool.begin().await.unwrap();
+        let hold = sqlx::query("lock table credentials in access exclusive mode");
+        hold.execute(&mut *holder).await.unwrap();
+        // Not from the pool: its two connections are the holder and the one that counts.
+        let mut other = app.pool.connect_options().connect().await.unwrap();
+        let change = async {
+            app.waiting(1).await;
+            let change = between.replace("$1", &format!("'{}'", desk.id));
+            let change =
+                format!("begin; lock table jobs in access exclusive mode; {change}; commit");
+            let done = sqlx::raw_sql(AssertSqlSafe(change));
+            done.execute(&mut other).await.unwrap();
+        };
+        let release = async {
+            app.waiting(2).await;
+            holder.commit().await.unwrap();
+        };
+        let (approval, (), ()) = tokio::join!(desk.approve(&none), change, release);
+        if between == again {
+            approval.refused(409, "PLAN_CHANGED");
+        } else {
+            approval.invalid("Draft");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -693,6 +722,16 @@ async fn api_new_20_an_action_must_be_one_of_the_offered_ones() {
         (rename("i1", "taken"), &["i1"]),
         // So has the folder of the other answer.
         (rename("i1", "Q2_ Plans"), &["i1"]),
+        // Nobody could see these.
+        (rename("i1", "\u{200b}"), &["i1"]),
+        (rename("i1", "Plans\nof Q1"), &["i1"]),
+        (rename("i1", "Plans\tof Q1"), &["i1"]),
+        (rename("i1", "Plans\u{202e} of Q1"), &["i1"]),
+        // A name for an action that takes none.
+        (
+            json!({ "issueId": "i1", "action": "SanitizeFolderName", "newName": "Plans" }),
+            &["i1"],
+        ),
         // The same issue twice, also with the same answer.
         (good.clone(), &["i2"]),
     ] {

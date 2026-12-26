@@ -21,7 +21,9 @@ pub use connector::{
 };
 pub use error::{ErrorClass, ErrorCode, ErrorRule, MailError, RemediationAction, Severity};
 pub use fixes::{FolderFix, resolve_destinations};
-pub use folder::{Folder, FolderPath, FolderRole, in_scope, known_role, standard_folder};
+pub use folder::{
+    Folder, FolderPath, FolderRole, has_unseen, in_scope, known_role, standard_folder,
+};
 pub use identity::{
     IdentityFields, IdentityKey, MigrationKey, bracketed_message_id, hex, utc_seconds,
 };

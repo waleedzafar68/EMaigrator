@@ -24,6 +24,7 @@ export function aMigration(change?: Partial<Migration>): Migration {
     startedAt: null,
     finishedAt: null,
     dataDeletedAt: null,
+    cancelling: false,
     ...change,
   };
 }

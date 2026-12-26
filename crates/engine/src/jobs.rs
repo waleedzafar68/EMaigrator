@@ -40,6 +40,8 @@ pub struct Job {
     pub started_at: Option<OffsetDateTime>,
     pub finished_at: Option<OffsetDateTime>,
     pub data_deleted_at: Option<OffsetDateTime>,
+    /// Running or Paused after a cancel: the mail in progress still ends.
+    pub cancelling: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +103,11 @@ pub(crate) fn word<'de, T: Deserialize<'de>>(text: String) -> Result<T, sqlx::Er
     decode(IntoDeserializer::<value::Error>::into_deserializer(text))
 }
 
+/// `Job::cancelling`, from the two columns.
+pub(crate) fn cancelling(status: &str, desired_state: &str) -> bool {
+    matches!(status, "Running" | "Paused") && desired_state == "cancel"
+}
+
 /// The tenant a query is limited to.
 fn only(access: Access) -> Option<Uuid> {
     match access {
@@ -138,13 +145,14 @@ impl TryFrom<JobRow> for Job {
             started_at,
             finished_at,
             data_deleted_at,
+            desired_state,
             created_by: _,
-            desired_state: _,
             paused_at: _,
         } = row;
         Ok(Self {
             id,
             tenant: self::tenant_id(tenant_id)?,
+            cancelling: cancelling(&status, &desired_state),
             status: word(status)?,
             mode: word(mode)?,
             run_no,

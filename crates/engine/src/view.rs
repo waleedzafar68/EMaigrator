@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     Counts, Job, Page, Store, StoreError,
-    jobs::{read_jobs, tenant_id, word},
+    jobs::{cancelling, read_jobs, tenant_id, word},
     store::decode,
 };
 
@@ -64,6 +64,7 @@ pub(crate) async fn read_views(conn: &mut PgConnection, jobs: &[Uuid]) -> R<Vec<
         let job = Job {
             id: row.id,
             tenant: tenant_id(row.tenant_id)?,
+            cancelling: cancelling(&row.status, &row.desired_state),
             status: word(row.status)?,
             mode: word(row.job_mode)?,
             run_no: row.run_no,
