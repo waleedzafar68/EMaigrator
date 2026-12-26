@@ -146,7 +146,7 @@ function JobShell({ id }: { id: string }) {
                 }}
               >
                 <Trash2 size={14} aria-hidden />
-                {discard.busy ? "Discarding…" : confirmReset ? "Click again to discard this migration" : "Discard this migration"}
+                {discard.busy ? "Discarding…" : confirmReset ? "Click again to discard" : "Discard this migration"}
               </button>
             )}
           </div>

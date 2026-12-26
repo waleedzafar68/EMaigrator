@@ -32,8 +32,10 @@ describe("StepReview", () => {
       .toBeInTheDocument();
     await userEvent.selectOptions(item("Work › Rechnungen? 2024").getByRole("combobox"), "Rename");
     expect(start()).toBeDisabled();
-    expect(screen.getByText("Type a new name for: Work › Rechnungen? 2024.")).toBeInTheDocument();
-    expect(screen.getByText("2 notes from the scan. Each already has the usual answer. You can change it.")).toBeInTheDocument();
+    // Once, and without the sentence about the usual answer.
+    const intro = "2 notes from the scan. 1 needs a new name before you can start: Work › Rechnungen? 2024.";
+    expect(screen.getAllByText(/Work › Rechnungen\? 2024/).map((text) => text.textContent)).toEqual([intro, "Work › Rechnungen? 2024"]);
+    expect(screen.getByText(/^The scan has ended/)).toHaveTextContent(/^The scan has ended\. 2 notes\. 1 needs a new name before you can start\.$/);
     await userEvent.type(screen.getByLabelText(/^New name/), "  ");
     expect(start()).toBeDisabled();
     await userEvent.clear(screen.getByLabelText(/^New name/));
@@ -47,6 +49,22 @@ describe("StepReview", () => {
       ],
     }]]);
     await waitFor(() => expect(page.step()).toBe("run"));
+  });
+
+  it("names the notes that need a new name, and leaves the focus where it was when the scan ends", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const issues = ["Archive", "Offers", "Old", "Mail", "Notes"].map((name) => (
+      anIssue({ id: name, path: [name], options: ["RenameFolder"], recommendedAction: "RenameFolder" })
+    ));
+    const page = await openStep("review", { ...ready, status: "PreFlight" }, { "GET /preflight": () => json(200, aPlan({ issues })) });
+    const back = screen.getByRole("link", { name: "Back" });
+    back.focus();
+    page.save({ status: "AwaitingApproval" });
+    await act(soon);
+    expect(await screen.findByText("5 notes from the scan. 5 need a new name before you can start: Archive, Offers, Old and 2 more."))
+      .toBeInTheDocument();
+    expect(back).toHaveFocus();
+    expect(start()).toBeDisabled();
   });
 
   it("starts only with the button, not with Enter in a new name", async () => {
@@ -155,18 +173,18 @@ describe("StepReview", () => {
   });
 
   it("says in the first box what is copied", async () => {
-    const change = { since: "2024-01-01T00:00:00Z", before: "2026-07-01T00:00:00Z", includeFolders: [["A"]], excludeFolders: [["B"]] };
+    const change = { since: "2024-01-01T00:00:00Z", before: "2026-07-01T00:00:00Z", includeFolders: [["INBOX"], ["Offers", "2024"]], excludeFolders: [["A"], ["B"], ["C", "2019"], ["D"], ["E"], ["F"], ["G"]] };
     const answers = { "GET /preflight": () => json(200, aPlan()) };
     const page = await openStep("review", { ...waiting, ...change }, answers);
     const box = (await screen.findByText("3,201 messages")).closest("div")!;
     expect([...box.querySelectorAll("p")].map((line) => line.textContent)).toEqual([
       "From alice@example.com to alice@example.org", "Only mail since 1 January 2024", "Only mail before 1 July 2026",
-      "Only the folders in your list", "Without the folders in your list",
+      "Only these folders: INBOX, Offers/2024", "Not these folders: A, B, C/2019 and 4 more",
     ]);
     page.unmount();
     const plain = await openStep("review", waiting, answers);
     await screen.findByText("3,201 messages");
-    expect(screen.queryByText(/^(Only|Without)/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^(Only|Not) /)).not.toBeInTheDocument();
     plain.unmount();
     await openStep("review", { ...waiting, isBatch: true }, answers);
     await screen.findByText("3,201 messages");
@@ -177,8 +195,9 @@ describe("StepReview", () => {
     ["IllegalFolderName", "SanitizeFolderName", CLEAN],
     ["ReservedFolderName", "SanitizeFolderName", "Add _ to the name"],
     ["FolderPathTooLong", "SanitizeFolderName", "Shorten the name"],
-    ["ReservedFolderName", "MergeFolder", "Put the mail into the folder of that name at the destination"],
-    ["FolderCollision", "MergeFolder", "Put the mail of both folders into one"],
+    ["ReservedFolderName", "MergeFolder", "Use the destination's own folder"],
+    ["FolderCollision", "MergeFolder", "Merge both folders into one"],
+    ["FolderPathTooLong", "FlattenFolder", "Join deeper levels into one name"],
   ])("says what happens to a %s with %s", async (issueType, action, text) => {
     const issues = [anIssue({ issueType, options: [action], recommendedAction: action })];
     await openStep("review", waiting, { "GET /preflight": () => json(200, aPlan({ issues })) });
@@ -271,12 +290,27 @@ describe("StepReview", () => {
     expect(item("The whole mailbox").queryByRole("combobox")).not.toBeInTheDocument();
     expect(start()).toBeDisabled();
     expect(screen.getByText(/Solve the problems marked/)).toBeInTheDocument();
-    expect(screen.getByText("1 note from the scan.")).toBeInTheDocument();
+    expect(screen.getByText("1 note from the scan. 1 must be solved before you can start.")).toBeInTheDocument();
+    expect(screen.getByText(/^The scan has ended/)).toHaveTextContent(/^The scan has ended\. 1 note\. 1 must be solved before you can start\.$/);
     page.unmount();
 
     issue = anIssue({ issueType: "MessageTooLarge", severity: "Blocker", options: ["SkipMessage"], recommendedAction: "SkipMessage" });
     await openStep("review", waiting, answers);
     expect(await screen.findByRole("combobox")).toHaveDisplayValue("Leave these messages out");
+    expect(start()).toBeEnabled();
+  });
+
+  it("shows a folder that was not found with a sign and the way to the lists, and can start", async () => {
+    const issues = [
+      anIssue({ issueType: "ScopeNotFound", options: [], recommendedAction: "None", path: ["Projects", "2091"], description: "No folder has this name." }),
+      anIssue({ id: "i2" }),
+    ];
+    await openStep("review", waiting, { "GET /preflight": () => json(200, aPlan({ issues })) });
+    await screen.findByText("Projects/2091");
+    const [missing, other] = screen.getAllByRole("listitem").filter((entry) => entry.querySelector("p"));
+    expect(missing.querySelector("svg")).toBeInTheDocument();
+    expect(within(missing).getByRole("link", { name: "Change the folder lists" })).toHaveAttribute("href", expect.stringMatching(/\/scope$/));
+    expect(other.querySelector("svg, a")).toBeNull();
     expect(start()).toBeEnabled();
   });
 

@@ -158,7 +158,7 @@ export interface FormProps<T> {
   wayOut?: (error: ApiError) => ReactNode;
   /** On the button while it works. */
   waiting?: string;
-  /** The button starts a copy. Enter in a field does not press it. */
+  /** The button starts a copy. Enter in a field does not press it, and the form leaves the focus alone when it appears. */
   isStart?: boolean;
   button?: ComponentProps<typeof Button>;
   children: ReactNode;
@@ -176,7 +176,7 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
   const send = useRef<HTMLButtonElement>(null);
   const [sent, setSent] = useState<string[]>([]);
 
-  useEffect(() => { form.current?.querySelector<HTMLElement>("[role=status], input")?.focus(); }, []);
+  useEffect(() => { if (!isStart) form.current?.querySelector<HTMLElement>("[role=status], input")?.focus(); }, [isStart]);
   useEffect(() => {
     if (!error) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);

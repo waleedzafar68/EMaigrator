@@ -340,9 +340,16 @@ async fn api_new_16_a_missing_secret_keeps_the_stored_one() {
 
         let mut other = body.clone();
         other["settings"]["accountEmail"] = json!("bob@source.com");
-        desk.put("/connection/from", &other)
+        let refused = desk
+            .put("/connection/from", &other)
             .await
             .names(&["secret"]);
+        assert_eq!(
+            refused["fields"]["secret"],
+            json!([
+                "Type the password or secret. A saved one is used only for the same server and account."
+            ])
+        );
     }
     let from = desk.shown().await["connections"]["from"].clone();
     assert_eq!(

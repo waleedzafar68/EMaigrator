@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
 import { getMailboxes, putScope, reconcile } from "../api/migrations";
 import type { FolderPath, MailboxPair, Migration, ScopeRequest } from "../api/types";
@@ -41,6 +42,7 @@ export function StepScope() {
   const { id, connections, keepSecretsUntil } = migration;
   const navigate = useNavigate();
   const isRepair = migration.mode === "reconcile";
+  const unchecked = isRepair ? " A wrong name is not reported before the start." : "";
   const canBatch = [migration.from, migration.to].every((side) => providers.find((p) => p.id === side)?.canBatch);
   const [isBatch, setIsBatch] = useState(migration.isBatch);
   /** null: the saved ones are not read yet. */
@@ -202,13 +204,13 @@ export function StepScope() {
                         <td className="mono py-1 pr-3 [overflow-wrap:anywhere]">{pair.destMailbox}</td>
                         <td className="text-right">
                           <Button
-                            type="button" variant="ghost" size="sm" aria-label={`Remove ${pair.sourceMailbox}`}
+                            type="button" variant="ghost" size="icon-sm" aria-label={`Remove ${pair.sourceMailbox}`}
                             onClick={() => {
                               setPairs(pairs.filter((_, at) => at !== i));
                               firstInput.current?.focus();
                             }}
                           >
-                            Remove
+                            <Trash2 aria-hidden />
                           </Button>
                         </td>
                       </tr>
@@ -224,7 +226,7 @@ export function StepScope() {
         ) : null}
 
         <details open={isPart} className="rounded-[var(--radius)] border border-border p-3">
-          <summary className="min-h-6 cursor-pointer text-sm font-medium">Copy only a part (optional)</summary>
+          <summary className="min-h-6 cursor-pointer text-sm font-medium">Dates, folders and log (optional)</summary>
           <div className="mt-3 space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field
@@ -238,11 +240,11 @@ export function StepScope() {
             </div>
             <AreaField
               label="Include folders" name="includeFolders" defaultValue={lines(migration.includeFolders)}
-              hint="Optional. Empty means all folders. One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it. A folder with / in its own name cannot be entered here."
+              hint={`Optional. Empty means all folders. One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it. A folder with / in its own name cannot be entered here.${unchecked}`}
             />
             <AreaField
               label="Exclude folders" name="excludeFolders" defaultValue={lines(migration.excludeFolders)}
-              hint="Optional. Written as above. Exclude wins over include."
+              hint={`Optional. Written as above. Exclude wins over include.${unchecked}`}
             />
             <div>
               <label className="flex items-start gap-2.5 text-sm">
@@ -260,8 +262,7 @@ export function StepScope() {
         </details>
         {isRepair && isOpen(migration) ? (
           <p className="rounded-[var(--radius)] border border-warning-line bg-warning-bg p-3 text-sm">
-            Copying begins at once, without a scan and without a review. If the destination does not take the name of a folder, the name is changed.{" "}
-            Check the folder names above: a wrong name is not reported before the start.
+            Copying begins at once, without a scan and without a review. If the destination does not take the name of a folder, the name is changed.
           </p>
         ) : null}
         {missing ? <p className="text-xs text-fg-muted">{missing}</p> : null}

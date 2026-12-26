@@ -41,9 +41,12 @@ describe("StepScope", () => {
     const repair = await openStep("scope", { ...ready, mode: "reconcile" });
     expect(screen.getByText(/Copying begins at once/)).toHaveTextContent(
       "Copying begins at once, without a scan and without a review. "
-      + "If the destination does not take the name of a folder, the name is changed. "
-      + "Check the folder names above: a wrong name is not reported before the start.",
+      + "If the destination does not take the name of a folder, the name is changed.",
     );
+    expect(screen.queryByText(/Check the folder names/)).not.toBeInTheDocument();
+    for (const label of ["Include folders", "Exclude folders"]) {
+      expect(screen.getByLabelText(label)).toHaveAccessibleDescription(/\. A wrong name is not reported before the start\.$/);
+    }
     repair.unmount();
 
     const nothing = aPlan({ estimate: { ...aPlan().estimate, folderCount: 0 } });
@@ -217,7 +220,7 @@ describe("StepScope", () => {
   });
 
   it("keeps the optional part closed until it has a value or a mistake", async () => {
-    const part = () => screen.getByText("Copy only a part (optional)").closest("details")!;
+    const part = () => screen.getByText("Dates, folders and log (optional)").closest("details")!;
     const page = await openStep("scope", ready, {
       "PUT /scope": () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { before: ["Choose a time after “Only mail since”."] }),
     });
@@ -289,7 +292,10 @@ describe("StepScope", () => {
     expect(page.step()).toBe("scope");
     expect(page.sent()).toHaveLength(1);
     expect(JSON.parse((page.sent()[0][1] as FormData).get("scope") as string)).toMatchObject({ isBatch: true, pairs: [] });
-    await userEvent.click(screen.getByRole("button", { name: "Remove a@old.com" }));
+    const remove = screen.getByRole("button", { name: "Remove a@old.com" });
+    expect(remove).toHaveTextContent(/^$/);
+    expect(remove).toHaveClass("size-8");
+    await userEvent.click(remove);
     await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
     expect(page.sent().slice(1)).toEqual([
       ["PUT /scope", { ...plain, isBatch: true, pairs: [{ sourceMailbox: "b@old.com", destMailbox: "b@new.com" }] }],

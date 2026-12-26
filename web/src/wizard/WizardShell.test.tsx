@@ -85,7 +85,7 @@ describe("WizardShell", () => {
       const button = await openShell();
       button.focus();
       await userEvent.keyboard(`[${key}>5/]`);
-      expect(button).toHaveTextContent("Click again to discard");
+      expect(button).toHaveTextContent(/^Click again to discard$/);
       expect(discard).not.toHaveBeenCalled();
       await userEvent.keyboard(`[${key}]`);
       expect(discard).toHaveBeenCalledOnce();
@@ -114,7 +114,7 @@ describe("WizardShell", () => {
       const button = await openShell();
       await userEvent.dblClick(button);
       expect(discard).not.toHaveBeenCalled();
-      expect(button).toHaveTextContent("Click again to discard");
+      expect(button).toHaveTextContent(/^Click again to discard$/);
       await userEvent.click(button);
       await userEvent.click(button);
       expect(discard).toHaveBeenCalledOnce();

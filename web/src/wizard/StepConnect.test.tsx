@@ -194,7 +194,7 @@ describe("StepConnect", () => {
   });
 
   it("shows a refused setting at its field, and keeps Continue locked", async () => {
-    const secret = ["Type the password or secret of this connection."];
+    const secret = ["Type the password or secret. A saved one is used only for the same server and account."];
     const page = await openStep("connect/from", ready, {
       "PUT /connection/from": () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { secret }),
     });

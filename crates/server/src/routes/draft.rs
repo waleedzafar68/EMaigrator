@@ -270,7 +270,10 @@ pub(crate) async fn set_connection(
     let auth = body.auth;
     let spec = ConnectionSpec::parse(provider, auth, &body.settings).map_err(wrong_fields)?;
     let secret = body.secret.filter(|text| !text.expose_secret().is_empty());
-    let needed = || ApiError::field("secret", "Type the password or secret of this connection.");
+    let needed = || {
+        let text = "Type the password or secret. A saved one is used only for the same server and account.";
+        ApiError::field("secret", text)
+    };
     let connection = NewConnection {
         side,
         auth,
