@@ -48,7 +48,7 @@ describe("axe a11y: every wizard step, with and without errors", () => {
       ["scope", { ...ready, status: "Running" }, "Continue"],
       ["review", { ...ready, status: "AwaitingApproval" }, "Start migration"],
       ["review", { ...ready, error: authFailed }, "Scan again"],
-      ["review", { ...ready, status: "PreFlight" }, "Reset / Start over"],
+      ["review", { ...ready, status: "PreFlight" }, "Discard this migration"],
       ["run", { ...ready, status: "Running" }, "Pause"],
     ];
     for (const [step, job, button] of pages) {

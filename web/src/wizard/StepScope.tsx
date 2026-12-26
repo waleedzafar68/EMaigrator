@@ -15,7 +15,6 @@ import { useWizard } from "./useWizard";
 import { wayOut } from "./wayOut";
 
 const MOST_ROWS = 200;
-const FOLDERS = "One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it.";
 
 const lines = (folders: FolderPath[]) => folders.map((path) => path.join("/")).join("\n");
 
@@ -49,6 +48,9 @@ export function StepScope() {
   const [file, setFile] = useState<File | null>(null);
   const [notice, setNotice] = useState<string>();
   const [typed, setTyped] = useState({ sourceMailbox: "", destMailbox: "" });
+  const [isPart] = useState(Boolean(
+    migration.since || migration.before || migration.includeFolders.length || migration.excludeFolders.length || migration.storeSubjects,
+  ));
   const { run, error } = useAction();
   const page = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -190,7 +192,7 @@ export function StepScope() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-border text-left text-xs text-fg-muted">
-                      <th className="py-2 pr-3">From</th><th className="py-2 pr-3">To</th><th><span className="sr-only">Remove</span></th>
+                      <th className="py-2 pr-3">Source mailbox</th><th className="py-2 pr-3">Destination mailbox</th><th><span className="sr-only">Remove</span></th>
                     </tr>
                   </thead>
                   <tbody>
@@ -221,25 +223,45 @@ export function StepScope() {
           </div>
         ) : null}
 
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field
-            label="Only mail since" name="since" type="date" max="9999-12-31" required={false} defaultValue={migration.since?.slice(0, 10)}
-            hint="Optional. This day is included. Days begin at 0:00 UTC."
-          />
-          <Field
-            label="Only mail before" name="before" type="date" max="9999-12-31" required={false} defaultValue={migration.before?.slice(0, 10)}
-            hint="Optional. This day is not included."
-          />
-        </div>
-        <AreaField label="Include folders" name="includeFolders" defaultValue={lines(migration.includeFolders)} hint={`Optional. Empty means all folders. ${FOLDERS}`} />
-        <AreaField label="Exclude folders" name="excludeFolders" defaultValue={lines(migration.excludeFolders)} hint={`Optional. ${FOLDERS}`} />
-        <label className="flex items-start gap-2.5 text-sm">
-          <input type="checkbox" name="storeSubjects" defaultChecked={migration.storeSubjects} className="mt-0.5 size-4 shrink-0 accent-accent-hover" />
-          Store message subjects in the log (off by default)
-        </label>
+        <details open={isPart} className="rounded-[var(--radius)] border border-border p-3">
+          <summary className="min-h-6 cursor-pointer text-sm font-medium">Copy only a part (optional)</summary>
+          <div className="mt-3 space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label="Only mail since" name="since" type="date" max="9999-12-31" required={false} defaultValue={migration.since?.slice(0, 10)}
+                hint="Optional. This day is included. Days begin at 0:00 UTC."
+              />
+              <Field
+                label="Only mail before" name="before" type="date" max="9999-12-31" required={false} defaultValue={migration.before?.slice(0, 10)}
+                hint="Optional. This day is not included."
+              />
+            </div>
+            <AreaField
+              label="Include folders" name="includeFolders" defaultValue={lines(migration.includeFolders)}
+              hint="Optional. Empty means all folders. One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it. A folder with / in its own name cannot be entered here."
+            />
+            <AreaField
+              label="Exclude folders" name="excludeFolders" defaultValue={lines(migration.excludeFolders)}
+              hint="Optional. Written as above. Exclude wins over include."
+            />
+            <div>
+              <label className="flex items-start gap-2.5 text-sm">
+                <input
+                  type="checkbox" name="storeSubjects" defaultChecked={migration.storeSubjects} aria-describedby="subjects-hint"
+                  className="mt-0.5 size-4 shrink-0 accent-accent-hover"
+                />
+                Store message subjects in the log
+              </label>
+              <p id="subjects-hint" className="ml-6.5 text-xs text-fg-muted">
+                Makes a message easier to find in the log. Subjects can contain private information.
+              </p>
+            </div>
+          </div>
+        </details>
         {isRepair && isOpen(migration) ? (
           <p className="rounded-[var(--radius)] border border-warning-line bg-warning-bg p-3 text-sm">
-            Copying begins at once, without a scan and without a review. If the destination does not take the name of a folder, the name is changed.
+            Copying begins at once, without a scan and without a review. If the destination does not take the name of a folder, the name is changed.{" "}
+            Check the folder names above: a wrong name is not reported before the start.
           </p>
         ) : null}
         {missing ? <p className="text-xs text-fg-muted">{missing}</p> : null}

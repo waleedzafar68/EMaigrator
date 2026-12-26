@@ -8,7 +8,7 @@ export function canAdvanceTo(target: number, maxReached: number): boolean {
 }
 
 const MODE_LABEL: Record<MigrationMode, string> = {
-  migrate: "Full migration",
+  migrate: "Copy",
   reconcile: "Check and repair",
 };
 
@@ -27,7 +27,7 @@ export function Stepper({
 }) {
   return (
     <div className="isolate mb-10">
-      {mode ? (
+      {mode && current > 0 ? (
         <p className="mb-3 text-xs font-medium uppercase tracking-wide text-fg-muted">{MODE_LABEL[mode]}</p>
       ) : null}
       <ol className="flex" aria-label="Migration steps">
@@ -57,8 +57,8 @@ export function Stepper({
         const label = (
           <span
             className={[
-              "text-center text-[11px] leading-tight transition-colors",
-              isCurrent ? "font-medium text-fg" : done || reachable ? "text-fg-muted" : "text-fg-subtle",
+              "text-center text-xs leading-tight transition-colors max-sm:sr-only",
+              isCurrent ? "font-medium text-fg" : "text-fg-muted",
             ].join(" ")}
           >
             {s.label}
@@ -100,6 +100,9 @@ export function Stepper({
         );
       })}
       </ol>
+      <p aria-hidden className="mt-2 text-center text-xs font-medium sm:hidden">
+        Step {current + 1} of {steps.length}: {steps[current].label}
+      </p>
     </div>
   );
 }

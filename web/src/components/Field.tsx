@@ -70,7 +70,8 @@ export function Field({ label, hint, isRule, type, ...input }: ComponentProps<"i
 
 const box =
   "block w-full rounded-md border border-input bg-bg px-3 text-sm shadow-xs outline-none transition-[color,box-shadow] "
-  + "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive";
+  + "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive "
+  + "disabled:cursor-not-allowed disabled:opacity-50";
 
 export function SelectField({ label, hint, options, ...select }: ComponentProps<"select"> & Labels & { options: [value: string, text: string][] }) {
   const { id, aria, notes } = useLabels(select.name, hint);
@@ -165,6 +166,9 @@ export interface FormProps<T> {
 
 const focus = (element: HTMLElement | null) => element?.focus();
 
+/** Nothing in a closed part of the page can take the focus. */
+const reveal = (element: Element) => element.closest("details")?.setAttribute("open", "");
+
 /** Sends its fields. After a refusal the focus goes to the first wrong field, else to the message; and to a `notice`. */
 export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, button, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
@@ -176,7 +180,9 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
   useEffect(() => {
     if (!error) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);
-    (find("[aria-invalid=true]") ?? find("[role=alert]"))?.focus();
+    const first = find("[aria-invalid=true]") ?? find("[role=alert]");
+    if (first) reveal(first);
+    first?.focus();
   }, [error]);
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -195,6 +201,7 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
   return (
     <form
       ref={form} onSubmit={onSubmit} className="space-y-4"
+      onInvalidCapture={(event) => reveal(event.target as Element)}
       onKeyDown={(event) => {
         if (isStart && event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.type !== "file") event.preventDefault();
       }}

@@ -37,7 +37,7 @@ export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, chi
               <button
                 type="button"
                 onClick={() => setOpen((o) => !o)}
-                className="inline-flex items-center gap-1 text-fg-muted hover:text-fg"
+                className="inline-flex min-h-6 items-center gap-1 text-fg-muted hover:text-fg"
                 aria-expanded={open}
               >
                 <ChevronRight size={13} aria-hidden className={`transition-transform ${open ? "rotate-90" : ""}`} />
@@ -58,7 +58,7 @@ export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, chi
 }
 
 export const HelpLink = ({ href, children }: { href: string; children: ReactNode }) => (
-  <a href={href} target="_blank" rel="noreferrer" className="text-sm text-accent-hover underline">{children} (new tab)</a>
+  <a href={href} target="_blank" rel="noreferrer" className="inline-block py-0.5 text-sm text-accent-hover underline">{children} (new tab)</a>
 );
 
 /** What a mail server refused, and what to do about it. `guide` when the server names no page for it. */

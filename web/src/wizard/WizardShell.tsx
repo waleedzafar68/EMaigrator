@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, Outlet, useLocation, useNavigate, useParams } from "react-router-dom";
-import { Lock, RotateCcw } from "lucide-react";
+import { ArrowLeft, Lock, Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
 import { createMigration, deleteMigration, getMigration } from "../api/migrations";
 import { listProviders } from "../api/providers";
@@ -80,10 +80,10 @@ function JobShell({ id }: { id: string }) {
 
   // The button that led here is gone, and the focus with it.
   useEffect(() => {
-    const heading = isDrawn ? page.current?.querySelector("h2") : null;
-    if (!heading) return;
-    heading.tabIndex = -1;
-    heading.focus();
+    const top = isDrawn ? page.current?.querySelector<HTMLElement>("[data-lock], h2") : null;
+    if (!top) return;
+    top.tabIndex = -1;
+    top.focus();
   }, [isDrawn, visit]);
 
   function retry() {
@@ -116,29 +116,43 @@ function JobShell({ id }: { id: string }) {
   // and let wizardStep only bound how far ahead the stepper allows jumping.
   const routeIdx = steps.findIndex((s) => pathname.endsWith(`/${s.path}`));
   const current = routeIdx >= 0 ? routeIdx : 0;
+  const back = current > 0 && steps[current].key !== "run" ? steps[current - 1] : null;
+  const isCopied = !isOpen(fetched.migration) && fetched.migration.status !== "PreFlight";
   const maxReached = Math.max(current, Math.min(wizardStep, steps.length - 1));
 
   return (
     <div className="mx-auto max-w-[760px]">
       <Stepper current={current} maxReached={maxReached} migrationId={id} steps={steps} mode={mode} />
-      <div ref={page} tabIndex={-1} className="outline-none! [&_h2]:outline-none!">{step}</div>
-      <div className="mt-10 border-t border-border pt-4">
-        <button
-          type="button"
-          className={`inline-flex items-center gap-1.5 text-sm transition-colors ${confirmReset ? "text-error" : "text-fg-muted hover:text-fg"}`}
-          aria-disabled={discard.busy}
-          onKeyDown={(event) => { if (event.repeat && event.key === "Enter") event.preventDefault(); }} // a held Enter clicks again and again
-          onClick={(event) => {
-            if (event.detail > 1) return; // the rest of a double click is no second decision
-            if (!confirmReset) return setConfirmReset(true);
-            void discard.run(() => deleteMigration(id), () => navigate("/"));
-          }}
-        >
-          <RotateCcw size={14} aria-hidden />
-          {discard.busy ? "Discarding…" : confirmReset ? "Click again to discard this migration" : "Reset / Start over"}
-        </button>
-        {discard.error ? <div className="mt-3"><ErrorAlert {...errorAlertProps(discard.error)} /></div> : null}
-      </div>
+      <div ref={page} tabIndex={-1} className="outline-none! [&_h2]:outline-none! [&_[data-lock]]:outline-none!">{step}</div>
+      {back || !isCopied ? (
+        <div className="mt-10 border-t border-border pt-4">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+            {back ? (
+              <Link to={`/migrations/${id}/${back.path}`} className="inline-flex min-h-6 items-center gap-1.5 text-fg-muted hover:text-fg">
+                <ArrowLeft size={14} aria-hidden />
+                Back
+              </Link>
+            ) : null}
+            {isCopied ? null : (
+              <button
+                type="button"
+                className={`ml-auto inline-flex min-h-6 items-center gap-1.5 transition-colors ${confirmReset ? "text-error" : "text-fg-muted hover:text-fg"}`}
+                aria-disabled={discard.busy}
+                onKeyDown={(event) => { if (event.repeat && event.key === "Enter") event.preventDefault(); }} // a held Enter clicks again and again
+                onClick={(event) => {
+                  if (event.detail > 1) return; // the rest of a double click is no second decision
+                  if (!confirmReset) return setConfirmReset(true);
+                  void discard.run(() => deleteMigration(id), () => navigate("/"));
+                }}
+              >
+                <Trash2 size={14} aria-hidden />
+                {discard.busy ? "Discarding…" : confirmReset ? "Click again to discard this migration" : "Discard this migration"}
+              </button>
+            )}
+          </div>
+          {discard.error ? <div className="mt-3"><ErrorAlert {...errorAlertProps(discard.error)} /></div> : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -149,7 +163,7 @@ function Step({ job, pathname, context }: { job: Migration; pathname: string; co
   if (!changesSettings || isOpen(job)) return <Outlet context={context} />;
   return (
     <div className="space-y-6">
-      <p className="flex items-start gap-2 rounded-[var(--radius)] border border-border bg-surface p-3 text-sm">
+      <p data-lock className="flex items-start gap-2 rounded-[var(--radius)] border border-border bg-surface p-3 text-sm">
         <Lock size={16} aria-hidden className="mt-0.5 shrink-0 text-fg-muted" />
         <span>
           {job.status === "PreFlight"

@@ -83,7 +83,7 @@ describe("router", () => {
       vi.mocked(api.getMigration).mockResolvedValue(aMigration());
       render(<RouterProvider router={router} />);
       await act(() => router.navigate(`/migrations/${id}/mode`));
-      await screen.findByRole("button", { name: /start over/i });
+      await screen.findByRole("button", { name: "Discard this migration" });
       vi.mocked(api.getMigration).mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
     }
 
@@ -126,16 +126,16 @@ describe("router", () => {
       expect(screen.getByRole("alert")).toBeInTheDocument();
       await act(async () => answer(aMigration()));
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /start over/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Discard this migration" })).toBeInTheDocument();
     });
 
     it("never shows it at the address of another job, nor its half confirmed discard", async () => {
       await onAStep();
-      await userEvent.click(screen.getByRole("button", { name: /start over/i }));
+      await userEvent.click(screen.getByRole("button", { name: "Discard this migration" }));
       await act(() => router.navigate(`/migrations/${other}/mode`));
-      expect(screen.queryByRole("button", { name: /discard|start over/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /discard/i })).not.toBeInTheDocument();
       await act(async () => answer(aMigration({ id: other })));
-      expect(screen.getByRole("button", { name: /start over/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Discard this migration" })).toBeInTheDocument();
     });
   });
 

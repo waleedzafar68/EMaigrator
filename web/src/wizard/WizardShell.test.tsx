@@ -15,6 +15,7 @@ vi.mock("react-router-dom", () => ({
   useLocation: () => ({ pathname: "/migrations/m1/scope" }),
   useNavigate: () => nav,
   Outlet: () => <h2>The step</h2>,
+  Link: () => null,
 }));
 
 vi.mock("./Stepper", () => ({
@@ -44,7 +45,7 @@ describe("WizardShell", () => {
   it("highlights the step for the current ROUTE, not the server wizardStep", async () => {
     // Route is /scope (index 4 in the migrate step set: mode, from-to, connect/from, connect/to,
     // scope, review, run) while the server reports wizardStep=3 — the route must win, otherwise the
-    // stepper sits on "Connect To" while the user is on Scope/Run.
+    // stepper sits on "Destination" while the user is on Scope/Run.
     vi.spyOn(migrationsApi, "getMigration").mockResolvedValue(migration);
     vi.spyOn(providersApi, "listProviders").mockResolvedValue([]);
     render(<WizardShell />);
@@ -58,7 +59,7 @@ describe("WizardShell", () => {
       vi.spyOn(providersApi, "listProviders").mockResolvedValue([]);
       render(<WizardShell />);
       await screen.findByRole("heading"); // it takes the focus when it comes
-      return screen.findByRole("button", { name: /start over/i });
+      return screen.findByRole("button", { name: "Discard this migration" });
     }
 
     it("api_new_15_a_failed_discard_says_why", async () => {

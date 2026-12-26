@@ -1,7 +1,7 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { MailboxProgress, Migration } from "../api/types";
+import type { MailboxProgress, Migration, ScopeRequest } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { aMigration } from "../test/fixtures";
@@ -20,24 +20,29 @@ describe("StepScope", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("g21_folder_lists_are_sent_and_shown_again", async () => {
-    const lists = { excludeFolders: [["Archive"], ["Projects", "2019"]] };
+    const lists = { includeFolders: [["INBOX"]], excludeFolders: [["Archive"], ["Projects", "2019"]] };
     const page = await openStep("scope", ready, { "PUT /scope": (save) => save(lists) });
-    for (const label of ["Include folders", "Exclude folders"]) {
-      expect(screen.getByLabelText(label)).toHaveAccessibleDescription(/A folder also stands for all folders below it\./);
-    }
+    expect(screen.getByLabelText("Include folders")).toHaveAccessibleDescription(
+      "Optional. Empty means all folders. One folder on each line, with / between the levels, for example Projects/2019. "
+      + "A folder also stands for all folders below it. A folder with / in its own name cannot be entered here.",
+    );
+    expect(screen.getByLabelText("Exclude folders")).toHaveAccessibleDescription("Optional. Written as above. Exclude wins over include.");
+    await userEvent.type(screen.getByLabelText("Include folders"), "INBOX");
     await userEvent.type(screen.getByLabelText("Exclude folders"), "Archive{Enter}{Enter}  {Enter}Projects/2019{Enter}");
     await userEvent.click(next());
     expect(page.sent()[0]).toEqual(["PUT /scope", { ...plain, ...lists }]);
     page.unmount();
 
     const again = await openStep("scope", { ...ready, ...lists });
+    expect(screen.getByLabelText("Include folders")).toHaveValue("INBOX");
     expect(screen.getByLabelText("Exclude folders")).toHaveValue("Archive\nProjects/2019");
     again.unmount();
 
     const repair = await openStep("scope", { ...ready, mode: "reconcile" });
     expect(screen.getByText(/Copying begins at once/)).toHaveTextContent(
       "Copying begins at once, without a scan and without a review. "
-      + "If the destination does not take the name of a folder, the name is changed.",
+      + "If the destination does not take the name of a folder, the name is changed. "
+      + "Check the folder names above: a wrong name is not reported before the start.",
     );
     repair.unmount();
 
@@ -107,7 +112,7 @@ describe("StepScope", () => {
     await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
     let answer: (response: Response) => void = () => {};
     if (order === "before") read = () => new Promise((resolve) => { answer = resolve; });
-    await userEvent.click(screen.getByRole("link", { name: "Mode" }));
+    await userEvent.click(screen.getByRole("link", { name: "Task" }));
     await act(async () => finish(json(200, running)));
     await act(async () => answer(json(200, { ...running, status: "Draft" })));
     expect(await screen.findByText(/^This migration has started/)).toBeInTheDocument();
@@ -133,8 +138,12 @@ describe("StepScope", () => {
 
   it("sends the dates and the choice about subjects, and shows them again", async () => {
     const page = await openStep("scope", { ...ready, keepSecretsUntil: "2020-01-01T00:00:00Z" }, { "PUT /scope": (save) => save({}) });
-    const subjects = "Store message subjects in the log (off by default)";
+    const subjects = "Store message subjects in the log";
     expect(screen.getByLabelText(subjects)).not.toBeChecked();
+    expect(screen.getByLabelText(subjects)).toHaveAccessibleDescription(
+      "Makes a message easier to find in the log. Subjects can contain private information.",
+    );
+    expect(screen.getByLabelText("Only mail before")).toHaveAccessibleDescription(/This day is not included\./);
     await userEvent.type(screen.getByLabelText("Only mail since"), "2024-01-01");
     await userEvent.type(screen.getByLabelText("Only mail before"), "2026-07-01");
     await userEvent.click(screen.getByLabelText(subjects));
@@ -152,6 +161,12 @@ describe("StepScope", () => {
     expect(screen.getByLabelText(subjects)).toBeChecked();
     await userEvent.click(next());
     expect(again.sent()[0]).toEqual(["PUT /scope", { ...plain, ...other }]);
+    again.unmount();
+
+    const cleared = await openStep("scope", { ...ready, ...other }, { "PUT /scope": (save) => save({}) });
+    await userEvent.clear(screen.getByLabelText("Only mail since"));
+    await userEvent.click(next());
+    expect(cleared.sent()[0][1]).toMatchObject({ since: null, before: other.before });
   });
 
   it("offers no batch when a side cannot do it, and says why", async () => {
@@ -166,15 +181,67 @@ describe("StepScope", () => {
     const page = await openStep("scope", ready, { "GET /providers": batch, "PUT /scope": (save) => save({}) });
     await userEvent.click(screen.getByRole("radio", { name: /^Many mailboxes/ }));
     expect(next()).toBeDisabled();
-    await userEvent.type(screen.getByLabelText("Source mailbox"), "a@old.com");
+    await userEvent.type(screen.getByLabelText("Source mailbox"), " a@old.com");
     // Typed, but not in the list: it would be lost without a word.
     expect(next()).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Destination mailbox"), "a@new.com{Enter}");
     expect(within(screen.getByRole("table")).getByText("a@old.com")).toBeInTheDocument();
+    expect(screen.getAllByRole("columnheader").slice(0, 2).map((head) => head.textContent)).toEqual(["Source mailbox", "Destination mailbox"]);
     expect(next()).toBeEnabled();
+    await userEvent.click(next());
+    expect(page.sent()).toEqual([
+      ["PUT /scope", { ...plain, isBatch: true, pairs: [{ sourceMailbox: "a@old.com", destMailbox: "a@new.com" }] }],
+    ]);
+    page.unmount();
+
+    const single = await openStep("scope", { ...ready, isBatch: true }, {
+      "GET /providers": batch, "GET /mailboxes": () => json(200, [mailbox("a")]), "PUT /scope": (save) => save({}),
+    });
     await userEvent.click(screen.getByRole("radio", { name: /^One mailbox/ }));
     await userEvent.click(next());
-    expect(page.sent()).toEqual([["PUT /scope", plain]]);
+    expect(single.sent()).toEqual([["PUT /scope", plain]]);
+  });
+
+  it("shows the first 200 pairs and sends all", async () => {
+    const all = Array.from({ length: 201 }, (_, n) => mailbox(`u${n}`));
+    const page = await openStep("scope", { ...ready, isBatch: true }, {
+      "GET /providers": batch, "GET /mailboxes": () => json(200, all), "PUT /scope": (save) => save({}),
+    });
+    expect(await screen.findByText("The first 200 of 201 pairs. All are part of the migration.")).toBeInTheDocument();
+    expect(screen.queryByText("u200@old.com")).not.toBeInTheDocument();
+    await userEvent.click(next());
+    const { pairs } = page.sent()[0][1] as ScopeRequest;
+    expect(pairs).toHaveLength(201);
+    expect(pairs[200]).toEqual({ sourceMailbox: "u200@old.com", destMailbox: "u200@new.com" });
+  });
+
+  it("keeps the optional part closed until it has a value or a mistake", async () => {
+    const part = () => screen.getByText("Copy only a part (optional)").closest("details")!;
+    const page = await openStep("scope", ready, {
+      "PUT /scope": () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { before: ["Choose a time after “Only mail since”."] }),
+    });
+    expect(part().open).toBe(false);
+    for (const label of ["Only mail since", "Only mail before", "Include folders", "Exclude folders", "Store message subjects in the log"]) {
+      expect(part()).toContainElement(screen.getByLabelText(label));
+    }
+    await userEvent.click(next());
+    await waitFor(() => expect(screen.getByLabelText("Only mail before")).toHaveFocus());
+    expect(part().open).toBe(true);
+
+    // The browser finds a mistake too, and cannot show it in a closed part.
+    part().open = false;
+    fireEvent.invalid(screen.getByLabelText("Only mail since"));
+    expect(part().open).toBe(true);
+    page.unmount();
+
+    for (const saved of [
+      { since: "2024-01-01T00:00:00Z" }, { before: "2024-01-01T00:00:00Z" }, { includeFolders: [["A"]] }, { excludeFolders: [["A"]] },
+      { storeSubjects: true },
+    ]) {
+      const again = await openStep("scope", { ...ready, ...saved });
+      expect(part().open, JSON.stringify(saved)).toBe(true);
+      again.unmount();
+    }
   });
 
   it("api_new_21_wrong_csv_rows_block_the_step", async () => {

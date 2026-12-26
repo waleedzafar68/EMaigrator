@@ -29,6 +29,7 @@ describe("design tokens", () => {
       .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0.05);
     for (const theme of ["light", "dark"]) {
       const block = tokens.split(`[data-theme="${theme}"] {`)[1].split("}")[0];
+      expect(block).toContain(`color-scheme: ${theme};`); // or the browser draws its own parts in the other theme
       const color = (name: string) => light(block.match(new RegExp(`${name}: (#[0-9a-f]{6});`))![1]);
       for (const ground of ["--bg", "--surface", "--surface-raised"]) {
         const [dark, bright] = [color("--input-border"), color(ground)].sort((a, b) => a - b);
