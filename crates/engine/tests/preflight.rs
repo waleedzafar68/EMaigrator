@@ -1006,10 +1006,12 @@ async fn the_fourth_passing_fault_of_one_call_uses_an_attempt() {
 }
 
 /// Every write of this table fails until the trigger is dropped. The reads work.
+/// The sequence `refused` counts: it keeps its number when the refused write is rolled back.
 async fn refuse_writes(db: &Db, table: &str, when: &str) {
     let text = format!(
-        "create function refuse() returns trigger language plpgsql
-             as $$ begin raise exception 'away'; end $$;
+        "create sequence refused;
+         create function refuse() returns trigger language plpgsql
+             as $$ begin perform nextval('refused'); raise exception 'away'; end $$;
          create trigger away before update on {table} for each row when ({when})
              execute function refuse()"
     );
@@ -1017,6 +1019,12 @@ async fn refuse_writes(db: &Db, table: &str, when: &str) {
         .execute(&db.pool)
         .await
         .unwrap();
+}
+
+async fn counted(db: &Db, sequence: &str) -> i64 {
+    let text = format!("select case when is_called then last_value else 0 end from {sequence}");
+    let count = sqlx::query_scalar(AssertSqlSafe(text)).fetch_one(&db.pool);
+    count.await.unwrap()
 }
 
 async fn allow_writes(db: &Db, table: &str) {
@@ -1034,12 +1042,16 @@ async fn a_scan_is_not_thrown_away_when_the_database_is_away_at_its_end() {
     let job = ready(&db, &[A]).await;
     refuse_writes(&db, "jobs", "new.status = 'AwaitingApproval'").await;
     db.store.start_preflight(db.me, job).await.unwrap();
-    let running = start(engine(&db, &fake));
-    until("the listing", async || {
-        called(&fake, "list_messages Inbox") > 0
-    })
-    .await;
-    sleep(ms(300)).await;
+    // The lease outlasts the test on a slow computer too: only a refusal can end the tries here.
+    let timing = Timing {
+        lease: Duration::from_secs(600),
+        give_up: Duration::from_secs(500),
+        heartbeat_timeout: Duration::from_secs(60),
+        ..FAST
+    };
+    let settings = EngineSettings::default();
+    let running = start(engine_on(&db.store, &fake, settings, timing));
+    until("the third try", async || counted(&db, "refused").await > 2).await;
     assert_eq!(job_of(&db, job).await.status, JobStatus::PreFlight);
     allow_writes(&db, "jobs").await;
     let found = ended(&db, job).await;
@@ -1108,8 +1120,7 @@ async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
     let settings = EngineSettings::default();
     let running = start(engine_on(&db.store, &fake, settings, timing));
     block.reached().await;
-    // A sequence keeps its number when the refused write is rolled back. It counts the tries at the
-    // end of the scan, and not those of the heartbeat.
+    // Counts the tries at the end of the scan, and not those of the heartbeat.
     let count = "create sequence ends;
         create function count_end() returns trigger language plpgsql
             as $$ begin perform nextval('ends'); raise exception 'away'; end $$;
@@ -1118,17 +1129,16 @@ async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
     sqlx::raw_sql(count).execute(&db.pool).await.unwrap();
     refuse_writes(&db, "work", "new.state <> 'done'").await;
     drop(block);
-    let tries = async || {
-        let text = "select case when is_called then last_value else 0 end from ends";
-        let counted: i64 = sqlx::query_scalar(text).fetch_one(&db.pool).await.unwrap();
-        counted
-    };
     // Longer than `give_up`.
     sleep(ms(1_500)).await;
-    let before = tries().await;
+    let before = counted(&db, "ends").await;
     sleep(ms(500)).await;
     assert!(before > 0, "the end was never tried");
-    assert_eq!(tries().await, before, "tried without the lease");
+    assert_eq!(
+        counted(&db, "ends").await,
+        before,
+        "tried without the lease"
+    );
     running.stop().await;
     drop(guard);
     assert_eq!(job_of(&db, job).await.status, JobStatus::PreFlight);
