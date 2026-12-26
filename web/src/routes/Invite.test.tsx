@@ -60,8 +60,9 @@ describe("Invite", () => {
   ])("warns about a link that opens nowhere else: %s", async (origin, warns) => {
     await make(() => json(201, { link: `${origin}/register#invite=xyz`, expiresAt }));
     await screen.findByLabelText(/Invite link/);
-    const text = "This link opens only on the computer that runs the server. Set public_url to an address that your "
-      + "colleague can reach, restart the server, then make a new link.";
+    const text = "This link opens only on the computer that runs the server. In its settings, set public_url to an "
+      + "address that your colleague can reach, and set listen so that the server answers there. Restart the server, "
+      + "then make a new link.";
     expect(screen.queryAllByRole("alert").map((alert) => alert.textContent)).toEqual(warns ? [text] : []);
   });
 

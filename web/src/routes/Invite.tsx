@@ -55,8 +55,9 @@ function InviteLink({ link, expiresAt, email }: InviteResponse & { email: string
       {opensOnlyThere ? (
         <ErrorAlert
           message={
-            "This link opens only on the computer that runs the server. Set public_url to an address that your "
-            + "colleague can reach, restart the server, then make a new link."
+            "This link opens only on the computer that runs the server. In its settings, set public_url to an "
+            + "address that your colleague can reach, and set listen so that the server answers there. Restart the "
+            + "server, then make a new link."
           }
         />
       ) : null}
