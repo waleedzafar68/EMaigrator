@@ -43,6 +43,8 @@ enum Fate {
     AnswerLost,
     /// It waits until the test lets it go.
     Held(Arc<Notify>),
+    /// This text arrives instead of the one of the rule. Both have the same length.
+    Changed(&'static str),
 }
 
 #[derive(Default)]
@@ -85,25 +87,34 @@ impl Relay {
     /// The next `times` statements of this file name, each on another connection: `sqlx` sends the text
     /// of a statement once for each connection.
     fn set(&self, statement: &str, times: usize, fate: Fate) {
-        let text = format!("-- prepare {statement}");
-        self.rules.lock().unwrap().fates.push((text, times, fate));
+        self.on(&format!("-- prepare {statement}"), times, fate);
+    }
+
+    /// The same for a statement that holds this text.
+    fn on(&self, text: &str, times: usize, fate: Fate) {
+        let rule = (text.to_owned(), times, fate);
+        self.rules.lock().unwrap().fates.push(rule);
     }
 
     fn met(&self) -> usize {
         self.rules.lock().unwrap().met
     }
 
-    fn fate(&self, bytes: &[u8]) -> Option<Fate> {
+    /// Writes a `Changed` text into the bytes.
+    fn fate(&self, bytes: &mut [u8]) -> Option<Fate> {
         let mut rules = self.rules.lock().unwrap();
-        let holds = |text: &str| {
-            bytes
-                .windows(text.len())
-                .any(|part| part == text.as_bytes())
+        let place = |text: &str| {
+            let mut parts = bytes.windows(text.len());
+            parts.position(|part| part == text.as_bytes())
         };
-        let found = rules.fates.iter_mut();
-        let (_, times, fate) = { found }.find(|(text, times, _)| *times > 0 && holds(text))?;
+        let mut found = rules.fates.iter_mut().filter(|(_, times, _)| *times > 0);
+        let (at, times, fate) =
+            found.find_map(|(text, times, fate)| Some((place(text)?, times, fate)))?;
         *times -= 1;
         let fate = fate.clone();
+        if let Fate::Changed(new) = fate {
+            bytes[at..at + new.len()].copy_from_slice(new.as_bytes());
+        }
         rules.met += 1;
         Some(fate)
     }
@@ -118,12 +129,12 @@ impl Relay {
                 if length == 0 {
                     return None;
                 }
-                let sent = &bytes[..length];
+                let sent = &mut bytes[..length];
                 match self.fate(sent) {
                     Some(Fate::Held(go)) => go.notified().await,
                     Some(Fate::AnswerLost) => return Some(sent.to_vec()),
                     Some(Fate::Lost) => return Some(vec![]),
-                    None => {}
+                    Some(Fate::Changed(_)) | None => {}
                 }
                 if to_server.write_all(sent).await.is_err() {
                     return None;
@@ -446,4 +457,44 @@ async fn a_connection_test_that_meets_a_save_tests_the_new_connection() {
     let ok = "select test_ok from connections where job_id = $1 and side = 'from'";
     let ok = sqlx::query_scalar::<_, Option<bool>>(ok).bind(job);
     assert_eq!(ok.fetch_one(&db.pool).await.unwrap(), Some(true));
+}
+
+/// A server on Windows refuses the value.
+#[tokio::test]
+async fn a_server_that_refuses_the_check_interval_is_named_once() {
+    let db = db().await;
+    let (relay, store) = Relay::store(&db).await;
+    let mut held = vec![store.pool().acquire().await.unwrap()];
+    relay.on("interval = '5s'", 3, Fate::Changed("interval = '-1'"));
+    let log = Log::default();
+    let guard = log.catch();
+    for _ in 0..3 {
+        let mut one = store.pool().acquire().await.unwrap();
+        let interval = sqlx::query_scalar("show client_connection_check_interval");
+        let interval: String = interval.fetch_one(&mut *one).await.unwrap();
+        assert_eq!(interval, "0");
+        held.push(one);
+    }
+    drop(guard);
+    assert_eq!(relay.met(), 3);
+    let log = log.text();
+    assert_eq!(log.matches("WARN").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("does not take client_connection_check_interval")
+            .count(),
+        1,
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn a_connection_that_cannot_be_set_up_is_not_used() {
+    let db = db().await;
+    let (relay, store) = Relay::store(&db).await;
+    let _held = store.pool().acquire().await.unwrap();
+    let unknown = Fate::Changed("client_connection_check_intervaX");
+    relay.on("client_connection_check_interval", usize::MAX, unknown);
+    let another = timeout(ms(2_000), store.pool().acquire()).await;
+    assert!(another.is_err());
+    assert!(relay.met() > 0);
 }

@@ -1,6 +1,10 @@
 //! The pool, the schema, and what every read of rows shares.
 
-use std::{io::ErrorKind, str::FromStr, sync::Arc};
+use std::{
+    io::ErrorKind,
+    str::FromStr,
+    sync::{Arc, Once},
+};
 
 use emaigrator_core::{DatabaseSettings, JobStatus};
 use secrecy::ExposeSecret;
@@ -74,9 +78,19 @@ impl Store {
             // there it would refuse the connection.
             .after_connect(|connection, _| {
                 Box::pin(async move {
+                    static WARN: Once = Once::new();
                     let set = sqlx::raw_sql("set client_connection_check_interval = '5s'");
                     match set.execute(connection).await {
-                        Err(sqlx::Error::Database(_)) => Ok(()),
+                        // invalid_parameter_value
+                        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("22023") => {
+                            WARN.call_once(|| {
+                                tracing::warn!(
+                                    "the database server does not take client_connection_check_interval: \
+                                     a request that was given up can hold its locks for longer"
+                                );
+                            });
+                            Ok(())
+                        }
                         set => set.map(drop),
                     }
                 })
