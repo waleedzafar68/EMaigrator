@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use csv::ReaderBuilder;
+use csv_core::{ReadRecordResult, Reader, ReaderBuilder};
 use emaigrator_core::Account;
 use emaigrator_engine::Pair;
 use secrecy::{ExposeSecret, SecretString};
@@ -21,48 +21,120 @@ pub struct RawPair {
 }
 
 /// UTF-8, with or without a byte order mark. The header names the two columns, in any order; other columns are ignored.
+/// Each line is read on its own, so that an open quote cannot swallow the lines after it.
 /// Stops after the first pair that is over the limit.
 pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
     let refused = |text: &str| Err(vec![text.to_owned()]);
-    let mut reader = ReaderBuilder::new().flexible(true).from_reader(bytes);
-    // Reading from memory does not fail.
-    let header = reader.byte_headers().cloned().unwrap_or_default();
-    if header.is_empty() {
-        return refused("CSV is empty; expected a header 'source_mailbox,destination_mailbox'.");
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return refused("Save the file as CSV UTF-8 and upload it again.");
     }
-    let column = |name: &str| {
-        let mut names = header.iter().map(<[u8]>::trim_ascii);
-        names.position(|found| found.eq_ignore_ascii_case(name.as_bytes()))
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut lines = (1..).zip(lines(bytes)).filter(|(row, line)| {
+        // What Excel ("sep=") and Export-Csv of Windows ("#TYPE") write above the header.
+        let note = line.starts_with(b"sep=") || line.starts_with(b"#TYPE");
+        !(line.is_empty() || *row == 1 && note)
+    });
+    let Some((first, header)) = lines.next() else {
+        return refused("CSV is empty; expected a header 'source_mailbox,destination_mailbox'.");
     };
-    let (Some(source), Some(dest)) = (column("source_mailbox"), column("destination_mailbox"))
-    else {
+    let found = b",;\t".iter().find_map(|&separator| {
+        let mut rows = Rows::new(separator);
+        let (header, open) = rows.fields(header);
+        let column = |name: &str| {
+            let mut names = header.iter().map(|found| found.trim_ascii());
+            names.position(|found| found.eq_ignore_ascii_case(name.as_bytes()))
+        };
+        let (source, dest) = (column("source_mailbox")?, column("destination_mailbox")?);
+        Some((rows, source, dest, open))
+    });
+    let Some((mut rows, source, dest, open)) = found else {
         return refused("CSV header must contain 'source_mailbox' and 'destination_mailbox'.");
     };
-    let rows = reader.byte_records().map_while(Result::ok);
-    let pairs = rows.take(MOST_PAIRS + 1).map(|row| {
-        // Text in another encoding is no address: `check` refuses this sign and names the row.
-        let text = |at| str::from_utf8(row.get(at).unwrap_or_default()).unwrap_or("\u{FFFD}");
-        RawPair {
-            row: line(bytes, &row),
-            source: text(source).to_owned(),
-            dest: text(dest).to_owned(),
-            secret: None,
+    let text = |row| format!("Row {row} opens a quote that does not end in the same line.");
+    let (mut pairs, mut errors) = (Vec::new(), Vec::new());
+    if open {
+        errors.push(text(first));
+    }
+    for (row, line) in lines {
+        let (found, open) = rows.fields(line);
+        if open {
+            errors.push(text(row));
+        } else if found.iter().any(|field| !field.is_empty()) {
+            // Text in another encoding is no address: `check` refuses this sign and names the row.
+            let text = |at: usize| {
+                str::from_utf8(found.get(at).copied().unwrap_or_default()).unwrap_or("\u{FFFD}")
+            };
+            pairs.push(RawPair {
+                row,
+                source: text(source).to_owned(),
+                dest: text(dest).to_owned(),
+                secret: None,
+            });
         }
-    });
-    let pairs: Vec<_> = pairs.collect();
+        if pairs.len() > MOST_PAIRS || errors.len() == MOST_ERRORS {
+            break;
+        }
+    }
+    if !errors.is_empty() {
+        errors.extend(check(pairs).err().into_iter().flatten());
+        errors.truncate(MOST_ERRORS);
+        return Err(errors);
+    }
     if pairs.is_empty() {
         return refused("CSV contains no mailbox pairs.");
     }
     Ok(pairs)
 }
 
-/// The position of a record is the end of the one before it, so the empty lines between them are not counted yet.
-fn line(bytes: &[u8], row: &csv::ByteRecord) -> u64 {
-    let Some(at) = row.position() else { return 0 };
-    let start = usize::try_from(at.byte()).unwrap_or(usize::MAX);
-    let rest = bytes.get(start..).unwrap_or_default().iter();
-    let empty = rest.take_while(|byte| matches!(byte, b'\r' | b'\n'));
-    at.line() + empty.map(|byte| u64::from(*byte == b'\n')).sum::<u64>()
+/// Lines end with LF, CR LF or CR.
+fn lines(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let end = rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+        let (line, tail) = rest.split_at(end.unwrap_or(rest.len()));
+        let ended = !rest.is_empty();
+        rest = tail
+            .strip_prefix(b"\r\n")
+            .or_else(|| tail.get(1..))
+            .unwrap_or_default();
+        ended.then_some(line)
+    })
+}
+
+/// Reads line after line with one parser. `csv::Reader` would have to be made anew for each, 5 MiB took it 30 s.
+struct Rows {
+    parser: Reader,
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Rows {
+    fn new(separator: u8) -> Self {
+        Self {
+            parser: ReaderBuilder::new().delimiter(separator).build(),
+            text: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    /// The fields, and whether a quote is still open at the end of the line.
+    fn fields(&mut self, line: &[u8]) -> (Vec<&[u8]>, bool) {
+        // A line has at most one field more than it has bytes. The end of the line needs a place too.
+        let most = self.text.len().max(line.len() + 1);
+        self.text.resize(most, 0);
+        self.ends.resize(most, 0);
+        self.parser.reset();
+        let (_, _, text, count) = self
+            .parser
+            .read_record(line, &mut self.text, &mut self.ends);
+        let (text, ends) = (&mut self.text[text..], &mut self.ends[count..]);
+        let (end, _, _, more) = self.parser.read_record(b"\n", text, ends);
+        let ends = &self.ends[..count + more];
+        let starts = std::iter::once(&0).chain(ends);
+        let fields = starts
+            .zip(ends)
+            .map(|(start, end)| &self.text[*start..*end]);
+        (fields.collect(), end != ReadRecordResult::Record)
+    }
 }
 
 /// For each row the first of: blank, invalid, duplicate. Up to 100 texts, in the order of the rows.
@@ -175,21 +247,23 @@ mod tests {
 
     #[test]
     fn a_row_is_named_by_its_line_in_the_file() {
-        // Empty lines, a name over two lines, and both kinds of line ends.
-        for end in ["\n", "\r\n"] {
+        for end in ["\n", "\r\n", "\r"] {
             let lines = [
                 "",
-                "source_mailbox,destination_mailbox,note",
+                " Source_Mailbox ,\tdestination_mailbox,note",
                 "",
                 "a,b@n.c",
                 "",
+                ",,",
+                "c@o.c,c@n.c,\"one, two\"",
                 "",
-                "c@o.c,c@n.c,\"two",
-                "lines\"",
                 " , ",
                 "\" d@o.c \",d@n.c",
                 "D@o.c,d@n.c",
                 "only@o.c",
+                "\"\",\"\"",
+                "x@o.c,x",
+                "X@o.c,x@n.c",
             ];
             refused(
                 lines.join(end),
@@ -198,6 +272,8 @@ mod tests {
                     "Blank mailbox value at row 9.",
                     "duplicate source mailbox 'D@o.c' at row 11.",
                     "Blank mailbox value at row 12.",
+                    "Invalid mailbox address at row 14.",
+                    "duplicate source mailbox 'X@o.c' at row 15.",
                 ],
             );
         }
@@ -217,6 +293,62 @@ mod tests {
         // A file of 5 MiB can have two million rows.
         let many = read_csv(rows(MOST_PAIRS * 2).as_bytes()).ok().unwrap();
         assert_eq!(many.len(), MOST_PAIRS + 1);
+    }
+
+    /// It would swallow the pairs up to the next quote.
+    #[test]
+    fn a_quote_ends_in_its_own_line() {
+        let open = |row| format!("Row {row} opens a quote that does not end in the same line.");
+        let rows = |n| format!("{n}@o.c,b@n.c,\n");
+        let rows = (0..5000).map(rows).collect::<String>();
+        let file = format!("{H},note\na@o.c,a@n.c,\"5 inch\n{rows}c@o.c,c@n.c,6\" or \"7\n");
+        refused(file, &[&open(2)]);
+        // Every row is looked at, also after such a one.
+        let file = format!("{H},note\r\na@o.c,a@n.c,\"two\r\nlines\"\r\nb@o.c,b@n.c,\"x\r\n");
+        refused(file, &[&open(2), &open(4), "Blank mailbox value at row 3."]);
+        refused(format!("{H},\"note\na@o.c,a@n.c,\n"), &[&open(1)]);
+        let closed = format!("{H},note\na@o.c,a@n.c,5\" wide\nb@o.c,b@n.c,\"5\"\" wide\"\n");
+        is(closed, &["a@o.c a@n.c", "b@o.c b@n.c"]);
+        // At most 100, of both kinds together.
+        for count in [99, 200] {
+            let many = format!("{H}\n{}{}", "a@o.c,\"\n".repeat(count), "a,b\n".repeat(9));
+            assert_eq!(read(many).unwrap_err().len(), 100);
+        }
+    }
+
+    #[test]
+    fn files_of_excel_and_windows_are_read() {
+        let text = "source_mailbox,destination_mailbox\r\na@o.c,a@n.c\r\n";
+        let pair = ["a@o.c a@n.c"];
+        for file in [
+            text.replace(',', ";"),
+            text.replace(',', "\t"),
+            format!("sep=,\r\n{text}"),
+            format!("\u{FEFF}sep=;\r\n{}", text.replace(',', ";")),
+            "#TYPE System.Management.Automation.PSCustomObject\r\n\"source_mailbox\",\"destination_mailbox\"\r\n\"a@o.c\",\"a@n.c\"\r\n"
+                .to_owned(),
+        ] {
+            is(file, &pair);
+        }
+        // The line counts.
+        refused(
+            format!("sep=;\n{}\na;b\n", H.replace(',', ";")),
+            &["Invalid mailbox address at row 3."],
+        );
+        // Below the header it is a row like any other.
+        is(format!("{H}\nsep=a@o.c,a@n.c\n"), &["sep=a@o.c a@n.c"]);
+        for (mark, order) in [
+            (b"\xFF\xFE", u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            (b"\xFE\xFF", u16::to_be_bytes),
+        ] {
+            for text in [text.to_owned(), text.replace(',', "\t")] {
+                let mut file = mark.to_vec();
+                file.extend(text.encode_utf16().flat_map(order));
+                refused(file, &["Save the file as CSV UTF-8 and upload it again."]);
+            }
+        }
+        let empty = "CSV is empty; expected a header 'source_mailbox,destination_mailbox'.";
+        refused("sep=;\n", &[empty]);
     }
 
     #[test]

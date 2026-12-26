@@ -923,6 +923,7 @@ dependencies = [
  "axum",
  "axum-extra",
  "csv",
+ "csv-core",
  "emaigrator-connectors",
  "emaigrator-core",
  "emaigrator-engine",
