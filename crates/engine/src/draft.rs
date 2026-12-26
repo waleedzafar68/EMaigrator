@@ -13,7 +13,7 @@ use crate::{
     Job, Store, StoreError,
     control::{begin, commit, lowercase, ring, stop},
     jobs::word,
-    secrets::{column, keeps_secret, missing, put_credential},
+    secrets::{column, keeps_secret, missing, put_credential, same_default_account},
     store::decode,
 };
 
@@ -33,6 +33,7 @@ pub struct NewConnection {
 #[derive(Clone, Debug)]
 pub struct Scope {
     pub is_batch: bool,
+    /// Empty without batch: the accounts of the two connections, read in the same transaction. One is missing: `VALIDATION_FAILED`.
     pub pairs: Vec<Pair>,
     pub include: Vec<FolderPath>,
     pub exclude: Vec<FolderPath>,
@@ -76,6 +77,13 @@ pub(crate) async fn stored(
         return Ok(None);
     };
     Ok(Some((decode(row.settings)?, word(row.auth)?)))
+}
+
+/// The account of the connection of one side.
+async fn account_of(conn: &mut PgConnection, job: Uuid, side: Side) -> R<Account> {
+    let found = stored(conn, job, side).await?;
+    let account = found.and_then(|(spec, _)| spec.default_account().cloned());
+    account.ok_or(REFUSED)
 }
 
 /// The connection of one side, its secret, and the passwords of its pairs.
@@ -148,6 +156,9 @@ impl Store {
                 return Err(REFUSED);
             }
         }
+        let same_account = old
+            .as_ref()
+            .is_some_and(|(old, _)| same_default_account(old, &spec));
         // Unchanged: the result of its test stays.
         if secret.is_some() || old.is_none_or(|old| old != (spec.clone(), auth)) {
             if !kept {
@@ -169,6 +180,12 @@ impl Store {
         }
         if let Some(secret) = secret {
             put_credential(&mut tx, &*self.keys, found.tenant, job, side, None, &secret).await?;
+        }
+        if !found.is_batch && !same_account {
+            // Else the job would copy from or to the account of before.
+            sqlx::query_file!("src/sql/forget_mailbox.sql", job)
+                .execute(&mut *tx)
+                .await?;
         }
         edited(tx, access, job, 2).await
     }
@@ -209,8 +226,15 @@ impl Store {
     }
 
     /// Replaces the mailboxes, and with them the passwords of the pairs.
-    pub async fn set_scope(&self, access: Access, job: Uuid, scope: Scope) -> R<Job> {
+    pub async fn set_scope(&self, access: Access, job: Uuid, mut scope: Scope) -> R<Job> {
         let (mut tx, found) = begin(self, access, job, Action::Edit).await?;
+        if scope.pairs.is_empty() && !scope.is_batch {
+            scope.pairs.push(Pair {
+                source: account_of(&mut tx, job, Side::From).await?,
+                dest: account_of(&mut tx, job, Side::To).await?,
+                source_secret: None,
+            });
+        }
         if scope.pairs.iter().any(|pair| pair.source_secret.is_some()) {
             // A form in an old tab holds passwords that were typed for the server before.
             let source = stored(&mut tx, job, Side::From).await?;

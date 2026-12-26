@@ -18,11 +18,9 @@ use axum::{
 };
 use emaigrator_connectors::{ConnectionSpec, FieldErrors, ProviderInfo, providers};
 use emaigrator_core::{
-    Access, Account, Action, AuthMethod, FolderPath, JobStatus, ProviderId, Side, allowed_from,
+    Access, Action, AuthMethod, FolderPath, JobStatus, ProviderId, Side, allowed_from,
 };
-use emaigrator_engine::{
-    NewConnection, Page, Pair, Scope, StoreError, User, secrets::keeps_secret,
-};
+use emaigrator_engine::{NewConnection, Page, Scope, StoreError, User, secrets::keeps_secret};
 use secrecy::ExposeSecret;
 use serde::{
     Deserialize,
@@ -490,7 +488,7 @@ pub(crate) async fn set_scope(
         }
         pairs => pairs.and_then(check),
     };
-    let mut pairs = pairs.unwrap_or_else(|errors| {
+    let pairs = pairs.unwrap_or_else(|errors| {
         fields.insert("pairs".to_owned(), errors);
         Vec::new()
     });
@@ -505,13 +503,12 @@ pub(crate) async fn set_scope(
             ..ApiError::new(code)
         });
     }
-    if pairs.is_empty() {
-        pairs.push(pair_of_connections(&app, access, id).await?);
-    }
     let typed_for = match scope.source_connection {
         None => None,
         Some(source) => typed_for(app.store.job(access, id).await?.from, source)?,
     };
+    // The store takes the accounts of the two connections.
+    let without_pair = pairs.is_empty();
     let with_password = pairs.iter().any(|pair| pair.source_secret.is_some());
     let scope = Scope {
         is_batch: scope.is_batch,
@@ -525,6 +522,10 @@ pub(crate) async fn set_scope(
         typed_for,
     };
     match app.store.set_scope(access, id, scope).await {
+        Err(StoreError::NotReady("VALIDATION_FAILED")) if without_pair => {
+            let text = "connect both the source and destination (with an account email) before setting scope";
+            Err(ApiError::field("connection", text))
+        }
         Err(StoreError::NotReady("VALIDATION_FAILED")) if with_password => {
             let text = "The source connection has changed. Type the passwords again.";
             Err(ApiError::field("pairs", text))
@@ -591,26 +592,6 @@ fn typed_for(
             let fields = [("sourceConnection".to_owned(), texts.collect())];
             Err(wrong_fields(fields.into()))
         }
-    }
-}
-
-/// For a single job without a pair.
-async fn pair_of_connections(app: &AppState, access: Access, id: Uuid) -> Result<Pair, ApiError> {
-    let view = app.store.view(access, id).await?;
-    let account = |side| -> Option<Account> {
-        let info = view.connections.iter().find(|info| info.side == side)?;
-        info.spec.default_account().cloned()
-    };
-    match (account(Side::From), account(Side::To)) {
-        (Some(source), Some(dest)) => Ok(Pair {
-            source,
-            dest,
-            source_secret: None,
-        }),
-        _ => Err(ApiError::field(
-            "connection",
-            "connect both the source and destination (with an account email) before setting scope",
-        )),
     }
 }
 

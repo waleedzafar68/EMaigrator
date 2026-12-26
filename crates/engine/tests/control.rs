@@ -1256,7 +1256,14 @@ async fn a_scan_needs_two_good_tests_and_a_mailbox() {
     assert!(tested(&db, job, &imap(A.0), Ok(())).await);
     assert_eq!(ask(&db, test).await, "t,");
 
-    store.set_scope(me, job, scope(&[])).await.unwrap();
+    // Without batch the two connections name the mailbox, and this destination names none.
+    let mut none = scope(&[]);
+    let before = snapshot(&db).await;
+    let single = store.set_scope(me, job, none.clone()).await;
+    not_ready(single, "VALIDATION_FAILED");
+    assert_eq!(snapshot(&db).await, before);
+    none.is_batch = true;
+    store.set_scope(me, job, none).await.unwrap();
     refused("NO_MAILBOXES").await;
 
     let mut without = scope(&[A, B]);

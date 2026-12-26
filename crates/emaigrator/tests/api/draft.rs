@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use emaigrator_core::Access;
+use emaigrator_engine::StoreError;
 use emaigrator_testkit::FakeGraph;
 use reqwest::{Client, Method, RequestBuilder, header::HeaderMap};
 use serde_json::{Value, json};
@@ -1241,4 +1243,117 @@ async fn an_upload_and_a_test_have_3_minutes_and_the_others_60_seconds() {
     assert_eq!(after(2).await, ["show"]);
     assert_eq!(after(118).await, [""; 0]);
     assert_eq!(after(2).await, ["scope", "test"]);
+}
+
+/// Else the mail goes to the account of before, which no page shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_job_never_copies_to_the_account_of_before() {
+    const BOB: &str = "bob@dest.com";
+    let app = TestApp::start().await;
+    let desk = ready(&app).await;
+    let (store, single) = (&app.state.store, json!({ "isBatch": false, "pairs": [] }));
+    let mail = b"Message-ID: <1@source.com>\r\nSubject: One\r\n\r\nHello\r\n";
+    app.imap
+        .append(SOURCE, "INBOX", "", "01-Jan-2026 10:00:00 +0000", mail);
+    app.graph.add_mailbox(BOB);
+    let boxes = async || send(desk.at(Method::GET, "/mailboxes")).await.is(200);
+    let first = boxes().await;
+
+    // The same account, in other letters too, is no change.
+    let mut same = app.imap_side("Alice@source.com");
+    desk.put("/connection/from", &same).await.is(200);
+    same["settings"]["accountEmail"] = json!(SOURCE);
+    let kept = desk.put("/connection/from", &same).await.is(200);
+    assert_eq!(
+        (&kept["mailboxCount"], &kept["wizardStep"]),
+        (&json!(1), &json!(3))
+    );
+    assert_eq!(boxes().await, first);
+    assert_eq!(desk.test("from").await["ok"], true);
+
+    let to_bob = TestApp::graph_side(BOB);
+    let changed = desk.put("/connection/to", &to_bob).await.is(200);
+    assert_eq!(
+        (&changed["mailboxCount"], &changed["wizardStep"]),
+        (&json!(0), &json!(2))
+    );
+    assert_eq!(desk.test("to").await["ok"], true);
+    let refused = store.start_preflight(Access::System, desk.id).await;
+    assert!(matches!(refused, Err(StoreError::NotReady("NO_MAILBOXES"))));
+
+    desk.put("/scope", &single).await.is(200);
+    assert_eq!(boxes().await[0]["dest"], BOB);
+    let until = async |status: &str| {
+        let since = Instant::now();
+        while desk.shown().await["status"] != status {
+            assert!(since.elapsed() < Duration::from_secs(20), "not {status}");
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    store
+        .start_preflight(Access::System, desk.id)
+        .await
+        .unwrap();
+    until("AwaitingApproval").await;
+    store
+        .approve(Access::System, desk.id, vec![])
+        .await
+        .unwrap();
+    until("Completed").await;
+    let count = |address| app.graph.folder(address, &["Inbox"]).len();
+    assert_eq!((count(BOB), count(DEST)), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_single_job_loses_its_mailbox_with_an_account() {
+    let app = TestApp::start().await;
+    let desk = ready(&app).await;
+    let single = json!({ "isBatch": false, "pairs": [] });
+    let from = app.imap_side("bob@source.com");
+    let saved = desk.put("/connection/from", &from).await.is(200);
+    assert_eq!(saved["mailboxCount"], 0);
+    desk.put("/scope", &single).await.is(200);
+    // A side that had no connection.
+    desk.sql("delete from connections where job_id = $job and side = 'to'")
+        .await;
+    let to = TestApp::graph_side(DEST);
+    let saved = desk.put("/connection/to", &to).await.is(200);
+    assert_eq!(saved["mailboxCount"], 0);
+
+    desk.put("/scope", &batch(&[pair("a@old.com", "a@new.com")]))
+        .await
+        .is(200);
+    let to = TestApp::graph_side("bob@dest.com");
+    let saved = desk.put("/connection/to", &to).await.is(200);
+    assert_eq!(
+        (&saved["mailboxCount"], &saved["wizardStep"]),
+        (&json!(1), &json!(3))
+    );
+
+    // The scope of a single job and a new account at the same moment.
+    let mut held = app.pool.begin().await.unwrap();
+    let lock = "select 1 from jobs where id = $1 for update";
+    let lock = sqlx::query(lock).bind(desk.id);
+    lock.execute(&mut *held).await.unwrap();
+    let asked = tokio::spawn(send(desk.at(Method::PUT, "/scope").json(&single)));
+    app.waiting(1).await;
+    let change = "update connections set settings = replace(settings::text, 'bob@dest', 'eve@dest')::jsonb where job_id = $1";
+    let change = sqlx::query(change).bind(desk.id);
+    change.execute(&mut *held).await.unwrap();
+    held.commit().await.unwrap();
+    asked.await.unwrap().is(200);
+    let all = send(desk.at(Method::GET, "/mailboxes")).await.is(200);
+    assert_eq!(all[0]["dest"], "eve@dest.com");
+
+    // Another provider at the same moment. The secret was sent, so nobody asks for it.
+    let mut held = app.pool.begin().await.unwrap();
+    let change = sqlx::query("update jobs set from_provider = 'gmail' where id = $1");
+    let change = change.bind(desk.id);
+    change.execute(&mut *held).await.unwrap();
+    let from = desk.at(Method::PUT, "/connection/from");
+    let asked = tokio::spawn(send(from.json(&app.imap_side(SOURCE))));
+    app.waiting(1).await;
+    held.commit().await.unwrap();
+    let refused = asked.await.unwrap().refused(400, "VALIDATION_FAILED");
+    assert_eq!(refused.get("fields"), None);
 }

@@ -388,9 +388,13 @@ pub fn keeps_secret<'a>(
         (C::Gmail { .. }, C::Gmail { .. }) => true,
         _ => false,
     };
+    old.1 == new.1 && same_host && same_default_account(old.0, new.0)
+}
+
+pub(crate) fn same_default_account(old: &ConnectionSpec, new: &ConnectionSpec) -> bool {
     // No account is the empty text, which no `Account` is.
-    let account = |spec: &'a ConnectionSpec| spec.default_account().map_or("", Account::as_str);
-    old.1 == new.1 && same_host && same_account(account(old.0), account(new.0))
+    let [old, new] = [old, new].map(|spec| spec.default_account().map_or("", Account::as_str));
+    same_account(old, new)
 }
 
 impl Store {
