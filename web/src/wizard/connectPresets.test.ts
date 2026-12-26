@@ -7,7 +7,7 @@ describe("connect presets", () => {
     expect(workmailHost("eu-west-1")).toBe("imap.mail.eu-west-1.awsapps.com");
   });
   it("exposes exactly the three supported regions", () => {
-    expect(WORKMAIL_REGIONS).toEqual(["us-east-1", "us-west-2", "eu-west-1"]);
+    expect(WORKMAIL_REGIONS.map(([region]) => region)).toEqual(["us-east-1", "us-west-2", "eu-west-1"]);
   });
   it("defaults to secure IMAP on 993", () => {
     expect(IMAP_PORT).toBe("993");

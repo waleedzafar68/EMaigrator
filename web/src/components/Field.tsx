@@ -18,10 +18,11 @@ interface Labels {
   hint?: string;
 }
 
-/** What each control says about itself and about its error. */
-function useLabels(name: string, hint?: string) {
+/** What each control says about itself and about its error. A hint can say the opposite of an error, but a rule stays. */
+function useLabels(name: string, text?: string, isRule?: boolean) {
   const id = useId();
   const errors = useContext(Wrong)[name];
+  const hint = errors && !isRule ? undefined : text;
   const described = [hint && `${id}-hint`, errors && `${id}-error`].filter(Boolean).join(" ");
   return {
     id,
@@ -35,9 +36,9 @@ function useLabels(name: string, hint?: string) {
   };
 }
 
-export function Field({ label, hint, type, ...input }: ComponentProps<"input"> & Labels) {
+export function Field({ label, hint, isRule, type, ...input }: ComponentProps<"input"> & Labels & { isRule?: boolean }) {
   const [visible, setVisible] = useState(false);
-  const { id, aria, notes } = useLabels(input.name, hint);
+  const { id, aria, notes } = useLabels(input.name, hint, isRule);
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-sm font-medium">{label}</label>
@@ -130,7 +131,7 @@ export function Choices<T extends string>({ name, label, choices, value, onChang
 
 export const NewPasswordField = ({ label }: { label: string }) => (
   <Field
-    label={label} name="password" type="password" autoComplete="new-password"
+    label={label} name="password" type="password" autoComplete="new-password" isRule
     hint="At least 12 characters. Longer is better. Any characters are fine."
   />
 );

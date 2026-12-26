@@ -7,7 +7,7 @@ import { useWizard } from "./useWizard";
 import { wayOut } from "./wayOut";
 
 const MODES: Choice<MigrationMode>[] = [
-  { value: "migrate", title: "Copy everything", text: "Copies every message from the source to the destination. For a new mailbox." },
+  { value: "migrate", title: "Copy mail", text: "Copies the mail from the source to the destination. For a destination that is still empty." },
   {
     value: "reconcile", title: "Check and repair",
     text: "Compares both mailboxes and copies only what is missing. For a destination that already has the mail.",

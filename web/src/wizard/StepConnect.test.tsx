@@ -13,6 +13,9 @@ const untested = { ...workmail, testedAt: null, testOk: null };
 const next = () => screen.getByRole("button", { name: "Continue" });
 const test = () => userEvent.click(screen.getByRole("button", { name: "Test connection" }));
 
+/** The names of the buttons that stand out. */
+const filled = () => ["Test connection", "Continue"].filter((name) => screen.getByRole("button", { name }).dataset.variant === "default");
+
 async function fill() {
   await userEvent.selectOptions(screen.getByLabelText("Region"), "eu-west-1");
   await userEvent.type(screen.getByLabelText("Username"), "alice@example.com");
@@ -30,13 +33,18 @@ describe("StepConnect", () => {
     expect(next()).toBeDisabled();
     await fill();
     expect(next()).toBeDisabled();
+    const status = screen.getAllByRole("status").at(-1);
+    expect(filled()).toEqual(["Test connection"]);
+    expect(screen.getByText("Test the connection to continue.")).toBeInTheDocument();
     await test();
-    expect(await screen.findByText("Connected. Found 14 folders, 3,201 messages.")).toBeInTheDocument();
+    const text = await screen.findByText("Connected. Found 14 folders, 3,201 messages.");
+    expect(text.closest("[role=status]")).toBe(status); // the same element, or a screen reader says nothing
+    expect(filled()).toEqual(["Continue"]);
     // No longer needed on the page, and it is not shown to the next person at this screen.
     expect(screen.getByLabelText("Password")).toHaveValue("");
     await userEvent.click(next());
     await waitFor(() => expect(page.step()).toBe("connect/to"));
-    for (const label of ["Tenant ID", "Client ID", "Account email", "Client secret"]) {
+    for (const label of ["Directory (tenant) ID", "Application (client) ID", "Mailbox address", "Client secret"]) {
       expect(screen.getByLabelText(label)).toHaveValue("");
     }
     expect(next()).toBeDisabled();
@@ -59,12 +67,43 @@ describe("StepConnect", () => {
     expect(screen.getByLabelText("Region")).toHaveValue("eu-west-1");
     expect(screen.getByLabelText("Username")).toHaveValue("alice@example.com");
     expect(screen.getByLabelText("Password")).toHaveValue("");
-    expect(screen.getByLabelText("Password")).toHaveAccessibleDescription("Saved. Leave empty to keep it.");
+    expect(screen.getByLabelText("Password")).toHaveAccessibleDescription("Saved. Leave empty to keep it. After a change of server or username, type it again.");
     expect(next()).toBeEnabled();
     await test();
     await screen.findByText(/^Connected. Found/);
     expect(page.sent()[0]).toEqual(["PUT /connection/from", { auth: "ImapBasic", settings: workmail.settings }]);
     expect(page.sent()[0][1]).not.toHaveProperty("secret");
+  });
+
+  it("shows the saved values of another IMAP server, and the port follows the encryption", async () => {
+    const settings = { preset: "custom", host: "mail.example.com", port: "143", security: "starttls", accountEmail: "alice" };
+    const page = await openStep("connect/from", { ...ready, connections: { from: { ...workmail, settings }, to: m365 } }, {
+      "PUT /connection/from": (save) => save({}),
+    });
+    expect(screen.getByRole("radio", { name: "Other IMAP server" })).toBeChecked();
+    expect(screen.getByLabelText("Server")).toHaveValue("mail.example.com");
+    expect(screen.getByLabelText("Port")).toHaveValue("143");
+    expect(screen.getByLabelText("Encryption")).toHaveValue("starttls");
+    await userEvent.selectOptions(screen.getByLabelText("Encryption"), "implicit");
+    expect(screen.getByLabelText("Port")).toHaveValue("993");
+    await userEvent.selectOptions(screen.getByLabelText("Encryption"), "starttls");
+    expect(screen.getByLabelText("Port")).toHaveValue("143");
+    // A port of the person's own stays.
+    await userEvent.clear(screen.getByLabelText("Port"));
+    await userEvent.type(screen.getByLabelText("Port"), "1143");
+    await userEvent.selectOptions(screen.getByLabelText("Encryption"), "implicit");
+    await test();
+    expect(page.sent()[0]).toEqual(["PUT /connection/from", { auth: "ImapBasic", settings: { ...settings, port: "1143", security: "implicit" } }]);
+  });
+
+  it("says when the password is deleted, and nothing about it when it is kept", async () => {
+    const page = await openStep("connect/from", ready);
+    expect(screen.getByText(/never stores/)).toHaveTextContent(
+      "This tool copies your mail and never stores its contents. The password is deleted when the run ends.",
+    );
+    page.unmount();
+    await openStep("connect/from", { ...ready, keepSecretsUntil: "2027-02-01T00:00:00Z" });
+    expect(screen.getByText(/never stores/).textContent!.trim()).toBe("This tool copies your mail and never stores its contents.");
   });
 
   it("asks again for a password that the server has deleted", async () => {
@@ -80,12 +119,20 @@ describe("StepConnect", () => {
       "PUT /connection/from": (save) => save({ connections: { from: untested, to: null } }),
       "POST /connection/from/test": () => json(200, works),
     });
-    expect(screen.getByText(/imap\.mail\.us-east-1\.awsapps\.com/)).toBeInTheDocument();
+    const region = screen.getByLabelText<HTMLSelectElement>("Region");
+    expect([...region.options].map((option) => option.text)).toEqual([
+      "Choose the region", "US East, N. Virginia (us-east-1)", "US West, Oregon (us-west-2)", "Europe, Ireland (eu-west-1)",
+    ]);
+    expect(region).toHaveValue("");
+    expect(region).toBeRequired();
+    expect(screen.queryByText(/awsapps/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toHaveAccessibleDescription("The full email address, for example name@company.com");
     await fill();
     expect(screen.getByText(/imap\.mail\.eu-west-1\.awsapps\.com/)).toBeInTheDocument();
     await test();
     await userEvent.click(screen.getByRole("radio", { name: "Other IMAP server" }));
     expect(next()).toBeDisabled();
+    expect(screen.getByLabelText("Username")).not.toHaveAccessibleDescription();
     await userEvent.type(screen.getByLabelText("Server"), "mail.example.com");
     await test();
     await waitFor(() => expect(page.sent()).toHaveLength(4));
@@ -119,6 +166,8 @@ describe("StepConnect", () => {
     expect(link()).toHaveAttribute("href", authFailed.helpUrl);
     expect(link()).toHaveAttribute("target", "_blank");
     expect(next()).toBeDisabled();
+    expect(filled()).toEqual(["Test connection"]);
+    expect(screen.getByText("The test must pass before you can continue.")).toBeInTheDocument();
     expect(screen.getByLabelText("Password")).toHaveValue("pw");
 
     // Also after a reload, and until something is changed.
@@ -153,6 +202,7 @@ describe("StepConnect", () => {
     await test();
     expect(await screen.findByRole("alert")).toHaveTextContent(secret[0]);
     expect(screen.getByLabelText("Password")).toHaveFocus();
+    expect(screen.getByLabelText("Password")).toHaveAccessibleDescription(secret[0]); // no longer "leave empty to keep it"
     expect(next()).toBeDisabled();
     expect(page.sent()).toHaveLength(1);
   });

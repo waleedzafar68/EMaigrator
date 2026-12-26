@@ -49,7 +49,7 @@ export function Register() {
           />
         )}
         <Field
-          label="Email" name="email" type="email" autoComplete="username"
+          label="Email" name="email" type="email" autoComplete="username" isRule
           hint={invite ? "Use the address that your invite was made for." : undefined}
         />
         {invite ? null : (

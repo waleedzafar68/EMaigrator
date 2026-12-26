@@ -17,15 +17,38 @@ describe("StepConnect (OAuth providers)", () => {
       "PUT /connection/to": (save) => save({ connections: { from: workmail, to: { ...m365, testOk: null } } }),
       "POST /connection/to/test": () => json(200, works),
     });
-    await userEvent.type(screen.getByLabelText("Tenant ID"), "contoso");
-    await userEvent.type(screen.getByLabelText("Client ID"), "app-1");
-    await userEvent.type(screen.getByLabelText("Account email"), "alice@example.org");
+    expect([...page.container.querySelectorAll("main ol:not([aria-label]) li")].map((step) => step.textContent)).toEqual([
+      "Register an app in the Microsoft Entra admin center.",
+      "Copy its Application (client) ID and Directory (tenant) ID from the Overview page.",
+      "Add the application permission Mail.ReadWrite, then grant admin consent.",
+      "Create a client secret. Copy its Value, not its Secret ID.",
+    ]);
+    expect(screen.getByLabelText("Mailbox address")).toHaveAccessibleDescription("The mailbox that receives the mail, not your admin account.");
+    expect(screen.getByText(/never stores/)).toHaveTextContent("The secret is deleted when the run ends.");
+    await userEvent.type(screen.getByLabelText("Directory (tenant) ID"), "contoso");
+    await userEvent.type(screen.getByLabelText("Application (client) ID"), "app-1");
+    await userEvent.type(screen.getByLabelText("Mailbox address"), "alice@example.org");
     await userEvent.type(screen.getByLabelText("Client secret"), "shh");
     await test();
     expect(page.sent()[0]).toEqual(["PUT /connection/to", { auth: "GraphAppOAuth", settings: m365.settings, secret: "shh" }]);
     await screen.findByText(/^Connected\. Found 9 folders/);
     await userEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() => expect(page.step()).toBe("scope"));
+  });
+
+  it("says which changes need the secret again", async () => {
+    for (const [saved, label, text] of [
+      [m365, "Client secret", "After a change of tenant, app or mailbox, type it again."],
+      [{ ...m365, provider: "gmail", auth: "GmailServiceAccountDwd", settings: { accountEmail: "a@example.com" } }, "Service account JSON",
+        "After a change of the account email, type it again."],
+    ] as const) {
+      const page = await openStep("connect/from", { from: saved.provider, to: "graph", connections: { from: saved, to: null } });
+      expect(screen.getByLabelText(label)).toHaveAccessibleDescription(`Saved. Leave empty to keep it. ${text}`);
+      if (saved === m365) {
+        expect(screen.getByLabelText("Mailbox address")).toHaveAccessibleDescription("The mailbox that is copied, not your admin account.");
+      }
+      page.unmount();
+    }
   });
 
   it("Google: sends the mailbox and the key file", async () => {

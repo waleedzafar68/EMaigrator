@@ -1,22 +1,25 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { setEndpoints } from "../api/migrations";
-import type { ProviderCapability } from "../api/types";
-import { Choices, Form } from "../components/Field";
+import type { ProviderCapability, ProviderId } from "../api/types";
+import { type Choice, Choices, Form } from "../components/Field";
 import { providerName } from "../components/ProviderRoute";
 import { useWizard } from "./useWizard";
 import { wayOut } from "./wayOut";
 
 const choices = (providers: ProviderCapability[]) => providers.map(({ id }) => ({ value: id, title: providerName(id) }));
+const only = (all: Choice<ProviderId>[]) => (all.length === 1 ? all[0].value : null);
 
 export function StepFromTo() {
   const { migration, setMigration, providers } = useWizard();
   const navigate = useNavigate();
-  const [from, setFrom] = useState(migration.from);
-  const [to, setTo] = useState(migration.to);
+  const sources = choices(providers.filter((p) => p.canBeSource));
+  const destinations = choices(providers.filter((p) => p.canBeDestination));
+  const [from, setFrom] = useState(migration.from ?? only(sources));
+  const [to, setTo] = useState(migration.to ?? only(destinations));
   return (
     <div className="space-y-6">
-      <h2 className="text-[length:var(--fs-h1)] font-semibold">Where does the mail move?</h2>
+      <h2 className="text-[length:var(--fs-h1)] font-semibold">Copy mail from where to where?</h2>
       <Form
         submit="Continue"
         waiting="Saving…"
@@ -28,10 +31,10 @@ export function StepFromTo() {
         }}
         wayOut={(error) => wayOut(error, migration)}
       >
-        <Choices name="from" label="From" choices={choices(providers.filter((p) => p.canBeSource))} value={from} onChange={setFrom} />
-        <Choices name="to" label="To" choices={choices(providers.filter((p) => p.canBeDestination))} value={to} onChange={setTo} />
+        <Choices name="from" label="From" choices={sources} value={from} onChange={setFrom} />
+        <Choices name="to" label="To" choices={destinations} value={to} onChange={setTo} />
         <p className="text-sm text-fg-muted">
-          {from && to ? `Mail moves from ${providerName(from)} to ${providerName(to)}.` : "Choose both sides to continue."}
+          {from && to ? `Mail is copied from ${providerName(from)} to ${providerName(to)}. It also stays in the old mailbox.` : "Choose both sides to continue."}
         </p>
       </Form>
     </div>
