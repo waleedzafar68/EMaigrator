@@ -216,8 +216,12 @@ fn made_up() -> String {
     text.concat()[..43].to_owned()
 }
 
+fn trust_the_proxy(settings: &mut Settings) {
+    settings.trusted_proxies = vec![PROXY.to_owned()];
+}
+
 async fn behind_a_proxy() -> TestApp {
-    TestApp::start_with(|settings| settings.trusted_proxies = vec![PROXY.to_owned()]).await
+    TestApp::start_with(trust_the_proxy).await
 }
 
 // Accounts
@@ -854,8 +858,7 @@ async fn later(app: &TestApp, seconds: u32) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn g86_each_client_behind_the_proxy_has_its_own_limit() {
-    let proxy = |settings: &mut Settings| settings.trusted_proxies = vec![PROXY.to_owned()];
-    let app = with_a_still_clock(proxy).await;
+    let app = with_a_still_clock(trust_the_proxy).await;
     let from = async |n: usize, header: &str| {
         app.sign_in(header, &format!("{n}@example.com"), WRONG)
             .await
@@ -898,7 +901,7 @@ async fn g86_each_client_behind_the_proxy_has_its_own_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ipv6_network_counts_as_one_address() {
-    let app = behind_a_proxy().await;
+    let app = with_a_still_clock(trust_the_proxy).await;
     let from = async |n: usize, address: &str| {
         app.sign_in(address, &format!("{n}@example.com"), WRONG)
             .await
