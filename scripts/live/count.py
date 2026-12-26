@@ -70,21 +70,21 @@ LEFT_OUT = "large"  # has a run of its own, so `compare` leaves it out
 
 REGIONS = ("us-east-1", "us-west-2", "eu-west-1")
 # The standard folders under the names that mail servers and programs give them, in lower case. A name
-# that is not here finds no partner, and a person looks.
+# that is not here is an ordinary folder.
 ROLES = {name: role for role, names in {
     "inbox": ["inbox"],
     "sentitems": [
-        "sent", "sent items", "sent messages", "sent mail", "sent-mail", "gesendet", "gesendete elemente",
-        "gesendete objekte", "gesendete nachrichten", "envoyés", "éléments envoyés", "messages envoyés", "enviados",
-        "elementos enviados", "posta inviata", "inviati", "verzonden", "verzonden items", "itens enviados"],
+        "sent", "sent items", "sent messages", "sent mail", "gesendet", "gesendete elemente", "envoyés",
+        "éléments envoyés", "enviados", "elementos enviados", "posta inviata", "verzonden", "verzonden items",
+        "itens enviados"],
     "drafts": ["drafts", "draft", "entwürfe", "brouillons", "borradores", "bozze", "concepten", "rascunhos"],
     "deleteditems": [
         "trash", "bin", "deleted items", "deleted messages", "deleted", "papierkorb", "gelöscht", "gelöschte elemente",
-        "gelöschte objekte", "corbeille", "éléments supprimés", "papelera", "elementos eliminados", "cestino",
-        "posta eliminata", "prullenbak", "verwijderde items", "lixeira", "itens excluídos"],
+        "corbeille", "éléments supprimés", "papelera", "elementos eliminados", "cestino", "prullenbak",
+        "verwijderde items", "lixeira", "itens excluídos"],
     "junkemail": [
-        "junk", "junk email", "junk e-mail", "junk-e-mail", "junk mail", "spam", "bulk mail",
-        "courrier indésirable", "correo no deseado", "posta indesiderata", "ongewenste e-mail", "lixo eletrônico"],
+        "junk", "junk email", "junk e-mail", "junk-e-mail", "spam", "courrier indésirable", "posta indesiderata",
+        "ongewenste e-mail", "lixo eletrônico"],
 }.items() for name in names}
 CHUNK = 200  # messages in one FETCH
 WAITS = [1, 2, 5, 10, 30]  # seconds between the tries of one request

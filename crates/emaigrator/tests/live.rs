@@ -7,6 +7,7 @@
 //! It prints numbers and `folder-NN` only. What the program says goes into files in `LIVE_DIR`, with names and the id.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -22,6 +23,10 @@ use url::Url;
 
 /// The crash comes when so many messages are done.
 const KILL_AT: u64 = 300;
+/// The exit code of the program when it cannot reach a server.
+const UNREACHABLE: i32 = 3;
+/// So long a command that cannot reach a server is tried again.
+const PATIENCE: Duration = Duration::from_mins(1);
 
 /// An error is a text of ours: an error of a library can hold a name or an address.
 type Done<T> = Result<T, String>;
@@ -43,6 +48,13 @@ fn g131_live_workmail_to_microsoft_365() -> Done<()> {
         let found = live.json(&format!("connect-{side}"), &args, &[0])?;
         let (folders, messages) = (&found["folderCount"], &found["messageCount"]);
         println!("connection test {side}: folders {folders}, messages {messages}");
+        if side == "to" && messages.as_u64() != Some(0) {
+            return Err(
+                "the destination is not empty, so nothing was copied. Empty all its folders, Deleted Items too, \
+                 until count.py dest says 0 messages. Then start again with this LIVE_DIR"
+                    .to_owned(),
+            );
+        }
     }
     let found = live.json("preflight", &["preflight", "--json"], &[0, 4])?;
     let estimate = &found["estimate"];
@@ -74,11 +86,14 @@ fn g131_live_workmail_to_microsoft_365() -> Done<()> {
 
     let report = live.dir.join("report.csv");
     let file = report.to_str().ok_or("LIVE_DIR is no UTF-8")?;
+    // The program keeps the mode of a file that is there.
+    live.file("report.csv", false)?;
     live.run("report", &["report", "--id", &id, "--out", file], &[0])?;
     let strange = source.compare(&report)?;
 
     let again = Numbers::of(&live.json("again", &args[..4], &[0, 6])?)?;
     println!("second run: {again}");
+    println!("commands tried again: {}", live.failed.get());
 
     let mut wrong = strange;
     let mut must = |good: bool, text: &str| {
@@ -87,13 +102,20 @@ fn g131_live_workmail_to_microsoft_365() -> Done<()> {
         }
     };
     must(killed.migrated < source.messages(), "the crash came late");
+    must(
+        first.status == "Completed" && again.status == "Completed",
+        "a run is not completed",
+    );
     must(first.failed == 0 && again.failed == 0, "messages failed");
     must(first.pending == 0, "messages are left");
     must(
         first.migrated == source.messages(),
         "the total is not right",
     );
-    must(again.migrated == 0, "the second run copied messages");
+    must(
+        again.migrated == 0 && again.skipped == source.messages(),
+        "the second run did not skip every message",
+    );
     if wrong.is_empty() {
         println!("RESULT: good. Now count.py dest, count.py compare and count.py source");
         Ok(())
@@ -105,6 +127,8 @@ fn g131_live_workmail_to_microsoft_365() -> Done<()> {
 struct Live {
     dir: PathBuf,
     secrets: [(&'static str, String); 2],
+    /// Commands that could not reach a server and were tried again.
+    failed: Cell<u32>,
 }
 
 impl Live {
@@ -139,11 +163,23 @@ impl Live {
         if real.ancestors().any(|above| above.join(".git").exists()) {
             return Err("LIVE_DIR is inside a repository".to_owned());
         }
+        if dir.join("run.err").exists() {
+            return Err(
+                "LIVE_DIR holds an earlier run. Keep it as the record and change nothing in it. Empty the \
+                 destination, Deleted Items too, take a new LIVE_DIR, then start again with count.py source"
+                    .to_owned(),
+            );
+        }
 
         let (url, key) = tokio::runtime::Runtime::new()
             .map_err(|_| "no runtime")?
             .block_on(database(&server))?;
-        let live = Self { dir, secrets };
+        let failed = Cell::new(0);
+        let live = Self {
+            dir,
+            secrets,
+            failed,
+        };
         let settings = format!(
             "[database]\nurl = {}\n[secrets]\nmaster_key = {}\n",
             json!(url),
@@ -165,14 +201,15 @@ impl Live {
     fn write(&self, name: &str, text: &str) -> Done<()> {
         // The mode is only for a new file.
         let _ = fs::remove_file(self.dir.join(name));
-        let mut file = self.file(name)?;
+        let mut file = self.file(name, false)?;
         std::io::Write::write_all(&mut file, text.as_bytes())
             .map_err(|_| format!("cannot write {name}"))
     }
 
-    fn file(&self, name: &str) -> Done<File> {
+    fn file(&self, name: &str, append: bool) -> Done<File> {
         let mut options = OpenOptions::new();
-        let options = options.write(true).create(true).truncate(true).mode(0o600);
+        let options = options.write(true).create(true).mode(0o600);
+        let options = options.append(append).truncate(!append);
         let file = options.open(self.dir.join(name));
         file.map_err(|_| format!("cannot write {name} in LIVE_DIR"))
     }
@@ -200,21 +237,31 @@ impl Live {
             .env("EMAIGRATOR_CONFIG", self.dir.join("settings.toml"))
             .envs(self.secrets.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
-            .stdout(self.file(&format!("{name}.out"))?)
-            .stderr(self.file(&format!("{name}.err"))?)
+            .stdout(self.file(&format!("{name}.out"), false)?)
+            // A second try must not take away what the first one said.
+            .stderr(self.file(&format!("{name}.err"), true)?)
             .spawn()
             .map_err(|_| format!("{name}: the program does not start"))
     }
 
+    /// With `--id` a command only reads or goes on, so it may be tried again.
     fn run(&self, name: &str, args: &[&str], good: &[i32]) -> Done<()> {
-        let ended = self.start(name, args)?.wait();
-        let code = ended.ok().and_then(|status| status.code()).unwrap_or(-1);
-        if good.contains(&code) {
-            return Ok(());
+        let mut failing: Option<Instant> = None;
+        loop {
+            let ended = self.start(name, args)?.wait();
+            let code = ended.ok().and_then(|status| status.code()).unwrap_or(-1);
+            if good.contains(&code) {
+                return Ok(());
+            }
+            let since = failing.get_or_insert_with(Instant::now).elapsed();
+            if code != UNREACHABLE || !args.contains(&"--id") || since > PATIENCE {
+                return Err(format!(
+                    "{name} ended with exit code {code}: see {name}.out and {name}.err in LIVE_DIR"
+                ));
+            }
+            self.failed.set(self.failed.get() + 1);
+            sleep(Duration::from_secs(1));
         }
-        Err(format!(
-            "{name} ended with exit code {code}: see {name}.err in LIVE_DIR"
-        ))
     }
 
     fn json(&self, name: &str, args: &[&str], good: &[i32]) -> Done<Value> {
@@ -347,7 +394,11 @@ impl Source {
                 continue;
             };
             let path = folder["path"].as_array().ok_or("source.json: no path")?;
-            let path: Vec<_> = path.iter().filter_map(Value::as_str).collect();
+            let mut path: Vec<_> = path.iter().filter_map(Value::as_str).collect();
+            // The report has the inbox in capitals, whatever the server says.
+            if path.len() == 1 && path[0].eq_ignore_ascii_case("INBOX") {
+                path = vec!["INBOX"];
+            }
             let messages = folder["messages"].as_array().ok_or("source.json: old")?;
             numbers.insert(path.join("/"), nr);
             *expected.entry(nr).or_default() += messages.len() as u64;
