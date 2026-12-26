@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     Counts, Job, Page, Store, StoreError,
-    jobs::{tenant_id, word},
+    jobs::{read_jobs, tenant_id, word},
     store::decode,
 };
 
@@ -130,9 +130,14 @@ impl Store {
         search: Option<&str>,
         page: Page,
     ) -> R<Vec<JobView>> {
+        // One snapshot: a job deleted between the two would make a full page look like the last one.
+        let snapshot = "begin isolation level repeatable read, read only";
+        let mut tx = self.pool().begin_with(snapshot).await?;
         // Limited to the tenant, as in `view`.
-        let jobs = self.jobs(access, status, search, page).await?;
+        let jobs = read_jobs(&mut tx, access, status, search, page).await?;
         let jobs: Vec<_> = jobs.iter().map(|job| job.id).collect();
-        read_views(&mut *self.pool().acquire().await?, &jobs).await
+        let views = read_views(&mut tx, &jobs).await?;
+        tx.commit().await?;
+        Ok(views)
     }
 }

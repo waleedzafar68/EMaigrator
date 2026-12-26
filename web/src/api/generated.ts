@@ -165,7 +165,7 @@ export interface paths {
         get?: never;
         /**
          * Without a `secret` the stored one stays, as long as provider, method, host and account are the same.
-         *     A finished job takes only a new secret for the connection that it has.
+         *     A finished job takes only a new secret, for exactly the connection that it has.
          */
         put: operations["set_connection"];
         post?: never;

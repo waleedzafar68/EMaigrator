@@ -200,6 +200,9 @@ async fn g57_subjects_are_stored_only_when_asked() {
     );
     let id = made["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(place, format!("/api/v1/migrations/{id}"));
+    let maker = "select email from users u join jobs j on j.created_by = u.id where j.id = $1";
+    let maker = sqlx::query_scalar::<_, String>(maker).bind(id);
+    assert_eq!(maker.fetch_one(&app.pool).await.unwrap(), ADMIN);
     let desk = Desk {
         app: &app,
         client,
@@ -381,12 +384,23 @@ async fn a_finished_job_takes_only_a_new_secret() {
         assert_eq!(stored.len(), 1);
 
         let before = desk.rows().await;
-        for (key, value) in [("accountEmail", "bob@source.com"), ("host", "127.0.0.1")] {
+        for (key, value) in [
+            ("accountEmail", "bob@source.com"),
+            ("host", "127.0.0.1"),
+            ("port", "143"),
+            ("security", "starttls"),
+        ] {
             let mut other = body.clone();
             other["settings"][key] = json!(value);
             let refused = desk.put("/connection/from", &other).await;
             assert_eq!(refused.refused(409, "INVALID_STATE")["status"], status);
         }
+        // A test could not be stored any more, so it does not reach the mail server.
+        let asked = app.imap.commands().len();
+        let test = desk.at(Method::POST, "/connection/from/test");
+        let refused = send(test).await.refused(409, "INVALID_STATE");
+        assert_eq!(refused["status"], status);
+        assert_eq!(app.imap.commands().len(), asked);
         assert_eq!(desk.rows().await, before);
     }
     let from = desk.shown().await["connections"]["from"].clone();
@@ -401,12 +415,22 @@ async fn a_finished_job_takes_only_a_new_secret() {
     let refused = desk.put("/connection/from", &same).await;
     refused.refused(409, "INVALID_STATE");
     assert_eq!(desk.rows().await, before);
-    // It can never run again.
-    desk.sql("update jobs set status = 'Failed', data_deleted_at = now() where id = $job")
-        .await;
-    desk.put("/connection/from", &body)
-        .await
-        .refused(409, "DATA_DELETED");
+    // It can never run again, so it takes no secret and asks for none.
+    for (change, code) in [
+        ("status = 'Cancelled', run_no = 0", "INVALID_STATE"),
+        (
+            "status = 'Failed', run_no = 1, data_deleted_at = now()",
+            "DATA_DELETED",
+        ),
+    ] {
+        desk.sql(&format!("update jobs set {change} where id = $job"))
+            .await;
+        let before = desk.rows().await;
+        for body in [&body, &same] {
+            desk.put("/connection/from", body).await.refused(409, code);
+        }
+        assert_eq!(desk.rows().await, before);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -482,6 +506,14 @@ async fn api_new_25_the_job_list_is_newest_first_and_paged() {
     desk.sql("update jobs set plan = null where id = $job")
         .await;
     assert_eq!(found["items"][0], desk.shown().await);
+
+    desk.sql(
+        "insert into jobs (id, tenant_id) select gen_random_uuid(), tenant_id from jobs, generate_series(1, 100) where id = $job",
+    )
+    .await;
+    let found = page(&client, "").await.is(200);
+    assert_eq!(ids(&found).len(), 100);
+    assert_eq!(found["nextAfter"], found["items"][99]["id"]);
 
     let theirs = page(&app.second_tenant().await, "").await.is(200);
     assert_eq!(theirs, json!({ "items": [], "nextAfter": null }));
@@ -642,6 +674,7 @@ async fn a_csv_upload_replaces_the_mailboxes() {
         .await
         .refused(413, "TOO_LARGE");
 
+    let scope = scope.to_string();
     let misspelled = json!({ "isBatch": true, "pairs": [], "excludeFoldesr": [] }).to_string();
     for (parts, code) in [
         (
@@ -649,9 +682,13 @@ async fn a_csv_upload_replaces_the_mailboxes() {
             "INVALID_JSON",
         ),
         (&[("file", &*file), ("scope", "{")], "INVALID_JSON"),
-        (&[("scope", &*scope.to_string())], "INVALID_CSV"),
+        (&[("scope", &*scope)], "INVALID_CSV"),
         (&[("file", &*file), ("file", &*file)], "INVALID_CSV"),
         (&[("file", &*file), ("flie", &*file)], "INVALID_CSV"),
+        (
+            &[("scope", "{}"), ("scope", &*scope), ("file", &*file)],
+            "INVALID_CSV",
+        ),
         (&[], "INVALID_CSV"),
         (&[("file", "")], "INVALID_CSV"),
     ] {
@@ -725,8 +762,8 @@ async fn a_client_that_sends_too_much_still_sees_the_413() {
             assert!(answer.contains("\"TOO_LARGE\""), "{answer}");
         }
     }
-    // JSON has the limit of every other route.
-    let long = format!("{{\"isBatch\":true,\"pairs\":[]{}}}", " ".repeat(MIB));
+    // JSON has the limit of the file.
+    let long = format!("{{\"isBatch\":true,\"pairs\":[]{}}}", " ".repeat(5 * MIB));
     let request = desk
         .at(Method::PUT, "/scope")
         .header("content-type", "application/json");
@@ -909,6 +946,12 @@ async fn since_after_before_is_400() {
         (json!({ "excludeFolders": [["a\0"]] }), &["excludeFolders"]),
         // Years that the answer cannot write any more, or that no clock has.
         (json!({ "since": "0000-01-01T00:00:00+01:00" }), &["since"]),
+        // Year 0 in UTC, which the answer would show.
+        (json!({ "since": "0001-01-01T00:00:00+23:59" }), &["since"]),
+        (
+            json!({ "before": "9998-12-31T23:59:59-01:00" }),
+            &["before"],
+        ),
         (
             json!({ "before": "9999-12-31T23:59:59-01:00" }),
             &["before"],
@@ -1356,4 +1399,157 @@ async fn only_a_single_job_loses_its_mailbox_with_an_account() {
     held.commit().await.unwrap();
     let refused = asked.await.unwrap().refused(400, "VALIDATION_FAILED");
     assert_eq!(refused.get("fields"), None);
+}
+
+/// A page that comes one short says that there is no older job.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_deleted_while_the_list_is_read_does_not_end_the_list() {
+    let app = TestApp::start().await;
+    let client = app.admin().await;
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        made.push(app.draft(&client).await);
+    }
+    // Only the second statement reads `folders`.
+    let mut held = app.pool.begin().await.unwrap();
+    let lock = "lock table folders in access exclusive mode";
+    sqlx::query(lock).execute(&mut *held).await.unwrap();
+    let list = client.get(format!("{}/api/v1/migrations?limit=2", app.url));
+    let list = tokio::spawn(send(list));
+    app.waiting(1).await;
+    let gone = sqlx::query("delete from jobs where id = $1").bind(made[1]);
+    gone.execute(&mut *held).await.unwrap();
+    held.commit().await.unwrap();
+    let list = list.await.unwrap().is(200);
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert_eq!(list["nextAfter"], json!(made[1]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_lists_have_a_limit() {
+    const KIB: usize = 1024;
+    let app = TestApp::start().await;
+    let desk = draft(&app).await;
+    let text = "Use at most 1,000 folders, with 64 KiB of names together.";
+    let some = |count: usize| vec![json!(["a"]); count];
+    // One folder with so many bytes of names, in two parts.
+    let long = |bytes: usize| vec![json!(["b", "\u{e4}".repeat((bytes - 1) / 2)])];
+    let (include, exclude) = ("includeFolders", "excludeFolders");
+    for (included, excluded, wrong) in [
+        (some(1000), some(1000), &[][..]),
+        (some(1001), some(1), &[include]),
+        (some(1), some(1001), &[exclude]),
+        (some(1001), some(1001), &[exclude, include]),
+        (long(32 * KIB + 1), long(32 * KIB - 1), &[]),
+        (long(32 * KIB + 1), long(32 * KIB + 1), &[exclude]),
+        (long(64 * KIB + 1), some(0), &[include]),
+        (some(0), long(64 * KIB + 1), &[exclude]),
+        (long(64 * KIB + 1), some(1), &[include]),
+    ] {
+        let mut scope = batch(&[pair("a@old.com", "a@new.com")]);
+        scope[include] = json!(included);
+        scope[exclude] = json!(excluded);
+        let answer = desk.put("/scope", &scope).await;
+        if wrong.is_empty() {
+            answer.is(200);
+            continue;
+        }
+        let refused = answer.names(wrong);
+        for name in wrong {
+            assert_eq!(refused["fields"][name], json!([text]));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_thousand_pairs_fit_into_json() {
+    let app = TestApp::start().await;
+    let desk = draft(&app).await;
+    let address = |n: usize, host: &str| format!("{n:0>25}@{host}.example.com");
+    let pairs = (0..10_000).map(|n| pair(&address(n, "ab"), &address(n, "cd")));
+    let scope = batch(&pairs.collect::<Vec<_>>());
+    assert_eq!(address(1, "ab").len(), 40);
+    assert!(scope.to_string().len() > MIB);
+    let saved = desk.put("/scope", &scope).await.is(200);
+    assert_eq!(saved["mailboxCount"], 10_000);
+}
+
+/// Every field, so that none is forgotten on its way out of the database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_and_its_mailbox_are_shown_with_every_field() {
+    let app = TestApp::start().await;
+    let desk = draft(&app).await;
+    let mut from = app.imap_side(SOURCE);
+    desk.put("/connection/from", &from).await.is(200);
+    desk.put("/connection/to", &TestApp::graph_side(DEST))
+        .await
+        .is(200);
+    desk.put("/scope", &json!({ "isBatch": false, "pairs": [] }))
+        .await
+        .is(200);
+    desk.sql(
+        "update jobs set status = 'Failed', mode = 'reconcile', run_no = 1, wizard_step = 5, include_folders = '[[\"In\"]]',
+             exclude_folders = '[[\"Out\", \"2020\"]]', since = '2026-01-01Z', before = '2026-01-02Z', store_subjects = true,
+             keep_secrets_until = '2026-01-03Z', error_code = 'engine:unreachable', created_at = '2026-01-04Z',
+             started_at = '2026-01-05Z', finished_at = '2026-01-06Z' where id = $job;
+         update connections set tested_at = '2026-01-07Z', test_ok = false, test_code = 'imap:auth-failed' where job_id = $job and side = 'from';
+         update mailboxes set status = 'Failed', total = 10, migrated = 1, skipped = 2, failed = 3, msgs_per_min = 4, current_folder = '[\"In\"]',
+             throttled_until = '2026-01-08Z', error_code = 'imap:auth-failed', started_at = '2026-01-09Z', finished_at = '2026-01-10Z'
+             where job_id = $job;
+         insert into folders (mailbox_id, source_path, native, dest_path, enumerated_run, reconciled_run, backfilled)
+             select id, '[\"In\"]', 'In', '[\"In\"]', 1, 1, 1 from mailboxes where job_id = $job",
+    )
+    .await;
+    let day = |day: u8| json!(format!("2026-01-{day:0>2}T00:00:00Z"));
+    let mut shown = desk.shown().await;
+    // The texts have tests of their own.
+    let mut code = |place: &str| {
+        let error = shown.pointer_mut(place).unwrap().take();
+        error["code"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(code("/error"), "SERVER_UNREACHABLE");
+    assert_eq!(code("/connections/from/testError"), "IMAP_AUTH_FAILED");
+    from["settings"]["preset"] = json!("custom");
+    from["settings"]["security"] = json!("implicit");
+    let mut expected = json!({
+        "id": desk.id, "status": "Failed", "mode": "reconcile", "wizardStep": 5, "from": "imap", "to": "graph",
+        "isBatch": false, "mailboxCount": 1, "includeFolders": [["In"]], "excludeFolders": [["Out", "2020"]],
+        "since": day(1), "before": day(2), "storeSubjects": true, "keepSecretsUntil": day(3),
+        "connections": {
+            "from": {
+                "provider": "imap", "auth": "ImapBasic", "settings": from["settings"], "hasSecret": true,
+                "testedAt": day(7), "testOk": false, "testError": null,
+            },
+            "to": {
+                "provider": "graph", "auth": "GraphAppOAuth", "settings": TestApp::graph_side(DEST)["settings"],
+                "hasSecret": true, "testedAt": null, "testOk": null, "testError": null,
+            },
+        },
+        "progress": {
+            "total": 10, "migrated": 1, "skipped": 2, "failed": 3, "percent": 60.0, "msgPerMin": 4, "throttled": false,
+            "reconcile": { "foldersDone": 1, "folderTotal": 1, "copied": 1, "backfilled": 1, "skipped": 1 },
+        },
+        "error": null, "createdAt": day(4), "startedAt": day(5), "finishedAt": day(6), "dataDeletedAt": null,
+    });
+    assert_eq!(shown, expected);
+
+    let mut all = send(desk.at(Method::GET, "/mailboxes")).await.is(200);
+    let error = all[0]["error"].take();
+    assert_eq!(error["code"], "IMAP_AUTH_FAILED");
+    let row = json!([{
+        "id": all[0]["id"], "source": SOURCE, "dest": DEST, "status": "Failed", "total": 10, "migrated": 1, "skipped": 2,
+        "failed": 3, "currentFolder": ["In"], "msgPerMin": 4, "throttledUntil": day(8), "startedAt": day(9),
+        "finishedAt": day(10), "error": null,
+    }]);
+    assert_eq!(all, row);
+
+    // Its folders are gone by then, so the numbers of the reconcile would be wrong.
+    desk.sql("update jobs set data_deleted_at = '2026-01-11Z' where id = $job")
+        .await;
+    let mut shown = desk.shown().await;
+    shown["error"].take();
+    shown["connections"]["from"]["testError"].take();
+    expected["dataDeletedAt"] = day(11);
+    expected["progress"]["reconcile"] = json!(null);
+    assert_eq!(shown, expected);
 }

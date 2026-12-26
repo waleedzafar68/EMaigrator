@@ -8,8 +8,8 @@ use std::{collections::VecDeque, future::pending, io::ErrorKind, sync::Arc, time
 
 use emaigrator_connectors::{ConnectorFactory, Credential, Endpoint};
 use emaigrator_core::{
-    Access, Account, EngineSettings, ErrorClass, ErrorCode, JobStatus, MailError, Probe,
-    RetentionSettings, Side,
+    Access, Account, Action, EngineSettings, ErrorClass, ErrorCode, JobStatus, MailError, Probe,
+    RetentionSettings, Side, allowed_from,
 };
 use sqlx::postgres::PgListener;
 use tokio::{
@@ -312,7 +312,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Opens the stored connection and tests it. Saves the result.
+    /// Opens the stored connection and tests it. Saves the result. `InvalidState` before any sign-in when the job takes no edit.
     pub async fn test_connection(
         &self,
         access: Access,
@@ -320,7 +320,10 @@ impl Engine {
         side: Side,
     ) -> R<Result<Probe, ErrorCode>> {
         let store = &self.store;
-        let tenant = store.job(access, job).await?.tenant;
+        let found = store.job(access, job).await?;
+        if !allowed_from(Action::Edit).contains(&found.status) {
+            return Err(StoreError::InvalidState(found.status));
+        }
         let read = async || {
             let mut conn = store.pool().acquire().await?;
             let found = stored(&mut conn, job, side).await?;
@@ -341,7 +344,8 @@ impl Engine {
                 (Some(first.id), account)
             };
             let mailbox = own.map(|id| (id, &account));
-            let found = credential_for(store, tenant, job, side, (spec, *auth), mailbox).await;
+            let found =
+                credential_for(store, found.tenant, job, side, (spec, *auth), mailbox).await;
             let (id, secret) = match found {
                 Err(StoreError::Secret(SecretError::Broken)) => {
                     // Saved anew in the meantime? Then this is not about the secret.

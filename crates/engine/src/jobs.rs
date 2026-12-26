@@ -180,6 +180,44 @@ pub(crate) async fn read_job(
     Ok(row.try_into()?)
 }
 
+/// `Store::jobs` on a connection of the caller.
+pub(crate) async fn read_jobs(
+    conn: &mut PgConnection,
+    access: Access,
+    status: Option<JobStatus>,
+    search: Option<&str>,
+    page: Page,
+) -> Result<Vec<Job>, StoreError> {
+    let after = page
+        .after
+        .map(|id| Uuid::parse_str(&id))
+        .transpose()
+        .map_err(|_| StoreError::NotReady("VALIDATION_FAILED"))?;
+    // An empty text would hide every job without a mailbox. PostgreSQL takes no NUL.
+    let search = search.filter(|text| !text.is_empty());
+    if search.is_some_and(|text| text.contains('\0')) {
+        return Err(StoreError::NotReady("VALIDATION_FAILED"));
+    }
+    // The stored word of a status is the name of its variant.
+    let status = status.map(|status| format!("{status:?}"));
+    let limit = i64::from(page.limit.unwrap_or(100).clamp(1, 500));
+    let rows = sqlx::query_file_as!(
+        JobRow,
+        "src/sql/jobs_page.sql",
+        only(access),
+        status,
+        search,
+        after,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(Job::try_from)
+        .collect::<Result<_, _>>()?)
+}
+
 const INSTALL: i64 = 0x454d_6967_7261_7465;
 
 /// The first tenant and the first user are made once, also when two processes start at the same time.
@@ -232,34 +270,8 @@ impl Store {
         search: Option<&str>,
         page: Page,
     ) -> Result<Vec<Job>, StoreError> {
-        let after = page
-            .after
-            .map(|id| Uuid::parse_str(&id))
-            .transpose()
-            .map_err(|_| StoreError::NotReady("VALIDATION_FAILED"))?;
-        // An empty text would hide every job without a mailbox. PostgreSQL takes no NUL.
-        let search = search.filter(|text| !text.is_empty());
-        if search.is_some_and(|text| text.contains('\0')) {
-            return Err(StoreError::NotReady("VALIDATION_FAILED"));
-        }
-        // The stored word of a status is the name of its variant.
-        let status = status.map(|status| format!("{status:?}"));
-        let limit = i64::from(page.limit.unwrap_or(100).clamp(1, 500));
-        let rows = sqlx::query_file_as!(
-            JobRow,
-            "src/sql/jobs_page.sql",
-            only(access),
-            status,
-            search,
-            after,
-            limit
-        )
-        .fetch_all(self.pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(Job::try_from)
-            .collect::<Result<_, _>>()?)
+        let mut conn = self.pool().acquire().await?;
+        read_jobs(&mut conn, access, status, search, page).await
     }
 
     /// Whether some worker holds a destination mailbox of this job. This job's own item counts too, so ask only while this

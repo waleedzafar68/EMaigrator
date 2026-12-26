@@ -557,7 +557,9 @@ pub fn progress(view: &JobView) -> Progress {
         percent: f64::from(u16::try_from(tenths).unwrap_or(1000)) / 10.0,
         msg_per_min: view.msgs_per_min,
         throttled: view.throttled,
-        reconcile: (view.job.mode == Mode::Reconcile).then_some(reconcile),
+        // "Delete my data" took the folders, and with them these numbers.
+        reconcile: (view.job.mode == Mode::Reconcile && view.job.data_deleted_at.is_none())
+            .then_some(reconcile),
     }
 }
 

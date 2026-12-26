@@ -484,7 +484,7 @@
     },
     "/api/v1/migrations/{id}/connection/{side}": {
       "put": {
-        "summary": "Without a `secret` the stored one stays, as long as provider, method, host and account are the same.\nA finished job takes only a new secret for the connection that it has.",
+        "summary": "Without a `secret` the stored one stays, as long as provider, method, host and account are the same.\nA finished job takes only a new secret, for exactly the connection that it has.",
         "operationId": "set_connection",
         "parameters": [
           {

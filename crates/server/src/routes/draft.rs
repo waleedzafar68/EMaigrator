@@ -17,16 +17,14 @@ use axum::{
     response::IntoResponse,
 };
 use emaigrator_connectors::{ConnectionSpec, FieldErrors, ProviderInfo, providers};
-use emaigrator_core::{
-    Access, Action, AuthMethod, FolderPath, JobStatus, ProviderId, Side, allowed_from,
-};
-use emaigrator_engine::{NewConnection, Page, Scope, StoreError, User, secrets::keeps_secret};
+use emaigrator_core::{Access, AuthMethod, FolderPath, JobStatus, ProviderId, Side};
+use emaigrator_engine::{NewConnection, Page, Scope, StoreError, User, secrets::takes_new_secret};
 use secrecy::ExposeSecret;
 use serde::{
     Deserialize,
     de::{IntoDeserializer, value},
 };
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -41,14 +39,18 @@ use crate::{
     },
 };
 
-/// The largest file of an upload.
+/// The largest file of an upload, and the largest JSON with pairs.
 const FILE: usize = 5 * 1024 * 1024;
-/// The largest part `scope` of an upload, as for any JSON.
+/// The largest part `scope` of an upload, which needs no pairs.
 const SCOPE: usize = 1024 * 1024;
 /// How much of an upload is read, kept or not.
 const UPLOAD: usize = 10 * 1024 * 1024;
 /// For a whole upload.
 const UPLOAD_TIME: Duration = Duration::from_secs(120);
+/// Of each list of folders. Every list of jobs sends them back.
+const MOST_FOLDERS: usize = 1000;
+/// In bytes, of both lists together.
+const FOLDER_NAMES: usize = 64 * 1024;
 
 type Shown = Result<Json<Migration>, ApiError>;
 
@@ -245,7 +247,7 @@ pub(crate) async fn set_mode(
 }
 
 /// Without a `secret` the stored one stays, as long as provider, method, host and account are the same.
-/// A finished job takes only a new secret for the connection that it has.
+/// A finished job takes only a new secret, for exactly the connection that it has.
 #[utoipa::path(put, path = "/api/v1/migrations/{id}/connection/{side}", params(("id" = Uuid, Path), ("side" = Side, Path)),
     request_body = ConnectionRequest, responses(
     (status = 200, body = Migration), (status = 400, body = ApiErrorBody), (status = 401, body = ApiErrorBody),
@@ -278,14 +280,12 @@ pub(crate) async fn set_connection(
     match app.store.set_connection(access, id, connection).await {
         Ok(_) => {}
         Err(StoreError::NotReady("VALIDATION_FAILED")) if secret.is_none() => return Err(needed()),
-        Err(StoreError::InvalidState(status))
-            if allowed_from(Action::RenewSecret).contains(&status) =>
-        {
+        Err(StoreError::InvalidState(status)) => {
             // The connection of a finished job never changes, so this read cannot be out of date.
             let view = app.store.view(access, id).await?;
-            let same = view.connections.iter().any(|stored| {
-                stored.side == side && keeps_secret((&stored.spec, stored.auth), (&spec, auth))
-            });
+            takes_new_secret(&view.job)?;
+            let mut stored = view.connections.iter();
+            let same = stored.any(|old| old.side == side && old.auth == auth && old.spec == spec);
             if !same {
                 return Err(StoreError::InvalidState(status).into());
             }
@@ -409,6 +409,7 @@ impl<S: Send + Sync> FromRequest<S> for ScopeBody {
         let kind = request.headers().get(CONTENT_TYPE);
         let kind = kind.and_then(|kind| kind.to_str().ok()?.split(';').next());
         if !kind.is_some_and(|kind| kind.trim().eq_ignore_ascii_case("multipart/form-data")) {
+            DefaultBodyLimit::max(FILE).apply(&mut request);
             let ApiJson(scope) = ApiJson::from_request(request, state).await?;
             return Ok(Self::Json(scope));
         }
@@ -542,8 +543,12 @@ fn wrong_filters(scope: &ScopeRequest) -> FieldErrors {
         fields.insert(name.to_owned(), vec![text.to_owned()]);
     };
     for (name, at) in [("since", scope.since), ("before", scope.before)] {
-        // In UTC it can fall into the year before or after, and an answer has room for the years 0 to 9999.
-        if at.is_some_and(|at| !(1..=9998).contains(&at.year())) {
+        // Every answer shows it in UTC, where it can be of the year before or after.
+        let year = |at: OffsetDateTime| {
+            at.checked_to_offset(UtcOffset::UTC)
+                .map(OffsetDateTime::year)
+        };
+        if at.is_some_and(|at| !year(at).is_some_and(|year| (1..=9998).contains(&year))) {
             wrong(name, "Use a year from 1 to 9998.");
         }
     }
@@ -555,6 +560,22 @@ fn wrong_filters(scope: &ScopeRequest) -> FieldErrors {
     let fits = |until| until > now && until <= now + time::Duration::days(14);
     if scope.keep_secrets_until.is_some_and(|until| !fits(until)) {
         wrong("keepSecretsUntil", "Use a time within the next 14 days.");
+    }
+    let lists = [&scope.include_folders, &scope.exclude_folders];
+    let names: [usize; 2] =
+        lists.map(|paths| paths.iter().flat_map(|path| &path.0).map(String::len).sum());
+    let over = |list: usize| lists[list].len() > MOST_FOLDERS || names[list] > FOLDER_NAMES;
+    let (mut include, mut exclude) = (over(0), over(1));
+    if !include && !exclude && names[0] + names[1] > FOLDER_NAMES {
+        (include, exclude) = (names[1] == 0, names[1] > 0);
+    }
+    for (name, over) in [("includeFolders", include), ("excludeFolders", exclude)] {
+        if over {
+            wrong(
+                name,
+                "Use at most 1,000 folders, with 64 KiB of names together.",
+            );
+        }
     }
     // PostgreSQL takes no NUL.
     let bad = |name: &String| name.is_empty() || name.contains('\0');

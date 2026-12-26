@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
-    Access, Account, Action, AuthMethod, SecretMode, SecretSettings, Side, TenantId, allowed_from,
+    Access, Account, Action, AuthMethod, JobStatus, SecretMode, SecretSettings, Side, TenantId,
+    allowed_from,
 };
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest as _, Sha256};
@@ -20,7 +21,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    Store, StoreError,
+    Job, Store, StoreError,
     jobs::{read_job, word},
 };
 
@@ -397,6 +398,18 @@ pub(crate) fn same_default_account(old: &ConnectionSpec, new: &ConnectionSpec) -
     same_account(old, new)
 }
 
+/// Whether `renew_secret` takes a secret for this job. A job that can never run again takes none.
+pub fn takes_new_secret(job: &Job) -> Result<(), StoreError> {
+    let ran = job.status != JobStatus::Cancelled || job.run_no > 0;
+    if !ran || !allowed_from(Action::RenewSecret).contains(&job.status) {
+        return Err(StoreError::InvalidState(job.status));
+    }
+    if job.data_deleted_at.is_some() {
+        return Err(StoreError::NotReady("DATA_DELETED"));
+    }
+    Ok(())
+}
+
 impl Store {
     /// Empty: a run may start. `start_preflight`, `approve`, `rerun` and `reconcile` answer
     /// `CONNECTION_NOT_TESTED` when it is not (R-36).
@@ -410,7 +423,7 @@ impl Store {
         missing(&mut *self.pool().acquire().await?, job).await
     }
 
-    /// Finished jobs only, else `InvalidState`. Same connection, new envelope. The status stays.
+    /// Finished jobs only, else `InvalidState`; also for a job that was cancelled before its first run. Same connection, new envelope. The status stays.
     pub async fn renew_secret(
         &self,
         access: Access,
@@ -427,12 +440,7 @@ impl Store {
             .await?
             .ok_or(StoreError::NotFound)?;
         let found = read_job(&mut *tx, access, job).await?;
-        if !allowed_from(Action::RenewSecret).contains(&found.status) {
-            return Err(StoreError::InvalidState(found.status));
-        }
-        if found.data_deleted_at.is_some() {
-            return Err(StoreError::NotReady("DATA_DELETED"));
-        }
+        takes_new_secret(&found)?;
         let mailbox = match mailbox {
             None => None,
             // Only the source side has a secret for each pair.
