@@ -649,6 +649,10 @@ class Broken(Compare):
                 self.assertEqual(self.stopped(), [["Inbox"]])
         self.graph.fault = lambda path, skip: 503 if path.endswith("/childFolders") else None
         self.no_result("dest", "503 SomeCode, 3 times")
+        folder = f"id-{self.graph.folders.index(self.graph.at('Projekte'))}="
+        self.graph.fault = lambda path, skip: 503 if path == f"/{folder}/childFolders" else None
+        self.run_count("dest", code=3)
+        self.assertEqual(self.stopped(), [["Projekte"]])
         self.graph.fault = lambda path, skip: "the same link again" if path.endswith("/messages") else None
         self.no_result("dest", "leads nowhere")
         self.graph.fault = lambda path, skip: None
@@ -855,8 +859,8 @@ class Make(Case):
     def test_a_refusal_that_stays_stops_and_the_next_start_goes_on(self):
         self.imap.faults = {"APPEND": [None] * 7 + ["NO [OVERQUOTA] hunter2"] * 3}
         shown = self.run_count("make", "--test-mailbox", code=3)
-        self.assertIn("refused [OVERQUOTA], 3 times. stopped.json in LIVE_DIR names the folder. 7 messages of main were "
-                      "put. Start make again", shown)
+        self.assertIn("refused [OVERQUOTA], 3 times. 7 messages of main were put. Start make again: it goes on from here. "
+                      "stopped.json in LIVE_DIR names the folder", shown)
         self.assertEqual(self.stopped(), [["Grüße"]])
         self.assertIn("7 of 15 of the set are there", self.run_count("make", "--test-mailbox"))
         self.once()
@@ -873,13 +877,15 @@ class Make(Case):
         self.assertEqual(self.stopped(), [["Grüße", "V 1.2"]])
 
     def test_the_large_message_may_be_refused(self):
-        for faults, text in ((["NO [TOOBIG] hunter2"], "refused [TOOBIG]. "), (["NO hunter2"] * 3, "refused, 3 times"),
+        for faults, text in ((["NO [TOOBIG] hunter2"], "refused [TOOBIG]\n"), (["NO hunter2"] * 3, "refused, 3 times"),
                              (["drop"] * 3, "ended at APPEND")):
             self.imap.folders = {}
             self.imap.add(["INBOX"])
             self.imap.faults = {"APPEND": [None] * 14 + faults}
             shown = self.run_count("make", "--test-mailbox")
             self.assertRegex(shown, "large: not accepted. .*" + re.escape(text))
+            self.assertNotIn("stopped.json", shown)
+            self.assertFalse((self.dir / "stopped.json").exists())
             self.assertEqual(self.held(), {**self.FULL, "INBOX": 6, "large": 0})
 
 

@@ -822,8 +822,7 @@ def make(names):
                 unsure = False
                 raise
 
-        with naming(private, path):
-            again(act)
+        again(act)
 
     for name in names:
         done, size, refused, began = 0, 0, set(), time.monotonic()
@@ -835,8 +834,9 @@ def make(names):
                 put(path, one, f"({flags})", date, mime)
             except Stop as error:
                 if name != LEFT_OUT:
-                    raise Stop(f"{error}. {done} messages of {name} were put. Start make again: it goes on from "
-                               "here") from None
+                    with naming(private, path):
+                        raise Stop(f"{error}. {done} messages of {name} were put. Start make again: it goes on from "
+                                   "here") from None
                 print(f"{name}: not accepted. {error}")
                 refused.add(one)
                 continue

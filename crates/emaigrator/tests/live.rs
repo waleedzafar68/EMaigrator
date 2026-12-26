@@ -1,7 +1,8 @@
 //! The recorded run between two real mailboxes. Needs the variables of `scripts/live/env.example`, a PostgreSQL server in
-//! `TEST_DATABASE_URL`, and a count of the source:
+//! `TEST_DATABASE_URL`, and a count of both sides:
 //!
 //! `python3 scripts/live/count.py source`
+//! `python3 scripts/live/count.py dest`
 //! `cargo nextest run -p emaigrator --test live --run-ignored only --no-capture`
 //!
 //! It prints numbers and `folder-NN` only. What the program says goes into files in `LIVE_DIR`, with names and the id.
@@ -42,19 +43,17 @@ fn g131_live_workmail_to_microsoft_365() -> Done<()> {
         source.messages(),
         source.megabytes
     );
+    must_be_empty(&live.dir)?;
 
     for side in ["from", "to"] {
         let args = ["connect", "test", "--side", side, "--json"];
         let found = live.json(&format!("connect-{side}"), &args, &[0])?;
-        let (folders, messages) = (&found["folderCount"], &found["messageCount"]);
-        println!("connection test {side}: folders {folders}, messages {messages}");
-        if side == "to" && messages.as_u64() != Some(0) {
-            return Err(
-                "the destination is not empty, so nothing was copied. Empty all its folders, Deleted Items too, \
-                 until count.py dest says 0 messages. Then start again with this LIVE_DIR"
-                    .to_owned(),
-            );
-        }
+        let messages = found["messageCount"].as_u64();
+        println!(
+            "connection test {side}: folders {}, messages {}",
+            found["folderCount"],
+            messages.map_or("not counted".to_owned(), |n| n.to_string())
+        );
     }
     let found = live.json("preflight", &["preflight", "--json"], &[0, 4])?;
     let estimate = &found["estimate"];
@@ -122,6 +121,34 @@ fn g131_live_workmail_to_microsoft_365() -> Done<()> {
     } else {
         Err(wrong.join("; "))
     }
+}
+
+#[test]
+fn only_listed_messages_make_the_destination_full() {
+    let dir = std::env::temp_dir().join(format!("emaigrator-live-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&dir).unwrap();
+    let count = |side: &str, second: u8, messages: Value| {
+        // As a hidden folder of Exchange: it says 4 items, whatever it lists.
+        let folders = json!([{ "path": ["x"], "hidden": true, "says": 4, "messages": messages }]);
+        let count =
+            json!({ "counted": format!("2026-01-05 10:00:0{second} UTC"), "folders": folders });
+        fs::write(dir.join(format!("{side}.json")), count.to_string()).unwrap();
+    };
+    let says = |text: &str| must_be_empty(&dir).unwrap_err().contains(text);
+
+    count("source", 5, json!([["a"]]));
+    assert!(says("dest.json is missing: run count.py dest"));
+    count("dest", 4, json!([]));
+    assert!(says(
+        "dest.json is older than source.json: run count.py dest"
+    ));
+    count("dest", 5, json!([]));
+    must_be_empty(&dir).unwrap();
+    count("dest", 6, json!([["a"]]));
+    assert!(says(
+        "found 1 messages at the destination, so nothing was copied"
+    ));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 struct Live {
@@ -372,6 +399,37 @@ impl std::fmt::Display for Numbers {
     }
 }
 
+/// What `count.py source` or `count.py dest` wrote into `LIVE_DIR`.
+fn counted(dir: &Path, side: &str) -> Done<Value> {
+    let text = fs::read_to_string(dir.join(format!("{side}.json"))).map_err(|_| {
+        format!("{side}.json is missing: run count.py {side}, then start again with this LIVE_DIR")
+    })?;
+    serde_json::from_str(&text).map_err(|_| format!("{side}.json: no JSON"))
+}
+
+/// The connection test cannot say this: its number has hidden items in it, and can be missing.
+fn must_be_empty(dir: &Path) -> Done<()> {
+    let (source, dest) = (counted(dir, "source")?, counted(dir, "dest")?);
+    let when = |count: &Value| count["counted"].as_str().map(str::to_owned);
+    if when(&dest).ok_or("dest.json: old")? < when(&source).ok_or("source.json: old")? {
+        return Err(
+            "dest.json is older than source.json: run count.py dest, then start again with this LIVE_DIR"
+                .to_owned(),
+        );
+    }
+    let mut messages = 0;
+    for folder in dest["folders"].as_array().ok_or("dest.json: old")? {
+        messages += folder["messages"].as_array().ok_or("dest.json: old")?.len();
+    }
+    if messages > 0 {
+        return Err(format!(
+            "count.py dest found {messages} messages at the destination, so nothing was copied. Empty all its folders, \
+             Deleted Items too. Run count.py dest until it says 0 messages, then start again with this LIVE_DIR"
+        ));
+    }
+    Ok(())
+}
+
 /// What `count.py source` found, without the folder `large`.
 struct Source {
     /// The number that `count.py` gave the folder, by its path.
@@ -383,9 +441,7 @@ struct Source {
 
 impl Source {
     fn read(dir: &Path) -> Done<Self> {
-        let text = fs::read_to_string(dir.join("source.json"))
-            .map_err(|_| "source.json is missing: run count.py source first")?;
-        let count: Value = serde_json::from_str(&text).map_err(|_| "source.json: no JSON")?;
+        let count = counted(dir, "source")?;
         let (mut numbers, mut expected) = (BTreeMap::new(), BTreeMap::new());
         let mut bytes = 0;
         for folder in count["folders"].as_array().ok_or("source.json: old")? {
