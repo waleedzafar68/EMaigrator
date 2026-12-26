@@ -6,6 +6,7 @@
 )]
 
 use std::{
+    convert::Infallible,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -15,6 +16,7 @@ use std::{
 
 use axum::{
     Router,
+    body::Body,
     extract::State,
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -25,6 +27,7 @@ use emaigrator_connectors::{
     http::{Http, NoAnswer, retry_after},
 };
 use emaigrator_core::LimitSettings;
+use futures_util::{future::join_all, stream};
 use reqwest::{Request, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -46,7 +49,8 @@ impl Seen {
     }
 }
 
-/// `/status/503` answers with that status, `/slow` after 50 ms, `/never` not at all.
+/// `/status/503` answers with that status, `/slow` after 50 ms, `/never` not at all. `/late` sends its body 50 ms
+/// after the head, and is open until then.
 async fn answer(
     State(seen): State<Arc<Seen>>,
     method: Method,
@@ -58,6 +62,14 @@ async fn answer(
     seen.requests.lock().unwrap().push(request);
     let open = seen.open.fetch_add(1, SeqCst) + 1;
     seen.most_open.fetch_max(open, SeqCst);
+    if uri.path() == "/late" {
+        let body = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            seen.open.fetch_sub(1, SeqCst);
+            Ok::<_, Infallible>("hello")
+        };
+        return Body::from_stream(stream::once(body)).into_response();
+    }
     let wait = match uri.path() {
         "/slow" => 50,
         "/never" => 60_000,
@@ -150,6 +162,32 @@ async fn g38_every_request_takes_a_permit_and_never_more_than_four_are_open() {
         let get = request(Method::GET, &format!("{base}{path}"));
         http.send(&pacer, get).await.unwrap();
         assert_eq!(pacer.blocked_until().is_some(), blocked, "{path}");
+    }
+}
+
+/// Reads and upload parts together, answers whose body comes later, and another limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_parts_and_late_bodies_count_as_open_requests() {
+    for (path, limit) in [("/slow", 4), ("/late", 4), ("/slow", 2)] {
+        let (base, seen) = server().await;
+        let http = client(&base, SHORT);
+        let pacer = Pacer::new(Rates::graph(&LimitSettings {
+            graph_open_requests: limit,
+            ..LimitSettings::default()
+        }));
+        let url = format!("{base}{path}");
+        let to = http.upload_url(&url).unwrap();
+        let pairs = (0..10).map(|_| async {
+            let part = http.put_part(&pacer, &to, "bytes 0-2/10", Bytes::from_static(b"abc"));
+            let read = http.send(&pacer, request(Method::GET, &url));
+            let (part, read) = tokio::join!(part, read);
+            assert_eq!(
+                (&part.unwrap().body[..], &read.unwrap().body[..]),
+                (&b"hello"[..], &b"hello"[..])
+            );
+        });
+        join_all(pairs).await;
+        assert_eq!(seen.most_open.load(SeqCst), limit as usize, "{path}");
     }
 }
 
