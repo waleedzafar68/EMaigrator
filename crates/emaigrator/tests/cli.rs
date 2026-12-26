@@ -31,6 +31,7 @@ use emaigrator_core::{
 };
 use emaigrator_testkit::{FakeGraph, Fault};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const INBOX: &[&str] = &["Inbox"];
@@ -126,8 +127,10 @@ async fn g70_the_report_holds_every_row() {
         .lines()
         .filter(|line| line.contains(",Failed,graph:gone,"))
         .collect();
-    assert_eq!(failed.len(), 1);
-    assert!(failed[0].contains(r#","A/b, ""c""","#), "{failed:?}");
+    let begin = r#"2@old.example.com,2026-01-05T10:00:00Z,INBOX,"A/b, ""c""",Failed,graph:gone,"#;
+    let stored = "select size_bytes from ledger where message_id = '2@old.example.com'";
+    let size = fakes.sql(stored).await;
+    assert_eq!(failed, [format!("{begin}{size}")]);
     let different: BTreeSet<_> = report.lines().filter(|line| line.contains('@')).collect();
     assert_eq!(different.len(), 20);
 }
@@ -1017,6 +1020,35 @@ async fn the_limits_of_the_settings_reach_the_connectors() {
     let since = Instant::now();
     cli(&fakes, &["connect", "test", "--side", "to"], &[]).exits(0);
     assert!(since.elapsed() > Duration::from_millis(500));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_settings_reach_the_engine() {
+    let fakes = fakes().await;
+    fakes.settings("[engine]\ncopies_per_mailbox = 3\n");
+    fakes.mail(1..=3);
+    let slow = Fault::Delay(Duration::from_secs(1));
+    fakes.graph.fault("POST /messages", 3, slow);
+    cli(&fakes, &["run"], &[]).exits(0);
+    assert_eq!(fakes.graph.most_open_requests(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_retention_settings_reach_the_engine() {
+    let (fakes, _) = finished().await;
+    fakes.settings("[retention]\nledger_days = 1\n");
+    // Far from the 90 days of the default.
+    fakes
+        .change("update jobs set finished_at = now() - interval '2 days'")
+        .await;
+    let settings = load_from(Some(&fakes.path("settings.toml")), []).unwrap();
+    let app = build(settings, fakes.graph.urls()).await.unwrap();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(app.engine.run(stop.clone()));
+    let rows = "select count(*) from ledger";
+    until(async || fakes.sql(rows).await == "0").await;
+    stop.cancel();
+    run.await.unwrap().unwrap();
 }
 
 #[test]

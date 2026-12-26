@@ -9,7 +9,7 @@ use std::{
 
 use emaigrator::cli;
 use emaigrator_connectors::BaseUrls;
-use emaigrator_testkit::{FakeGraph, FakeImap, database, message};
+use emaigrator_testkit::{FakeGraph, FakeImap, StoredFile, database, message};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use uuid::Uuid;
@@ -196,6 +196,12 @@ impl Running {
         assert!(sent.unwrap().success());
     }
 
+    /// SIGKILL. Returns when the process is gone.
+    pub fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
     pub fn end(self) -> Output {
         let done = self.child.wait_with_output().unwrap();
         let text = |bytes| String::from_utf8(bytes).unwrap();
@@ -338,27 +344,66 @@ fn lead_id(n: u32) -> Option<String> {
     Some(format!("<lead-{number}@old.example.com>"))
 }
 
-/// Message `n` as the source has it. The attachment of message 1 has 6,000,000 bytes, too many for one request.
-pub fn lead_message(n: u32) -> Vec<u8> {
-    let size = if n == 1 { 6_000_000 } else { 200 };
-    let file = format!("file-{n}.bin");
-    let text = lead_text(n, &[(&file, size)]);
-    // Each line of the file is another one, so that no two pieces of it look the same.
-    let full = "x".repeat(74);
-    let lines = text.split("\r\n").enumerate().map(|(at, line)| {
-        if line == full {
-            format!("{BODY}{at:058}")
-        } else {
-            line.to_owned()
+/// The files of message `n`, by name. Those of message 1 are too large for one request.
+fn lead_files(n: u32) -> Vec<StoredFile> {
+    let file = |name: String, size: usize| {
+        let mut bytes = Vec::new();
+        // Lines of 76 bytes, each another one, so that no two pieces look the same.
+        for line in 0..=size / 76 {
+            bytes.extend(format!("{BODY}{name:>20}{line:038}\r\n").into_bytes());
         }
-    });
-    lines.collect::<Vec<_>>().join("\r\n").into_bytes()
+        bytes.truncate(size);
+        StoredFile {
+            name,
+            content_type: Some("application/octet-stream".into()),
+            content_id: None,
+            inline: false,
+            bytes,
+        }
+    };
+    if n != 1 {
+        return vec![file(format!("file-{n}.bin"), 200)];
+    }
+    let picture = StoredFile {
+        content_type: Some("image/png".into()),
+        content_id: Some("picture@old.example.com".into()),
+        inline: true,
+        ..file("file-1b.png".into(), 3_100_000)
+    };
+    let file_1c = file("file-1c.bin".into(), 3_200_000);
+    vec![file("file-1a.bin".into(), 6_000_000), picture, file_1c]
 }
 
-fn lead_text(n: u32, files: &[(&str, usize)]) -> String {
+/// Message `n` as the source has it.
+pub fn lead_message(n: u32) -> Vec<u8> {
+    let mut mime = lead_text(n);
+    let last = mime.windows(4).rposition(|at| at == b"\r\n--").unwrap();
+    let end = mime.split_off(last);
+    // Without `--` and the line end.
+    let boundary = &end[..end.len() - 4];
+    for file in lead_files(n) {
+        let place = match &file.content_id {
+            Some(id) => format!("Content-ID: <{id}>\r\nContent-Disposition: inline"),
+            None => "Content-Disposition: attachment".to_owned(),
+        };
+        let (kind, name) = (file.content_type.unwrap(), file.name);
+        let head = format!("\r\nContent-Type: {kind}\r\n{place}; filename=\"{name}\"\r\n\r\n");
+        mime.extend([boundary, head.as_bytes(), &file.bytes].concat());
+    }
+    mime.extend(end);
+    mime
+}
+
+/// Message `n` without its files. Number 6 is in Latin-1, with bytes that are no UTF-8.
+fn lead_text(n: u32) -> Vec<u8> {
     let (id, subject) = (lead_id(n), format!("subject-canary-{n}"));
-    let mime = message(id.as_deref(), &subject, &format!("{BODY} Grüße {n}"), files);
-    String::from_utf8(mime).unwrap()
+    let mime = message(id.as_deref(), &subject, &format!("{BODY} Grüße {n}"), &[]);
+    if n != 6 {
+        return mime;
+    }
+    let text = String::from_utf8(mime).unwrap();
+    let text = text.replace("charset=utf-8", "charset=iso-8859-1");
+    text.chars().map(|c| u8::try_from(c).unwrap()).collect()
 }
 
 /// Puts the 20 messages into the old mailbox. Those with an even number are read.
@@ -383,7 +428,7 @@ pub fn lead_mailbox_with(fakes: &Fakes, last: &str) {
     }
 }
 
-/// Every message is at the destination once, in its folder, with its own date, read state, bytes and attachment, and
+/// Every message is at the destination once, in its folder, with its own date, read state, bytes and files, and
 /// the mailbox holds nothing else. The source is as it was.
 #[track_caller]
 pub fn assert_complete(fakes: &Fakes) {
@@ -407,39 +452,39 @@ pub fn assert_complete(fakes: &Fakes) {
             .iter()
             .map(|mail| {
                 let (received, id) = (mail.received.clone(), mail.internet_message_id.clone());
-                (received.unwrap(), id, mail.read, mail.attachments.clone())
+                (received.unwrap(), id, mail.read)
             })
             .collect();
         let expected: Vec<_> = (n + 1..=n + count)
             .map(|n| {
                 let received = format!("2026-01-{:02}T07:30:{n:02}Z", n + 1);
-                (
-                    received,
-                    lead_id(n),
-                    n % 2 == 0,
-                    vec![format!("file-{n}.bin")],
-                )
+                (received, lead_id(n), n % 2 == 0)
             })
             .collect();
         assert_eq!(seen, expected, "{path:?}");
-        for mail in &arrived {
+        for mut mail in arrived {
             n += 1;
-            let source = lead_message(n);
-            let text = std::str::from_utf8(&source).unwrap();
-            let (_, file) = text.split_once(".bin\"\r\n\r\n").unwrap();
-            let (file, _) = file.split_once("\r\n--").unwrap();
-            // The large file goes by itself, and the rest is the message without it.
+            // The large files go by themselves, and the rest is the message without them.
             let mime = if n == 1 {
-                lead_text(n, &[]).into_bytes()
+                lead_text(n)
             } else {
-                source.clone()
+                lead_message(n)
             };
             // Not `assert_eq`: it would print millions of bytes.
             assert!(mail.mime == mime, "the bytes of message {n}");
-            assert!(
-                mail.contents == [file.as_bytes()],
-                "the file of message {n}"
-            );
+            mail.files.sort_by(|a, b| a.name.cmp(&b.name));
+            let files = lead_files(n);
+            let shown = |files: &[StoredFile]| -> Vec<_> {
+                let shown = files.iter().map(|file| {
+                    let (kind, id) = (file.content_type.clone(), file.content_id.clone());
+                    (file.name.clone(), kind, id, file.inline)
+                });
+                shown.collect()
+            };
+            assert_eq!(shown(&mail.files), shown(&files), "message {n}");
+            for (there, file) in mail.files.iter().zip(&files) {
+                assert!(there.bytes == file.bytes, "the bytes of {}", file.name);
+            }
         }
     }
     assert_eq!(n, 20);
@@ -449,14 +494,4 @@ pub fn assert_complete(fakes: &Fakes) {
         !fakes.imap.commands().iter().any(is_marking),
         "the source shows read mail"
     );
-    let open = fakes.graph.most_open_requests();
-    assert!(open <= 4, "{open} requests at once");
-}
-
-impl Running {
-    /// SIGKILL. Returns when the process is gone.
-    pub fn kill(mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-    }
 }

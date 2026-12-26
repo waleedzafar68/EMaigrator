@@ -55,10 +55,20 @@ pub struct StoredMessage {
     pub read: bool,
     pub received: Option<String>,
     pub attachments: Vec<String>,
-    /// The decoded bytes of each attachment, in the same order.
-    pub contents: Vec<Vec<u8>>,
+    /// What `attachments` names, in the same order.
+    pub files: Vec<StoredFile>,
     pub migration_key: Option<String>,
     pub is_draft: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredFile {
+    pub name: String,
+    pub content_type: Option<String>,
+    pub content_id: Option<String>,
+    pub inline: bool,
+    /// Decoded.
+    pub bytes: Vec<u8>,
 }
 
 pub struct FakeGraph {

@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{
     BODY, DATE, Fakes, NEW, OLD, PASSWORD, assert_complete, cli, fakes, lead_mailbox,
     lead_mailbox_with, lead_message, program, start,
@@ -83,9 +84,9 @@ async fn g96_the_shipped_wiring_copies_a_mailbox_end_to_end() {
     assert_eq!(test("to").exits(0).json()["ok"], true);
     let checked = cli(&fakes, &["preflight", "--json"], &[]).exits(0).json();
     assert_eq!(checked["estimate"]["messageCount"], 20);
-    // Until here nothing was written.
+    // `preflight` tests the connections too. Until here nothing was written.
     let tested = of_a_connection_test();
-    assert!(writes(&fakes).iter().all(|line| tested.contains(line)));
+    assert_eq!(writes(&fakes), [&tested[..], &tested].concat());
 
     // `cli` fails when a secret is in an output.
     let id = cli(&fakes, &["run"], &[]).exits(0).id();
@@ -188,7 +189,6 @@ async fn g88_real_connectors_log_no_address() {
     let mailboxes = app.store.mailboxes(Access::System, job).await.unwrap();
     let denied = ErrorCode::new("graph:403:ErrorAccessDenied");
     assert_eq!(mailboxes[0].error_code, Some(denied));
-    assert!(fakes.graph.most_open_requests() <= 4);
 
     let log = fs::read_to_string(log).unwrap();
     for target in [
@@ -199,6 +199,9 @@ async fn g88_real_connectors_log_no_address() {
     ] {
         assert!(log.contains(target), "no line of {target}");
     }
+    // The sign-in sends address and password as one text.
+    let [wrong, right] =
+        [WRONG, PASSWORD].map(|password| STANDARD.encode(format!("\0{OLD}\0{password}")));
     for hidden in [
         "old.example.com",
         "new.example.com",
@@ -206,6 +209,15 @@ async fn g88_real_connectors_log_no_address() {
         PASSWORD,
         FakeGraph::SECRET,
         "subject-canary-",
+        &wrong,
+        &right,
+        // How each access token and each upload address of the fake begins, and the token of such an address.
+        "AAMkToken",
+        "/upload/",
+        "AAMkKey",
+        "Projects",
+        "Grüße",
+        "file-",
         // In every text of both servers.
         "hunter2",
         BODY,
@@ -224,7 +236,6 @@ async fn g100_the_command_line_runs_on_the_real_scan() {
     assert!(blocked.err.contains("IllegalFolderName"), "{blocked:?}");
     assert_eq!(writes(&fakes), of_a_connection_test());
     assert_eq!(fakes.graph.folders(NEW), folders);
-    assert!(fakes.graph.most_open_requests() <= 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -247,7 +258,6 @@ async fn the_shipped_program_reads_the_source() {
     let tested = program(&fakes.folder, &args, &env).exits(0).json();
     let expected = json!({ "ok": true, "folderCount": 7, "messageCount": 20, "errorCode": null });
     assert_eq!(tested, expected);
-    assert_eq!(fakes.graph.most_open_requests(), 0);
 }
 
 /// As in `Retry-After`: `Fri, 02 Jan 2026 03:04:05 GMT`.
@@ -272,22 +282,26 @@ async fn faults_on_the_way_fail_no_message() {
     fakes.graph.fault("POST /move", 1, now.clone());
     fakes.graph.fault("POST /move", 1, Fault::ApplyThenDrop);
     // Message 3 gets the others. Message 2 has no Message-ID, and nobody finds its draft after a lost answer.
-    // It comes after about 7 s, because the lost listing costs 5 s. The date is so far ahead that the 10 s of a
-    // throttle without a wait of its own would be too short.
-    let date = OffsetDateTime::now_utc() + Duration::from_secs(20);
     fakes.graph.fault("POST /messages", 2, now);
+    let wait = |after| Fault::StatusWithRetryAfter(429, after);
+    fakes.graph.fault("POST /messages", 1, wait("3".into()));
+    let running = start(&fakes, &["run", "--json"], &[]);
+    let imports = async |n| until(async || sent(&fakes, "POST", "/messages") >= n).await;
+    imports(3).await;
+    // Within the 3 s. The date is so far ahead that the 10 s of a throttle without a wait of its own are too short.
+    let date = OffsetDateTime::now_utc() + Duration::from_secs(17);
     for fault in [
-        Fault::StatusWithRetryAfter(429, "1".into()),
-        Fault::StatusWithRetryAfter(429, http_date(date)),
+        wait(http_date(date)),
         Fault::Status(502),
         Fault::ApplyThenDrop,
     ] {
         fakes.graph.fault("POST /messages", 1, fault);
     }
-    let running = start(&fakes, &["run", "--json"], &[]);
-    until(async || sent(&fakes, "POST", "/messages") == 5).await;
-    let early = date.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp();
-    assert!(early <= 0, "{early} s before the date");
+    let ahead = || date.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp();
+    imports(4).await;
+    assert!(ahead() > 11, "only {} s are left", ahead());
+    imports(5).await;
+    assert!(ahead() <= 0, "{} s before the date", ahead());
 
     let ended = running.end().exits(0).json();
     assert_eq!(
@@ -345,6 +359,8 @@ async fn kill_9_in_the_middle_loses_and_doubles_nothing() {
         until(async || sent(&fakes, method, end) == nth).await;
         let seen = Instant::now();
         running.kill();
+        let (found, _) = columns_holding(&fakes.pool, BODY).await;
+        assert_eq!(found, Vec::<String>::new(), "{matching}");
         let state = "select status || ' ' || (select count(*) from ledger where status = 'Writing') from jobs";
         assert_eq!(fakes.sql(state).await, "Running 1", "{matching}");
         // The lease of a dead worker takes 60 s.

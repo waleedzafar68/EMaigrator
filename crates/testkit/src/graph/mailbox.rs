@@ -10,7 +10,7 @@ use mail_parser::{MessageParser, MessagePart};
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use super::{Oops, StoredMessage, bad, missing};
+use super::{Oops, StoredFile, StoredMessage, bad, missing};
 
 const MIGRATION_KEY: &str = "String {3b74794e-38b4-45dd-850a-9732dc65db17} Name MigrationKey";
 
@@ -329,6 +329,16 @@ impl Attachment {
         }
     }
 
+    fn stored(&self) -> StoredFile {
+        StoredFile {
+            name: self.name.clone(),
+            content_type: self.content_type.clone(),
+            content_id: self.content_id.clone(),
+            inline: self.inline,
+            bytes: self.bytes.clone(),
+        }
+    }
+
     pub fn json(&self) -> Map<String, Value> {
         let kind = if self.item {
             "#microsoft.graph.itemAttachment"
@@ -471,7 +481,7 @@ impl Message {
             read: self.read,
             received: Some(self.received.clone()),
             attachments: self.attachments.iter().map(|a| a.name.clone()).collect(),
-            contents: self.attachments.iter().map(|a| a.bytes.clone()).collect(),
+            files: self.attachments.iter().map(Attachment::stored).collect(),
             migration_key: self.property(MIGRATION_KEY),
             is_draft: self.draft,
         }

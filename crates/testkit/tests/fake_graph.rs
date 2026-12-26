@@ -983,7 +983,7 @@ async fn apply_then_drop_changes_and_cuts_the_connection() {
     let inbox = graph.fake.folder(USER, &["Inbox"]);
     assert_eq!(inbox[0].id, first);
     assert_eq!(inbox[0].attachments, ["big.bin"]);
-    assert_eq!(inbox[0].contents, [vec![7; 2_900_000]]);
+    assert!(inbox[0].files[0].bytes == vec![7; 2_900_000]);
 
     let delete = graph.call(Method::DELETE, &format!("/messages/{first}"));
     lost("DELETE /messages/*", delete).await;

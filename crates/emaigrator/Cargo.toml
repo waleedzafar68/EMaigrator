@@ -43,6 +43,7 @@ uuid = "1.30.0"
 [dev-dependencies]
 # For the shared test file of the engine, and `wiremock`.
 async-trait = "0.1.92"
+base64 = "0.23.1"
 emaigrator-testkit.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 reqwest = { workspace = true, features = ["cookies", "json"] }
