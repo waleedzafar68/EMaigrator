@@ -170,7 +170,7 @@ async fn g47_a_run_sends_the_mailbox_span_to_the_trace_endpoint() {
     db.store.start_preflight(db.me, job).await.unwrap();
     let scanned = common::engine(&db, &fake).run_job(job, CancellationToken::new());
     assert_eq!(scanned.await.unwrap(), JobStatus::AwaitingApproval);
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     // The counters are on the page of `metrics_listen`.
     let address = settings.metrics_listen.take().unwrap();
@@ -313,7 +313,7 @@ async fn canary_job(db: &Db, fake: &Arc<Fake>) -> Uuid {
     let engine = common::engine(db, fake);
     let scanned = engine.run_job(job, CancellationToken::new());
     assert_eq!(scanned.await.unwrap(), JobStatus::AwaitingApproval);
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
     job
 }
 

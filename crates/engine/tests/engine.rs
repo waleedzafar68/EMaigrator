@@ -245,7 +245,7 @@ async fn a_folder_that_holds_no_mail_is_made_and_not_listed() {
     fake.put_container(A.0, &["Clients"]);
     let job = ready(&db, &[A]).await;
     awaiting(&db, job, vec![]).await;
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     let journal = fake.journal();
     assert!(journal.iter().any(|call| call == "ensure_folder Clients"));

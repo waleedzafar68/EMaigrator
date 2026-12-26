@@ -30,12 +30,12 @@ pub async fn from_profile(context: Context<'_, '_>, accept_fixes: bool) -> Resul
     let job = create(&app, access).await?;
     context.console.note(&format!("Migration {job}"));
     let approved = async {
-        let plan = scan(&app, access, job, wanted, secrets, &context.stop).await?;
+        let (scan_no, plan) = scan(&app, access, job, wanted, secrets, &context.stop).await?;
         for line in Checked::from(&plan).text().lines() {
             context.console.note(line);
         }
         let answers = answers(&plan, accept_fixes)?;
-        unless(&context.stop, approve(&app, access, job, answers)).await
+        unless(&context.stop, approve(&app, access, job, scan_no, answers)).await
     };
     if let Err(failure) = approved.await {
         // An approval whose answer was lost has started the run: that job stays.
@@ -81,9 +81,10 @@ async fn approve(
     app: &AppState,
     access: Access,
     job: Uuid,
+    scan_no: i32,
     answers: Vec<Resolution>,
 ) -> Result<(), Failure> {
-    match app.store.approve(access, job, answers).await {
+    match app.store.approve(access, job, scan_no, answers).await {
         Ok(_) => Ok(()),
         // For example a path that is too long: only a person can think of a shorter name.
         Err(StoreError::NotReady("UNRESOLVED_ISSUES")) => Err(Failure::new(
@@ -280,7 +281,7 @@ mod tests {
         let ended = control::finish_preflight(&mut tx, job, 1, Ok(&blocked())).await;
         assert!(ended.unwrap());
         tx.commit().await.unwrap();
-        let refused = approve(&app, access, job, vec![]).await.unwrap_err();
+        let refused = approve(&app, access, job, 1, vec![]).await.unwrap_err();
         assert_eq!(refused.exit, Exit::PreflightBlocked);
         assert!(refused.text.contains("choose a name"), "{}", refused.text);
     }

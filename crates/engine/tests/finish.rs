@@ -81,7 +81,7 @@ async fn with_scope(db: &Db, pairs: &[(&str, &str)], edit: impl FnOnce(&mut Scop
     edit(&mut wanted);
     db.store.set_scope(db.me, job, wanted).await.unwrap();
     awaiting(db, job, vec![]).await;
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
     job
 }
 
@@ -262,7 +262,7 @@ async fn a_job_left_alone_loses_its_secrets_after_30_days() {
         assert_eq!(secrets(&db, job).await, left);
     }
 
-    let approval = db.store.approve(db.me, waiting, vec![]).await;
+    let approval = db.store.approve(db.me, waiting, 1, vec![]).await;
     assert_not_ready(&approval, "CONNECTION_NOT_TESTED");
 
     db.store.resume(db.me, long).await.unwrap();

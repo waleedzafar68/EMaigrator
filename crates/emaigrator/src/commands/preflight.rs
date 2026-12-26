@@ -27,8 +27,8 @@ pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
     let secrets = wanted.secrets(context.console, &context.stop).await?;
     let (app, access) = context.migrated(settings).await?;
     let job = create(&app, access).await?;
-    let plan = scan(&app, access, job, wanted, secrets, &context.stop).await;
-    let printed = plan.and_then(|plan| {
+    let scanned = scan(&app, access, job, wanted, secrets, &context.stop).await;
+    let printed = scanned.and_then(|(_, plan)| {
         context.console.result(&Checked::from(&plan))?;
         let blocked = plan
             .issues
@@ -94,7 +94,7 @@ pub(super) async fn scan(
     wanted: Wanted,
     secrets: [SecretString; 2],
     stop: &CancellationToken,
-) -> Result<Plan, Failure> {
+) -> Result<(i32, Plan), Failure> {
     let store = &app.store;
     let Wanted { from, to, scope } = wanted;
     let prepared = async {
@@ -135,7 +135,7 @@ pub(super) async fn scan(
     let status = run_job(app, job, stop).await?;
     let found = find(store, access, job).await?;
     match (status, found.plan) {
-        (JobStatus::AwaitingApproval, Some(plan)) => Ok(plan),
+        (JobStatus::AwaitingApproval, Some(plan)) => Ok((found.preflight_no, plan)),
         (JobStatus::PreFlight, _) => Err(Failure::cancelled()),
         (JobStatus::Draft, _) => {
             let reason = found

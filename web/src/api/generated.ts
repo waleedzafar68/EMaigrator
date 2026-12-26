@@ -441,9 +441,14 @@ export interface components {
             /** @description Also in the header `X-Trace-Id`, and in the log. */
             traceId: string;
         };
-        /** @description One entry for every issue whose `options` is not empty, or 409 `UNRESOLVED_ISSUES`. */
+        /**
+         * @description `scanNo` of the plan that the page shows, or 409 `PLAN_CHANGED`. One entry for every issue whose `options` is
+         *     not empty, or 409 `UNRESOLVED_ISSUES`.
+         */
         ApproveRequest: {
             resolutions: components["schemas"]["IssueAnswer"][];
+            /** Format: int32 */
+            scanNo: number;
         };
         AuditEntry: {
             /** Format: date-time */
@@ -511,7 +516,7 @@ export interface components {
             total: number;
         };
         /** @enum {string} */
-        ErrorCode: "VALIDATION_FAILED" | "INVALID_JSON" | "INVALID_CSV" | "INVALID_SIDE" | "INVALID_FORMAT" | "UNAUTHENTICATED" | "INVALID_CREDENTIALS" | "REGISTRATION_CLOSED" | "FORBIDDEN" | "NOT_FOUND" | "INVALID_STATE" | "DATA_DELETED" | "CONNECTION_NOT_TESTED" | "NO_MAILBOXES" | "UNRESOLVED_ISSUES" | "EMAIL_TAKEN" | "TOO_LARGE" | "RATE_LIMITED" | "INTERNAL";
+        ErrorCode: "VALIDATION_FAILED" | "INVALID_JSON" | "INVALID_CSV" | "INVALID_SIDE" | "INVALID_FORMAT" | "UNAUTHENTICATED" | "INVALID_CREDENTIALS" | "REGISTRATION_CLOSED" | "FORBIDDEN" | "NOT_FOUND" | "INVALID_STATE" | "DATA_DELETED" | "CONNECTION_NOT_TESTED" | "NO_MAILBOXES" | "PLAN_CHANGED" | "UNRESOLVED_ISSUES" | "EMAIL_TAKEN" | "TOO_LARGE" | "RATE_LIMITED" | "INTERNAL";
         Estimate: {
             /** Format: int64 */
             estimatedDurationSeconds: number;
@@ -745,6 +750,8 @@ export interface components {
         PreflightPlan: {
             estimate: components["schemas"]["Estimate"];
             issues: components["schemas"]["PreflightIssue"][];
+            /** Format: int32 */
+            scanNo: number;
             scanning: boolean;
         };
         Progress: components["schemas"]["Counts"] & {

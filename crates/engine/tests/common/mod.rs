@@ -241,7 +241,7 @@ pub async fn awaiting(db: &Db, job: Uuid, issues: Vec<Issue>) {
 pub async fn approved(db: &Db, pairs: &[(&str, &str)]) -> Uuid {
     let job = ready(db, pairs).await;
     awaiting(db, job, vec![]).await;
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
     job
 }
 

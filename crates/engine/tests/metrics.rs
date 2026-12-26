@@ -73,7 +73,11 @@ async fn g47_counters_move_with_the_ledger() {
     let scanned = engine.run_job(job, tokio_util::sync::CancellationToken::new());
     assert_eq!(scanned.await.unwrap(), JobStatus::AwaitingApproval);
     assert_eq!(counts(), [3, 2, 1, 0]);
-    second.store.approve(second.me, job, vec![]).await.unwrap();
+    second
+        .store
+        .approve(second.me, job, 1, vec![])
+        .await
+        .unwrap();
     assert_eq!(run_to_end(&second, &fake, job).await, JobStatus::Completed);
     assert_eq!(counts(), [4, 2, 1, 1]);
 }

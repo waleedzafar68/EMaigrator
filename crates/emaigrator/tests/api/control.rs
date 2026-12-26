@@ -10,7 +10,7 @@ use emaigrator_testkit::{Fault, message};
 use futures_util::future::join_all;
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, ConnectOptions};
 use tokio::time::{advance, pause, resume, sleep, timeout};
 use uuid::Uuid;
 
@@ -96,9 +96,14 @@ impl Desk<'_> {
         self.ask(Method::GET, path, &json!(null)).await
     }
 
-    async fn approve(&self, answers: &Value) -> Answer {
-        let body = json!({ "resolutions": answers });
+    async fn approve_scan(&self, number: i32, answers: &Value) -> Answer {
+        let body = json!({ "scanNo": number, "resolutions": answers });
         self.ask(Method::POST, "/approve", &body).await
+    }
+
+    /// For the plan of the first scan, or of `planned`.
+    async fn approve(&self, answers: &Value) -> Answer {
+        self.approve_scan(1, answers).await
     }
 
     /// The connection of `job_ready_to_scan` with its secret, saved once more.
@@ -197,8 +202,9 @@ impl Desk<'_> {
             "issues": issues.collect::<Vec<_>>(), "folders": { mailbox: questions.iter().map(|name| [name]).collect::<Vec<_>>() },
             "estimate": { "mailboxCount": 1, "folderCount": 1, "messageCount": 0, "totalBytes": 0, "estimatedDurationSeconds": 0 },
         });
-        let set =
-            sqlx::query("update jobs set status = 'AwaitingApproval', plan = $2 where id = $1");
+        let set = sqlx::query(
+            "update jobs set status = 'AwaitingApproval', preflight_no = 1, plan = $2 where id = $1",
+        );
         let set = set.bind(self.id).bind(plan).execute(&self.app.pool);
         set.await.unwrap();
     }
@@ -302,7 +308,7 @@ async fn g62_every_action_in_a_wrong_status_is_409_and_changes_nothing() {
         (
             Method::POST,
             "/approve",
-            &json!({ "resolutions": [] }),
+            &json!({ "scanNo": 1, "resolutions": [] }),
             &["AwaitingApproval"],
         ),
         (Method::POST, "/pause", &none, &["Running"]),
@@ -474,7 +480,10 @@ async fn api_new_4_a_second_scan_hides_the_old_plan() {
     app.imap.add_folder(SOURCE, "Q1: Plans", "");
     mail(&app, 1..=2);
     let plan = desk.scan().await;
-    assert_eq!(plan["scanning"], false);
+    assert_eq!(
+        (&plan["scanning"], &plan["scanNo"]),
+        (&json!(false), &json!(1))
+    );
     assert_eq!(plan["issues"][0]["path"], json!(["Q1: Plans"]));
     assert_eq!(plan["estimate"]["messageCount"], 2);
     // Only for those who may see the job.
@@ -498,6 +507,7 @@ async fn api_new_4_a_second_scan_hides_the_old_plan() {
             (&json!(true), &json!([]))
         );
         assert_eq!(plan["estimate"]["messageCount"], 0);
+        assert_eq!(plan["scanNo"], 2);
         assert_eq!(desk.value(number).await, "2");
     }
 
@@ -514,6 +524,105 @@ async fn api_new_4_a_second_scan_hides_the_old_plan() {
     }
     desk.get("/preflight").await.refused(404, "NOT_FOUND");
     desk.post("/preflight").await.invalid("Cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_new_4_an_approval_of_an_older_plan_is_refused() {
+    let app = TestApp::start().await;
+    let desk = ready(&app).await;
+    let question = |plan: &Value| {
+        assert_eq!(plan["issues"].as_array().unwrap().len(), 1, "{plan}");
+        json!([
+            plan["scanNo"],
+            plan["issues"][0]["id"],
+            plan["issues"][0]["path"]
+        ])
+    };
+    let refused = async |desk: &Desk<'_>, number, answers: &Value| {
+        let before = desk.rows().await;
+        let refused = desk.approve_scan(number, answers).await;
+        let refused = refused.refused(409, "PLAN_CHANGED");
+        let text = "The folders were scanned again after you opened this page. Look at the new result, then start.";
+        assert_eq!(refused["message"], text);
+        assert_eq!(desk.rows().await, before);
+    };
+    app.imap.add_folder(SOURCE, "Q1: Plans", "");
+    assert_eq!(
+        question(&desk.scan().await),
+        json!([1, "i1", ["Q1: Plans"]])
+    );
+    // A new account with the same name: the first folder is gone.
+    app.imap.add_user(SOURCE, SECRET);
+    app.imap.add_folder(SOURCE, "Private: 1", "");
+    assert_eq!(
+        question(&desk.scan().await),
+        json!([2, "i1", ["Private: 1"]])
+    );
+    let answers = json!([rename("i1", "Plans of Q1")]);
+    for number in [0, 1, 3] {
+        refused(&desk, number, &answers).await;
+    }
+    let nameless = json!({ "resolutions": answers });
+    let nameless = desk.ask(Method::POST, "/approve", &nameless).await;
+    nameless.refused(400, "INVALID_JSON");
+    assert_eq!(desk.get("").await.is(200)["status"], "AwaitingApproval");
+    started(desk.approve_scan(2, &answers).await);
+
+    // Without a question too: a colleague may have changed the scope.
+    let none = json!([]);
+    app.imap.add_user(SOURCE, SECRET);
+    app.imap.add_folder(SOURCE, "Old", "");
+    let desk = desk.another().await;
+    desk.scan().await;
+    let scope = json!({ "isBatch": false, "pairs": [], "excludeFolders": [["Old"]] });
+    desk.ask(Method::PUT, "/scope", &scope).await.is(200);
+    assert_eq!(desk.scan().await["issues"], none);
+    refused(&desk, 1, &none).await;
+    started(desk.approve_scan(2, &none).await);
+}
+
+/// The approval sees what is committed while it waits, and so do the texts of its refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_that_ends_during_an_approval_is_seen() {
+    let app = TestApp::start().await;
+    let first = ready(&app).await;
+    let again = "update jobs set preflight_no = 2 where id = $1";
+
+    let desk = first.another().await;
+    desk.planned(&[]).await;
+    let mut other = app.pool.begin().await.unwrap();
+    let scanned = sqlx::query(again).bind(desk.id);
+    scanned.execute(&mut *other).await.unwrap();
+    let release = async {
+        app.waiting(1).await;
+        other.commit().await.unwrap();
+    };
+    let none = json!([]);
+    let (approval, ()) = tokio::join!(desk.approve(&none), release);
+    approval.refused(409, "PLAN_CHANGED");
+    assert_eq!(desk.runs().await, "0");
+
+    // The store refuses the answers of plan 1. Plan 2 is there before the route reads the job for the texts.
+    let desk = first.another().await;
+    desk.planned(&["Q1: Plans".to_owned()]).await;
+    let mut holder = app.pool.begin().await.unwrap();
+    let hold = sqlx::query("lock table credentials in access exclusive mode");
+    hold.execute(&mut *holder).await.unwrap();
+    // Not from the pool: its two connections are the holder and the one that counts.
+    let mut other = app.pool.connect_options().connect().await.unwrap();
+    let scan = async {
+        app.waiting(1).await;
+        let scan = again.replace("$1", &format!("'{}'", desk.id));
+        let scan = format!("begin; lock table jobs in access exclusive mode; {scan}; commit");
+        let done = sqlx::raw_sql(AssertSqlSafe(scan));
+        done.execute(&mut other).await.unwrap();
+    };
+    let release = async {
+        app.waiting(2).await;
+        holder.commit().await.unwrap();
+    };
+    let (approval, (), ()) = tokio::join!(desk.approve(&none), scan, release);
+    approval.refused(409, "PLAN_CHANGED");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -612,10 +721,11 @@ async fn ten_thousand_answers_fit_into_one_approval() {
         let answers = (0..names.len()).map(|n| rename(&format!("i{}", n + 1), &name(n)));
         answers.collect()
     };
-    // The last folder takes the name of the first.
-    let clash = |n| format!("Folder {}", n % 9_999);
+    // One name for all of them. The first folder keeps it.
+    let clash = |_| "Folder".to_owned();
     let refused = desk.approve(&all(&clash)).await;
-    refused.names(400, "VALIDATION_FAILED", &["i10000"]);
+    let refused = refused.refused(400, "VALIDATION_FAILED");
+    assert_eq!(refused["fields"].as_object().unwrap().len(), 9_999);
     let good = |n| format!("Folder {n}");
     desk.approve(&all(&good)).await.is(200);
     let fixes = "select count(*) from folder_fixes where action = 'RenameFolder'";
@@ -807,7 +917,7 @@ async fn an_action_that_waits_too_long_changes_nothing() {
     let lock = "lock table jobs in access exclusive mode";
     sqlx::query(lock).execute(&mut *holder).await.unwrap();
     let none = json!(null);
-    let approval = json!({ "resolutions": [] });
+    let approval = json!({ "scanNo": 1, "resolutions": [] });
     let asked = [
         (Method::POST, "/preflight", &none),
         (Method::GET, "/preflight", &none),

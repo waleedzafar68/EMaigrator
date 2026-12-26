@@ -1188,7 +1188,7 @@ async fn the_plan_says_what_the_run_does() {
             new_name: None,
         });
     db.store
-        .approve(db.me, job, answers.collect())
+        .approve(db.me, job, 1, answers.collect())
         .await
         .unwrap();
     run_to_end(&db, &fake, job).await;

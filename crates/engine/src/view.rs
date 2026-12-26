@@ -67,6 +67,7 @@ pub(crate) async fn read_views(conn: &mut PgConnection, jobs: &[Uuid]) -> R<Vec<
             status: word(row.status)?,
             mode: word(row.job_mode)?,
             run_no: row.run_no,
+            preflight_no: row.preflight_no,
             version: row.version,
             from: row.from_provider.map(word).transpose()?,
             to: row.to_provider.map(word).transpose()?,

@@ -223,7 +223,7 @@ async fn g18_approved_folder_fixes_change_the_destination() {
         answer("1", sanitize, None),
         answer("2", rename, Some("New")),
     ];
-    db.store.approve(db.me, job, answers).await.unwrap();
+    db.store.approve(db.me, job, 1, answers).await.unwrap();
 
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     assert_eq!(fake.mail_in(NEW, &["A_B"]), ids([1]));
@@ -247,7 +247,7 @@ async fn g20_only_messages_inside_the_window_are_copied() {
     (window.since, window.before) = (Some(start), Some(end));
     db.store.set_scope(db.me, job, window).await.unwrap();
     awaiting(&db, job, vec![]).await;
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
 
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     assert_eq!(fake.mail_in(NEW, INBOX), ids(2..=3));
@@ -270,7 +270,7 @@ async fn g21_excluded_folder_is_neither_created_nor_copied() {
     filter.exclude = vec![FolderPath(vec!["archive".to_owned()])];
     db.store.set_scope(db.me, job, filter).await.unwrap();
     awaiting(&db, job, vec![]).await;
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
 
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     assert_eq!(times(&fake, "ensure_folder Archive"), 0);

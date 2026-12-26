@@ -1469,8 +1469,9 @@
       },
       "ApproveRequest": {
         "type": "object",
-        "description": "One entry for every issue whose `options` is not empty, or 409 `UNRESOLVED_ISSUES`.",
+        "description": "`scanNo` of the plan that the page shows, or 409 `PLAN_CHANGED`. One entry for every issue whose `options` is\nnot empty, or 409 `UNRESOLVED_ISSUES`.",
         "required": [
+          "scanNo",
           "resolutions"
         ],
         "properties": {
@@ -1479,6 +1480,10 @@
             "items": {
               "$ref": "#/components/schemas/IssueAnswer"
             }
+          },
+          "scanNo": {
+            "type": "integer",
+            "format": "int32"
           }
         },
         "additionalProperties": false
@@ -1761,6 +1766,7 @@
           "DATA_DELETED",
           "CONNECTION_NOT_TESTED",
           "NO_MAILBOXES",
+          "PLAN_CHANGED",
           "UNRESOLVED_ISSUES",
           "EMAIL_TAKEN",
           "TOO_LARGE",
@@ -2693,6 +2699,7 @@
         "type": "object",
         "required": [
           "scanning",
+          "scanNo",
           "issues",
           "estimate"
         ],
@@ -2705,6 +2712,10 @@
             "items": {
               "$ref": "#/components/schemas/PreflightIssue"
             }
+          },
+          "scanNo": {
+            "type": "integer",
+            "format": "int32"
           },
           "scanning": {
             "type": "boolean"

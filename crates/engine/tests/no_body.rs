@@ -47,7 +47,7 @@ async fn no_column_holds_a_message_body() {
     };
     db.store.set_scope(db.me, job, stored).await.unwrap();
     awaiting(&db, job, vec![]).await;
-    db.store.approve(db.me, job, vec![]).await.unwrap();
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Partial);
     assert_eq!(fake.mail_in(NEW, &["Inbox"]).len(), 11);
 

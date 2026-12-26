@@ -24,7 +24,7 @@ export type FolderPath = string[];
 export type ErrorCode =
   | "VALIDATION_FAILED" | "INVALID_JSON" | "INVALID_CSV" | "INVALID_SIDE" | "INVALID_FORMAT"
   | "UNAUTHENTICATED" | "INVALID_CREDENTIALS" | "REGISTRATION_CLOSED" | "FORBIDDEN" | "NOT_FOUND"
-  | "INVALID_STATE" | "DATA_DELETED" | "CONNECTION_NOT_TESTED" | "NO_MAILBOXES" | "UNRESOLVED_ISSUES" | "EMAIL_TAKEN"
+  | "INVALID_STATE" | "DATA_DELETED" | "CONNECTION_NOT_TESTED" | "NO_MAILBOXES" | "PLAN_CHANGED" | "UNRESOLVED_ISSUES" | "EMAIL_TAKEN"
   | "TOO_LARGE" | "RATE_LIMITED" | "INTERNAL";
 export interface ApiErrorBody {
   code: ErrorCode;
@@ -102,9 +102,9 @@ export interface PreflightIssue {
   recommendedAction: RemediationAction; options: RemediationAction[]; description: string;
 }
 export interface Estimate { mailboxCount: number; folderCount: number; messageCount: number; totalBytes: number; estimatedDurationSeconds: number }
-export interface PreflightPlan { scanning: boolean; issues: PreflightIssue[]; estimate: Estimate }
-/** One entry for every issue whose `options` is not empty, or 409 UNRESOLVED_ISSUES. */
-export interface ApproveRequest { resolutions: { issueId: string; action: RemediationAction; newName?: string }[] }
+export interface PreflightPlan { scanning: boolean; scanNo: number; issues: PreflightIssue[]; estimate: Estimate }
+/** `scanNo` of the plan that the page shows, or 409 PLAN_CHANGED. One entry for every issue whose `options` is not empty, or 409 UNRESOLVED_ISSUES. */
+export interface ApproveRequest { scanNo: number; resolutions: { issueId: string; action: RemediationAction; newName?: string }[] }
 
 // ---------- results ----------
 export interface FolderResult extends Counts {

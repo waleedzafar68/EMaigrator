@@ -367,7 +367,7 @@ async fn g18_approved_fixes_are_stored_per_folder() {
         answer("i1", SanitizeFolderName),
         answer("i2", FlattenFolder),
     ];
-    let running = db.store.approve(db.me, job, answers).await.unwrap();
+    let running = db.store.approve(db.me, job, 1, answers).await.unwrap();
     assert_eq!(
         (running.status, running.wizard_step),
         (JobStatus::Running, 5)
@@ -392,7 +392,7 @@ async fn g18_approved_fixes_are_stored_per_folder() {
         answer("i2", SanitizeFolderName),
         answer("i3", SkipMessage),
     ];
-    let running = db.store.approve(db.me, job, answers).await.unwrap();
+    let running = db.store.approve(db.me, job, 1, answers).await.unwrap();
     assert_eq!(running.status, JobStatus::Running);
     assert_eq!(
         fixes(&db, job).await,
@@ -515,7 +515,7 @@ async fn call(db: &Db, function: &str, job: Uuid) -> Result<(), StoreError> {
         }
         "set_scope" => store.set_scope(me, job, scope(&[A])).await,
         "start_preflight" => store.start_preflight(me, job).await,
-        "approve" => store.approve(me, job, vec![]).await,
+        "approve" => store.approve(me, job, 1, vec![]).await,
         "pause" => store.pause(me, job).await,
         "resume" => store.resume(me, job).await,
         "cancel" => store.cancel(me, job).await,
@@ -725,7 +725,7 @@ async fn wrk_new_13_approve_and_queue_are_one_transaction() {
     .await;
     let before = snapshot(&db).await;
     let answers = vec![answer("i1", SanitizeFolderName)];
-    let broken = db.store.approve(db.me, job, answers.clone()).await;
+    let broken = db.store.approve(db.me, job, 1, answers.clone()).await;
     assert!(matches!(broken, Err(StoreError::Database(_))));
     assert_eq!(snapshot(&db).await, before);
     let row = "select status, run_no from jobs";
@@ -733,7 +733,7 @@ async fn wrk_new_13_approve_and_queue_are_one_transaction() {
     assert_eq!(fixes(&db, job).await, []);
 
     sql(&db, "delete from work where lane = 'other'").await;
-    let running = db.store.approve(db.me, job, answers).await.unwrap();
+    let running = db.store.approve(db.me, job, 1, answers).await.unwrap();
     assert_eq!((running.status, running.run_no), (JobStatus::Running, 1));
     assert_eq!(ask(&db, OPEN_WORK).await, "2");
 }
@@ -894,7 +894,7 @@ async fn api_new_19_two_folders_of_one_issue_type_get_different_fixes() {
     let i2 = issue(&db, job, "i2", illegal, &["C*D"], &both).await;
     awaiting(&db, job, vec![i1, i2]).await;
     let answers = vec![answer("i1", SanitizeFolderName), rename("i2", "C and D")];
-    db.store.approve(db.me, job, answers).await.unwrap();
+    db.store.approve(db.me, job, 1, answers).await.unwrap();
     assert_eq!(
         fixes(&db, job).await,
         [
@@ -960,7 +960,7 @@ async fn api_new_20_action_outside_the_options_is_refused() {
         assert_eq!(named, wrong, "{answers:?}");
         assert!(bad.wrong.values().all(|text| !text.is_empty()));
         assert_eq!(bad.missing, missing, "{answers:?}");
-        not_ready(db.store.approve(db.me, job, answers).await, UNRESOLVED);
+        not_ready(db.store.approve(db.me, job, 1, answers).await, UNRESOLVED);
         assert_eq!(snapshot(&db).await, before);
     }
     let nameless = check_answers(ProviderId::Graph, &plan, &with(rename("i1", "  ")));
@@ -971,7 +971,7 @@ async fn api_new_20_action_outside_the_options_is_refused() {
 
     // The same name twice for one folder is one answer.
     let answers = vec![rename("i1", " New "), flat("i2"), rename("i3", "New")];
-    db.store.approve(db.me, job, answers).await.unwrap();
+    db.store.approve(db.me, job, 1, answers).await.unwrap();
     let stored = fixes(&db, job).await;
     assert_eq!(stored[0], fix(r#"["A"]"#, "RenameFolder", Some("New")));
     assert_eq!(stored.len(), 2);
@@ -1156,10 +1156,16 @@ async fn an_approval_needs_every_secret() {
         1
     );
     let before = snapshot(&db).await;
-    not_ready(db.store.approve(db.me, job, vec![]).await, NO_CONNECTION);
-    // A wrong answer comes second.
+    // Another plan comes before the secrets, and a wrong answer after them.
+    for other in [0, 2] {
+        not_ready(
+            db.store.approve(db.me, job, other, vec![]).await,
+            "PLAN_CHANGED",
+        );
+    }
+    not_ready(db.store.approve(db.me, job, 1, vec![]).await, NO_CONNECTION);
     let wrong = vec![answer("i9", SkipMessage)];
-    not_ready(db.store.approve(db.me, job, wrong).await, NO_CONNECTION);
+    not_ready(db.store.approve(db.me, job, 1, wrong).await, NO_CONNECTION);
     assert_eq!(snapshot(&db).await, before);
 
     let saved = db.store.set_connection(db.me, job, imap(A.0)).await;
@@ -1168,7 +1174,7 @@ async fn an_approval_needs_every_secret() {
     not_ready(db.store.start_preflight(db.me, job).await, NO_CONNECTION);
     assert!(tested(&db, job, &imap(A.0), Ok(())).await);
     awaiting(&db, job, vec![]).await;
-    let running = db.store.approve(db.me, job, vec![]).await.unwrap();
+    let running = db.store.approve(db.me, job, 2, vec![]).await.unwrap();
     assert_eq!(running.status, JobStatus::Running);
 }
 
@@ -1298,7 +1304,7 @@ async fn a_new_run_needs_its_data_and_its_secrets_and_the_right_mode() {
     let job = ready(&db, &[B]).await;
     store.set_mode(me, job, Mode::Reconcile).await.unwrap();
     awaiting(&db, job, vec![]).await;
-    let running = store.approve(me, job, vec![]).await.unwrap();
+    let running = store.approve(me, job, 1, vec![]).await.unwrap();
     assert_eq!(running.mode, Mode::Reconcile);
 }
 
@@ -1330,7 +1336,7 @@ async fn a_new_name_counts_for_the_folder_of_its_own_mailbox() {
     assert_eq!(bad.wrong.keys().collect::<Vec<_>>(), ["i1"]);
 
     let answers = vec![rename("i1", "One"), rename("i2", "Two"), unused];
-    db.store.approve(db.me, job, answers).await.unwrap();
+    db.store.approve(db.me, job, 1, answers).await.unwrap();
     let mut stored = fixes(&db, job).await;
     stored.sort();
     assert_eq!(
@@ -1377,6 +1383,11 @@ fn a_clash_names_the_answers_that_caused_it() {
         let answers = [clean("a:b"), rename("B?x", "a_b")];
         assert_eq!(blamed(ProviderId::Graph, issues, &answers), ["B?x"]);
     }
+
+    // Two questions about one folder got the same bad name: both answers are named.
+    let issues = vec![about("i1", &["a:b"]), about("i2", &["a:b"])];
+    let answers = [rename("i1", "x:y"), rename("i2", "x:y")];
+    assert_eq!(blamed(ProviderId::Graph, issues, &answers), ["i1", "i2"]);
 
     // Nobody was asked about the long parent, so the answer below it is named.
     let long = "p".repeat(300);
@@ -1536,10 +1547,10 @@ async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
 
     let before = snapshot(&db).await;
     let taken = vec![rename("i1", "Projects")];
-    not_ready(db.store.approve(db.me, job, taken).await, UNRESOLVED);
+    not_ready(db.store.approve(db.me, job, 1, taken).await, UNRESOLVED);
     assert_eq!(snapshot(&db).await, before);
     let free = vec![rename("i1", "Projects 2")];
-    let running = db.store.approve(db.me, job, free).await.unwrap();
+    let running = db.store.approve(db.me, job, 1, free).await.unwrap();
     assert_eq!(running.status, JobStatus::Running);
 }
 
@@ -1838,7 +1849,7 @@ async fn every_change_rings_the_bell_of_its_listeners() {
     assert!(scanned(&db, job, 1, Ok(&Plan::default())).await);
     assert_eq!(rang(&db, &mut bells, job).await, ["event"]);
     sql(&db, "delete from work").await;
-    store.approve(me, job, vec![]).await.unwrap();
+    store.approve(me, job, 1, vec![]).await.unwrap();
     assert_eq!(rang(&db, &mut bells, job).await, ["work", "event"]);
     store.pause(me, job).await.unwrap();
     assert_eq!(rang(&db, &mut bells, job).await, ["event"]);

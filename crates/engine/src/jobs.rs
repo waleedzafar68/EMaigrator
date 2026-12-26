@@ -21,6 +21,8 @@ pub struct Job {
     pub status: JobStatus,
     pub mode: Mode,
     pub run_no: i32,
+    /// Goes up on each scan.
+    pub preflight_no: i32,
     pub version: i64,
     pub from: Option<ProviderId>,
     pub to: Option<ProviderId>,
@@ -128,6 +130,7 @@ impl TryFrom<JobRow> for Job {
             before,
             store_subjects,
             keep_secrets_until,
+            preflight_no,
             plan,
             error_code,
             version,
@@ -137,7 +140,6 @@ impl TryFrom<JobRow> for Job {
             data_deleted_at,
             created_by: _,
             desired_state: _,
-            preflight_no: _,
             paused_at: _,
         } = row;
         Ok(Self {
@@ -146,6 +148,7 @@ impl TryFrom<JobRow> for Job {
             status: word(status)?,
             mode: word(mode)?,
             run_no,
+            preflight_no,
             version,
             from: from_provider.map(word).transpose()?,
             to: to_provider.map(word).transpose()?,

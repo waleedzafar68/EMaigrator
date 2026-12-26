@@ -346,8 +346,10 @@ pub struct ScopeForm {
 // Pre-flight
 
 #[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct PreflightPlan {
     pub scanning: bool,
+    pub scan_no: i32,
     pub issues: Vec<Issue>,
     pub estimate: Estimate,
 }
@@ -361,10 +363,12 @@ pub struct IssueAnswer {
     pub new_name: Option<String>,
 }
 
-/// One entry for every issue whose `options` is not empty, or 409 `UNRESOLVED_ISSUES`.
+/// `scanNo` of the plan that the page shows, or 409 `PLAN_CHANGED`. One entry for every issue whose `options` is
+/// not empty, or 409 `UNRESOLVED_ISSUES`.
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApproveRequest {
+    pub scan_no: i32,
     pub resolutions: Vec<IssueAnswer>,
 }
 
@@ -742,7 +746,7 @@ mod tests {
             json!({ "isBatch": true, "pairs": [pair], "sourceConnection": connection }),
         );
         is_strict::<IssueAnswer>(answer.clone());
-        is_strict::<ApproveRequest>(json!({ "resolutions": [answer] }));
+        is_strict::<ApproveRequest>(json!({ "scanNo": 1, "resolutions": [answer] }));
         // A new type needs a line above.
         let types = include_str!("wire.rs")
             .split("#[cfg(test)]")
@@ -933,6 +937,7 @@ mod tests {
             status: JobStatus::Running,
             mode,
             run_no: 1,
+            preflight_no: 1,
             version: 1,
             from: None,
             to: None,

@@ -65,8 +65,9 @@ export function StepReview() {
   const e = plan.estimate;
 
   async function onApprove() {
-    const open = plan?.issues.filter((i) => i.options.length) ?? [];
-    await approve(migration.id, { resolutions: open.map((i) => ({ issueId: i.id, action: resolutions[i.id] })) });
+    if (!plan) return;
+    const open = plan.issues.filter((i) => i.options.length);
+    await approve(migration.id, { scanNo: plan.scanNo, resolutions: open.map((i) => ({ issueId: i.id, action: resolutions[i.id] })) });
     navigate(`/migrations/${migration.id}/run`);
   }
 

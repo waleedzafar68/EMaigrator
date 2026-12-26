@@ -45,6 +45,7 @@ pub(crate) async fn preflight(
     };
     Ok(Json(PreflightPlan {
         scanning,
+        scan_no: job.preflight_no,
         issues: plan.issues,
         estimate: plan.estimate,
     }))
@@ -68,16 +69,22 @@ pub(crate) async fn approve(
         new_name: answer.new_name,
     });
     let answers: Vec<_> = answers.collect();
-    match app.store.approve(access, id, answers.clone()).await {
+    let approved = app.store.approve(access, id, body.scan_no, answers.clone());
+    match approved.await {
         Ok(_) => shown(&app, access, id).await,
         Err(StoreError::NotReady("UNRESOLVED_ISSUES")) => {
-            Err(unresolved(&app.store.job(access, id).await?, &answers))
+            let job = app.store.job(access, id).await?;
+            // Scanned again since the refusal: the ids are about other folders now.
+            if job.preflight_no != body.scan_no {
+                return Err(ApiError::new(Code::PlanChanged));
+            }
+            Err(unresolved(&job, &answers))
         }
         Err(error) => Err(error.into()),
     }
 }
 
-/// Why the store refused these answers, by issue id. No field: the plan is another one by now.
+/// Why the store refused these answers, by issue id. No field: the plan is gone by now.
 fn unresolved(job: &Job, answers: &[Resolution]) -> ApiError {
     let checked = job.to.zip(job.plan.as_ref());
     let bad = checked.and_then(|(to, plan)| check_answers(to, plan, answers).err());

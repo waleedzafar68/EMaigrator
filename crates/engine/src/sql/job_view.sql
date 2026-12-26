@@ -11,7 +11,7 @@ with boxes as (
     from folders f join mailboxes m on m.id = f.mailbox_id join jobs j on j.id = m.job_id
     where j.id = any($1) group by j.id
 )
-select j.id, j.tenant_id, j.status, j.mode as job_mode, j.run_no, j.version, j.from_provider, j.to_provider, j.is_batch, j.wizard_step,
+select j.id, j.tenant_id, j.status, j.mode as job_mode, j.run_no, j.preflight_no, j.version, j.from_provider, j.to_provider, j.is_batch, j.wizard_step,
        j.include_folders, j.exclude_folders, j.since, j.before, j.store_subjects, j.keep_secrets_until, j.error_code,
        j.created_at, j.started_at, j.finished_at, j.data_deleted_at,
        coalesce(b.mailboxes, 0) as "mailboxes!", coalesce(b.msgs_per_min, 0) as "msgs_per_min!", coalesce(b.throttled, false) as "throttled!",

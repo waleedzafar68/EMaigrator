@@ -32,6 +32,7 @@ use crate::{
 type R<T> = Result<T, StoreError>;
 
 const NOT_TESTED: &str = "CONNECTION_NOT_TESTED";
+const PLAN_CHANGED: &str = "PLAN_CHANGED";
 const UNRESOLVED: &str = "UNRESOLVED_ISSUES";
 const GAVE_UP: &str = "engine:worker-gave-up";
 /// The wait after a program error, the first one of `retry_later`.
@@ -173,6 +174,17 @@ fn clashes(
         .collect();
     let fixes: Vec<_> = answers.iter().map(|(_, fix)| fix.clone()).collect();
     let by_text: HashMap<_, _> = paths.iter().map(|&path| (path.to_string(), path)).collect();
+    // Only answers about a folder above or below the fault can have a rank. To ask all of them for each fault
+    // takes seconds when thousands of names clash.
+    let mut about: HashMap<&[String], Vec<_>> = HashMap::new();
+    let mut within: HashMap<&[String], Vec<_>> = HashMap::new();
+    for answer in answers {
+        let source = answer.1.source.segments();
+        about.entry(source).or_default().push(answer);
+        for depth in 0..=source.len() {
+            within.entry(&source[..depth]).or_default().push(answer);
+        }
+    }
     let mut wrong = BTreeMap::new();
     for fault in resolve_destinations(to, &folders, &fixes)
         .err()
@@ -209,11 +221,22 @@ fn clashes(
                 below.then_some((3, Reverse(0)))
             }
         };
-        let first = answers.iter().filter_map(|(_, fix)| rank(fix)).min();
-        let blamed = answers.iter().filter(|(_, fix)| rank(fix) == first);
+        let paths = [Some(&fault.path), other.copied()].into_iter().flatten();
+        let above = paths.map(FolderPath::segments);
+        let above = above.flat_map(|path| (0..=path.len()).map(|depth| &path[..depth]));
+        let above = above.filter_map(|path| about.get(path));
+        let near = above.chain(within.get(fault.path.segments()));
+        let ranked = near
+            .flatten()
+            .filter_map(|(issue, fix)| Some((rank(fix)?, issue)));
+        let ranked: Vec<_> = ranked.collect();
+        let first = ranked.iter().map(|(rank, _)| *rank).min();
+        let blamed = ranked.iter().filter(|(rank, _)| Some(*rank) == first);
+        let blamed = blamed.map(|(_, issue)| *issue);
         // No case without a rank is known. One answer is named then, so that the refusal is not lost.
-        let count = if first.is_some() { answers.len() } else { 1 };
-        for (issue, _) in blamed.take(count) {
+        let lost = answers.iter().map(|(issue, _)| issue);
+        let lost = lost.take(usize::from(first.is_none()));
+        for issue in blamed.chain(lost) {
             wrong.insert(issue.id.clone(), fault.description.clone());
         }
     }
@@ -357,8 +380,20 @@ impl Store {
         commit(tx, access, job).await
     }
 
-    pub async fn approve(&self, access: Access, job: Uuid, resolutions: Vec<Resolution>) -> R<Job> {
+    /// `preflight_no` of the job whose plan the answers are for. Another one now: `NotReady("PLAN_CHANGED")`.
+    /// Order: status, plan, secrets, answers.
+    pub async fn approve(
+        &self,
+        access: Access,
+        job: Uuid,
+        preflight_no: i32,
+        resolutions: Vec<Resolution>,
+    ) -> R<Job> {
         let (mut tx, found) = begin(self, access, job, Action::Approve).await?;
+        // The ids of the issues begin at `i1` in every plan, and the scope may be another one.
+        if found.preflight_no != preflight_no {
+            return Err(StoreError::NotReady(PLAN_CHANGED));
+        }
         if !missing(&mut tx, job).await?.is_empty() {
             return Err(StoreError::NotReady(NOT_TESTED));
         }

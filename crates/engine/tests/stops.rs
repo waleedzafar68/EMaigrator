@@ -245,7 +245,7 @@ async fn subjects_are_stored_only_when_the_job_wants_them() {
         settings.store_subjects = wanted;
         db.store.set_scope(db.me, job, settings).await.unwrap();
         awaiting(&db, job, vec![]).await;
-        db.store.approve(db.me, job, vec![]).await.unwrap();
+        db.store.approve(db.me, job, 1, vec![]).await.unwrap();
         assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
         let stored = rows(&db, job, "l.subject is not null").await;
         assert_eq!(stored, if wanted { 3 } else { 0 });

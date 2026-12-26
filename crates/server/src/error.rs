@@ -43,6 +43,7 @@ pub enum Code {
     DataDeleted,
     ConnectionNotTested,
     NoMailboxes,
+    PlanChanged,
     UnresolvedIssues,
     EmailTaken,
     TooLarge,
@@ -65,6 +66,7 @@ impl Code {
             | Self::DataDeleted
             | Self::ConnectionNotTested
             | Self::NoMailboxes
+            | Self::PlanChanged
             | Self::UnresolvedIssues
             | Self::EmailTaken => StatusCode::CONFLICT,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -104,6 +106,9 @@ impl Code {
                  when a run ends, and after 30 days in a job that waits."
             }
             Self::NoMailboxes => "Choose at least one mailbox first.",
+            Self::PlanChanged => {
+                "The folders were scanned again after you opened this page. Look at the new result, then start."
+            }
             Self::UnresolvedIssues => "Choose an action for every problem first.",
             Self::EmailTaken => "This email address is already in use.",
             Self::TooLarge => "The request is too large.",
@@ -547,6 +552,7 @@ mod tests {
             (409, "DATA_DELETED"),
             (409, "CONNECTION_NOT_TESTED"),
             (409, "NO_MAILBOXES"),
+            (409, "PLAN_CHANGED"),
             (409, "UNRESOLVED_ISSUES"),
             (409, "EMAIL_TAKEN"),
             (413, "TOO_LARGE"),
@@ -582,6 +588,7 @@ mod tests {
             ("CONNECTION_NOT_TESTED", Code::ConnectionNotTested),
             ("DATA_DELETED", Code::DataDeleted),
             ("NO_MAILBOXES", Code::NoMailboxes),
+            ("PLAN_CHANGED", Code::PlanChanged),
             ("UNRESOLVED_ISSUES", Code::UnresolvedIssues),
             ("VALIDATION_FAILED", Code::ValidationFailed),
             ("EMAIL_TAKEN", Code::EmailTaken),

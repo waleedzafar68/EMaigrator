@@ -148,7 +148,7 @@ async fn run(app: &AppState, job: Uuid) -> JobStatus {
         work.await.unwrap()
     };
     assert_eq!(work().await, JobStatus::AwaitingApproval);
-    store.approve(access, job, vec![]).await.unwrap();
+    store.approve(access, job, 1, vec![]).await.unwrap();
     work().await
 }
 

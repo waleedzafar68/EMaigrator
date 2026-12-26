@@ -547,7 +547,12 @@ async fn another_tenants_id_is_404_on_every_route() {
         ("post", "/preflight", json!(null), 202),
         // Its own job has no plan yet. `api_new_4_…` asks for one of another tenant.
         ("get", "/preflight", json!(null), 404),
-        ("post", "/approve", json!({ "resolutions": [] }), 409),
+        (
+            "post",
+            "/approve",
+            json!({ "scanNo": 1, "resolutions": [] }),
+            409,
+        ),
         ("post", "/pause", json!(null), 409),
         ("post", "/resume", json!(null), 409),
         ("post", "/cancel", json!(null), 409),
@@ -1348,7 +1353,7 @@ async fn a_single_job_never_copies_to_the_account_of_before() {
         .unwrap();
     until("AwaitingApproval").await;
     store
-        .approve(Access::System, desk.id, vec![])
+        .approve(Access::System, desk.id, 1, vec![])
         .await
         .unwrap();
     until("Completed").await;

@@ -9,13 +9,14 @@ import { aMigration } from "../test/fixtures";
 const nav = vi.fn();
 vi.mock("react-router-dom", () => ({ useNavigate: () => nav, useOutletContext: () => ({ migration: { id: "m1" } }) }));
 
-const cleanPlan: PreflightPlan = { scanning: false, issues: [], estimate: { mailboxCount: 1, folderCount: 14, messageCount: 3201, totalBytes: 262144000, estimatedDurationSeconds: 720 } };
+const cleanPlan: PreflightPlan = { scanning: false, scanNo: 2, issues: [], estimate: { mailboxCount: 1, folderCount: 14, messageCount: 3201, totalBytes: 262144000, estimatedDurationSeconds: 720 } };
 const issue: PreflightIssue = {
   id: "i1", issueType: "FolderTooDeep", severity: "Warning", mailboxId: "b1", path: ["a", "b", "c", "d", "e"], count: 12,
   recommendedAction: "FlattenFolder", options: ["FlattenFolder", "RenameFolder", "SkipMessage"], description: "12 folders exceed Outlook's depth",
 };
 const issuePlan: PreflightPlan = {
   scanning: false,
+  scanNo: 2,
   issues: [issue, { ...issue, id: "i2", description: "A second folder" }, { ...issue, id: "i3", options: [], description: "Only a note" }],
   estimate: { mailboxCount: 218, folderCount: 900, messageCount: 1200000, totalBytes: 0, estimatedDurationSeconds: 7800 },
 };
@@ -43,7 +44,7 @@ describe("StepReview", () => {
 
   it("shows the Reviewing state while scanning, then renders the plan once the scan finishes", async () => {
     // First poll: the background scan is still running (scanning:true, empty estimate). Second poll: done.
-    const scanningPlan: PreflightPlan = { scanning: true, issues: [], estimate: { mailboxCount: 0, folderCount: 0, messageCount: 0, totalBytes: 0, estimatedDurationSeconds: 0 } };
+    const scanningPlan: PreflightPlan = { scanning: true, scanNo: 2, issues: [], estimate: { mailboxCount: 0, folderCount: 0, messageCount: 0, totalBytes: 0, estimatedDurationSeconds: 0 } };
     vi.spyOn(api, "getPreflight")
       .mockResolvedValueOnce(scanningPlan)
       .mockResolvedValue(cleanPlan);
@@ -85,6 +86,7 @@ describe("StepReview", () => {
     await userEvent.selectOptions(screen.getAllByRole("combobox")[1], "SkipMessage");
     await userEvent.click(screen.getByRole("button", { name: /approve plan & start/i }));
     await waitFor(() => expect(approve).toHaveBeenCalledWith("m1", {
+      scanNo: 2,
       resolutions: [{ issueId: "i1", action: "FlattenFolder" }, { issueId: "i2", action: "SkipMessage" }],
     }));
     expect(nav).toHaveBeenCalledWith("/migrations/m1/run");
