@@ -12,7 +12,7 @@ use emaigrator_core::{
     AuthMethod, ErrorCode, Estimate, FolderPath, Issue, JobStatus, MailboxStatus, Mode, ProviderId,
     RemediationAction, Side, explain,
 };
-use emaigrator_engine::{ConnectionInfo, JobView, Mailbox};
+use emaigrator_engine::{AuditRow, ConnectionInfo, JobView, Mailbox};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, serde::rfc3339};
@@ -442,7 +442,8 @@ pub struct AuditEntry {
     pub date: Option<OffsetDateTime>,
     pub source_folder: FolderPath,
     pub dest_folder: FolderPath,
-    pub status: LedgerStatus,
+    #[schema(value_type = LedgerStatus)]
+    pub status: &'static str,
     #[schema(required)]
     pub size_bytes: Option<i64>,
     #[schema(required)]
@@ -604,6 +605,39 @@ pub fn mailbox(row: &Mailbox) -> MailboxProgress {
         started_at: row.started_at,
         finished_at: row.finished_at,
         error: row.error_code.as_ref().map(explained),
+    }
+}
+
+impl From<emaigrator_engine::FolderResult> for FolderResult {
+    fn from(row: emaigrator_engine::FolderResult) -> Self {
+        Self {
+            mailbox_id: row.mailbox,
+            source: row.source,
+            dest: row.dest,
+            counts: row.counts.into(),
+            source_count: row.source_count.map(Into::into),
+            dest_found: row.dest_found.map(Into::into),
+            dest_missing: row.dest_missing.map(Into::into),
+            error: row.error.as_ref().map(explained),
+        }
+    }
+}
+
+impl From<AuditRow> for AuditEntry {
+    fn from(row: AuditRow) -> Self {
+        Self {
+            id: row.id.to_string(),
+            mailbox_id: row.mailbox,
+            subject: row.subject,
+            message_id: row.message_id,
+            // RFC 3339 cannot write other years, and one such message must not hide its whole page.
+            date: row.date.filter(|date| (0..=9999).contains(&date.year())),
+            source_folder: row.source,
+            dest_folder: row.dest,
+            status: row.status,
+            size_bytes: row.size,
+            error: row.error_code.as_ref().map(explained),
+        }
     }
 }
 
@@ -878,7 +912,7 @@ mod tests {
             date: None,
             source_folder: path(),
             dest_folder: path(),
-            status: LedgerStatus::Migrated,
+            status: "Migrated",
             size_bytes: None,
             error: None,
         };
@@ -1000,10 +1034,10 @@ mod tests {
     }
 
     #[test]
-    fn a_reconcile_shows_its_folders_and_counts_a_repair_once() {
+    fn a_reconcile_counts_each_message_once() {
         let shown = |counts| to_value(progress(&view(Mode::Reconcile, counts))).unwrap();
-        let expected = json!({ "foldersDone": 1, "folderTotal": 10, "copied": 5, "backfilled": 1, "skipped": 2 });
-        assert_eq!(shown([9, 5, 3, 0])["reconcile"], expected);
+        let expected = json!({ "foldersDone": 1, "folderTotal": 10, "copied": 1, "backfilled": 1, "skipped": 1 });
+        assert_eq!(shown([3, 1, 2, 0])["reconcile"], expected);
         assert_eq!(shown([9, 5, 0, 0])["reconcile"]["skipped"], 0);
         assert_eq!(shown([9, 5, 0, 0])["msgPerMin"], 7);
         assert_eq!(shown([9, 5, 0, 0])["throttled"], true);

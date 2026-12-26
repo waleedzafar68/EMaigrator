@@ -62,7 +62,7 @@ pub(crate) async fn shown(app: &AppState, access: Access, id: Uuid) -> Shown {
     Ok(Json(app.store.view(access, id).await?.into()))
 }
 
-fn wrong_fields(fields: FieldErrors) -> ApiError {
+pub(crate) fn wrong_fields(fields: FieldErrors) -> ApiError {
     ApiError {
         fields,
         ..ApiError::new(Code::ValidationFailed)
@@ -100,6 +100,18 @@ pub(crate) async fn create(
     Ok((StatusCode::CREATED, place, made))
 }
 
+/// 100 without a `limit`.
+pub(crate) fn page_limit(limit: Option<&str>, wrong: &mut impl FnMut(&str, &str)) -> u16 {
+    match limit.map(str::parse) {
+        None => 100,
+        Some(Ok(limit @ 1..=500)) => limit,
+        Some(_) => {
+            wrong("limit", "Use a number from 1 to 500.");
+            0
+        }
+    }
+}
+
 /// As text, so that a wrong one has a name.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,14 +146,7 @@ pub(crate) async fn list(
         }
         status
     });
-    let limit = match query.limit.map(|text| text.parse()) {
-        None => 100,
-        Some(Ok(limit @ 1..=500)) => limit,
-        Some(_) => {
-            wrong("limit", "Use a number from 1 to 500.");
-            0
-        }
-    };
+    let limit = page_limit(query.limit.as_deref(), &mut wrong);
     if query
         .after
         .as_deref()

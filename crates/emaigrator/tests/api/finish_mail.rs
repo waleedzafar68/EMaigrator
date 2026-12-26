@@ -10,7 +10,7 @@ use emaigrator_core::{Access, JobStatus, SmtpSettings, SmtpTls};
 use emaigrator_testkit::{FakeSmtp, columns_holding, database, message};
 use mail_parser::MessageParser;
 use reqwest::Client;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use tokio::{
     net::TcpListener,
@@ -150,6 +150,15 @@ impl Desk {
         tx.commit().await.unwrap();
     }
 
+    /// "Copied", "already there" and "failed" of the results page.
+    async fn page(&self, job: Uuid) -> [i32; 3] {
+        let url = format!("{}/api/v1/migrations/{job}/results", self.app.url);
+        let shown = self.client.get(url).send().await.unwrap();
+        let shown: Value = shown.json().await.unwrap();
+        ["migrated", "skipped", "failed"]
+            .map(|key| shown["counts"][key].to_string().parse().unwrap())
+    }
+
     fn text(&self, job: Uuid, from: &str, to: &str, status: &str, counts: [i32; 3]) -> String {
         let ([copied, already, failed], url) = (counts, &self.app.url);
         format!(
@@ -252,6 +261,7 @@ async fn f9_mail_holds_counts_and_a_link_and_nothing_private() {
         "Your WorkMail → Microsoft 365 migration is complete".to_owned(),
         desk.text(job, "WorkMail", "Microsoft 365", "Completed", [5, 2, 0]),
     );
+    assert_eq!(desk.page(job).await, [5, 2, 0]);
     assert_eq!(read(&mails[1]), expected);
     for private in [SECRET, "subject-canary", SOURCE, DEST] {
         let (_, subject, text) = read(&mails[1]);
@@ -292,6 +302,7 @@ async fn api_new_2_counts_are_for_the_whole_job() {
     );
     let expected = desk.text(job, "IMAP", "Microsoft 365", "Partly done", [8, 2, 3]);
     assert_eq!(text, expected);
+    assert_eq!(desk.page(job).await, [8, 2, 3]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

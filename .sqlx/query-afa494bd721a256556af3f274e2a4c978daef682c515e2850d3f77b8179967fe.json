@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare results_matched(uuid)\n-- Null while nobody knows: a mailbox was not compared to its end in this run. One fault anywhere in the rest is a no.\nselect case when j.finished_at is null or j.data_deleted_at is not null\n              or bool_or(m.status not in ('Completed', 'Partial') or m.enumerated_run is distinct from j.run_no)\n              or bool_or(f.id is not null and (f.error_code is not null or f.verified_run is distinct from j.run_no)) then null\n            else bool_and(m.status = 'Completed' and m.error_code is null and m.failed = 0\n                          and (f.id is null or f.dest_missing = 0) is true) end as matched\nfrom jobs j join mailboxes m on m.job_id = j.id left join folders f on f.mailbox_id = m.id where j.id = $1 group by j.id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matched",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "afa494bd721a256556af3f274e2a4c978daef682c515e2850d3f77b8179967fe"
+}

@@ -31,20 +31,20 @@ const STATUSES: [&str; 9] = [
     "Cancelled",
 ];
 
-struct Answer {
-    status: u16,
-    body: Value,
+pub struct Answer {
+    pub status: u16,
+    pub body: Value,
 }
 
 impl Answer {
     #[track_caller]
-    fn is(self, status: u16) -> Value {
+    pub fn is(self, status: u16) -> Value {
         assert_eq!(self.status, status, "{}", self.body);
         self.body
     }
 
     #[track_caller]
-    fn refused(self, status: u16, code: &str) -> Value {
+    pub fn refused(self, status: u16, code: &str) -> Value {
         let body = self.is(status);
         assert_eq!(body["code"], code, "{body}");
         body
@@ -58,7 +58,7 @@ impl Answer {
 
     /// The issues that the refusal names.
     #[track_caller]
-    fn names(self, status: u16, code: &str, issues: &[&str]) -> Value {
+    pub fn names(self, status: u16, code: &str, issues: &[&str]) -> Value {
         let body = self.refused(status, code);
         let named: Vec<_> = body["fields"].as_object().unwrap().keys().collect();
         assert_eq!(named, issues, "{body}");
@@ -68,14 +68,14 @@ impl Answer {
 
 /// One person, and the job that the calls are about.
 #[derive(Clone)]
-struct Desk<'a> {
-    app: &'a TestApp,
-    client: Client,
-    id: Uuid,
+pub struct Desk<'a> {
+    pub app: &'a TestApp,
+    pub client: Client,
+    pub id: Uuid,
 }
 
 impl Desk<'_> {
-    async fn ask(&self, method: Method, path: &str, body: &Value) -> Answer {
+    pub async fn ask(&self, method: Method, path: &str, body: &Value) -> Answer {
         let url = format!("{}/api/v1/migrations/{}{path}", self.app.url, self.id);
         let mut request = self.client.request(method, url);
         if !body.is_null() {
@@ -88,11 +88,11 @@ impl Desk<'_> {
         Answer { status, body }
     }
 
-    async fn post(&self, path: &str) -> Answer {
+    pub async fn post(&self, path: &str) -> Answer {
         self.ask(Method::POST, path, &json!(null)).await
     }
 
-    async fn get(&self, path: &str) -> Answer {
+    pub async fn get(&self, path: &str) -> Answer {
         self.ask(Method::GET, path, &json!(null)).await
     }
 
@@ -113,12 +113,12 @@ impl Desk<'_> {
     }
 
     /// For the plan of the first scan, or of `planned`.
-    async fn approve(&self, answers: &Value) -> Answer {
+    pub async fn approve(&self, answers: &Value) -> Answer {
         self.approve_scan(1, answers).await
     }
 
     /// The connection of `job_ready_to_scan` with its secret, saved once more.
-    async fn renew(&self, side: &str) -> Answer {
+    pub async fn renew(&self, side: &str) -> Answer {
         let body = match side {
             "from" => self.app.imap_side(SOURCE),
             _ => TestApp::graph_side(DEST),
@@ -127,14 +127,14 @@ impl Desk<'_> {
         self.ask(Method::PUT, &path, &body).await
     }
 
-    async fn sql(&self, statement: &str) {
+    pub async fn sql(&self, statement: &str) {
         let statement = statement.replace("$job", &format!("'{}'", self.id));
         let done = sqlx::raw_sql(AssertSqlSafe(statement));
         done.execute(&self.app.pool).await.unwrap();
     }
 
     /// The first column of the first row, as text.
-    async fn value(&self, query: &str) -> String {
+    pub async fn value(&self, query: &str) -> String {
         let query = query.replace("$job", &format!("'{}'", self.id));
         let query = AssertSqlSafe(format!("select coalesce(v::text, '') from ({query}) t(v)"));
         let read = sqlx::query_scalar(query).fetch_one(&self.app.pool);
@@ -177,7 +177,7 @@ impl Desk<'_> {
     }
 
     /// The job, as soon as it has this status.
-    async fn until(&self, status: &str) -> Value {
+    pub async fn until(&self, status: &str) -> Value {
         let since = Instant::now();
         loop {
             let shown = self.get("").await.is(200);
@@ -191,7 +191,7 @@ impl Desk<'_> {
     }
 
     /// The plan of a scan that ends well.
-    async fn scan(&self) -> Value {
+    pub async fn scan(&self) -> Value {
         assert_eq!(self.post("/preflight").await.is(202), "");
         self.until("AwaitingApproval").await;
         self.get("/preflight").await.is(200)
@@ -255,7 +255,7 @@ impl Desk<'_> {
 }
 
 /// The admin with a job that is ready for the scan.
-async fn ready(app: &TestApp) -> Desk<'_> {
+pub async fn ready(app: &TestApp) -> Desk<'_> {
     let client = app.admin().await;
     let id = app.job_ready_to_scan(&client).await;
     Desk { app, client, id }
@@ -960,6 +960,8 @@ async fn an_action_that_waits_too_long_changes_nothing() {
     let asked = [
         (Method::POST, "/preflight", &none),
         (Method::GET, "/preflight", &none),
+        (Method::GET, "/results", &none),
+        (Method::GET, "/audit", &none),
         (Method::POST, "/approve", &approval),
         (Method::POST, "/pause", &none),
         (Method::POST, "/resume", &none),
@@ -967,7 +969,7 @@ async fn an_action_that_waits_too_long_changes_nothing() {
         (Method::POST, "/rerun", &none),
         (Method::POST, "/reconcile", &none),
     ];
-    let waiting = app.waiting(8);
+    let waiting = app.waiting(10);
     let answers = join_all(asked.map(|(method, path, body)| desk.ask(method, path, body)));
     let late = async {
         waiting.await;

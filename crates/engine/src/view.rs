@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     Counts, Job, Page, Store, StoreError,
     jobs::{cancelling, read_jobs, tenant_id, word},
-    store::decode,
+    store::{SNAPSHOT, decode},
 };
 
 type R<T> = Result<T, StoreError>;
@@ -142,8 +142,7 @@ impl Store {
         page: Page,
     ) -> R<Vec<JobView>> {
         // One snapshot: a job deleted between the two would make a full page look like the last one.
-        let snapshot = "begin isolation level repeatable read, read only";
-        let mut tx = self.pool().begin_with(snapshot).await?;
+        let mut tx = self.pool().begin_with(SNAPSHOT).await?;
         // Limited to the tenant, as in `view`.
         let jobs = read_jobs(&mut tx, access, status, search, page).await?;
         let jobs: Vec<_> = jobs.iter().map(|job| job.id).collect();

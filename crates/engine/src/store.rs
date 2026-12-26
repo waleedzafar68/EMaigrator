@@ -43,6 +43,9 @@ pub struct Page {
     pub limit: Option<u16>,
 }
 
+/// Begins a transaction whose reads are all of one moment.
+pub(crate) const SNAPSHOT: &str = "begin isolation level repeatable read, read only";
+
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,

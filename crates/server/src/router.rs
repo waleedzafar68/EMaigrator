@@ -22,7 +22,7 @@ use crate::{
     headers::protect,
     health,
     openapi::{Document, document},
-    routes::{auth, control, draft, events, providers},
+    routes::{auth, control, draft, events, providers, results},
     session::trusted_proxies,
     web,
 };
@@ -61,6 +61,8 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(control::cancel))
         .routes(routes!(control::rerun))
         .routes(routes!(control::reconcile))
+        .routes(routes!(results::results))
+        .routes(routes!(results::audit))
         .routes(routes!(events::events))
         .merge(open)
         .layer(from_fn_with_state(ANSWER_TIME, in_time));

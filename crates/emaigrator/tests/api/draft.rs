@@ -531,6 +531,7 @@ async fn api_new_25_the_job_list_is_newest_first_and_paged() {
 /// A new route with `{id}` gets a row here: a body that would be valid, and what the owner of a job that is ready for
 /// the scan gets for it.
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one row for each route")]
 async fn another_tenants_id_is_404_on_every_route() {
     let app = TestApp::start().await;
     let imap = app.imap_side(SOURCE);
@@ -567,6 +568,8 @@ async fn another_tenants_id_is_404_on_every_route() {
         ("post", "/cancel", json!(null), 409),
         ("post", "/rerun", json!(null), 409),
         ("post", "/reconcile", json!(null), 200),
+        ("get", "/results", json!(null), 200),
+        ("get", "/audit", json!(null), 200),
     ];
     let document = send(app.client().get(format!("{}/openapi.json", app.url))).await;
     let mut routes = Vec::new();

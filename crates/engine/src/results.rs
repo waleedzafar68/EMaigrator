@@ -1,14 +1,41 @@
-//! What a job has done, row by row.
+//! What a job has done: its results, and every row of the ledger.
 
 use emaigrator_core::{Access, ErrorCode, FolderPath};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Page, Store, StoreError, store::decode};
+use crate::{
+    Counts, Job, Mailbox, Page, Store, StoreError,
+    jobs::{read_job, read_mailboxes},
+    store::{SNAPSHOT, decode},
+};
+
+#[derive(Clone, Debug)]
+pub struct FolderResult {
+    pub mailbox: Uuid,
+    pub source: FolderPath,
+    pub dest: FolderPath,
+    pub counts: Counts,
+    /// The three are `None` until this run has checked the folder.
+    pub source_count: Option<i32>,
+    pub dest_found: Option<i32>,
+    pub dest_missing: Option<i32>,
+    /// The source refused to list this folder.
+    pub error: Option<ErrorCode>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Results {
+    pub counts: Counts,
+    pub folders: Vec<FolderResult>,
+    /// `None` until every folder is verified (G-55).
+    pub matched: Option<bool>,
+    pub failures: Vec<(ErrorCode, i64)>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct AuditFilter {
-    /// In the subject, the message id or the source folder, in any letter case.
+    /// In the subject, the message id or the path of either folder (`A/B`), in any letter case.
     pub search: Option<String>,
     pub failures_only: bool,
     pub mailbox: Option<Uuid>,
@@ -29,6 +56,68 @@ pub struct AuditRow {
 }
 
 impl Store {
+    /// All of one moment: the tick of one run beside the numbers of another would be a lie. The counts are those of the
+    /// mailboxes, because they stay when the records are deleted.
+    pub async fn results(
+        &self,
+        access: Access,
+        job: Uuid,
+    ) -> Result<(Job, Vec<Mailbox>, Results), StoreError> {
+        let mut tx = self.pool().begin_with(SNAPSHOT).await?;
+        // `NotFound` for a job of another tenant. The statements below have no tenant of their own.
+        let found = read_job(&mut *tx, access, job).await?;
+        let mailboxes = read_mailboxes(&mut tx, &[job]).await?.into_iter();
+        let mailboxes: Vec<_> = mailboxes
+            .map(|(_, mailbox)| mailbox)
+            .collect::<Result<_, _>>()?;
+        let folders = sqlx::query_file!("src/sql/results_folders.sql", job)
+            .fetch_all(&mut *tx)
+            .await?;
+        let matched = sqlx::query_file_scalar!("src/sql/results_matched.sql", job)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let failures = sqlx::query_file!("src/sql/results_failures.sql", job)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let counts = mailboxes
+            .iter()
+            .fold(Counts::default(), |sum, mailbox| Counts {
+                total: sum.total.saturating_add(mailbox.counts.total),
+                migrated: sum.migrated.saturating_add(mailbox.counts.migrated),
+                skipped: sum.skipped.saturating_add(mailbox.counts.skipped),
+                failed: sum.failed.saturating_add(mailbox.counts.failed),
+            });
+        let folders = folders.into_iter().map(|row| {
+            Ok(FolderResult {
+                mailbox: row.mailbox_id,
+                source: decode(row.source_path)?,
+                dest: decode(row.dest_path)?,
+                counts: Counts {
+                    total: row.total,
+                    migrated: row.migrated,
+                    skipped: row.skipped,
+                    failed: row.failed,
+                },
+                source_count: row.source_count,
+                dest_found: row.dest_found,
+                dest_missing: row.dest_missing,
+                error: row.error_code.map(|code| ErrorCode::new(&code)),
+            })
+        });
+        let failures = failures
+            .into_iter()
+            .map(|row| (ErrorCode::new(&row.error_code), row.n));
+        let results = Results {
+            counts,
+            folders: folders.collect::<Result<_, sqlx::Error>>()?,
+            matched: matched.flatten(),
+            failures: failures.collect(),
+        };
+        Ok((found, mailboxes, results))
+    }
+
     /// The rows of the ledger, oldest first.
     pub async fn audit(
         &self,
