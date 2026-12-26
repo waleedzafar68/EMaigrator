@@ -723,6 +723,25 @@ async fn a_refused_folder_is_left_out_and_named() {
     assert_eq!(ask(&db, job, folder).await, "");
 }
 
+/// The user deletes a folder at the destination while the copy step reads it: nothing in it is ours any more.
+#[tokio::test]
+async fn a_destination_folder_that_vanishes_during_the_copy_is_empty() {
+    // The own folder of the copy, and one that is read for moved mail.
+    for folder in ["Inbox", "Projects"] {
+        let (db, fake, job) = one_job(1..=2).await;
+        fake.put(NEW, &[folder], msgs([9]));
+        let gone = error(ErrorClass::Gone, "graph:404:ErrorItemNotFound");
+        let call = format!("list_entries {folder}");
+        fake.fail(&call, 1, gone);
+        let status = run_to_end(&db, &fake, job).await;
+        assert_eq!(status, JobStatus::Completed, "{folder}");
+        assert_eq!(first(&db, job).await.counts, counts(2, 2, 0, 0));
+        let journal = fake.journal();
+        let at = |name: &str| journal.iter().position(|call| call == name);
+        assert!(at(&call) < at("write 1"), "{journal:?}");
+    }
+}
+
 #[tokio::test]
 async fn two_folders_with_one_path_stop_the_mailbox() {
     let (db, fake, job) = one_job([1]).await;
