@@ -355,23 +355,37 @@ impl Store {
         Ok(code)
     }
 
-    /// Valid for 1 hour. `None`: no such user, or enough codes for now.
-    pub async fn request_reset(&self, email: &Account) -> R<Option<SecretString>> {
+    /// The stored address and the code, valid for 1 hour. The link goes to that address, never to the typed one.
+    /// `None`: no such user, or enough codes for now.
+    pub async fn request_reset(&self, email: &Account) -> R<Option<(Account, SecretString)>> {
         let (code, hash) = new_code()?;
         let mut tx = self.pool().begin().await?;
         // Requests that arrive together would else each see no code.
-        let user = sqlx::query_scalar!(
-            "select id from users where email = $1 for update",
+        let user = sqlx::query!(
+            "select id, email from users where email = $1 for update",
             stored(email)
         )
         .fetch_optional(&mut *tx)
         .await?;
         let Some(user) = user else { return Ok(None) };
-        let made = sqlx::query_file!("src/sql/new_reset_code.sql", hash, user)
+        let made = sqlx::query_file!("src/sql/new_reset_code.sql", hash, user.id)
             .fetch_optional(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(made.map(|_| code))
+        let to = word(user.email)?;
+        Ok(made.map(|_| (to, code)))
+    }
+
+    /// Its link reached nobody. The code counts no more, so the person can ask again at once.
+    pub async fn forget_reset(&self, code: &SecretString) -> R<()> {
+        let code = digest(code);
+        sqlx::query!(
+            "delete from one_time_codes where code_hash = $1 and kind = 'reset'",
+            code
+        )
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 
     /// Ends every session, every other reset code and every lock of the user. A used, old or unknown code is

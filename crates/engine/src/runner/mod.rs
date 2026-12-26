@@ -16,7 +16,7 @@ use emaigrator_core::{
 use sqlx::postgres::PgListener;
 use tokio::{
     sync::Semaphore,
-    task::{JoinError, JoinSet},
+    task::{AbortHandle, JoinError, JoinSet},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -180,7 +180,7 @@ impl Engine {
         only: Option<Uuid>,
         stop: &CancellationToken,
     ) -> R<Option<JobStatus>> {
-        let (mut mailboxes, mut small) = (JoinSet::new(), JoinSet::new());
+        let (mut mailboxes, mut small, mut mail) = (JoinSet::new(), JoinSet::new(), None);
         let mut bell = None;
         // Since when each round fails. Not the time of the last good one: a process that stood still, as after
         // Ctrl+Z, would end although its database is fine.
@@ -190,7 +190,7 @@ impl Engine {
             if bell.is_none() {
                 bell = self.in_lease(self.bell()).await.ok();
             }
-            let round = self.round(only, &mut mailboxes, &mut small, stop);
+            let round = self.round(only, &mut mailboxes, &mut small, &mut mail, stop);
             match self.in_lease(round).await {
                 Ok(None) => failing = None,
                 Err(StoreError::NotFound) if only.is_some() => return Err(StoreError::NotFound),
@@ -256,6 +256,7 @@ impl Engine {
         only: Option<Uuid>,
         mailboxes: &mut JoinSet<()>,
         small: &mut JoinSet<()>,
+        mail: &mut Option<AbortHandle>,
         stop: &CancellationToken,
     ) -> R<Option<JobStatus>> {
         let (pool, lease) = (self.store.pool(), self.timing.lease);
@@ -267,10 +268,16 @@ impl Engine {
         queue::bury(pool).await?;
         control::fail_dead(&self.store).await?;
         while only.is_none() && small.len() < SMALL_PLACES && !stop.is_cancelled() {
-            let Some(leased) = queue::claim_small(pool, &self.owner, lease).await? else {
+            // One mail at a time, or a silent mail server would hold up the scans.
+            let free = mail.as_ref().is_none_or(AbortHandle::is_finished);
+            let Some(leased) = queue::claim_small(pool, &self.owner, lease, free).await? else {
                 break;
             };
-            small.spawn(self.clone().item(leased, stop.clone()));
+            let is_mail = leased.kind == Kind::Email;
+            let item = small.spawn(self.clone().item(leased, stop.clone()));
+            if is_mail {
+                *mail = Some(item);
+            }
         }
         while mailboxes.len() < self.settings.max_mailboxes && !stop.is_cancelled() {
             if let Some(job) = only {
@@ -294,7 +301,7 @@ impl Engine {
             Kind::Mailbox => return mailbox::run(self, leased, stop).await,
             _ if stop.is_cancelled() => self.in_lease(self.give_back(&leased)).await,
             Kind::Preflight => self.preflight(&leased, &stop).await,
-            Kind::Email => self.in_lease(self.email(&leased)).await,
+            Kind::Email => self.in_lease(self.email(&leased, &stop)).await,
         };
         if let Err(error) = done {
             let code = sql_state(&error);

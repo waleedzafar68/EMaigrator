@@ -2,6 +2,7 @@
 
 use std::{
     ffi::OsString,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
@@ -180,6 +181,7 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
         retention,
         database,
         imap,
+        smtp,
         ..
     } = settings;
     let mut errors: Vec<SettingsError> = [
@@ -205,6 +207,10 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
         ("limits.imap_connections", limits.imap_connections == 0),
         ("retention.log_days", retention.log_days == 0),
         ("retention.ledger_days", retention.ledger_days == 0),
+        (
+            "smtp.port",
+            smtp.as_ref().is_some_and(|smtp| smtp.port == 0),
+        ),
     ]
     .into_iter()
     .filter(|(_, zero)| *zero)
@@ -220,6 +226,15 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
     if !imap.allowed_private_hosts.iter().all(name) {
         errors.push(error("imap.allowed_private_hosts", "must be a host name"));
     }
+    if let Some(smtp) = smtp {
+        match mail_server(&smtp.host) {
+            Some(host) => smtp.host = host,
+            None => errors.push(error(
+                "smtp.host",
+                "must be only a name or an IP address, such as smtp.example.com or 2001:db8::1; the port goes into smtp.port",
+            )),
+        }
+    }
     match origin(&settings.public_url, settings.allow_insecure_http) {
         Ok(origin) => settings.public_url = origin,
         Err(problem) => errors.push(error("public_url", problem)),
@@ -228,6 +243,25 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
         errors.push(error("database.url", problem));
     }
     errors
+}
+
+/// As it is looked up. The parser lets signs through that no name has.
+fn mail_server(text: &str) -> Option<String> {
+    if text.parse::<IpAddr>().is_ok() {
+        return Some(text.to_owned());
+    }
+    let Ok(url::Host::Domain(name)) = url::Host::parse(text) else {
+        return None;
+    };
+    let sign = |sign: char| sign.is_ascii_alphanumeric() || matches!(sign, '-' | '_');
+    let good = name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label.chars().all(sign)
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    good.then_some(name)
 }
 
 /// A wrong address is named here, without its value, before `sqlx` sees it.

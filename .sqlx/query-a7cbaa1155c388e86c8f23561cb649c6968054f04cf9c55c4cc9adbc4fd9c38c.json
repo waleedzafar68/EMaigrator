@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare claim_small(uuid, text, double precision)\n-- $1 token, $2 owner, $3 lease seconds. Scans and mail only, so they never wait behind long mailboxes. Scans first: a person waits for them, and many mails can wait for one mail server.\nwith next as materialized (\n    select w.id from work w\n    where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))\n      and w.attempt < w.max_attempts and w.kind <> 'mailbox'\n      and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)\n    order by w.kind = 'email', w.priority, w.run_at\n    for update skip locked limit 1\n)\nupdate work w\nset state = 'leased', lease_token = $1, lease_owner = $2,\n    lease_until = now() + make_interval(secs => $3), attempt = w.attempt + 1\nfrom next where w.id = next.id\nreturning w.id, w.kind, w.lane, w.job_id, w.mailbox_id, w.run_no, w.attempt, w.lease_token\n",
+  "query": "-- prepare claim_small(uuid, text, double precision, boolean)\n-- $1 token, $2 owner, $3 lease seconds, $4 also mail. Scans and mail only, so they never wait behind long mailboxes. Scans first: a person waits for them, and many mails can wait for one mail server.\nwith next as materialized (\n    select w.id from work w\n    where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))\n      and w.attempt < w.max_attempts and w.kind <> 'mailbox' and (w.kind <> 'email' or $4)\n      and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)\n    order by w.kind = 'email', w.priority, w.run_at\n    for update skip locked limit 1\n)\nupdate work w\nset state = 'leased', lease_token = $1, lease_owner = $2,\n    lease_until = now() + make_interval(secs => $3), attempt = w.attempt + 1\nfrom next where w.id = next.id\nreturning w.id, w.kind, w.lane, w.job_id, w.mailbox_id, w.run_no, w.attempt, w.lease_token\n",
   "describe": {
     "columns": [
       {
@@ -96,7 +96,8 @@
       "Left": [
         "Uuid",
         "Text",
-        "Float8"
+        "Float8",
+        "Bool"
       ]
     },
     "nullable": [
@@ -110,5 +111,5 @@
       true
     ]
   },
-  "hash": "77dfb43edf24bf4c7abc4f45923f435ee4aaa874121fd42e7d7b8c48d8659a35"
+  "hash": "a7cbaa1155c388e86c8f23561cb649c6968054f04cf9c55c4cc9adbc4fd9c38c"
 }

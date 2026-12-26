@@ -114,17 +114,24 @@ pub async fn claim(
     leased(claimed, token, since)
 }
 
-/// Scans and mail only, so they never wait behind long mailboxes.
+/// Scans, and mail with `also_mail`. So they never wait behind long mailboxes.
 pub async fn claim_small(
     pool: &PgPool,
     owner: &str,
     lease: Duration,
+    also_mail: bool,
 ) -> sqlx::Result<Option<Leased>> {
     let (token, since) = before_a_claim();
     let lease = lease.as_secs_f64();
-    let claimed = sqlx::query_file_as!(Claimed, "src/sql/claim_small.sql", token, owner, lease)
-        .fetch_optional(pool)
-        .await;
+    let file = sqlx::query_file_as!(
+        Claimed,
+        "src/sql/claim_small.sql",
+        token,
+        owner,
+        lease,
+        also_mail
+    );
+    let claimed = file.fetch_optional(pool).await;
     leased(claimed, token, since)
 }
 

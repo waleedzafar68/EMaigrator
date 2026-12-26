@@ -46,7 +46,8 @@ impl FakeSmtp {
     /// In every refusal. Must not be found anywhere else.
     pub const REFUSAL: &str = "refusal-canary-5507";
 
-    /// Plain text. One reply for each mail that arrives, then 250 for ever.
+    /// Plain text. One reply for each mail that arrives, then 250 for ever. 0: it takes the
+    /// mail and leaves without an answer.
     pub async fn start(replies: &[u16]) -> Self {
         Self::start_with(replies, FakeTls::Never).await
     }
@@ -87,7 +88,7 @@ impl FakeSmtp {
         self.ca_file.clone()
     }
 
-    /// Those that got 250, as they arrived.
+    /// Those that it took, as they arrived.
     pub fn mails(&self) -> Vec<String> {
         lock(&self.shared).mails.clone()
     }
@@ -169,6 +170,10 @@ where
                 }
                 let mut inner = lock(shared);
                 let code = inner.replies.pop_front().unwrap_or(250);
+                if code == 0 {
+                    inner.mails.push(mail);
+                    return Ok(None);
+                }
                 if code == 250 {
                     inner.mails.push(mail);
                     "250 taken\r\n".to_owned()

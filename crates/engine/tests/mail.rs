@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const A: (&str, &str) = ("a@old.example.com", "x@new.example.com");
+const B: (&str, &str) = ("b@old.example.com", "y@new.example.com");
 const PERSON: &str = "person@example.com";
 
 // The mailer
@@ -50,6 +51,7 @@ fn settings(port: u16) -> SmtpSettings {
 
 fn mail(to: &str) -> Mail {
     Mail {
+        id: "run-7".into(),
         to: account(to),
         subject: "Your WorkMail → Google migration failed".into(),
         text: "One\n.\nThree\n".into(),
@@ -68,6 +70,8 @@ const START: &str = "(start)";
 /// What a server does at one line of the client.
 enum Act {
     Say(&'static str),
+    /// After 20 seconds.
+    Late(&'static str),
     Leave,
     Nothing,
 }
@@ -89,8 +93,12 @@ async fn scripted(
                 let (mut stream, mut line) = (BufReader::new(tcp), START.to_owned());
                 loop {
                     said.lock().unwrap().push(line.trim_end().to_owned());
-                    match act(line.trim_end()) {
-                        Act::Say(text) => {
+                    let act = act(line.trim_end());
+                    if matches!(act, Act::Late(_)) {
+                        sleep(Duration::from_secs(20)).await;
+                    }
+                    match act {
+                        Act::Say(text) | Act::Late(text) => {
                             let sent = stream.write_all(format!("{text}\r\n").as_bytes()).await;
                             sent.unwrap();
                         }
@@ -146,6 +154,7 @@ async fn a_mail_arrives_as_it_was_written() {
     assert_eq!(
         names,
         [
+            "Auto-Submitted",
             "Content-Transfer-Encoding",
             "Content-Type",
             "Date",
@@ -156,6 +165,12 @@ async fn a_mail_arrives_as_it_was_written() {
             "To"
         ]
     );
+    for line in [
+        "Message-ID: <run-7@example.com>",
+        "Auto-Submitted: auto-generated",
+    ] {
+        assert!(head.lines().any(|found| found == line), "{head}");
+    }
     // The line with one dot is doubled on the way.
     assert_eq!(body, "One\r\n..\r\nThree\r\n.\r\n");
     let read = MessageParser::new().parse(raw.as_bytes()).unwrap();
@@ -181,6 +196,28 @@ fn base64_text(text: &str) -> String {
     String::from_utf8(STANDARD.decode(text).unwrap()).unwrap()
 }
 
+/// Some servers know no other way to sign in.
+#[tokio::test]
+async fn a_server_that_offers_only_login_gets_the_name_and_the_password() {
+    let (port, heard) = scripted(|line| match line {
+        "AUTH LOGIN" => Act::Say("334 VXNlcm5hbWU6"),
+        "dXNlcg==" => Act::Say("334 UGFzc3dvcmQ6"),
+        "cGFzc3dvcmQ=" => Act::Say("235 welcome"),
+        line if line.starts_with("EHLO") => Act::Say("250-hello\r\n250 AUTH LOGIN"),
+        line if line.starts_with("AUTH") => Act::Say("504 not this one"),
+        line => usual(line),
+    })
+    .await;
+    let settings = SmtpSettings {
+        username: Some("user".into()),
+        password: Some("password".into()),
+        ..settings(port)
+    };
+    send(&settings, PERSON).await.unwrap();
+    let heard = heard.lock().unwrap();
+    assert!(heard.contains(&"cGFzc3dvcmQ=".to_owned()), "{heard:?}");
+}
+
 #[tokio::test]
 async fn an_address_that_no_mail_can_have_reaches_no_server() {
     let server = FakeSmtp::start(&[]).await;
@@ -200,12 +237,26 @@ async fn an_address_that_no_mail_can_have_reaches_no_server() {
     assert_eq!(server.attempts(), 0);
     // Letters outside of ASCII: only for a server that says it can take them.
     send(&settings, "jürgen@bücher.example").await.unwrap();
-    assert!(
-        server
-            .commands()
-            .iter()
-            .any(|line| line.contains("jürgen@bücher.example"))
-    );
+    let commands = server.commands();
+    for line in [
+        "MAIL FROM:<noreply@example.com> SMTPUTF8 BODY=8BITMIME",
+        "RCPT TO:<jürgen@bücher.example>",
+    ] {
+        assert!(commands.iter().any(|said| said == line), "{commands:?}");
+    }
+    for (from, id) in [
+        ("a@bücher.example", "<run-7@xn--bcher-kva.example>"),
+        ("a@[192.0.2.1]", "<run-7@[192.0.2.1]>"),
+    ] {
+        let settings = SmtpSettings {
+            from: from.into(),
+            ..settings.clone()
+        };
+        send(&settings, PERSON).await.unwrap();
+        let mails = server.mails();
+        let line = format!("Message-ID: {id}\r\n");
+        assert!(mails.last().unwrap().contains(&line), "{mails:?}");
+    }
     let (port, heard) = scripted(usual).await;
     let refused = send(&self::settings(port), "jürgen@bücher.example").await;
     assert_eq!(refused.unwrap_err(), "smtp:unreachable");
@@ -224,7 +275,7 @@ async fn each_refusal_has_its_code_and_nothing_of_the_text() {
     let _caught = log.catch();
     let password = "password-canary-8812";
     // The place where the server refuses, how, and the code.
-    let cases: [(&str, Say, &str); 8] = [
+    let cases: [(&str, Say, &str); 11] = [
         (
             START,
             || Act::Say("554 no password-canary-8812"),
@@ -236,6 +287,8 @@ async fn each_refusal_has_its_code_and_nothing_of_the_text() {
             || Act::Say("535 no password-canary-8812"),
             "smtp:535",
         ),
+        ("AUTH", || Act::Leave, "smtp:sign-in"),
+        ("AUTH", || Act::Say("password-canary-8812"), "smtp:sign-in"),
         (
             "MAIL",
             || Act::Say("451-later\r\n451 password-canary-8812"),
@@ -247,8 +300,9 @@ async fn each_refusal_has_its_code_and_nothing_of_the_text() {
             "smtp:550",
         ),
         ("DATA", || Act::Leave, "smtp:unreachable"),
-        (".", || Act::Say("password-canary-8812"), "smtp:unreachable"),
-        (".", || Act::Leave, "smtp:unreachable"),
+        (".", || Act::Say("554 no password-canary-8812"), "smtp:554"),
+        (".", || Act::Say("password-canary-8812"), "smtp:no-answer"),
+        (".", || Act::Leave, "smtp:no-answer"),
     ];
     for (place, act, code) in cases {
         let (port, _) = scripted(move |line| {
@@ -319,10 +373,24 @@ async fn after_the_yes_of_the_server_nothing_counts() {
 /// The clock jumps to the next timer when nothing happens.
 #[tokio::test(start_paused = true)]
 async fn a_silent_server_is_left_after_30_seconds() {
-    for silent_at in [START, "EHLO", "AUTH", "."] {
-        let (port, _) = scripted(move |line| {
-            let silent = line.split(' ').next() == Some(silent_at);
-            if silent { Act::Nothing } else { usual(line) }
+    // Small jumps, or it would jump over the limit while a line is on the wire.
+    tokio::spawn(async {
+        loop {
+            sleep(Duration::from_millis(1)).await;
+        }
+    });
+    for (silent_at, code) in [
+        (START, "smtp:unreachable"),
+        ("EHLO", "smtp:unreachable"),
+        ("AUTH", "smtp:unreachable"),
+        ("DATA", "smtp:unreachable"),
+        (".", "smtp:no-answer"),
+    ] {
+        let (port, _) = scripted(move |line| match line.split(' ').next().unwrap() {
+            word if word == silent_at => Act::Nothing,
+            // The time before counts.
+            "RCPT" => Act::Late("250 ok"),
+            _ => usual(line),
         })
         .await;
         let settings = SmtpSettings {
@@ -332,7 +400,7 @@ async fn a_silent_server_is_left_after_30_seconds() {
         };
         let since = Instant::now();
         let refused = send(&settings, PERSON).await;
-        assert_eq!(refused.unwrap_err(), "smtp:unreachable", "{silent_at}");
+        assert_eq!(refused.unwrap_err(), code, "{silent_at}");
         assert!(
             since.elapsed() <= Duration::from_secs(31),
             "{silent_at}: {:?}",
@@ -395,7 +463,7 @@ async fn without_a_good_tls_connection_nothing_is_said() {
     ] {
         let server = FakeSmtp::start_with(&[], offered).await;
         let refused = send(&secret(wanted, server.port()), PERSON).await;
-        assert_eq!(refused.unwrap_err(), "smtp:unreachable");
+        assert_eq!(refused.unwrap_err(), "smtp:starttls");
         assert_eq!(server.attempts(), 1);
         assert_eq!(server.mails().len(), 0);
         assert!(
@@ -421,16 +489,25 @@ async fn without_a_good_tls_connection_nothing_is_said() {
                 ..secret(tls, server.port())
             };
             let refused = send(&settings, PERSON).await;
-            assert_eq!(refused.unwrap_err(), "smtp:unreachable", "{host}");
+            assert_eq!(refused.unwrap_err(), "smtp:starttls", "{host}");
         }
         assert_eq!(server.attempts(), 2);
         assert!(!server.commands().iter().any(is_private));
     }
+    // Nobody listens there, so the certificate is not the problem.
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    for tls in [SmtpTls::StartTls, SmtpTls::Implicit] {
+        let refused = send(&secret(tls, port), PERSON).await;
+        assert_eq!(refused.unwrap_err(), "smtp:unreachable");
+    }
     // Offered, and then it fails.
     let cases: [(Say, &str); 3] = [
         (|| Act::Say("454 not now"), "smtp:454"),
-        (|| Act::Say("220 go on\r\n250 no TLS"), "smtp:unreachable"),
-        (|| Act::Leave, "smtp:unreachable"),
+        (|| Act::Say("220 go on\r\n250 no TLS"), "smtp:starttls"),
+        (|| Act::Leave, "smtp:starttls"),
     ];
     for (act, code) in cases {
         let (port, heard) = scripted(move |line| match line {
@@ -565,7 +642,7 @@ const QUICK: Timing = Timing {
 fn engine(
     db: &Db,
     fake: &Arc<Fake>,
-    post: Option<Arc<Post>>,
+    mailer: Option<Arc<impl Mailer + 'static>>,
     max_mailboxes: usize,
     timing: Timing,
 ) -> Arc<Engine> {
@@ -576,7 +653,7 @@ fn engine(
     Engine::with_timing(
         db.store.clone(),
         fake.clone(),
-        post.map(|post| post as Arc<dyn Mailer>),
+        mailer.map(|mailer| mailer as Arc<dyn Mailer>),
         settings,
         RetentionSettings::default(),
         "http://localhost:8080".into(),
@@ -634,11 +711,234 @@ async fn g56_a_silent_mail_server_takes_no_place_of_a_mailbox() {
     let stop = CancellationToken::new();
     let engine = engine(&db, &fake, Some(post.clone()), 1, Timing::default());
     let run = tokio::spawn(engine.run(stop));
-    until("two mails on their way", async || post.count() == 2).await;
+    until("a mail on its way", async || post.count() == 1).await;
     let job = approved(&db, &[A]).await;
     assert_eq!(finished(&db, job).await, JobStatus::Completed);
+    assert_eq!(post.count(), 1);
+    run.abort();
+}
+
+#[tokio::test]
+async fn g56_a_silent_mail_server_does_not_hold_up_a_scan() {
+    let (db, fake) = (db().await, Fake::new());
+    for (account, _) in [A, B] {
+        fake.put(account, &["Inbox"], vec![msg(1)]);
+    }
+    let block = fake.block("open Inbox 1");
+    approved(&db, &[A]).await;
+    let post = Post::new(None);
+    let engine = engine(&db, &fake, Some(post.clone()), 1, Timing::default());
+    let run = tokio::spawn(engine.run(CancellationToken::new()));
+    block.reached().await;
+    ended(&db, 2).await;
+    until("a mail on its way", async || post.count() == 1).await;
+    let job = ready(&db, &[B]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    until("the end of the scan", async || {
+        db.store.job(db.me, job).await.unwrap().status == JobStatus::AwaitingApproval
+    })
+    .await;
+    assert_eq!(post.count(), 1);
+    run.abort();
+}
+
+/// The next one goes out when the first has ended, not at the next look at the queue.
+#[tokio::test]
+async fn mails_go_out_one_after_another() {
+    let (db, fake) = (db().await, Fake::new());
+    ended(&db, 3).await;
+    let post = Post::new(None);
+    let timing = Timing {
+        poll: Duration::from_hours(1),
+        ..QUICK
+    };
+    let engine = engine(&db, &fake, Some(post.clone()), 1, timing);
+    let run = tokio::spawn(engine.run(CancellationToken::new()));
+    for sent in 1..=3 {
+        until("the next mail", async || post.count() == sent).await;
+        post.go.notify_one();
+    }
+    until("three mails", async || count(&db, SENT).await == 3).await;
+    run.abort();
+}
+
+/// Neither for the service nor for the command line. The next start sends the mail at once.
+#[tokio::test]
+async fn g56_a_stop_does_not_wait_for_a_mail_server() {
+    let stopped = async |alone: bool| {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(A.0, &["Inbox"], vec![msg(1)]);
+        let job = approved(&db, &[A]).await;
+        started_by_person(&db, job).await;
+        // Without the limit of the mail the stop would wait for an hour.
+        let timing = Timing {
+            shutdown: Duration::from_hours(1),
+            unit_waits: [Duration::from_hours(1); 4],
+            ..QUICK
+        };
+        let (post, stop) = (Post::new(None), CancellationToken::new());
+        let first = engine(&db, &fake, Some(post.clone()), 1, timing);
+        let run = async {
+            if alone {
+                let ended = first.run_job(job, stop.clone()).await.unwrap();
+                assert_eq!(ended, JobStatus::Completed);
+            } else {
+                first.run(stop.clone()).await.unwrap();
+            }
+        };
+        let act = async {
+            until("a mail on its way", async || post.count() == 1).await;
+            stop.cancel();
+        };
+        let ended = timeout(Duration::from_mins(2), async { tokio::join!(run, act) }).await;
+        assert!(ended.is_ok(), "the stop waits, alone: {alone}");
+        let back =
+            "select count(*) from work where kind = 'email' and state = 'ready' and attempt = 0
+            and last_error is null and run_at <= now()";
+        assert_eq!(count(&db, back).await, 1, "alone: {alone}");
+        assert_eq!(count(&db, SENT).await, 0);
+
+        let post = Post::new(Some(Ok(())));
+        let next = engine(&db, &fake, Some(post.clone()), 1, timing);
+        let run = tokio::spawn(next.run(CancellationToken::new()));
+        until("the mail", async || count(&db, SENT).await == 1).await;
+        assert_eq!(post.count(), 1);
+        run.abort();
+    };
+    tokio::join!(stopped(false), stopped(true));
+}
+
+/// Says yes a moment after the stop.
+struct AfterStop(CancellationToken, Notify);
+
+#[async_trait]
+impl Mailer for AfterStop {
+    async fn send(&self, _: Mail) -> Result<(), MailError> {
+        self.1.notify_one();
+        self.0.cancelled().await;
+        sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_mail_that_is_taken_right_after_a_stop_is_noted() {
+    let (db, fake) = (db().await, Fake::new());
+    ended(&db, 1).await;
+    let stop = CancellationToken::new();
+    let mailer = Arc::new(AfterStop(stop.clone(), Notify::new()));
+    let run = tokio::spawn(engine(&db, &fake, Some(mailer.clone()), 1, QUICK).run(stop.clone()));
+    mailer.1.notified().await;
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(count(&db, SENT).await, 1);
+    assert_eq!(count(&db, DONE).await, 1);
+}
+
+/// It may have arrived. So there is one more try, and only when nothing was tried before.
+#[tokio::test]
+async fn a_mail_without_an_answer_is_tried_twice_at_most() {
+    for (tried_before, mails) in [(0, 2), (1, 1)] {
+        let log = Log::default();
+        let _caught = log.catch();
+        let (db, fake) = (db().await, Fake::new());
+        ended(&db, 1).await;
+        sqlx::query("update work set attempt = $1")
+            .bind(tried_before)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let post = Post::new(Some(Err("smtp:no-answer")));
+        let stop = CancellationToken::new();
+        let run = tokio::spawn(engine(&db, &fake, Some(post.clone()), 1, QUICK).run(stop.clone()));
+        until("the end of the mail", async || {
+            count(
+                &db,
+                "select count(*) from work where state in ('done', 'dead')",
+            )
+            .await
+                == 1
+        })
+        .await;
+        stop.cancel();
+        run.await.unwrap().unwrap();
+        assert_eq!(count(&db, SENT).await, 0);
+        let sent = post.mails.lock().unwrap();
+        assert_eq!(sent.len(), mails);
+        assert_eq!(sent[0].id, sent[mails - 1].id);
+        let text = log.text();
+        assert_eq!(text.matches("smtp:no-answer").count(), mails, "{text}");
+        assert_eq!(text.matches("given_up=true").count(), 1, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn the_first_retry_comes_after_the_first_wait() {
+    let (db, fake) = (db().await, Fake::new());
+    ended(&db, 1).await;
+    let post = Post::new(Some(Err("smtp:451")));
+    let hour = Duration::from_hours(1);
+    let timing = Timing {
+        unit_waits: [Duration::from_millis(1), hour, hour, hour],
+        ..QUICK
+    };
+    let engine = engine(&db, &fake, Some(post.clone()), 1, timing);
+    let run = tokio::spawn(engine.run(CancellationToken::new()));
+    until("the second wait", async || {
+        let waits = "select count(*) from work where attempt = 2 and run_at > now() + interval '50 minutes'";
+        count(&db, waits).await == 1
+    })
+    .await;
     assert_eq!(post.count(), 2);
     run.abort();
+}
+
+async fn started_by_person(db: &Db, job: Uuid) {
+    let user = "with u as (insert into users (id, tenant_id, email, password_hash)
+             values (gen_random_uuid(), $1, $2, '-')
+             on conflict (email) do update set email = excluded.email returning id)
+         update jobs set created_by = u.id from u where jobs.id = $3";
+    let user = sqlx::query(user).bind(db.tenant.get()).bind(PERSON);
+    user.bind(job).execute(&db.pool).await.unwrap();
+}
+
+/// The person must not think that all of them were copied.
+#[tokio::test]
+async fn a_mail_says_how_many_mailboxes_are_not_finished() {
+    let (one, two, refused) = (&[B][..], &[A, B][..], "source b@old.example.com");
+    let cases = [
+        (two, false, "Partly done", "1 of 2", 1),
+        (one, false, "Failed", "1 of 1", 0),
+        (two, true, "Cancelled", "2 of 2", 0),
+    ];
+    for (pairs, cancelled, status, unfinished, copied) in cases {
+        let (db, fake) = (db().await, Fake::new());
+        for (account, _) in [A, B] {
+            fake.put(account, &["Inbox"], vec![msg(1)]);
+        }
+        let error = MailError {
+            class: ErrorClass::Fatal,
+            code: ErrorCode::new("imap:auth-failed"),
+        };
+        fake.fail(refused, usize::MAX, error);
+        let job = approved(&db, pairs).await;
+        started_by_person(&db, job).await;
+        if cancelled {
+            db.store.cancel(db.me, job).await.unwrap();
+        }
+        let post = Post::new(Some(Ok(())));
+        let engine = engine(&db, &fake, Some(post.clone()), 1, QUICK);
+        let run = tokio::spawn(engine.run(CancellationToken::new()));
+        until("the mail", async || post.count() == 1).await;
+        run.abort();
+        let text = post.mails.lock().unwrap()[0].text.clone();
+        let expected = format!(
+            "Your migration from IMAP to Microsoft 365 has ended.\n\nStatus: {status}\n\
+             Mailboxes not finished: {unfinished}\nCopied: {copied}\nAlready there: 0\nFailed: 0\n\n\
+             Results and report: http://localhost:8080/migrations/{job}/results\n"
+        );
+        assert_eq!(text, expected);
+    }
 }
 
 #[tokio::test]
@@ -647,12 +947,17 @@ async fn a_scan_does_not_wait_behind_the_mails() {
     ended(&db, 3).await;
     let job = ready(&db, &[A]).await;
     db.store.start_preflight(db.me, job).await.unwrap();
-    let mut kinds = Vec::new();
-    while let Some(leased) = queue::claim_small(&db.pool, "a", LEASE).await.unwrap() {
-        kinds.push(leased.kind);
-    }
+    let claim = async |also_mail| {
+        let claimed = queue::claim_small(&db.pool, "a", LEASE, also_mail).await;
+        claimed.unwrap().map(|leased| leased.kind)
+    };
     let [scan, mail] = [queue::Kind::Preflight, queue::Kind::Email];
-    assert_eq!(kinds, [scan, mail, mail, mail]);
+    assert_eq!(claim(true).await, Some(scan));
+    assert_eq!(claim(false).await, None);
+    for _ in 0..3 {
+        assert_eq!(claim(true).await, Some(mail));
+    }
+    assert_eq!(claim(true).await, None);
 }
 
 #[tokio::test]
@@ -780,11 +1085,7 @@ async fn a_run_of_one_job_tries_its_mail_once() {
         // Somebody else's mail is not touched.
         ended(&db, 1).await;
         let job = approved(&db, &[A]).await;
-        sqlx::query("update jobs set created_by = (select id from users) where id = $1")
-            .bind(job)
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        started_by_person(&db, job).await;
         let post = Post::new(Some(answer));
         let timing = Timing {
             unit_waits: [Duration::from_hours(1); 4],
@@ -805,7 +1106,7 @@ async fn without_a_mail_server_the_log_says_so_once() {
     let (db, fake) = (db().await, Fake::new());
     ended(&db, 3).await;
     let stop = CancellationToken::new();
-    let run = tokio::spawn(engine(&db, &fake, None, 8, QUICK).run(stop.clone()));
+    let run = tokio::spawn(engine(&db, &fake, None::<Arc<Post>>, 8, QUICK).run(stop.clone()));
     until("three items", async || count(&db, DONE).await == 3).await;
     assert_eq!(count(&db, SENT).await, 0);
     stop.cancel();

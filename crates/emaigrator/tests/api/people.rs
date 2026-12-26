@@ -148,6 +148,7 @@ impl TestApp {
             .request_reset(&account(ADMIN))
             .await
             .unwrap()
+            .map(|(_, code)| code)
     }
 
     async fn sql(&self, statement: &str) {
@@ -1180,7 +1181,7 @@ async fn o22_a_reset_link_works_once_and_ends_every_session() {
     let body = json!({ "code": join, "email": second, "password": PASSWORD });
     app.post(&other, "register", body).await.is(201);
     let own = app.state.store.request_reset(&account(second)).await;
-    let own = own.unwrap().unwrap();
+    let (_, own) = own.unwrap().unwrap();
     app.sql("insert into auth_attempts values ('account:other', now(), 5, now() + interval '15 minutes')")
         .await;
 
@@ -1316,7 +1317,8 @@ async fn reset_codes_are_few_and_end_together() {
         held.commit().await.unwrap();
     };
     let (made, ()) = tokio::join!(asking, done);
-    let mut codes: Vec<_> = made.into_iter().filter_map(Result::unwrap).collect();
+    let made = made.into_iter().filter_map(Result::unwrap);
+    let mut codes: Vec<_> = made.map(|(_, code)| code).collect();
     assert_eq!(codes.len(), 1);
     for _ in 0..2 {
         codes.push(app.reset_code().await.unwrap());
@@ -1337,6 +1339,23 @@ async fn reset_codes_are_few_and_end_together() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_reset_code_makes_room_for_the_next_one() {
+    let app = TestApp::start().await;
+    app.admin().await;
+    let (good, lost) = (app.reset_code().await.unwrap(), app.reset_code().await);
+    let (store, lost) = (&app.state.store, lost.unwrap());
+    let ask = async || store.request_reset(&account(ADMIN)).await.unwrap();
+    assert!(ask().await.is_none());
+    store.forget_reset(&lost).await.unwrap();
+    app.reset(lost.expose_secret(), NEXT)
+        .await
+        .refused(404, "NOT_FOUND");
+    // The minute counts from the one before, which was made 2 minutes ago.
+    assert!(ask().await.is_some());
+    app.reset(good.expose_secret(), NEXT).await.is(204);
 }
 
 #[tokio::test(flavor = "multi_thread")]

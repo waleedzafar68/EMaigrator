@@ -473,7 +473,7 @@ async fn a_new_password_and_signing_out_end_the_streams() {
     streams[0].data("session-expired").await;
     let account = Account::parse(ADMIN).unwrap();
     let code = app.state.store.request_reset(&account).await.unwrap();
-    let code = code.unwrap();
+    let (_, code) = code.unwrap();
     let password = Uuid::now_v7();
     post(
         "reset",

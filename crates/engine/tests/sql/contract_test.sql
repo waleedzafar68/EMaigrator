@@ -134,9 +134,11 @@ select pg_temp.ok(:'l_exists', 'a run of one job waits for the first try of its 
 execute claim(:B, 'w2', 60, null) \gset n_
 select pg_temp.ok(:'n_kind' = 'mailbox', 'the place of a mailbox takes no mail');
 update work set state = 'ready', lease_token = null, lease_until = null, lease_owner = null, attempt = 0 where lane = 'probe';
-execute claim_small(:A, 'w1', 60) \gset m_
+execute claim_small(:A, 'w1', 60, false);
+select pg_temp.ok(:ROW_COUNT = 0, 'claim_small leaves the mail when it is told to');
+execute claim_small(:A, 'w1', 60, true) \gset m_
 select pg_temp.ok(:'m_kind' = 'email', 'claim_small takes the mail and leaves the mailbox');
-execute claim_small(:B, 'w1', 60);
+execute claim_small(:B, 'w1', 60, true);
 select pg_temp.ok(:ROW_COUNT = 0, 'claim_small never takes a mailbox');
 delete from work where lane = 'probe';
 

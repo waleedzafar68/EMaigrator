@@ -10,7 +10,7 @@ use std::{
 };
 
 use emaigrator::settings::load_from;
-use emaigrator_core::Settings;
+use emaigrator_core::{Settings, SmtpTls};
 use secrecy::ExposeSecret;
 
 const BASE: &str =
@@ -443,6 +443,64 @@ fn every_public_url_that_loads_can_be_trusted() {
         ),
         ["public_url: is not a valid address"]
     );
+}
+
+const MAIL: &str = "[smtp]\nport = 587\nfrom = \"a@example.com\"\n";
+
+#[test]
+fn a_mail_server_without_tls_must_be_asked_for() {
+    let smtp = loads(&format!("{BASE}{MAIL}host = \"smtp.example.com\"\n"), &[]).smtp;
+    assert_eq!(smtp.unwrap().tls, SmtpTls::StartTls);
+}
+
+#[test]
+fn a_mail_server_name_that_cannot_work_stops_the_start() {
+    const HOST: &str = "EMAIGRATOR_SMTP__HOST";
+    let long = "a".repeat(64);
+    let bad = [
+        "  ",
+        "mail hunter2.example.com",
+        "smtp://hunter2.example.com",
+        "hunter2.example.com:587",
+        "hunter2.example.com/",
+        "hunter2@example.com",
+        "hunter2.example.com\n",
+        "hunter2\"b.example.com",
+        "hunter2..example.com",
+        "-hunter2.example.com",
+        ".",
+        "[::1]",
+        "1.2.3.4.5",
+        &long,
+    ];
+    let problem = "smtp.host: must be only a name or an IP address, such as smtp.example.com or 2001:db8::1; the port goes into smtp.port";
+    for host in bad {
+        let by_env = refused(&format!("{BASE}{MAIL}"), &[(HOST, host)]);
+        assert_eq!(by_env, [problem], "{host:?}");
+        // The escapes of Rust and TOML are the same for what stands here.
+        let by_file = refused(&format!("{BASE}{MAIL}host = {host:?}\n"), &[]);
+        assert_eq!(by_file, [problem], "{host:?}");
+    }
+    let empty = refused(&format!("{BASE}{MAIL}host = \"\"\n"), &[]);
+    assert_eq!(empty, [problem]);
+    for (host, stored) in [
+        ("smtp.example.com", "smtp.example.com"),
+        ("SMTP", "smtp"),
+        ("mail_relay-1.lan", "mail_relay-1.lan"),
+        ("bücher.example", "xn--bcher-kva.example"),
+        ("192.0.2.1", "192.0.2.1"),
+        ("2001:db8::1", "2001:db8::1"),
+    ] {
+        let smtp = loads(&format!("{BASE}{MAIL}"), &[(HOST, host)]).smtp;
+        assert_eq!(smtp.unwrap().host, stored);
+    }
+
+    let good = format!("{BASE}{MAIL}host = \"smtp.example.com\"\n");
+    let by_env = refused(&good, &[("EMAIGRATOR_SMTP__PORT", "0")]);
+    let by_file = refused(&good.replace("587", "0"), &[]);
+    for problems in [by_env, by_file] {
+        assert_eq!(problems, ["smtp.port: must be 1 or more"]);
+    }
 }
 
 #[test]

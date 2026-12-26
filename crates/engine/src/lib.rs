@@ -27,7 +27,7 @@ pub use control::{BadAnswers, Resolution, check_answers};
 pub use draft::{NewConnection, Pair, Scope};
 pub use events::{Event, JobProgress};
 pub use jobs::{Counts, Job, Mailbox};
-pub use mail::{Mail, Mailer, smtp_mailer};
+pub use mail::{Mail, Mailer, NO_ANSWER, smtp_mailer};
 pub use people::{LoginError, SessionToken, User, password_problem};
 pub use results::{AuditFilter, AuditRow};
 #[doc(hidden)]

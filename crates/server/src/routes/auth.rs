@@ -13,11 +13,14 @@ use axum::{
 };
 use axum_extra::extract::cookie::CookieJar;
 use emaigrator_core::Account;
-use emaigrator_engine::{LoginError, Mail, StoreError, User, password_problem, sql_state};
+use emaigrator_engine::{
+    LoginError, Mail, NO_ANSWER, StoreError, User, password_problem, sql_state,
+};
 use ipnet::IpNet;
 use secrecy::{ExposeSecret, SecretString};
 use time::{Duration, OffsetDateTime};
 use tokio::time::timeout;
+use uuid::Uuid;
 
 use crate::{
     AppState,
@@ -167,7 +170,7 @@ pub(crate) async fn reset_request(
     let email = email(&body.email)?;
     tokio::spawn(async move {
         match timeout(ANSWER_TIME, app.store.request_reset(&email)).await {
-            Ok(Ok(Some(code))) => give_out(&app, email, &code).await,
+            Ok(Ok(Some((stored, code)))) => give_out(&app, stored, &code).await,
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
                 tracing::error!(code = sql_state(&error), "no reset link: {error}");
@@ -182,14 +185,15 @@ pub(crate) async fn reset_request(
 /// is for the person who runs the server: on standard error and never in a span, so no trace export has it. Whoever
 /// collects the output of the container gets it too.
 async fn give_out(app: &AppState, to: Account, code: &SecretString) {
-    let (url, code) = (&app.settings.public_url, code.expose_secret());
-    let link = format!("{url}/reset#code={code}");
+    let (url, secret) = (&app.settings.public_url, code.expose_secret());
+    let link = format!("{url}/reset#code={secret}");
     let Some(mailer) = &app.mailer else {
         // Nobody is left to tell when it cannot be written.
         let _ = writeln!(stderr(), "Reset link: {link}");
         return;
     };
     let mail = Mail {
+        id: Uuid::now_v7().to_string(),
         to,
         subject: "Reset your EMaigrator password".to_owned(),
         text: format!(
@@ -198,6 +202,13 @@ async fn give_out(app: &AppState, to: Account, code: &SecretString) {
         ),
     };
     if let Err(error) = mailer.send(mail).await {
+        // Without an answer it may have arrived, and its link must work.
+        if error.code.as_str() != NO_ANSWER {
+            let forgotten = timeout(ANSWER_TIME, app.store.forget_reset(code)).await;
+            if !matches!(forgotten, Ok(Ok(()))) {
+                tracing::warn!("the code of a mail that was not sent counts until it ends");
+            }
+        }
         tracing::error!(code = %error.code, "no reset link: the mail was not sent");
     }
 }

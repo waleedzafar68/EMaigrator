@@ -283,14 +283,14 @@ async fn wrk_new_18_a_second_run_sends_a_second_mail() {
 async fn api_new_2_counts_are_for_the_whole_job() {
     let server = FakeSmtp::start(&[]).await;
     let desk = Desk::start(server.port(), SmtpTls::None).await;
-    let job = desk.over("Partial", &[[5, 2, 0], [3, 0, 1]]).await;
+    let job = desk.over("Partial", &[[5, 2, 2], [3, 0, 1]]).await;
     desk.mail_is_over(job).await;
     let (_, subject, text) = read(&server.mails()[0]);
     assert_eq!(
         subject,
         "Your IMAP → Microsoft 365 migration needs your decision"
     );
-    let expected = desk.text(job, "IMAP", "Microsoft 365", "Partly done", [8, 2, 1]);
+    let expected = desk.text(job, "IMAP", "Microsoft 365", "Partly done", [8, 2, 3]);
     assert_eq!(text, expected);
 }
 
@@ -316,6 +316,22 @@ async fn each_end_and_each_provider_has_its_words() {
         assert_eq!(subject, format!("Your Google → Google migration {end}"));
         assert_eq!(text, desk.text(job, "Google", "Google", word, [4, 0, 0]));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_source_is_called_workmail() {
+    let server = FakeSmtp::start(&[]).await;
+    let desk = Desk::start(server.port(), SmtpTls::None).await;
+    let job = desk.app.job_ready_to_scan(&desk.client).await;
+    desk.sql(
+        "update connections set settings = settings || '{\"kind\": \"workMail\"}' where side = 'from';
+         update jobs set to_provider = 'imap'; delete from mailboxes",
+    )
+    .await;
+    desk.over_again(job, "Completed", &[[1, 0, 0]]).await;
+    desk.mail_is_over(job).await;
+    let (_, subject, _) = read(&server.mails()[0]);
+    assert_eq!(subject, "Your WorkMail → IMAP migration is complete");
 }
 
 /// The counts of the first run are gone, and the second one sends its own.
@@ -372,7 +388,7 @@ async fn starttls_is_never_skipped() {
     let desk = Desk::start(server.port(), SmtpTls::StartTls).await;
     let job = desk.over("Completed", &[[1, 0, 0]]).await;
     let error = "select last_error from work where job_id = $job and kind = 'email'";
-    desk.until(job, error, "smtp:unreachable").await;
+    desk.until(job, error, "smtp:starttls").await;
     assert_eq!(server.mails().len(), 0);
     assert_eq!(desk.value(job, SENT).await, "");
 }
@@ -404,8 +420,10 @@ async fn reset_link_goes_by_mail_when_smtp_is_set() {
     // The first request came before, and its work would be done by now.
     assert_eq!(server.attempts(), 1);
     let (to, subject, text) = read(&server.mails()[0]);
-    assert_eq!(to.to_lowercase(), ADMIN);
+    // As stored, not as typed.
+    assert_eq!(to, ADMIN);
     assert_eq!(subject, "Reset your EMaigrator password");
+    assert!(text.contains("within one hour"), "{text}");
     let start = format!("{}/reset#code=", desk.app.url);
     let link = text.lines().find_map(|line| line.strip_prefix(&start));
     let body = json!({ "code": link.unwrap(), "password": "another battery staple" });
@@ -431,7 +449,7 @@ async fn a_silent_mail_server_does_not_show_who_has_an_account() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_served_program_with_a_mail_server_logs_no_reset_link() {
-    let smtp = FakeSmtp::start(&[550]).await;
+    let smtp = FakeSmtp::start(&[550, 0]).await;
     let smtp_port = smtp.port().to_string();
     let pool = database().await;
     let env = [
@@ -467,17 +485,17 @@ async fn a_served_program_with_a_mail_server_logs_no_reset_link() {
     let ask = json!({ "email": ADMIN });
     assert_eq!(post("reset-request", ask.clone()).await, 202);
     until("the refusal", &|| server.text().contains("smtp:550")).await;
-    // One code a minute.
-    let older = "update one_time_codes set created_at = created_at - interval '2 minutes'";
-    sqlx::raw_sql(older).execute(&pool).await.unwrap();
+    // The link that nobody got does not count. The next one is taken without an answer, so it may have arrived.
     assert_eq!(post("reset-request", ask).await, 202);
-    until("the mail", &|| !smtp.mails().is_empty()).await;
+    until("no answer", &|| server.text().contains("smtp:no-answer")).await;
     let (_, _, mail) = read(&smtp.mails()[0]);
     let code = mail.split_once("#code=").unwrap().1.lines().next().unwrap();
     let log = server.text();
     for private in ["Reset link", "reset#code", code, ADMIN, FakeSmtp::REFUSAL] {
         assert!(!log.contains(private), "{private}: {log}");
     }
+    let body = json!({ "code": code, "password": "another battery staple" });
+    assert_eq!(post("reset", body).await, 204);
 }
 
 /// Before the database is asked for: there is none.
@@ -498,6 +516,16 @@ fn a_mail_setting_that_cannot_work_stops_the_start() {
     assert!(ended.err.contains("smtp.from: "), "{}", ended.err);
     assert!(!ended.err.contains("sender-canary"), "{}", ended.err);
     env[5].1 = FROM;
+    for (place, key, value) in [
+        (3, "smtp.host: ", "smtp://host-canary"),
+        (4, "smtp.port: ", "0"),
+    ] {
+        let mut env = env;
+        env[place].1 = value;
+        let ended = program(&std::env::temp_dir(), &["serve"], &env).exits(7);
+        assert!(ended.err.contains(key), "{}", ended.err);
+        assert!(!ended.err.contains("host-canary"), "{}", ended.err);
+    }
     let ended = program(&std::env::temp_dir(), &["serve"], &env).exits(7);
     std::fs::remove_file(&file).unwrap();
     let expected = "ERROR: smtp.extra_ca_file: cannot be read as a file of certificates\n";

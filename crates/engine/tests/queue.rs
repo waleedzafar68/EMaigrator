@@ -489,7 +489,7 @@ async fn small_work_has_its_own_claim() {
         .await
         .unwrap();
 
-    let small = || queue::claim_small(pool, "a", LEASE);
+    let small = || queue::claim_small(pool, "a", LEASE, true);
     let mail = small().await.unwrap().unwrap();
     assert_eq!(
         (mail.kind, mail.mailbox, mail.attempt),
