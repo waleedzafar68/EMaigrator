@@ -1,6 +1,6 @@
 //! The mail that tells a user about the end of a run, and the way to the mail server.
 
-use std::{sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use emaigrator_core::{Account, ErrorClass, ErrorCode, MailError, SmtpSettings, SmtpTls};
@@ -10,7 +10,7 @@ use lettre::{
     transport::smtp::{
         Error,
         authentication::{Credentials, DEFAULT_MECHANISMS},
-        client::{AsyncSmtpConnection, Tls, TlsParameters},
+        client::{AsyncSmtpConnection, Certificate, Tls, TlsParameters},
         extension::ClientId,
     },
 };
@@ -64,9 +64,26 @@ pub fn smtp_mailer(settings: &SmtpSettings) -> Result<Arc<dyn Mailer>, SecretErr
             ));
         }
     };
+    let bad_file = || refuse("smtp.extra_ca_file: cannot be read as a file of certificates");
+    let authorities = match &settings.extra_ca_file {
+        Some(file) => {
+            let pem = fs::read(file).map_err(|_| bad_file())?;
+            Some(Certificate::from_pem(&pem).map_err(|_| bad_file())?)
+        }
+        None => None,
+    };
+    // Trusts what the computer trusts, and the authorities of the file.
     let parameters = || {
-        TlsParameters::new(settings.host.clone())
-            .map_err(|_| refuse("smtp.tls: this computer cannot set it up"))
+        let builder = TlsParameters::builder(settings.host.clone());
+        match authorities {
+            Some(more) => builder
+                .add_root_certificate(more)
+                .build()
+                .map_err(|_| bad_file()),
+            None => builder
+                .build()
+                .map_err(|_| refuse("smtp.tls: this computer cannot set it up")),
+        }
     };
     let tls = match settings.tls {
         SmtpTls::None => Tls::None,

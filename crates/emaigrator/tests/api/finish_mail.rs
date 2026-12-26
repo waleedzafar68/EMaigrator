@@ -34,6 +34,7 @@ fn smtp(port: u16, tls: SmtpTls) -> SmtpSettings {
         username: None,
         password: None,
         from: FROM.into(),
+        extra_ca_file: None,
     }
 }
 
@@ -481,16 +482,24 @@ async fn a_served_program_with_a_mail_server_logs_no_reset_link() {
 
 /// Before the database is asked for: there is none.
 #[test]
-fn a_bad_sender_address_stops_the_start() {
-    let env = [
+fn a_mail_setting_that_cannot_work_stops_the_start() {
+    let file = std::env::temp_dir().join(format!("emaigrator-no-ca-{}.pem", Uuid::now_v7()));
+    std::fs::write(&file, "file-canary").unwrap();
+    let mut env = [
         ("EMAIGRATOR_LISTEN", "127.0.0.1:0"),
         ("EMAIGRATOR_DATABASE__URL", "postgres://localhost:1/none"),
         ("EMAIGRATOR_SECRETS__MASTER_KEY", TEST_KEY),
         ("EMAIGRATOR_SMTP__HOST", "localhost"),
         ("EMAIGRATOR_SMTP__PORT", "25"),
         ("EMAIGRATOR_SMTP__FROM", "sender-canary"),
+        ("EMAIGRATOR_SMTP__EXTRA_CA_FILE", file.to_str().unwrap()),
     ];
     let ended = program(&std::env::temp_dir(), &["serve"], &env).exits(7);
     assert!(ended.err.contains("smtp.from: "), "{}", ended.err);
     assert!(!ended.err.contains("sender-canary"), "{}", ended.err);
+    env[5].1 = FROM;
+    let ended = program(&std::env::temp_dir(), &["serve"], &env).exits(7);
+    std::fs::remove_file(&file).unwrap();
+    let expected = "ERROR: smtp.extra_ca_file: cannot be read as a file of certificates\n";
+    assert_eq!(ended.err, expected);
 }

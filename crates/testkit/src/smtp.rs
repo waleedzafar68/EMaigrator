@@ -1,8 +1,9 @@
-//! A mail server that takes mail in plain text, or with TLS that nobody trusts.
+//! A mail server that takes mail in plain text, or with TLS from an authority of its own.
 
 use std::{
     collections::VecDeque,
     io,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -18,6 +19,7 @@ use crate::imap::{certificate, listen};
 pub struct FakeSmtp {
     port: u16,
     shared: Arc<Mutex<Inner>>,
+    ca_file: PathBuf,
 }
 
 #[derive(Default)]
@@ -53,7 +55,7 @@ impl FakeSmtp {
     /// When this computer has no free port.
     #[expect(clippy::expect_used, reason = "a test helper")]
     pub async fn start_with(replies: &[u16], tls: FakeTls) -> Self {
-        let (_, config) = certificate().expect("a certificate");
+        let (ca_file, config) = certificate().expect("a certificate");
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let (listener, port) = listen().await;
         let shared = Arc::new(Mutex::new(Inner {
@@ -69,11 +71,20 @@ impl FakeSmtp {
                 tokio::spawn(async move { serve(&shared, &acceptor, tcp, tls).await.ok() });
             }
         });
-        Self { port, shared }
+        Self {
+            port,
+            shared,
+            ca_file,
+        }
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The certificate of the test authority, for `smtp.extra_ca_file`. Gone with the server.
+    pub fn ca_file(&self) -> PathBuf {
+        self.ca_file.clone()
     }
 
     /// Those that got 250, as they arrived.
@@ -89,6 +100,12 @@ impl FakeSmtp {
     /// Connections.
     pub fn attempts(&self) -> usize {
         lock(&self.shared).attempts
+    }
+}
+
+impl Drop for FakeSmtp {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.ca_file).ok();
     }
 }
 

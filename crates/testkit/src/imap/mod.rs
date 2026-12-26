@@ -153,8 +153,8 @@ fn matches(pattern: &str, line: &str) -> bool {
             && matches!(line.as_bytes().get(pattern.len()), None | Some(b' '))
 }
 
-/// A test authority and a certificate of it for `localhost`, made anew for each server.
-pub(crate) fn certificate() -> Result<(String, ServerConfig), Box<dyn std::error::Error>> {
+/// The file of a test authority and a certificate of it for `localhost`, made anew for each server.
+pub(crate) fn certificate() -> Result<(PathBuf, ServerConfig), Box<dyn std::error::Error>> {
     // Short, because macOS refuses a certificate that is valid for years.
     let valid = |mut params: CertificateParams, name: &str| {
         params.not_before = OffsetDateTime::now_utc() - Duration::days(1);
@@ -181,7 +181,9 @@ pub(crate) fn certificate() -> Result<(String, ServerConfig), Box<dyn std::error
             vec![leaf.der().clone()],
             PrivateKeyDer::Pkcs8(key.serialize_der().into()),
         )?;
-    Ok((ca.pem(), config))
+    let ca_file = std::env::temp_dir().join(format!("emaigrator-ca-{}.pem", Uuid::now_v7()));
+    std::fs::write(&ca_file, ca.pem())?;
+    Ok((ca_file, config))
 }
 
 pub(crate) async fn listen() -> (TcpListener, u16) {
@@ -195,12 +197,7 @@ pub(crate) async fn listen() -> (TcpListener, u16) {
 
 impl FakeImap {
     pub async fn start(separator: char) -> Self {
-        let (ca, config) = sure(certificate().ok(), "no certificate");
-        let ca_file = std::env::temp_dir().join(format!("emaigrator-ca-{}.pem", Uuid::now_v7()));
-        sure(
-            std::fs::write(&ca_file, ca).ok(),
-            "no file for the authority",
-        );
+        let (ca_file, config) = sure(certificate().ok(), "no certificate");
         let shared = Arc::new(Shared {
             separator,
             state: Mutex::default(),

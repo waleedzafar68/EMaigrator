@@ -42,10 +42,11 @@ ledger_days = 90
 # [smtp]
 # host = "smtp.example.com"
 # port = 587
-# tls = "starttls"           # implicit, none
+# tls = "starttls"           # implicit, none. none sends the password and the links in plain text
 # username = ""
 # password = ""
 # from = "EMaigrator <noreply@example.com>"
+# extra_ca_file = "/etc/emaigrator/ca.pem"   # one more trusted certificate authority, PEM
 
 [telemetry]
 json_logs = false

@@ -8,6 +8,7 @@ mod common;
 
 use std::{
     collections::BTreeMap,
+    fs,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -43,6 +44,7 @@ fn settings(port: u16) -> SmtpSettings {
         username: None,
         password: None,
         from: "EMaigrator <noreply@example.com>".into(),
+        extra_ca_file: None,
     }
 }
 
@@ -339,6 +341,41 @@ async fn a_silent_server_is_left_after_30_seconds() {
     }
 }
 
+/// With the file of its authority, also when that is the second one in the file.
+#[tokio::test]
+async fn a_mail_goes_over_a_good_tls_connection() {
+    let other = FakeSmtp::start(&[]).await;
+    for (offered, tls) in [
+        (FakeTls::AfterStartTls, SmtpTls::StartTls),
+        (FakeTls::AtOnce, SmtpTls::Implicit),
+    ] {
+        let server = FakeSmtp::start_with(&[], offered).await;
+        let both = [other.ca_file(), server.ca_file()].map(|file| fs::read(file).unwrap());
+        fs::write(server.ca_file(), both.concat()).unwrap();
+        let settings = SmtpSettings {
+            tls,
+            username: Some("user".into()),
+            password: Some("password".into()),
+            extra_ca_file: Some(server.ca_file()),
+            ..settings(server.port())
+        };
+        send(&settings, PERSON).await.unwrap();
+        assert_eq!(server.mails().len(), 1);
+        let commands = server.commands();
+        let mut words: Vec<_> = commands
+            .iter()
+            .filter_map(|line| line.split(' ').next())
+            .collect();
+        words.truncate(if tls == SmtpTls::StartTls { 7 } else { 5 });
+        let signed_in = ["EHLO", "AUTH", "MAIL", "RCPT", "DATA"];
+        let expected = match tls {
+            SmtpTls::StartTls => [&["EHLO", "STARTTLS"], &signed_in[..]].concat(),
+            _ => signed_in.to_vec(),
+        };
+        assert_eq!(words, expected);
+    }
+}
+
 /// Neither the password nor the mail goes out in plain text, or to a server that is not the one it says.
 #[tokio::test]
 async fn without_a_good_tls_connection_nothing_is_said() {
@@ -366,6 +403,28 @@ async fn without_a_good_tls_connection_nothing_is_said() {
             "{:?}",
             server.commands()
         );
+    }
+    // The authority of another server, and a name that is not in the certificate.
+    let other = FakeSmtp::start(&[]).await;
+    for (offered, tls) in [
+        (FakeTls::AfterStartTls, SmtpTls::StartTls),
+        (FakeTls::AtOnce, SmtpTls::Implicit),
+    ] {
+        let server = FakeSmtp::start_with(&[], offered).await;
+        for (host, file) in [
+            ("localhost", other.ca_file()),
+            ("127.0.0.1", server.ca_file()),
+        ] {
+            let settings = SmtpSettings {
+                host: host.into(),
+                extra_ca_file: Some(file),
+                ..secret(tls, server.port())
+            };
+            let refused = send(&settings, PERSON).await;
+            assert_eq!(refused.unwrap_err(), "smtp:unreachable", "{host}");
+        }
+        assert_eq!(server.attempts(), 2);
+        assert!(!server.commands().iter().any(is_private));
     }
     // Offered, and then it fails.
     let cases: [(Say, &str); 3] = [
@@ -416,6 +475,31 @@ fn settings_that_cannot_work_are_refused_by_name() {
         refused(|s| s.password = Some("canary".into())),
         "smtp.username"
     );
+    // Missing, also without TLS. No PEM, a key instead of a certificate, a certificate that is none, and one that is cut off.
+    let file = std::env::temp_dir().join(format!("emaigrator-no-ca-{}.pem", Uuid::now_v7()));
+    for text in [
+        None,
+        Some("canary"),
+        Some("-----BEGIN PRIVATE KEY-----\nY2FuYXJ5\n-----END PRIVATE KEY-----\n"),
+        Some("-----BEGIN CERTIFICATE-----\nY2FuYXJ5\n-----END CERTIFICATE-----\n"),
+        Some("-----BEGIN CERTIFICATE-----\nY2FuYXJ5\n"),
+    ] {
+        if let Some(text) = text {
+            fs::write(&file, text).unwrap();
+        }
+        let mut settings = settings(25);
+        settings.extra_ca_file = Some(file.clone());
+        if text.is_some() {
+            settings.tls = SmtpTls::StartTls;
+        }
+        let error = smtp_mailer(&settings).map(drop).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "smtp.extra_ca_file: cannot be read as a file of certificates",
+            "{text:?}"
+        );
+    }
+    fs::remove_file(file).unwrap();
     let mut empty = settings(25);
     (empty.username, empty.password) = (Some(String::new()), Some("".into()));
     assert!(smtp_mailer(&empty).is_ok());
