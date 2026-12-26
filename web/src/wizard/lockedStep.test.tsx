@@ -18,6 +18,14 @@ describe("a step of a job that takes no change", () => {
     await waitFor(() => expect(page.step()).toBe("run"));
   });
 
+  it.each([
+    [null, "This migration was cancelled."],
+    ["2027-01-04T09:10:00Z", "This migration has started, so its settings cannot be changed."],
+  ])("says whether a cancelled job had started: %s", async (startedAt, text) => {
+    await openStep("mode", { ...ready, status: "Cancelled", startedAt });
+    expect(screen.getByText(/^This migration/)).toHaveTextContent(`${text} For other settings, make a new migration.`);
+  });
+
   it("does not ask for a password that nobody can type", async () => {
     await openStep("connect/from", { ...ready, status: "Completed", connections: { from: { ...workmail, hasSecret: false }, to: m365 } });
     expect(screen.getByLabelText("Password")).toBeDisabled();

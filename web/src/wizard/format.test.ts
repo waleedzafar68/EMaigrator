@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { count, formatBytes, formatDuration, formatElapsed } from "./format";
+import { count, day, formatBytes, formatDuration, formatElapsed } from "./format";
 
 describe("format", () => {
   it("counts one and many", () => {
     expect([count(1, "folder"), count(0, "folder"), count(2, "mailbox")]).toEqual(["1 folder", "0 folders", "2 mailboxes"]);
+  });
+  it("shows the day in UTC", () => {
+    expect([day("2024-01-01T00:00:00Z"), day("2026-12-31T23:59:59.123456Z")]).toEqual(["1 January 2024", "31 December 2026"]);
   });
   it("formats bytes to human units", () => {
     expect(formatBytes(262144000)).toBe("250 MB");

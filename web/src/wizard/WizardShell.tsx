@@ -154,7 +154,9 @@ function Step({ job, pathname, context }: { job: Migration; pathname: string; co
         <span>
           {job.status === "PreFlight"
             ? "The folders are being scanned. You can change the settings when the scan has ended."
-            : "This migration has started, so its settings cannot be changed. For other settings, make a new migration."}{" "}
+            : `${job.status === "Cancelled" && !job.startedAt
+              ? "This migration was cancelled."
+              : "This migration has started, so its settings cannot be changed."} For other settings, make a new migration.`}{" "}
           <Link to={`/migrations/${job.id}`} className="text-accent-hover underline">See where it is now</Link>
         </span>
       </p>

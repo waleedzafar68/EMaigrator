@@ -2,6 +2,10 @@
 export const count = (n: number, thing: string) =>
   `${n.toLocaleString()} ${thing}${n === 1 ? "" : thing.endsWith("x") ? "es" : "s"}`;
 
+/** "1 January 2024", the day in UTC */
+export const day = (time: string) =>
+  new Date(time).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+
 export function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
