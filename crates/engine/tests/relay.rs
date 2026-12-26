@@ -18,7 +18,8 @@ use common::{
 };
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{EngineSettings, JobStatus, Side};
-use emaigrator_engine::{Store, StoreError, Timing};
+use emaigrator_engine::{Event, Store, StoreError, Timing};
+use futures_util::StreamExt;
 use sqlx::ConnectOptions;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, sink},
@@ -497,4 +498,116 @@ async fn a_connection_that_cannot_be_set_up_is_not_used() {
     let another = timeout(ms(2_000), store.pool().acquire()).await;
     assert!(another.is_err());
     assert!(relay.met() > 0);
+}
+
+/// The program goes on, and so do the comments of the streams. Without a limit every page would show old numbers and
+/// not say so.
+#[tokio::test]
+async fn a_silent_connection_ends_the_event_streams() {
+    let db = db().await;
+    let job = approved(&db, &[A]).await;
+    let (relay, store) = Relay::store(&db).await;
+    relay.set("mailboxes_of", 1, Fate::Lost);
+    let log = Log::default();
+    let guard = log.catch();
+    let open = || store.events(db.me, Some(vec![job]));
+    for mut stream in [open(), open()] {
+        let ended = timeout(ms(60_000), stream.next()).await.unwrap();
+        assert!(
+            matches!(ended, Some(Err(StoreError::Database(_)))),
+            "{ended:?}"
+        );
+        assert!(stream.next().await.is_none());
+    }
+    let mut stream = open();
+    let first = timeout(ms(60_000), stream.next()).await.unwrap();
+    let Some(Ok(Event::Snapshot(jobs))) = first else {
+        panic!("{first:?}");
+    };
+    assert_eq!(jobs[0].view.job.id, job);
+    // The look gave its place back. Only the listener keeps one.
+    let pool = store.pool();
+    let wait = async {
+        while pool.size() as usize - pool.num_idle() > 1 {
+            sleep(ms(20)).await;
+        }
+    };
+    timeout(ms(60_000), wait).await.unwrap();
+    drop(guard);
+    let log = log.text();
+    assert_eq!(log.matches("the event streams end").count(), 1, "{log}");
+    for private in [&job.to_string(), A.0, A.1] {
+        assert!(!log.contains(private), "{log}");
+    }
+}
+
+#[tokio::test]
+async fn a_listener_that_gets_no_answer_is_replaced() {
+    let db = db().await;
+    let job = approved(&db, &[A]).await;
+    let (relay, store) = Relay::store(&db).await;
+    let lost = ("LISTEN \"em_events\"".to_owned(), 1, Fate::Lost);
+    relay.rules.lock().unwrap().fates.push(lost);
+    let mut stream = store.events(db.me, Some(vec![job]));
+    let mut next = async || timeout(ms(60_000), stream.next()).await.unwrap().unwrap();
+    assert!(matches!(next().await, Ok(Event::Snapshot(_))));
+    let change = async || {
+        let change = "with m as (update mailboxes set migrated = migrated + 1) select pg_notify('em_events', '')";
+        sqlx::query(change).execute(&db.pool).await.unwrap();
+    };
+    // The look every 5 s does not need it.
+    change().await;
+    assert!(matches!(next().await, Ok(Event::Progress(_))));
+    assert_eq!(relay.met(), 1);
+    // Once it rings again, a change takes no 5 s.
+    let since = Instant::now();
+    loop {
+        let changed = Instant::now();
+        change().await;
+        assert!(matches!(next().await, Ok(Event::Progress(_))));
+        if changed.elapsed() < ms(1_500) && since.elapsed() > ms(15_000) {
+            break;
+        }
+        assert!(since.elapsed() < ms(120_000), "nobody rings");
+    }
+}
+
+/// The job ends between two statements of the look. The end is told with everything that led to it, not before it.
+#[tokio::test]
+async fn a_look_shows_one_moment() {
+    let db = db().await;
+    let job = approved(&db, &[A]).await;
+    let run = async |statement: &'static str| {
+        sqlx::raw_sql(statement).execute(&db.pool).await.unwrap();
+    };
+    run("update jobs set status = 'Running'").await;
+    let (relay, store) = Relay::store(&db).await;
+    let go = Arc::new(Notify::new());
+    relay.set("job_view", 1, Fate::Held(go.clone()));
+    let mut stream = store.events(db.me, Some(vec![job]));
+    let mut next = async || timeout(ms(60_000), stream.next()).await.unwrap().unwrap();
+    let end = async {
+        while relay.met() == 0 {
+            sleep(ms(20)).await;
+        }
+        run("update mailboxes set migrated = 3; update jobs set status = 'Completed', version = version + 1").await;
+        go.notify_one();
+    };
+    let (first, ()) = tokio::join!(next(), end);
+    let Ok(Event::Snapshot(jobs)) = first else {
+        panic!("{first:?}");
+    };
+    assert_eq!(jobs[0].view.job.status, JobStatus::Running);
+    assert_eq!(jobs[0].view.counts.migrated, 0);
+    let Ok(Event::Progress(last)) = next().await else {
+        panic!("the last numbers are lost");
+    };
+    assert_eq!(last.mailbox.unwrap().counts.migrated, 3);
+    assert!(matches!(
+        next().await,
+        Ok(Event::Status {
+            status: JobStatus::Completed,
+            ..
+        })
+    ));
 }

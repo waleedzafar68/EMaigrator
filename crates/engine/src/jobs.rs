@@ -44,7 +44,7 @@ pub struct Job {
     pub cancelling: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Mailbox {
     pub id: Uuid,
     pub source: Account,
@@ -109,7 +109,7 @@ pub(crate) fn cancelling(status: &str, desired_state: &str) -> bool {
 }
 
 /// The tenant a query is limited to.
-fn only(access: Access) -> Option<Uuid> {
+pub(crate) fn only(access: Access) -> Option<Uuid> {
     match access {
         Access::System => None,
         Access::Tenant(tenant) => Some(tenant.get()),
@@ -229,6 +229,38 @@ pub(crate) async fn read_jobs(
         .collect::<Result<_, _>>()?)
 }
 
+/// Each with its job, in the order of the list. Knows no tenant: the caller has checked the ids.
+pub(crate) async fn read_mailboxes(
+    conn: &mut PgConnection,
+    jobs: &[Uuid],
+) -> Result<Vec<(Uuid, Mailbox)>, StoreError> {
+    let rows = sqlx::query_file!("src/sql/mailboxes_of.sql", jobs)
+        .fetch_all(conn)
+        .await?;
+    let mailboxes = rows.into_iter().map(|row| {
+        let mailbox = Mailbox {
+            id: row.id,
+            source: word(row.source_account)?,
+            dest: word(row.dest_account)?,
+            status: word(row.status)?,
+            counts: Counts {
+                total: row.total,
+                migrated: row.migrated,
+                skipped: row.skipped,
+                failed: row.failed,
+            },
+            msgs_per_min: row.msgs_per_min,
+            current_folder: row.current_folder.map(decode).transpose()?,
+            throttled_until: row.throttled_until,
+            error_code: row.error_code.map(|code| ErrorCode::new(&code)),
+            started_at: row.started_at,
+            finished_at: row.finished_at,
+        };
+        Ok((row.job_id, mailbox))
+    });
+    Ok(mailboxes.collect::<Result<_, sqlx::Error>>()?)
+}
+
 const INSTALL: i64 = 0x454d_6967_7261_7465;
 
 /// The first tenant and the first user are made once, also when two processes start at the same time.
@@ -299,29 +331,8 @@ impl Store {
     pub async fn mailboxes(&self, access: Access, job: Uuid) -> Result<Vec<Mailbox>, StoreError> {
         // `NotFound` for a job of another tenant. The statement below has no tenant of its own.
         self.job(access, job).await?;
-        let rows = sqlx::query_file!("src/sql/mailboxes_of.sql", job)
-            .fetch_all(self.pool())
-            .await?;
-        let mailboxes = rows.into_iter().map(|row| {
-            Ok(Mailbox {
-                id: row.id,
-                source: word(row.source_account)?,
-                dest: word(row.dest_account)?,
-                status: word(row.status)?,
-                counts: Counts {
-                    total: row.total,
-                    migrated: row.migrated,
-                    skipped: row.skipped,
-                    failed: row.failed,
-                },
-                msgs_per_min: row.msgs_per_min,
-                current_folder: row.current_folder.map(decode).transpose()?,
-                throttled_until: row.throttled_until,
-                error_code: row.error_code.map(|code| ErrorCode::new(&code)),
-                started_at: row.started_at,
-                finished_at: row.finished_at,
-            })
-        });
-        Ok(mailboxes.collect::<Result<_, sqlx::Error>>()?)
+        let mut conn = self.pool().acquire().await?;
+        let mailboxes = read_mailboxes(&mut conn, &[job]).await?;
+        Ok(mailboxes.into_iter().map(|(_, mailbox)| mailbox).collect())
     }
 }

@@ -3,6 +3,7 @@
 #[doc(hidden)]
 pub mod control;
 mod draft;
+mod events;
 mod finish;
 mod jobs;
 #[doc(hidden)]
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 pub use control::{BadAnswers, Resolution, check_answers};
 pub use draft::{NewConnection, Pair, Scope};
+pub use events::{Event, JobProgress};
 pub use jobs::{Counts, Job, Mailbox};
 pub use mail::{Mail, Mailer};
 pub use people::{LoginError, SessionToken, User, password_problem};

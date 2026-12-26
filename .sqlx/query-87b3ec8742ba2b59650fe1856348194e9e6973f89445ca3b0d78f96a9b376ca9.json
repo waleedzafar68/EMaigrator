@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare mailboxes_of(uuid)\nselect * from mailboxes where job_id = $1 order by position\n",
+  "query": "-- prepare mailboxes_of(uuid[])\nselect * from mailboxes where job_id = any($1) order by job_id, position\n",
   "describe": {
     "columns": [
       {
@@ -193,7 +193,7 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "UuidArray"
       ]
     },
     "nullable": [
@@ -216,5 +216,5 @@
       true
     ]
   },
-  "hash": "3e151ff21bf7cdbf63d54ceba0d5705daf286f2f56148b9254dec63c8fa9d1a4"
+  "hash": "87b3ec8742ba2b59650fe1856348194e9e6973f89445ca3b0d78f96a9b376ca9"
 }

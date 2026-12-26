@@ -5,5 +5,6 @@ mod base;
 mod common;
 mod control;
 mod draft;
+mod events;
 mod people;
 mod support;

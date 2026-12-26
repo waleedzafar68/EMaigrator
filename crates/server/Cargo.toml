@@ -11,12 +11,13 @@ workspace = true
 
 [dependencies]
 axum = { workspace = true, features = ["multipart", "query"] }
-axum-extra = { version = "0.12.7", default-features = false, features = ["cookie"] }
+axum-extra = { version = "0.12.7", default-features = false, features = ["cookie", "query"] }
 csv = "1.4.0"
 csv-core = "0.1.13"
 emaigrator-connectors.workspace = true
 emaigrator-core = { workspace = true, features = ["openapi"] }
 emaigrator-engine.workspace = true
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 ipnet = "2.12.3"
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
@@ -32,7 +33,6 @@ utoipa-axum = "0.3.0"
 uuid = { version = "1.30.0", features = ["serde"] }
 
 [dev-dependencies]
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 serde_json = "1"
 time = { version = "0.3.55", features = ["macros"] }
 tokio = { version = "1.55.0", features = ["macros", "rt", "test-util"] }

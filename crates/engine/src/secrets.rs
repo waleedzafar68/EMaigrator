@@ -445,7 +445,7 @@ impl Store {
             None => None,
             // Only the source side has a secret for each pair.
             Some(address) if side == Side::From => {
-                let pairs = sqlx::query_file!("src/sql/mailboxes_of.sql", job)
+                let pairs = sqlx::query_file!("src/sql/mailboxes_of.sql", &[job])
                     .fetch_all(&mut *tx)
                     .await?;
                 let pair = pairs

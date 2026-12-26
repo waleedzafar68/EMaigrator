@@ -288,6 +288,57 @@
         }
       }
     },
+    "/api/v1/events": {
+      "get": {
+        "summary": "`snapshot` first, then what changes. Without `migrationId`: the 500 newest jobs, and each one made later.",
+        "operationId": "events",
+        "parameters": [
+          {
+            "name": "migrationId",
+            "in": "query",
+            "description": "Only these jobs. May be repeated.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Each event has a name and its data: one field of this type.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamEvents"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/migrations": {
       "get": {
         "summary": "Newest first. `q` looks into the addresses of the mailboxes.",

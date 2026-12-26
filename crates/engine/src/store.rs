@@ -17,7 +17,7 @@ use sqlx::{
 use tokio::time::timeout;
 use tracing::subscriber::{NoSubscriber, with_default};
 
-use crate::{HEARTBEAT_TIMEOUT, KeyWrapper, SecretError};
+use crate::{HEARTBEAT_TIMEOUT, KeyWrapper, SecretError, events::Reader};
 
 #[derive(thiserror::Error, Debug)]
 pub enum StoreError {
@@ -47,6 +47,8 @@ pub struct Page {
 pub struct Store {
     pool: PgPool,
     pub(crate) keys: Arc<dyn KeyWrapper>,
+    /// Shared by the event streams of this process.
+    pub(crate) reader: Arc<Reader>,
 }
 
 impl Store {
@@ -108,7 +110,8 @@ impl Store {
             })
             .connect_with(options)
             .await?;
-        Ok(Self { pool, keys })
+        let reader = Arc::default();
+        Ok(Self { pool, keys, reader })
     }
 
     #[doc(hidden)]

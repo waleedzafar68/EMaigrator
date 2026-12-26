@@ -307,7 +307,7 @@ async fn is_complete(conn: &mut PgConnection, job: Uuid) -> R<()> {
     if tested.count() < 2 || !missing(conn, job).await?.is_empty() {
         return Err(StoreError::NotReady(NOT_TESTED));
     }
-    let mailboxes = sqlx::query_file!("src/sql/mailboxes_of.sql", job)
+    let mailboxes = sqlx::query_file!("src/sql/mailboxes_of.sql", &[job])
         .fetch_all(conn)
         .await?;
     if mailboxes.is_empty() {
