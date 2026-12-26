@@ -157,7 +157,7 @@ describe("StepConnect", () => {
     expect(page.sent()).toHaveLength(1);
   });
 
-  it("sends one test at a time, and does not trust it for what was typed meanwhile", async () => {
+  it("sends one test at a time, and takes no change until it has ended", async () => {
     let finish = () => {};
     const page = await openStep("connect/from", { ...ready, connections: { from: untested, to: null } }, {
       "PUT /connection/from": (save) => save({}),
@@ -167,11 +167,12 @@ describe("StepConnect", () => {
     const button = await screen.findByRole("button", { name: "Testing…" });
     await userEvent.click(button);
     expect(page.sent()).toHaveLength(2);
-    await userEvent.type(screen.getByLabelText("Username"), "x");
+    expect(screen.getByLabelText("Username")).toBeDisabled();
+    expect(screen.getByRole("radio", { name: "Other IMAP server" })).toBeDisabled();
     await act(async () => finish());
-    expect(await screen.findByRole("button", { name: "Test connection" })).toBeInTheDocument();
-    expect(screen.queryByText(/Connected/)).not.toBeInTheDocument();
-    expect(next()).toBeDisabled();
+    expect(await screen.findByText(/^Connected/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toHaveFocus();
   });
 
   it("asks for the providers first", async () => {

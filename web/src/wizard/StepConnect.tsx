@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
 import { CheckCircle2, Lock, ShieldCheck } from "lucide-react";
 import { putConnection, testConnection } from "../api/migrations";
@@ -52,7 +52,6 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
   const [secret, setSecret] = useState("");
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
   const [isEdited, setEdited] = useState(false);
-  const edits = useRef(0);
 
   if (!provider) return <Navigate to={`/migrations/${migration.id}/from-to`} replace />;
 
@@ -79,26 +78,19 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
         </HelpLink>
       </p>
 
-      <div
-        onChange={() => {
-          edits.current += 1;
-          setEdited(true);
-        }}
-      >
+      <div onChange={() => setEdited(true)}>
         <Form
           submit="Test connection"
           waiting="Testing…"
           button={{ variant: "outline", className: "w-auto" }}
           work={async ({ secret, ...settings }) => {
-            const version = edits.current;
             const job = await putConnection(migration.id, side, { auth: AUTH[provider], settings, ...(secret ? { secret } : {}) });
-            return { version, job, test: await testConnection(migration.id, side) };
+            return { job, test: await testConnection(migration.id, side) };
           }}
-          done={({ version, job, test }) => {
+          done={({ job, test }) => {
             const tested = { ...job.connections[side]!, testOk: test.ok, testError: test.error };
             setMigration({ ...job, connections: { ...job.connections, [side]: tested } });
             setResult(test);
-            if (version !== edits.current) return; // changed while the test ran, so it says nothing about what is typed now
             setEdited(false);
             if (test.ok) setSecret("");
           }}

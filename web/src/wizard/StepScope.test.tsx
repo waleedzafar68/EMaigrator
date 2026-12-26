@@ -1,10 +1,11 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { MailboxProgress } from "../api/types";
+import type { MailboxProgress, Migration } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
-import { aPlan, batchProviders, openStep, ready } from "../test/wizard";
+import { aMigration } from "../test/fixtures";
+import { aPlan, batchProviders, m365, openStep, ready, workmail } from "../test/wizard";
 
 const plain = {
   isBatch: false, pairs: [], includeFolders: [], excludeFolders: [], since: null, before: null, storeSubjects: false,
@@ -44,6 +45,90 @@ describe("StepScope", () => {
     await openStep("review", { ...ready, status: "AwaitingApproval" }, { "GET /preflight": () => json(200, nothing) });
     expect(await screen.findByText("No folder is left to copy. Check the folder lists.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start migration" })).toBeDisabled();
+  });
+
+  it("sends saved folder names as they are, and splits only a new line", async () => {
+    const includeFolders = [["Offers/2024"], ["Offers", "2024"], ["Archive "], [" Projects", "2019"], ["x", "a//b"]];
+    const excludeFolders = [["Offers/2024"], ["Archive "]];
+    const page = await openStep("scope", { ...ready, includeFolders, excludeFolders }, { "PUT /scope": (save) => save({}) });
+    await userEvent.click(next());
+    expect(page.sent()[0]).toEqual(["PUT /scope", { ...plain, includeFolders, excludeFolders }]);
+    page.unmount();
+
+    const again = await openStep("scope", { ...ready, includeFolders, excludeFolders }, { "PUT /scope": (save) => save({}) });
+    await userEvent.type(screen.getByLabelText("Exclude folders"), "{Enter} Work/2020 ");
+    await userEvent.click(next());
+    expect(again.sent()[0][1]).toMatchObject({ includeFolders, excludeFolders: [...excludeFolders, ["Work", "2020"]] });
+  });
+
+  it("starts a repair only with the button, not with Enter in a field", async () => {
+    fakeEventSource();
+    const page = await openStep("scope", { ...ready, mode: "reconcile" }, {
+      "PUT /scope": (save) => save({}),
+      "POST /reconcile": (save) => save({ status: "Running" }),
+    });
+    for (const control of [
+      screen.getByLabelText("Only mail since"), screen.getByLabelText("Only mail before"),
+      screen.getByRole("radio", { name: /^One mailbox/ }), screen.getByRole("checkbox"),
+    ]) {
+      control.focus();
+      await userEvent.keyboard("{Enter}");
+    }
+    expect(page.sent()).toEqual([]);
+    await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
+    expect(page.sent().map(([call]) => call)).toEqual(["PUT /scope", "POST /reconcile"]);
+    await waitFor(() => expect(page.step()).toBe("run"));
+  });
+
+  it.each<[string, Partial<Migration>]>([
+    ["source", { connections: { from: { ...workmail, settings: { ...workmail.settings, accountEmail: "carol@example.com" } }, to: m365 } }],
+    ["destination", { connections: { from: workmail, to: { ...m365, settings: { ...m365.settings, accountEmail: "carol@example.org" } } } }],
+    ["mode", { mode: "migrate" }],
+  ])("does not start a repair that was changed in another window: %s", async (_, change) => {
+    const page = await openStep("scope", { ...ready, mode: "reconcile" }, { "PUT /scope": (save) => save(change) });
+    await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This migration was changed in another window. Check it again, then start.");
+    expect(alert).toHaveFocus();
+    expect(page.sent().map(([call]) => call)).toEqual(["PUT /scope"]);
+    if (change.mode) expect(next()).toBeEnabled();
+    else expect(screen.getByText(/^Copies .*carol@/)).toBeInTheDocument();
+  });
+
+  it.each(["before", "after"])("locks the step that the person has gone to when the repair starts %s its read", async (order) => {
+    const running = aMigration({ ...ready, mode: "reconcile", status: "Running" });
+    let finish: (response: Response) => void = () => {};
+    let read = () => json(200, { ...running, status: "Draft" }) as Response | Promise<Response>;
+    const page = await openStep("scope", { ...ready, mode: "reconcile" }, {
+      "GET ": () => read(),
+      "PUT /scope": (save) => save({}),
+      "POST /reconcile": () => new Promise((resolve) => { finish = resolve; }),
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
+    let answer: (response: Response) => void = () => {};
+    if (order === "before") read = () => new Promise((resolve) => { answer = resolve; });
+    await userEvent.click(screen.getByRole("link", { name: "Mode" }));
+    await act(async () => finish(json(200, running)));
+    await act(async () => answer(json(200, { ...running, status: "Draft" })));
+    expect(await screen.findByText(/^This migration has started/)).toBeInTheDocument();
+    expect(page.step()).toBe("mode");
+  });
+
+  it("takes nothing that is typed while it saves, and keeps the focus", async () => {
+    let finish = () => {};
+    const page = await openStep("scope", ready, {
+      "PUT /scope": () => new Promise((resolve) => { finish = () => resolve(refusal(500, "INTERNAL", "No.")); }),
+    });
+    await userEvent.type(screen.getByLabelText("Only mail since"), "2024-01-01");
+    await userEvent.keyboard("{Enter}");
+    const button = screen.getByRole("button", { name: "Saving…" });
+    expect(button).toHaveFocus();
+    expect(screen.getByLabelText("Exclude folders")).toBeDisabled();
+    await userEvent.click(button);
+    expect(page.sent()).toHaveLength(1);
+    await act(async () => finish());
+    expect(screen.getByLabelText("Exclude folders")).toBeEnabled();
+    expect(screen.getByRole("alert")).toHaveFocus();
   });
 
   it("sends the dates and the choice about subjects, and shows them again", async () => {
@@ -150,9 +235,16 @@ describe("StepScope", () => {
     await openStep("scope", { ...ready, isBatch: true }, { "GET /providers": batch, "GET /mailboxes": () => answer() });
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
     expect(next()).toBeDisabled();
+    await userEvent.type(screen.getByLabelText("Source mailbox"), "b@old.com");
+    await userEvent.type(screen.getByLabelText("Destination mailbox"), "b@new.com{Enter}");
+    expect(screen.getByRole("button", { name: "Add pair" })).toBeDisabled();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(next()).toBeDisabled();
     answer = () => json(200, [mailbox("a")]);
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("a@old.com")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Add pair" }));
+    expect(screen.getAllByRole("button", { name: /^Remove/ })).toHaveLength(2);
     expect(next()).toBeEnabled();
   });
 

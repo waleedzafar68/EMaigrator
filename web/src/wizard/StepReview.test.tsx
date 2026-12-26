@@ -38,6 +38,18 @@ describe("StepReview", () => {
     await waitFor(() => expect(page.step()).toBe("run"));
   });
 
+  it("starts only with the button, not with Enter in a new name", async () => {
+    fakeEventSource();
+    const page = await openStep("review", waiting, {
+      "GET /preflight": () => json(200, aPlan({ issues: two })), "POST /approve": (save) => save({ status: "Running" }),
+    });
+    await userEvent.selectOptions((await screen.findAllByRole("combobox"))[0], "Rename");
+    await userEvent.type(screen.getByLabelText(/^New name/), "Rechnungen{Enter}");
+    expect(page.sent()).toEqual([]);
+    await userEvent.click(start());
+    expect(page.sent()).toHaveLength(1);
+  });
+
   it("api_new_7_opening_review_starts_a_scan_only_for_a_draft", async () => {
     fakeEventSource();
     vi.useFakeTimers({ shouldAdvanceTime: true });

@@ -156,6 +156,8 @@ export interface FormProps<T> {
   wayOut?: (error: ApiError) => ReactNode;
   /** On the button while it works. */
   waiting?: string;
+  /** The button starts a copy. Enter in a field does not press it. */
+  isStart?: boolean;
   button?: ComponentProps<typeof Button>;
   children: ReactNode;
 }
@@ -163,9 +165,10 @@ export interface FormProps<T> {
 const focus = (element: HTMLElement | null) => element?.focus();
 
 /** Sends its fields. After a refusal the focus goes to the first wrong field, else to the message; and to a `notice`. */
-export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", button, children }: FormProps<T>) {
+export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, button, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
   const form = useRef<HTMLFormElement>(null);
+  const send = useRef<HTMLButtonElement>(null);
   const [sent, setSent] = useState<string[]>([]);
 
   useEffect(() => { form.current?.querySelector<HTMLElement>("[role=status], input")?.focus(); }, []);
@@ -177,6 +180,8 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return; // its fields are locked, so it would send nothing
+    send.current?.focus(); // or the lock takes the focus from a field where Enter was pressed
     const values = Object.fromEntries(new FormData(event.currentTarget)) as Record<string, string>;
     setSent(Object.keys(values));
     void run(() => work(values), done);
@@ -187,7 +192,12 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
   const isMarked = Object.keys(wrong).length > 0 && elsewhere.length === 0;
   const text = error && ownText(error, texts);
   return (
-    <form ref={form} onSubmit={onSubmit} className="space-y-4">
+    <form
+      ref={form} onSubmit={onSubmit} className="space-y-4"
+      onKeyDown={(event) => {
+        if (isStart && event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.type !== "file") event.preventDefault();
+      }}
+    >
       {error && !isMarked ? (
         <ErrorAlert {...(text ? { message: text } : errorAlertProps(error))} fields={Object.fromEntries(elsewhere)}>
           {wayOut?.(error)}
@@ -199,8 +209,8 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
           {notice}
         </p>
       ) : null}
-      <Wrong value={wrong}>{children}</Wrong>
-      <Button type="submit" size="lg" aria-disabled={busy} {...button} className={cn("w-full aria-disabled:opacity-50", button?.className)}>
+      <fieldset disabled={busy} className="min-w-0 space-y-4"><Wrong value={wrong}>{children}</Wrong></fieldset>
+      <Button ref={send} type="submit" size="lg" aria-disabled={busy} {...button} className={cn("w-full aria-disabled:opacity-50", button?.className)}>
         {busy ? waiting : submit}
       </Button>
     </form>

@@ -145,7 +145,7 @@ function Plan({ plan: { scanNo, issues, estimate }, answers, setAnswer, onChange
 
   return (
     <Form
-      submit="Start migration" waiting="Starting…" button={{ className: "w-auto", disabled: isEmpty || blocked !== null }}
+      submit="Start migration" waiting="Starting…" isStart button={{ className: "w-auto", disabled: isEmpty || blocked !== null }}
       work={start} done={setMigration} wayOut={(refused) => wayOut(refused, migration)}
     >
       <ul className="flex flex-wrap gap-x-5 gap-y-1 rounded-[var(--radius)] border border-border bg-surface p-3 text-sm">

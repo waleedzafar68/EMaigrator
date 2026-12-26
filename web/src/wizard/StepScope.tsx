@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { ApiError } from "../api/client";
 import { getMailboxes, putScope, reconcile } from "../api/migrations";
-import type { FolderPath, MailboxPair, ScopeRequest } from "../api/types";
+import type { FolderPath, MailboxPair, Migration, ScopeRequest } from "../api/types";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { AreaField, Choices, Field, Form } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
@@ -17,8 +18,20 @@ const MOST_ROWS = 200;
 const FOLDERS = "One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it.";
 
 const lines = (folders: FolderPath[]) => folders.map((path) => path.join("/")).join("\n");
-const paths = (text: string): FolderPath[] =>
-  text.split("\n").map((line) => line.trim().split("/").filter(Boolean)).filter((path) => path.length > 0);
+
+/** A line that stands for a saved folder is that folder: its names can have a / or a blank at an end. */
+function paths(text: string, saved: FolderPath[]): FolderPath[] {
+  const left = [...saved];
+  return text.split(/\r?\n/).flatMap((line) => {
+    const at = left.findIndex((path) => path.join("/") === line);
+    if (at >= 0) return left.splice(at, 1);
+    const path = line.trim().split("/").filter(Boolean);
+    return path.length ? [path] : [];
+  });
+}
+
+const accounts = ({ connections: { from, to } }: Migration) =>
+  JSON.stringify([from?.settings.accountEmail, to?.settings.accountEmail]);
 
 /** The day of a date field as a time. A saved time that the person left alone keeps its hour. */
 const instant = (day: string, saved: string | null) =>
@@ -37,6 +50,7 @@ export function StepScope() {
   const [notice, setNotice] = useState<string>();
   const [typed, setTyped] = useState({ sourceMailbox: "", destMailbox: "" });
   const { run, error } = useAction();
+  const page = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const firstInput = useRef<HTMLInputElement>(null);
 
@@ -55,9 +69,10 @@ export function StepScope() {
     : null;
 
   function addPair() {
+    if (!pairs) return;
     const pair = { sourceMailbox: typed.sourceMailbox.trim(), destMailbox: typed.destMailbox.trim() };
     if (!pair.sourceMailbox || !pair.destMailbox) return;
-    setPairs((all) => [...(all ?? []), pair]);
+    setPairs([...pairs, pair]);
     setTyped({ sourceMailbox: "", destMailbox: "" });
     firstInput.current?.focus();
   }
@@ -66,8 +81,8 @@ export function StepScope() {
     const scope: ScopeRequest = {
       isBatch,
       pairs: isBatch && !upload ? (pairs ?? []) : [],
-      includeFolders: paths(values.includeFolders),
-      excludeFolders: paths(values.excludeFolders),
+      includeFolders: paths(values.includeFolders, migration.includeFolders),
+      excludeFolders: paths(values.excludeFolders, migration.excludeFolders),
       since: instant(values.since, migration.since),
       before: instant(values.before, migration.before),
       storeSubjects: "storeSubjects" in values,
@@ -81,7 +96,14 @@ export function StepScope() {
       return putScope(id, form);
     }
     const job = await putScope(id, scope);
-    return isRepair ? reconcile(id) : job;
+    if (!isRepair) return job;
+    if (job.mode !== migration.mode || accounts(job) !== accounts(migration)) {
+      setMigration(job);
+      throw new ApiError(409, "This migration was changed in another window. Check it again, then start.");
+    }
+    const started = await reconcile(id);
+    if (!page.current) setMigration(started); // the person is at another step, which must not stay open
+    return started;
   }
 
   const pairInput = (side: keyof MailboxPair & keyof typeof typed, label: string) => (
@@ -99,13 +121,14 @@ export function StepScope() {
   );
 
   return (
-    <div className="space-y-6">
+    <div ref={page} className="space-y-6">
       <h2 className="text-[length:var(--fs-h1)] font-semibold">
         {isRepair ? "What do you want to check and repair?" : "What do you want to copy?"}
       </h2>
       <Form
         submit={isRepair && !upload ? "Start check and repair" : "Continue"}
         waiting={isRepair && !upload ? "Starting…" : "Saving…"}
+        isStart={isRepair}
         button={{ className: "w-auto", disabled: missing !== null }}
         notice={notice}
         work={save}
@@ -155,7 +178,7 @@ export function StepScope() {
             <div className="grid items-end gap-3 sm:grid-cols-[1fr_1fr_auto]">
               {pairInput("sourceMailbox", "Source mailbox")}
               {pairInput("destMailbox", "Destination mailbox")}
-              <Button type="button" variant="outline" onClick={addPair}>Add pair</Button>
+              <Button type="button" variant="outline" disabled={!pairs} onClick={addPair}>Add pair</Button>
             </div>
             {error ? (
               <ErrorAlert {...errorAlertProps(error)}>

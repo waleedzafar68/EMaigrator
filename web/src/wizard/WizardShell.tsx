@@ -39,16 +39,21 @@ function JobShell({ id }: { id: string }) {
   const [providers, setProviders] = useState<ProviderCapability[] | null>(null);
   const [providersError, setProvidersError] = useState<unknown>(null);
   const [attempt, setAttempt] = useState(0);
+  /** How many jobs came from an answer to a change. */
+  const changes = useRef(0);
   const [confirmReset, setConfirmReset] = useState(false);
   const discard = useAction();
   const page = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let active = true;
+    const before = changes.current;
     void getMigration(id)
       .then((migration) => {
         if (!active) return;
-        setFetched({ migration, visit });
+        // An answer to a change that came during this read is newer.
+        const isOld = changes.current !== before;
+        setFetched((last) => ({ migration: isOld && last ? last.migration : migration, visit }));
         setError(null);
       })
       .catch((e: unknown) => { if (active) setError(e); }); // 401 redirects globally; show anything else
@@ -63,7 +68,10 @@ function JobShell({ id }: { id: string }) {
     return () => { active = false; };
   }, [attempt]);
 
-  const setMigration = useCallback((migration: Migration) => setFetched({ migration, visit }), [visit]);
+  const setMigration = useCallback((migration: Migration) => {
+    changes.current += 1;
+    setFetched((last) => ({ migration, visit: last?.visit ?? "" }));
+  }, []);
 
   // Between two steps the old answer stays on the page. A step that took its first values from it would show them for good.
   const isFresh = fetched?.visit === visit;
