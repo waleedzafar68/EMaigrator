@@ -52,13 +52,13 @@ const MOST_FOLDERS: usize = 1000;
 /// In bytes, of both lists together.
 const FOLDER_NAMES: usize = 64 * 1024;
 
-type Shown = Result<Json<Migration>, ApiError>;
+pub(crate) type Shown = Result<Json<Migration>, ApiError>;
 
-fn access(user: &User) -> Access {
+pub(crate) fn access(user: &User) -> Access {
     Access::Tenant(user.tenant)
 }
 
-async fn shown(app: &AppState, access: Access, id: Uuid) -> Shown {
+pub(crate) async fn shown(app: &AppState, access: Access, id: Uuid) -> Shown {
     Ok(Json(app.store.view(access, id).await?.into()))
 }
 

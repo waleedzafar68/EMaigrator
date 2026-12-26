@@ -3,6 +3,7 @@
 mod base;
 #[path = "../common/mod.rs"]
 mod common;
+mod control;
 mod draft;
 mod people;
 mod support;

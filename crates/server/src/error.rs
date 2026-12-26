@@ -98,7 +98,11 @@ impl Code {
             Self::NotFound => "There is nothing at this address.",
             Self::InvalidState => "The migration is in a state that does not allow this.",
             Self::DataDeleted => "The data of this migration was deleted. Start a new one.",
-            Self::ConnectionNotTested => "Test both connections first.",
+            // The store has one code for both.
+            Self::ConnectionNotTested => {
+                "Test both connections. If both are tested, a password is missing: passwords are deleted \
+                 when a run ends, and after 30 days in a job that waits."
+            }
             Self::NoMailboxes => "Choose at least one mailbox first.",
             Self::UnresolvedIssues => "Choose an action for every problem first.",
             Self::EmailTaken => "This email address is already in use.",

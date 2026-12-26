@@ -22,7 +22,7 @@ use crate::{
     headers::protect,
     health,
     openapi::{Document, document},
-    routes::{auth, draft, providers},
+    routes::{auth, control, draft, providers},
     session::trusted_proxies,
     web,
 };
@@ -54,6 +54,13 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(draft::set_mode))
         .routes(routes!(draft::set_connection))
         .routes(routes!(draft::mailboxes))
+        .routes(routes!(control::start_preflight, control::preflight))
+        .routes(routes!(control::approve))
+        .routes(routes!(control::pause))
+        .routes(routes!(control::resume))
+        .routes(routes!(control::cancel))
+        .routes(routes!(control::rerun))
+        .routes(routes!(control::reconcile))
         .merge(open)
         .layer(from_fn_with_state(ANSWER_TIME, in_time));
     let slow = OpenApiRouter::new()

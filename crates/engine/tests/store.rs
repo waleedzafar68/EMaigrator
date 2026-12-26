@@ -5,7 +5,10 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use common::{Db, Log, PlainKey, db, settings, store, tenant};
@@ -13,6 +16,7 @@ use emaigrator_core::{Access, FolderPath, JobStatus, MailboxStatus, Mode, Tenant
 use emaigrator_engine::{Counts, Job, KeyWrapper, Page, SecretError, Store, StoreError};
 use emaigrator_testkit::database;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
+use tokio::time::sleep;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -270,6 +274,7 @@ async fn every_connection_ends_a_silent_transaction() {
             ("tcp_keepalives_idle", "30"),
             ("tcp_keepalives_interval", "10"),
             ("tcp_keepalives_count", "3"),
+            ("client_connection_check_interval", "5s"),
         ] {
             let shown: String = sqlx::query_scalar("select current_setting($1)")
                 .bind(name)
@@ -279,6 +284,55 @@ async fn every_connection_ends_a_silent_transaction() {
             assert_eq!(shown, value, "{name}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_statement_that_nobody_waits_for_ends() {
+    const HOLD: &str = "select id from jobs where id = $1 for update";
+    let Db {
+        store,
+        pool,
+        tenant,
+        ..
+    } = db().await;
+    let mine = store.create_job(tenant, None).await.unwrap().id;
+    let theirs = store.create_job(tenant, None).await.unwrap().id;
+    let is_free = async |job: Uuid| {
+        let free = sqlx::query(AssertSqlSafe(format!("{HOLD} skip locked"))).bind(job);
+        free.fetch_optional(&pool).await.unwrap().is_some()
+    };
+    let mut other = pool.begin().await.unwrap();
+    let hold = sqlx::query(HOLD).bind(theirs);
+    hold.execute(&mut *other).await.unwrap();
+
+    let both = async {
+        let mut tx = store.pool().begin().await.unwrap();
+        for job in [mine, theirs] {
+            let hold = sqlx::query(HOLD).bind(job);
+            hold.execute(&mut *tx).await.unwrap();
+        }
+    };
+    let waits = async {
+        let waiting = "select exists (select from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock')";
+        while !sqlx::query_scalar::<_, bool>(waiting)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!is_free(mine).await);
+    };
+    tokio::select! {
+        () = both => panic!("nobody held the row"),
+        () = waits => {}
+    }
+    let since = Instant::now();
+    while !is_free(mine).await {
+        assert!(since.elapsed() < Duration::from_secs(15), "the locks stay");
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!is_free(theirs).await);
 }
 
 #[tokio::test]

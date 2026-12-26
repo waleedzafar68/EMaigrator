@@ -69,6 +69,18 @@ impl Store {
             ]);
         let pool = PgPoolOptions::new()
             .max_connections(db.max_connections)
+            // A statement that waits for a lock would else wait on after its program has left it, and keep the
+            // locks of its transaction. Not in the options above: a server on Windows refuses the value, and
+            // there it would refuse the connection.
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    let set = sqlx::raw_sql("set client_connection_check_interval = '5s'");
+                    match set.execute(connection).await {
+                        Err(sqlx::Error::Database(_)) => Ok(()),
+                        set => set.map(drop),
+                    }
+                })
+            })
             // `sqlx` asks a connection whether it is alive before it goes back, without a limit: one that went
             // silent within a query would keep its place in the pool. An error here closes it. Not covered:
             // `sqlx` asks again after this, still without a limit, so one that goes silent just then keeps its

@@ -544,6 +544,15 @@ async fn another_tenants_id_is_404_on_every_route() {
             200,
         ),
         ("get", "/mailboxes", json!(null), 200),
+        ("post", "/preflight", json!(null), 202),
+        // Its own job has no plan yet. `api_new_4_…` asks for one of another tenant.
+        ("get", "/preflight", json!(null), 404),
+        ("post", "/approve", json!({ "resolutions": [] }), 409),
+        ("post", "/pause", json!(null), 409),
+        ("post", "/resume", json!(null), 409),
+        ("post", "/cancel", json!(null), 409),
+        ("post", "/rerun", json!(null), 409),
+        ("post", "/reconcile", json!(null), 200),
     ];
     let document = send(app.client().get(format!("{}/openapi.json", app.url))).await;
     let mut routes = Vec::new();
