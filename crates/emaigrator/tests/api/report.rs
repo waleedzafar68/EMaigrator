@@ -98,18 +98,19 @@ async fn api_new_18_report_and_results_agree() {
         &format!("Migration,{id}"),
         "From,IMAP",
         "To,Microsoft 365",
-        "Result,Not every mailbox matches yet.",
+        "Result,Not complete: 1 message could not be copied and 1 is missing at the destination.",
         ",Keep the old mailboxes for now.",
-        ",1 message was copied and is not at the destination any more (row 2).",
-        ",Mailboxes that need a look:",
+        ",\"The results page in the program names the next step. Do it, then make a new report.\"",
+        ",The missing message is in row 2.",
+        ",1 of 2 mailboxes needs a look:",
         ",\"b@old.example.com: 1 message could not be copied, 1 message is missing at the destination\"",
         "Status in the program,Needs your decision",
         "Duration (min),1.5",
         "Run,1 of this migration (Copy)",
         "Started (UTC),2027-01-31 08:00",
         "Finished (UTC),2027-01-31 08:01:31",
-        &format!("Inbox,3,0,0,{SOURCE} to alice@dest.com,Inbox,3,3,0,1"),
-        "\"'=1+1/a\",2,2,1,b@old.example.com to b@new.example.com,Post,5,3,1,2",
+        &format!("Inbox,3,0,0,{SOURCE} to alice@dest.com,Inbox,3,3,0,1,compared"),
+        "\"'=1+1/a\",2,2,1,b@old.example.com to b@new.example.com,Post,5,3,1,2,compared",
     ] {
         assert!(lines.contains(&line), "{line}: {text}");
     }
@@ -118,7 +119,7 @@ async fn api_new_18_report_and_results_agree() {
     desk.sql("update jobs set finished_at = now() where id = $job")
         .await;
     let early = desk.report("").await;
-    let failed = ",1 message could not be copied (row 2).";
+    let failed = ",The failed message is in row 2.";
     let log = " The message log in the program lists it until the next run, at most until ";
     // With a comma in it, the field stands in quotes.
     let sentence = format!("{failed}{log}").replacen(',', ",\"", 1);
@@ -139,7 +140,7 @@ async fn api_new_18_report_and_results_agree() {
     };
     let counts = &shown["counts"];
     let totals = format!(
-        "TOTAL,{},{},{},,,{},{},{},",
+        "TOTAL,{},{},{},,,{},{},{},,",
         counts["migrated"],
         counts["skipped"],
         counts["failed"],
@@ -147,7 +148,7 @@ async fn api_new_18_report_and_results_agree() {
         live("destFound"),
         live("destMissing")
     );
-    assert_eq!(totals, "TOTAL,5,2,1,,,8,6,1,");
+    assert_eq!(totals, "TOTAL,5,2,1,,,8,6,1,,");
     assert!(lines.contains(&totals.as_str()), "{text}");
     for query in ["?format=CSV", "?format=csv"] {
         assert_eq!(desk.report(query).await.bytes, csv.bytes, "{query}");

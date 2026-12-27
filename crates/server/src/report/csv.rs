@@ -11,8 +11,8 @@ use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::
 use uuid::Uuid;
 
 use super::{
-    covered, dates, new_address, run_name, status, table_notes,
-    verdict::{LOOK, MAIL_ONLY, whose},
+    NO_TOTAL, check, covered, dates, new_address, run_name, status, table_notes,
+    verdict::{MAIL_ONLY, whose},
 };
 use crate::routes::results::RunResult;
 
@@ -122,10 +122,17 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
         ("Result", verdict.answer),
     ];
     // Without a name: they go on with the result.
-    let more = verdict.refused.into_iter().chain(verdict.keep);
-    let more = more.chain(verdict.reasons);
-    let look = (!verdict.look.is_empty()).then(|| LOOK.to_owned());
-    let more = more.chain(look).chain(verdict.look).chain(verdict.advice);
+    let untouched = verdict.untouched.map(|open| match open.these {
+        Some(these) => these.to_owned(),
+        None => open.elsewhere(|_| true).to_owned(),
+    });
+    let look = (!verdict.look.is_empty()).then(|| verdict.count + ":");
+    let more = verdict.refused.into_iter().chain(verdict.only_part);
+    let more = more
+        .chain(verdict.keep)
+        .chain(verdict.next.map(str::to_owned));
+    let more = more.chain(verdict.reasons).chain(look).chain(verdict.look);
+    let more = more.chain(untouched).chain(verdict.checked);
     head.extend(more.map(|text| ("", text)));
     head.push(("Dates", dates(job, |at| sortable(at) + " UTC")));
     head.extend(covered(job, usize::MAX, ToString::to_string));
@@ -148,7 +155,7 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
         .collect();
     lines.push(String::new());
     lines.push(
-        "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row"
+        "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row,Check"
             .to_owned(),
     );
     let addresses = mailboxes.iter().map(|row| {
@@ -161,24 +168,27 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
         let live = [row.source_count, row.dest_found, row.dest_missing];
         let [at_source, found, missing] = live.map(|count| or_empty(count.map(i64::from)));
         lines.push(format!(
-            "{},{},{},{},{},{},{at_source},{found},{missing},{number}",
+            "{},{},{},{},{},{},{at_source},{found},{missing},{number},{}",
             cell(&row.source.to_string()),
             row.counts.migrated,
             row.counts.skipped,
             row.counts.failed,
             addresses.get(&row.mailbox).map_or("", String::as_str),
             cell(&row.dest.to_string()),
+            check(row).unwrap_or("compared"),
         ));
     }
     let counts = results.counts;
+    let totals = [
+        run.total(|row| row.source_count),
+        run.total(|row| row.dest_found),
+        run.total(|row| row.dest_missing),
+    ];
+    let check = if totals.contains(&None) { NO_TOTAL } else { "" };
+    let [at_source, found, missing] = totals.map(or_empty);
     lines.push(format!(
-        "TOTAL,{},{},{},,,{},{},{},",
-        counts.migrated,
-        counts.skipped,
-        counts.failed,
-        or_empty(run.total(|row| row.source_count)),
-        or_empty(run.total(|row| row.dest_found)),
-        or_empty(run.total(|row| row.dest_missing)),
+        "TOTAL,{},{},{},,,{at_source},{found},{missing},,{check}",
+        counts.migrated, counts.skipped, counts.failed,
     ));
     lines.push(String::new());
     let notes = table_notes(run);
@@ -217,7 +227,7 @@ mod tests {
     use time::macros::datetime;
 
     use super::{
-        super::sample::{WAY, mailbox, partial, path, refused, run},
+        super::sample::{WAY, folder, mailbox, partial, path, refused, run},
         *,
     };
 
@@ -330,11 +340,11 @@ mod tests {
                 "To,Microsoft 365",
                 "Mailboxes,\"Mailbox: a@example.com, the same address at the source (the old mailbox) and the destination \
                  (the new mailbox).\"",
-                "Result,The two mailboxes do not match yet.",
+                "Result,Not complete: 3 messages could not be copied.",
                 ",Keep the old mailbox for now.",
-                ",3 messages could not be copied (row 1).",
+                ",\"The results page in the program names the next step. Do it, then make a new report.\"",
+                ",The failed messages are in row 1.",
                 ",Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.",
-                ",The results page in the program names the next step. Make a new report after it.",
                 "Dates,all",
                 "Folders left out,none",
                 ",\"Mail only. Contacts, calendars and mail rules are not part of it.\"",
@@ -346,27 +356,34 @@ mod tests {
                 "Migration,0193e7a0-0000-7000-8000-000000000001",
             ]
         );
-        let names = "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row";
-        let inbox = "Inbox,2180,12,3,a@example.com,Inbox,2195,2192,0,1";
-        let projects = "Projects/2026,1000,6,0,a@example.com,Projects/2026,1006,1006,0,2";
-        let total = "TOTAL,3180,18,3,,,3201,3198,0,";
+        let names = "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row,Check";
+        let inbox = "Inbox,2180,12,3,a@example.com,Inbox,2195,2192,0,1,compared";
+        let projects = "Projects/2026,1000,6,0,a@example.com,Projects/2026,1006,1006,0,2,compared";
+        let total = "TOTAL,3180,18,3,,,3201,3198,0,,";
         let failed = "Failed messages are not counted under Missing at destination.";
         assert_eq!(table, [names, inbox, projects, total, "", failed]);
 
         job.results.folders.push(refused("Shared"));
+        job.results.folders.push(folder("Sent", [0; 3], None));
         job.results.matched = None;
         job.results.checked_at = None;
         let (head, table) = parts(&job);
         let result = [
-            "Result,Not complete: 1 folder could not be read at the source.",
+            "Result,Not complete: 1 folder could not be read at the source and 3 messages could not be copied.",
             ",Shared (row 3)",
             ",Keep the old mailbox for now.",
-            ",3 messages could not be copied (row 1).",
-            ",The results page in the program names the next step. Make a new report after it.",
+            ",\"The results page in the program names the next step. Do it, then make a new report.\"",
+            ",The failed messages are in row 1.",
         ];
         assert_eq!(head[4..9], result);
-        assert_eq!(table[3], "Shared,0,0,0,a@example.com,Shared,,,,3");
-        assert_eq!(table[4], "TOTAL,3180,18,3,,,,,,");
+        assert_eq!(
+            table[3..6],
+            [
+                "Shared,0,0,0,a@example.com,Shared,,,,3,could not be read",
+                "Sent,0,0,0,a@example.com,Sent,,,,4,not checked",
+                "TOTAL,3180,18,3,,,,,,,no total: not all compared"
+            ]
+        );
     }
 
     #[test]
@@ -376,17 +393,21 @@ mod tests {
             job.results.matched = matched;
             parts(&job).1.swap_remove(3)
         };
-        assert_eq!(numbers(Some(true)), "TOTAL,3180,18,3,,,3201,3198,0,");
+        assert_eq!(numbers(Some(true)), "TOTAL,3180,18,3,,,3201,3198,0,,");
         // Folders of another mailbox can be missing in the table.
-        assert_eq!(numbers(None), "TOTAL,3180,18,3,,,,,,");
+        let none = "TOTAL,3180,18,3,,,,,,,no total: not all compared";
+        assert_eq!(numbers(None), none);
         let mut job = partial();
         job.results.folders[1].dest_found = None;
-        assert_eq!(parts(&job).1[3], "TOTAL,3180,18,3,,,3201,,0,");
+        assert_eq!(
+            parts(&job).1[3],
+            "TOTAL,3180,18,3,,,3201,,0,,no total: not all compared"
+        );
         let mut big = partial();
         for row in &mut big.results.folders {
             row.source_count = Some(i32::MAX);
         }
-        assert_eq!(parts(&big).1[3], "TOTAL,3180,18,3,,,4294967294,3198,0,");
+        assert_eq!(parts(&big).1[3], "TOTAL,3180,18,3,,,4294967294,3198,0,,");
     }
 
     #[test]
@@ -411,10 +432,10 @@ mod tests {
         assert_eq!(line(&job, "Dates"), "Dates,before 2026-02-01 08:00:30 UTC");
 
         job.job.exclude = vec![path("Junk"), path("Projects/Old")];
-        let left = r#"Folders left out,"Junk; Projects/Old (with all subfolders)""#;
+        let left = r#"Folders left out,"Junk; Projects/Old (each with all subfolders)""#;
         assert_eq!(line(&job, "Folders"), left);
         job.job.include = vec![path("Inbox"), path("Projects")];
-        let only = r#"Folders covered,"only Inbox; Projects (with all subfolders)""#;
+        let only = r#"Folders covered,"only Inbox; Projects (each with all subfolders)""#;
         assert_eq!(line(&job, "Folders covered"), only);
         assert_eq!(line(&job, "Folders left out"), left);
         let part = ",This migration covers only this part of the mail. Check the rest yourself before you delete the old mailbox.";
@@ -464,7 +485,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("; ");
         assert!(head.contains(&format!(
-            "Folders left out,\"{left} (with all subfolders)\""
+            "Folders left out,\"{left} (each with all subfolders)\""
         )));
     }
 

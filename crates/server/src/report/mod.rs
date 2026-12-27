@@ -1,10 +1,11 @@
 //! What a job has done, as a file.
 
 use emaigrator_core::{FolderPath, JobStatus, Mode, ProviderId};
-use emaigrator_engine::{Job, Mailbox};
+use emaigrator_engine::{FolderResult, Job, Mailbox};
 use time::OffsetDateTime;
 
 use crate::routes::results::RunResult;
+use verdict::has_new_mail;
 
 pub mod csv;
 pub(crate) mod pdf;
@@ -54,10 +55,15 @@ fn covered(
     let list = |folders: &[FolderPath]| {
         let named: Vec<_> = folders.iter().take(most).map(&name).collect();
         let all = named.join("; ");
+        let with = if folders.len() > 1 {
+            "each with"
+        } else {
+            "with"
+        };
         match folders.len() - named.len() {
-            0 => format!("{all} (with all subfolders)"),
+            0 => format!("{all} ({with} all subfolders)"),
             more => format!(
-                "{all} and {} more (with all subfolders), see the CSV report",
+                "{all} and {} more ({with} all subfolders), see the CSV report",
                 grouped(size(more))
             ),
         }
@@ -87,15 +93,15 @@ fn few(names: &[String], most: usize, rest: &str) -> Vec<String> {
 /// Each column with its meaning, as the engine counts it.
 fn columns(job: &Job) -> [(&'static str, String); 6] {
     let dates = if has_dates(job) {
-        " Only mail inside the dates above."
+        " Only mail inside the dates that this migration covers."
     } else {
         ""
     };
     [
-        ("Copied", "messages that the program copied to the destination.".to_owned()),
+        ("Copied", "messages that this run copied to the destination.".to_owned()),
         (
             "Already there",
-            "messages that were copied before this run, or that it found at the destination, so it did not copy them again."
+            "messages that were copied before this run, or that were found at the destination, so this run did not copy them again."
                 .to_owned(),
         ),
         ("Failed", "messages that could not be copied.".to_owned()),
@@ -118,21 +124,30 @@ fn columns(job: &Job) -> [(&'static str, String); 6] {
     ]
 }
 
+const COMMAND: &str =
+    "Get-EXOMailboxFolderStatistics -Identity <address> | Format-Table FolderPath,ItemsInFolder";
+
 /// How a person counts again without this program.
 fn steps(job: &Job) -> Vec<&'static str> {
     let mut steps = vec![
         if has_dates(job) {
-            "1. Old mailbox: count the messages in the folder in your mail program, with the same dates. Compare with In source."
+            "1. Old mailbox: count the messages in the folder in your mail program, with the same dates. Count single \
+             messages, not conversations and not only unread ones. Compare with In source."
         } else {
-            "1. Old mailbox: count the messages in the folder in your mail program. Compare with In source."
+            "1. Old mailbox: count the messages in the folder in your mail program. Count single messages, not \
+             conversations and not only unread ones. Compare with In source."
         },
         "2. New mailbox: count the folder in the same way. Compare with Found at destination.",
     ];
     if job.to == Some(ProviderId::Graph) {
         steps.extend([
-            "3. For administrators of Microsoft 365: sign in with Connect-ExchangeOnline, then run this command with the address of the new mailbox:",
-            "Get-EXOMailboxFolderStatistics -Identity <address> | Format-Table FolderPath,ItemsInFolder",
+            "Administrators of Microsoft 365 can also sign in with Connect-ExchangeOnline and run this command with the \
+             address of the new mailbox:",
+            COMMAND,
         ]);
+        if has_dates(job) {
+            steps.push("The command counts mail of all dates.");
+        }
     }
     steps.push(
         "Your count can be higher: it also has mail that was there before, mail that came later, and hidden items. \
@@ -148,6 +163,10 @@ fn table_notes(run: &RunResult) -> Vec<String> {
         let text = "Failed messages are not counted under Missing at destination.";
         notes.push(text.to_owned());
     }
+    if run.mailboxes.iter().any(has_new_mail) {
+        let text = "Mail that arrived after this run had read the list of messages is not counted under Missing at destination.";
+        notes.push(text.to_owned());
+    }
     let which = match run.missing() {
         0 => return notes,
         1 => "message that was missing at the destination is".to_owned(),
@@ -160,6 +179,18 @@ fn table_notes(run: &RunResult) -> Vec<String> {
         "The {which} still counted under Copied or Already there."
     ));
     notes
+}
+
+/// In place of the sums of the check.
+const NO_TOTAL: &str = "no total: not all compared";
+
+/// Why a folder has no numbers of the check. `None`: it has them.
+fn check(row: &FolderResult) -> Option<&'static str> {
+    if row.error.is_some() {
+        return Some("could not be read");
+    }
+    let live = [row.source_count, row.dest_found, row.dest_missing];
+    live.contains(&None).then_some("not checked")
 }
 
 fn size(number: usize) -> i64 {
@@ -188,7 +219,7 @@ fn new_address(mailbox: &Mailbox) -> Option<&str> {
 #[cfg(test)]
 pub(crate) mod sample {
     use emaigrator_core::{Account, ErrorCode, MailboxStatus, TenantId};
-    use emaigrator_engine::{Counts, FolderResult, Results};
+    use emaigrator_engine::{Counts, Results};
     use time::macros::datetime;
     use uuid::Uuid;
 
@@ -341,16 +372,19 @@ mod tests {
         let dates = "with the same dates";
         assert_eq!(steps(&job).len(), 5);
         assert!(!steps(&job)[0].contains(dates));
+        let other = "The command counts mail of all dates.";
+        assert!(!steps(&job).contains(&other));
         assert_eq!(
             columns(&job)[3].1,
             "the messages in the source folder when it was checked."
         );
         job.before = Some(datetime!(2026-01-01 00:00 UTC));
         assert!(steps(&job)[0].contains(dates));
+        assert_eq!(steps(&job)[3..5], [COMMAND, other]);
         assert!(
             columns(&job)[3]
                 .1
-                .ends_with(" Only mail inside the dates above.")
+                .ends_with(" Only mail inside the dates that this migration covers.")
         );
         // Only one destination has administrators with that command.
         job.to = Some(ProviderId::Imap);

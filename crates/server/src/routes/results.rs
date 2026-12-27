@@ -27,6 +27,7 @@ use crate::{
     wire::{ApiErrorBody, AuditEntry, Failures, PageOf, Results, explained},
 };
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct RunResult {
     pub job: Job,
     pub mailboxes: Vec<Mailbox>,

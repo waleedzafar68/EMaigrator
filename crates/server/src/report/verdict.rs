@@ -1,8 +1,11 @@
 //! The sentences of the report. Somebody reads them years later, so each one is true in every state in which it stands.
 
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
-use emaigrator_core::{FolderPath, JobStatus, MailboxStatus};
+use emaigrator_core::{ErrorCode, FolderPath, JobStatus, MailboxStatus};
 use emaigrator_engine::{FolderResult, Mailbox};
 use time::UtcOffset;
 
@@ -12,9 +15,10 @@ use crate::{
     wire::explained,
 };
 
-pub(super) const LOOK: &str = "Mailboxes that need a look:";
 pub(super) const MAIL_ONLY: &str =
     "Mail only. Contacts, calendars and mail rules are not part of it.";
+const SOURCE_CHANGED: &str = "engine:source-changed";
+const NOT_CHECKED: &str = "engine:not-checked";
 
 /// What a run means, in the order of the sheet.
 pub(crate) struct Verdict {
@@ -22,14 +26,37 @@ pub(crate) struct Verdict {
     pub answer: String,
     /// The folders that nobody could read at the source, with their rows.
     pub refused: Vec<String>,
+    /// Below a good result: the job covers only a part of the mail.
+    pub only_part: Option<String>,
     /// Only when the old mailbox has to stay.
     pub keep: Option<String>,
+    pub next: Option<&'static str>,
     pub reasons: Vec<String>,
+    /// "12 of 15 mailboxes need a look"
+    pub count: String,
     /// In a batch: every mailbox that is not proven, and why. The worst first.
     pub look: Vec<String>,
-    pub advice: Vec<String>,
-    /// When the job covers only a part of the mail.
+    /// When the others may go: the mailboxes from which nothing was copied.
+    pub untouched: Option<Untouched>,
+    pub checked: Option<String>,
+    /// `only_part` for a result that is not good.
     pub part: Option<String>,
+}
+
+pub(crate) struct Untouched {
+    /// Directly below the list, when all of the list is meant.
+    pub these: Option<&'static str>,
+    /// For any other place. `None` when there are too many to name them.
+    named: Option<String>,
+    counted: String,
+}
+
+impl Untouched {
+    /// `can_name`: whether the place has room and signs for this text with names in it.
+    pub fn elsewhere(&self, can_name: impl FnOnce(&str) -> bool) -> &str {
+        let named = self.named.as_deref().filter(|text| can_name(text));
+        named.unwrap_or(&self.counted)
+    }
 }
 
 impl Verdict {
@@ -54,6 +81,14 @@ fn some(count: i64, what: &str) -> String {
     format!("{} {what}{end}", grouped(count))
 }
 
+/// "a, b and c"
+fn joined(parts: &[String]) -> String {
+    match parts {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => parts.concat(),
+    }
+}
+
 fn has_ended(mailbox: &Mailbox) -> bool {
     matches!(
         mailbox.status,
@@ -61,10 +96,27 @@ fn has_ended(mailbox: &Mailbox) -> bool {
     )
 }
 
+/// The check has no numbers of this folder, although the source gave it. In a mailbox that has ended there is one
+/// reason for it: a folder of the new mailbox could not be read.
+fn is_unread(row: &FolderResult) -> bool {
+    row.error.is_none() && row.source_count.is_none()
+}
+
+pub(super) fn has_new_mail(mailbox: &Mailbox) -> bool {
+    let code = mailbox.error_code.as_ref();
+    code.is_some_and(|code| code.as_str() == SOURCE_CHANGED)
+}
+
 /// Which mailboxes the report is about.
 pub(super) fn whose(run: &RunResult, name: impl Fn(&str) -> String) -> String {
     let [one] = run.mailboxes.as_slice() else {
-        return "Source means the old mailboxes, destination the new ones.".to_owned();
+        // Else the list says how many there are.
+        let count = if run.look(name).is_empty() {
+            grouped(size(run.mailboxes.len())) + " "
+        } else {
+            String::new()
+        };
+        return format!("Source means the {count}old mailboxes, destination the new ones.");
     };
     let source = name(one.source.as_str());
     match new_address(one) {
@@ -76,6 +128,22 @@ pub(super) fn whose(run: &RunResult, name: impl Fn(&str) -> String) -> String {
             "Mailbox: {source}, the same address at the source (the old mailbox) and the destination (the new mailbox)."
         ),
     }
+}
+
+/// What somebody signs.
+pub(super) fn signed(run: &RunResult, name: impl Fn(&str) -> String) -> String {
+    let about = match run.mailboxes.as_slice() {
+        [one] => match new_address(one) {
+            Some(dest) => format!(
+                "the move from {} to {}",
+                name(one.source.as_str()),
+                name(dest)
+            ),
+            None => format!("the mailbox {}", name(one.source.as_str())),
+        },
+        all => format!("{} mailboxes", grouped(size(all.len()))),
+    };
+    format!("I have read this report on {about} and its result.")
 }
 
 impl RunResult {
@@ -103,8 +171,13 @@ impl RunResult {
         numbers.map(|row| of(row).map(i64::from)).sum()
     }
 
-    /// ` (rows 1, 2, 3, 4, 5 and 7 more)`
-    fn rows(&self, has: impl Fn(&FolderResult) -> bool) -> String {
+    /// "The failed messages are in rows 1, 2, 3, 4, 5 and 7 more."
+    fn where_are(
+        &self,
+        which: &str,
+        count: i64,
+        has: impl Fn(&FolderResult) -> bool,
+    ) -> Option<String> {
         let rows = (1..).zip(&self.results.folders);
         let rows: Vec<_> = rows.filter(|(_, row)| has(row)).map(|(at, _)| at).collect();
         let named: Vec<_> = rows.iter().take(5).map(i32::to_string).collect();
@@ -112,11 +185,14 @@ impl RunResult {
             0 => String::new(),
             more => format!(" and {} more", grouped(size(more))),
         };
-        match rows.len() {
-            0 => String::new(),
-            1 => format!(" (row {})", named[0]),
-            _ => format!(" (rows {}{more})", named.join(", ")),
-        }
+        let messages = if count == 1 {
+            "message is"
+        } else {
+            "messages are"
+        };
+        let of = if rows.len() == 1 { "row" } else { "rows" };
+        let text = format!("The {which} {messages} in {of} {}{more}.", named.join(", "));
+        (!rows.is_empty()).then_some(text)
     }
 
     /// The folders that nobody could read at the source. In a batch with the address of the mailbox.
@@ -137,25 +213,61 @@ impl RunResult {
         named.collect()
     }
 
-    fn answer(&self, refused: usize) -> String {
+    /// Nothing else is open, and a new run would fail on the same messages. The rule of the page.
+    fn is_only_too_large(&self) -> bool {
         let results = &self.results;
         let failed = i64::from(results.counts.failed);
-        match results.matched {
-            Some(true) => {
-                "Every message that this migration covers is at the destination.".to_owned()
+        let is_large = |code: &ErrorCode| explained(code).code.ends_with("MESSAGE_TOO_LARGE");
+        let large = results.failures.iter().filter(|(code, _)| is_large(code));
+        results.matched == Some(false)
+            && failed > 0
+            && large.map(|(_, count)| count).sum::<i64>() == failed
+            && self.missing() == 0
+            && self.mailboxes.iter().all(|row| row.error_code.is_none())
+    }
+
+    fn answer(&self, refused: usize) -> String {
+        const PART: &str = "not every folder was compared";
+        let (matched, missing) = (self.results.matched, self.missing());
+        let failed = i64::from(self.results.counts.failed);
+        if matched == Some(true) {
+            return "Every message that this migration covers is at the destination.".to_owned();
+        }
+        if matched.is_none() && self.is_empty() {
+            return "No folder was in the scope of this migration.".to_owned();
+        }
+        if self.is_only_too_large() {
+            let were = if failed == 1 { "was" } else { "were" };
+            let messages = some(failed, "message");
+            return format!("Not complete: {messages} {were} too large to copy.");
+        }
+        let mut facts = Vec::new();
+        if refused > 0 {
+            let folders = some(size(refused), "folder");
+            facts.push(format!("{folders} could not be read at the source"));
+        }
+        if failed > 0 {
+            facts.push(format!("{} could not be copied", some(failed, "message")));
+        }
+        if missing > 0 {
+            let messages = if failed > 0 {
+                grouped(missing)
+            } else {
+                some(missing, "message")
+            };
+            let are = if missing == 1 { "is" } else { "are" };
+            facts.push(format!("{messages} {are} missing at the destination"));
+        }
+        if matched.is_none() && refused == 0 {
+            if facts.is_empty() {
+                return format!("Not checked: {PART}.");
             }
-            Some(false) if self.is_batch() => "Not every mailbox matches yet.".to_owned(),
-            Some(false) => "The two mailboxes do not match yet.".to_owned(),
-            None if refused > 0 => format!(
-                "Not complete: {} could not be read at the source.",
-                some(size(refused), "folder")
-            ),
-            None if self.is_empty() => "No folder was in the scope of this migration.".to_owned(),
-            None if failed > 0 => format!(
-                "Not complete: {} could not be copied, and not every folder was compared.",
-                some(failed, "message")
-            ),
-            None => "Not checked: not every folder was compared.".to_owned(),
+            facts.push(PART.to_owned());
+        }
+        match (facts.as_slice(), self.is_batch()) {
+            ([], true) => "Not every mailbox matches yet.".to_owned(),
+            ([], false) => "The two mailboxes do not match yet.".to_owned(),
+            (facts, _) => format!("Not complete: {}.", joined(facts)),
         }
     }
 
@@ -172,55 +284,91 @@ impl RunResult {
     ) -> Verdict {
         let refused = self.refused(&name, folder);
         let is_safe = self.results.matched == Some(true);
-        let old = if self.is_batch() {
-            "old mailboxes"
+        let is_large = self.is_only_too_large();
+        let may_go = is_safe || is_large;
+        let (old, them) = if self.is_batch() {
+            ("old mailboxes", "them")
         } else {
-            "old mailbox"
+            ("old mailbox", "it")
         };
-        let look = if self.is_batch() {
-            self.look(name)
-        } else {
-            vec![]
-        };
-        let mut advice = Vec::new();
-        // It stands directly under the list and means only its mailboxes.
-        match look.len() {
-            1 if is_safe => advice.push("Keep this mailbox for now.".to_owned()),
-            2.. if is_safe => advice.push("Keep these mailboxes for now.".to_owned()),
-            _ => {}
-        }
-        if let Some(at) = self.results.checked_at.map(moment) {
-            let mut text = if self.results.matched.is_some() {
-                format!("Checked on {at}. Mail that reached the {old} later is not in this result.")
-            } else {
-                format!("The folders with numbers were compared on {at} or later.")
-            };
-            if is_safe {
-                let them = if self.is_batch() { "them" } else { "it" };
-                _ = write!(text, " Look for new mail there before you delete {them}.");
+        let look = self.look(&name);
+        let count = format!(
+            "{} of {} mailboxes need{} a look",
+            grouped(size(look.len())),
+            grouped(size(self.mailboxes.len())),
+            if look.len() == 1 { "s" } else { "" }
+        );
+        let checked = self.results.checked_at.map(moment).map(|at| {
+            if self.results.matched.is_none() {
+                return format!(
+                    "The folders with a number under \"In source\" were compared on {at} or later."
+                );
             }
-            advice.push(text);
-        }
-        if !is_safe {
-            let next =
-                "The results page in the program names the next step. Make a new report after it.";
-            advice.push(next.to_owned());
-        }
+            let look = if may_go {
+                format!(" Look for new mail there before you delete {them}.")
+            } else {
+                String::new()
+            };
+            format!(
+                "Checked on {at}. Mail that reached the {old} later is not in this result.{look}"
+            )
+        });
         let job = &self.job;
         let is_part = has_dates(job) || !job.include.is_empty() || !job.exclude.is_empty();
+        let rest = format!("Check the rest yourself before you delete the {old}.");
         Verdict {
             answer: self.answer(refused.len()),
-            keep: (!is_safe).then(|| format!("Keep the {old} for now.")),
+            only_part: (is_part && is_safe)
+                .then(|| format!("Only a part of the mail is covered. {rest}")),
+            keep: if is_large {
+                let messages = if self.results.counts.failed == 1 {
+                    "message that was"
+                } else {
+                    "messages that were"
+                };
+                Some(format!(
+                    "Keep the {old} until you have saved the {messages} too large to copy."
+                ))
+            } else {
+                (!is_safe).then(|| format!("Keep the {old} for now."))
+            },
+            next: (!may_go).then_some(
+                "The results page in the program names the next step. Do it, then make a new report.",
+            ),
             reasons: self.reasons(refused.len()),
-            look,
-            advice,
-            part: is_part.then(|| {
-                format!(
-                    "This migration covers only this part of the mail. Check the rest yourself before you delete the {old}."
-                )
+            untouched: self.untouched(&name, &count).filter(|_| may_go).map(|open| Untouched {
+                these: open.these.filter(|_| is_safe),
+                ..open
             }),
+            count,
+            look,
+            checked,
+            part: (is_part && !is_safe)
+                .then(|| format!("This migration covers only this part of the mail. {rest}")),
             refused,
         }
+    }
+
+    /// The mailboxes of a batch that ended well without any folder.
+    fn untouched(&self, name: impl Fn(&str) -> String, count: &str) -> Option<Untouched> {
+        let mailboxes = self.mailboxes.iter().filter(|_| self.is_batch());
+        let rows: HashSet<_> = self.results.folders.iter().map(|row| row.mailbox).collect();
+        let open = mailboxes.filter(|row| has_ended(row) && !rows.contains(&row.id));
+        let names: Vec<_> = open.map(|row| name(row.source.as_str())).collect();
+        let (these, it, end) = match names.len() {
+            0 => return None,
+            1 => ("Keep this mailbox for now.", "it", ""),
+            _ => ("Keep these mailboxes for now.", "them", "es"),
+        };
+        let keep = format!(
+            "Keep {} old mailbox{end} for now",
+            grouped(size(names.len()))
+        );
+        Some(Untouched {
+            these: Some(these),
+            named: (names.len() < 4).then(|| format!("{keep}: {}.", names.join(", "))),
+            counted: format!("{keep}. The report names {it} under \"{count}\"."),
+        })
     }
 
     fn reasons(&self, refused: usize) -> Vec<String> {
@@ -231,9 +379,16 @@ impl RunResult {
                 self.total(|row| row.source_count),
                 self.total(|row| row.dest_found),
             ];
-            if let [Some(at_source), Some(found)] = live.map(|count| count.map(grouped)) {
+            if let [Some(at_source), Some(found)] = live {
+                let more = if found > at_source {
+                    " Found is higher because mail that is no longer in the source folder is still counted."
+                } else {
+                    ""
+                };
                 said.push(format!(
-                    "In source: {at_source}. Found at destination: {found}. Failed: {}. Missing at destination: {}.",
+                    "In source: {}. Found at destination: {}. Failed: {}. Missing at destination: {}.{more}",
+                    grouped(at_source),
+                    grouped(found),
                     grouped(failed),
                     grouped(self.missing())
                 ));
@@ -241,11 +396,9 @@ impl RunResult {
             return said;
         }
         if failed > 0 {
-            let mut text = format!(
-                "{} could not be copied{}.",
-                some(failed, "message"),
-                self.rows(|row| row.counts.failed > 0)
-            );
+            let mut text = self
+                .where_are("failed", failed, |row| row.counts.failed > 0)
+                .unwrap_or_default();
             if let Some(at) = self.records_go_at {
                 let day = at.to_offset(UtcOffset::UTC).date();
                 let it = if failed == 1 { "it" } else { "them" };
@@ -257,39 +410,30 @@ impl RunResult {
                     day.year()
                 );
             }
-            said.push(text);
+            said.push(text.trim_start().to_owned());
         }
         let missing = self.missing();
-        if missing > 0 {
-            let were = if missing == 1 {
-                "was copied and is"
-            } else {
-                "were copied and are"
-            };
-            said.push(format!(
-                "{} {were} not at the destination any more{}.",
-                some(missing, "message"),
-                self.rows(|row| row.dest_missing > Some(0))
-            ));
-        }
+        said.extend(self.where_are("missing", missing, |row| row.dest_missing > Some(0)));
         // In a batch the list of the mailboxes says it.
-        if let [one] = self.mailboxes.as_slice()
-            && let Some(error) = one.error_code.as_ref().map(explained)
-            && matches!(error.code.as_str(), "SOURCE_CHANGED" | "NOT_CHECKED")
-        {
-            said.push(error.diagnosis);
-        }
-        let earlier = "also include messages of an earlier run that this run did not look at.";
-        let is_later = self.job.run_no > 1 && !self.results.folders.is_empty();
-        if !self.mailboxes.iter().all(has_ended) {
-            let open = "This run did not finish, so these numbers may not include every message.";
-            said.push(open.to_owned());
-            if is_later {
-                said.push(format!("They can {earlier}"));
+        if let [one] = self.mailboxes.as_slice() {
+            if has_new_mail(one) {
+                said.push(explained(&ErrorCode::new(SOURCE_CHANGED)).diagnosis);
             }
-        } else if refused > 0 && is_later {
-            said.push(format!("These numbers can {earlier}"));
+            if has_ended(one) && self.results.folders.iter().any(is_unread) {
+                said.push(explained(&ErrorCode::new(NOT_CHECKED)).diagnosis);
+            }
         }
+        let is_later = self.job.run_no > 1 && !self.results.folders.is_empty();
+        let is_open = !self.mailboxes.iter().all(has_ended);
+        if is_open {
+            let open = "This run did not finish, so the numbers in the table may not include every message.";
+            said.push(open.to_owned());
+        }
+        if is_later && (is_open || refused > 0) {
+            let earlier = "The numbers in the table can also include messages of an earlier run that this run did not look at.";
+            said.push(earlier.to_owned());
+        }
+        said.retain(|text| !text.is_empty());
         said
     }
 
@@ -299,22 +443,26 @@ impl RunResult {
         struct Open {
             rows: usize,
             refused: usize,
+            unread: usize,
             failed: i64,
             missing: i64,
+        }
+        if !self.is_batch() {
+            return Vec::new();
         }
         let mut open: HashMap<_, Open> = HashMap::new();
         for row in &self.results.folders {
             let open = open.entry(row.mailbox).or_default();
             open.rows += 1;
             open.refused += usize::from(row.error.is_some());
+            open.unread += usize::from(is_unread(row));
             open.failed += i64::from(row.counts.failed);
             open.missing += i64::from(row.dest_missing.unwrap_or_default());
         }
+        let is_large = self.is_only_too_large();
         let mut found = Vec::new();
         for mailbox in &self.mailboxes {
             let of = open.remove(&mailbox.id).unwrap_or_default();
-            let code = mailbox.error_code.as_ref().map(|code| explained(code).code);
-            let has = |known: &str| code.as_deref() == Some(known);
             let started = mailbox.started_at.is_some();
             let ended = has_ended(mailbox);
             let at_destination = if of.missing == 1 { "is" } else { "are" };
@@ -332,16 +480,23 @@ impl RunResult {
                     let folders = some(size(of.refused), "folder");
                     format!("{folders} could not be read at the source")
                 }),
-                has("NOT_CHECKED")
+                (ended && of.unread > 0)
                     .then(|| "a folder of the new mailbox could not be read".to_owned()),
-                (of.failed > 0)
-                    .then(|| format!("{} could not be copied", some(of.failed, "message"))),
+                (of.failed > 0).then(|| {
+                    let why = match (is_large, of.failed) {
+                        (true, 1) => "was too large to copy",
+                        (true, _) => "were too large to copy",
+                        _ => "could not be copied",
+                    };
+                    format!("{} {why}", some(of.failed, "message"))
+                }),
                 (of.missing > 0).then(|| {
                     let messages = some(of.missing, "message");
                     format!("{messages} {at_destination} missing at the destination")
                 }),
-                has("SOURCE_CHANGED").then(|| {
-                    "mail arrived or was moved there after this run had listed it".to_owned()
+                has_new_mail(mailbox).then(|| {
+                    "changed after this run had read its list of messages, for example by new mail"
+                        .to_owned()
                 }),
                 (started && ended && of.rows == 0).then(|| {
                     "no folder that this migration covers, so nothing was copied".to_owned()
@@ -370,27 +525,38 @@ mod tests {
         *,
     };
 
-    const CHECKED: &str = "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.";
-    const CHECKED_ALL: &str = "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailboxes later is not in this result.";
-    const NUMBERS: &str =
-        "The folders with numbers were compared on 27 December 2026 at 05:05 UTC or later.";
-    const OPEN: &str = "This run did not finish, so these numbers may not include every message.";
+    const GOOD: &str = "Every message that this migration covers is at the destination.";
+    const OPEN: &str =
+        "This run did not finish, so the numbers in the table may not include every message.";
+    const EARLIER: &str = "The numbers in the table can also include messages of an earlier run that this run did not look at.";
     const KEEP: &str = "Keep the old mailbox for now.";
     const KEEP_ALL: &str = "Keep the old mailboxes for now.";
     const NEXT: &str =
-        "The results page in the program names the next step. Make a new report after it.";
+        "The results page in the program names the next step. Do it, then make a new report.";
+    const CHANGED: &str = "The old mailbox changed after this run had read its list of messages: for example, new mail arrived, or mail or a folder was moved. Some of its mail may not be in the new mailbox yet.";
+    const UNREAD: &str = "A folder of the new mailbox could not be read, so nobody knows whether every copy is there.";
+    const NUMBERS: &str = r#"The folders with a number under "In source" were compared on 27 December 2026 at 05:05 UTC or later."#;
 
-    /// All sentences in their order on the sheet.
+    fn checked(old: &str) -> String {
+        format!(
+            "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the {old} later is not in this result."
+        )
+    }
+
+    /// All sentences about the result, in their order in the file.
     fn said(run: &RunResult) -> Vec<String> {
-        let verdict = run.verdict(str::to_owned, ToString::to_string);
-        let mut said = vec![verdict.answer];
-        said.extend(verdict.refused);
-        said.extend(verdict.keep);
-        said.extend(verdict.reasons);
-        said.extend(verdict.look);
-        said.extend(verdict.advice);
-        said.extend(verdict.part);
-        said
+        let text = verification_csv(run, WAY);
+        let mut read = ::csv::ReaderBuilder::new();
+        let mut read = read
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(text.as_bytes());
+        let lines = read.records().map(Result::unwrap);
+        let lines = lines.skip_while(|line| &line[0] != "Result");
+        let lines = lines.take_while(|line| &line[0] != "Status in the program");
+        let lines =
+            lines.filter(|line| ["Result", ""].contains(&&line[0]) && &line[1] != MAIL_ONLY);
+        lines.map(|line| line[1].to_owned()).collect()
     }
 
     fn again(run: &RunResult) -> String {
@@ -411,14 +577,21 @@ mod tests {
 
     #[test]
     fn a_good_result_has_its_numbers() {
-        let answer = "Every message that this migration covers is at the destination.";
         let numbers =
             "In source: 1. Found at destination: 1. Failed: 0. Missing at destination: 0.";
-        let checked = format!("{CHECKED} Look for new mail there before you delete it.");
+        let look = format!(
+            "{} Look for new mail there before you delete it.",
+            checked("old mailbox")
+        );
         let yes = || run(JobStatus::Completed, Some(true), vec![full()]);
-        assert_eq!(said(&yes()), [answer, numbers, &checked]);
-        assert_eq!(again(&yes()), format!("Result: {answer}"));
-        let part = "This migration covers only this part of the mail. Check the rest yourself before you delete the old mailbox.";
+        assert_eq!(said(&yes()), [GOOD, numbers, &look]);
+        assert_eq!(again(&yes()), format!("Result: {GOOD}"));
+        let mut deleted = yes();
+        deleted.results.folders[0].dest_found = Some(2);
+        let more = "In source: 1. Found at destination: 2. Failed: 0. Missing at destination: 0. Found is higher because mail that is no longer in the source folder is still counted.";
+        assert_eq!(said(&deleted), [GOOD, more, &look]);
+        // Nobody deletes the old mailbox because a part of it was copied.
+        let part = "Only a part of the mail is covered. Check the rest yourself before you delete the old mailbox.";
         for limit in [
             |run: &mut RunResult| run.job.since = Some(datetime!(2026-01-01 00:00 UTC)),
             |run: &mut RunResult| run.job.before = Some(datetime!(2026-01-01 00:00 UTC)),
@@ -427,43 +600,48 @@ mod tests {
         ] {
             let mut limited = yes();
             limit(&mut limited);
-            assert_eq!(said(&limited), [answer, numbers, &checked, part]);
+            assert_eq!(said(&limited), [GOOD, part, numbers, &look]);
         }
+    }
 
-        // Nothing was copied from the second one, whatever the answer is.
-        let mut batch = yes();
+    #[test]
+    fn a_good_batch_says_which_mailboxes_have_to_stay() {
+        let look = format!(
+            "{} Look for new mail there before you delete them.",
+            checked("old mailboxes")
+        );
+        let mut batch = run(JobStatus::Completed, Some(true), vec![full()]);
         batch.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
         batch.results.folders.push(FolderResult {
             mailbox: Uuid::from_u128(2),
             ..full()
         });
-        let shown = verification_csv(&batch, WAY);
-        assert!(
-            !shown.contains(LOOK) && !shown.contains("Keep th"),
-            "{shown}"
-        );
-        batch.results.folders.pop();
-        batch.mailboxes.pop();
-        batch.results.folders[0].source_count = Some(1200);
-        batch.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
-        batch.job.since = Some(datetime!(2026-01-01 00:00 UTC));
         let numbers =
-            "In source: 1,200. Found at destination: 1. Failed: 0. Missing at destination: 0.";
+            "In source: 2. Found at destination: 2. Failed: 0. Missing at destination: 0.";
+        assert_eq!(said(&batch), [GOOD, numbers, &look]);
+        // Nothing was copied from the second one, whatever the answer is.
+        batch.results.folders.pop();
+        batch.results.folders[0].source_count = Some(1200);
+        batch.results.folders[0].dest_found = Some(1200);
+        batch.job.since = Some(datetime!(2026-01-01 00:00 UTC));
+        let part = "Only a part of the mail is covered. Check the rest yourself before you delete the old mailboxes.";
+        let numbers =
+            "In source: 1,200. Found at destination: 1,200. Failed: 0. Missing at destination: 0.";
         let empty = "no folder that this migration covers, so nothing was copied";
-        let checked = format!("{CHECKED_ALL} Look for new mail there before you delete them.");
-        let part = part.replace("old mailbox", "old mailboxes");
         let one = "Keep this mailbox for now.";
         let second = format!("b@old.com: {empty}");
+        let head = "1 of 2 mailboxes needs a look:";
         assert_eq!(
             said(&batch),
-            [answer, numbers, &second, one, &checked, &part]
+            [GOOD, part, numbers, head, &second, one, &look]
         );
         batch.mailboxes.push(mailbox(3, "c@old.com", "c@old.com"));
         let more = "Keep these mailboxes for now.";
         let third = format!("c@old.com: {empty}");
+        let head = "2 of 3 mailboxes need a look:";
         assert_eq!(
             said(&batch),
-            [answer, numbers, &second, &third, more, &checked, &part]
+            [GOOD, part, numbers, head, &second, &third, more, &look]
         );
         // Below a bad result every old mailbox has to stay, not only these.
         batch.results.matched = Some(false);
@@ -477,45 +655,156 @@ mod tests {
 
     #[test]
     fn a_bad_result_says_why_and_where() {
+        let checked = checked("old mailbox");
         let mut no = run(JobStatus::Partial, Some(false), vec![full()]);
         let answer = "The two mailboxes do not match yet.";
-        assert_eq!(said(&no), [answer, KEEP, CHECKED, NEXT]);
+        assert_eq!(said(&no), [answer, KEEP, NEXT, &checked]);
         no.results.counts.failed = 1;
         no.results.folders[0].counts.failed = 1;
         no.results.folders[0].dest_missing = Some(1);
-        let failed = "1 message could not be copied (row 1).";
-        let missing = "1 message was copied and is not at the destination any more (row 1).";
-        assert_eq!(said(&no), [answer, KEEP, failed, missing, CHECKED, NEXT]);
+        let answer =
+            "Not complete: 1 message could not be copied and 1 is missing at the destination.";
+        let failed = "The failed message is in row 1.";
+        let missing = "The missing message is in row 1.";
+        assert_eq!(said(&no), [answer, KEEP, NEXT, failed, missing, &checked]);
+        assert_eq!(
+            again(&no),
+            "Result: not complete. 1 message could not be copied and 1 is missing at the destination."
+        );
         no.records_go_at = Some(datetime!(2027-03-27 01:00 +3));
         let log = "The message log in the program lists";
         let until = "until the next run, at most until 26 March 2027.";
-        assert_eq!(said(&no)[2], format!("{failed} {log} it {until}"));
+        assert_eq!(said(&no)[3], format!("{failed} {log} it {until}"));
 
         // Five rows at most.
         no.results.counts.failed = 1200;
         no.results.folders = vec![no.results.folders[0].clone(); 6];
         no.results.folders[1].counts.failed = 0;
-        let failed =
-            format!("1,200 messages could not be copied (rows 1, 3, 4, 5, 6). {log} them {until}");
-        let missing = "6 messages were copied and are not at the destination any more (rows 1, 2, 3, 4, 5 and 1 more).";
-        assert_eq!(said(&no), [answer, KEEP, &failed, missing, CHECKED, NEXT]);
+        let answer = "Not complete: 1,200 messages could not be copied and 6 are missing at the destination.";
+        let failed = format!("The failed messages are in rows 1, 3, 4, 5, 6. {log} them {until}");
+        let missing = "The missing messages are in rows 1, 2, 3, 4, 5 and 1 more.";
+        assert_eq!(said(&no), [answer, KEEP, NEXT, &failed, missing, &checked]);
         no.results.folders = vec![no.results.folders[0].clone(); 1205];
-        let missing = "1,205 messages were copied and are not at the destination any more (rows 1, 2, 3, 4, 5 and 1,200 more).";
-        assert_eq!(said(&no)[3], missing);
+        let missing = "The missing messages are in rows 1, 2, 3, 4, 5 and 1,200 more.";
+        assert_eq!(said(&no)[4], missing);
+        no.results.counts.failed = 0;
+        assert_eq!(
+            said(&no)[0],
+            "Not complete: 1,205 messages are missing at the destination."
+        );
 
         // Without the advice to run it again: some jobs cannot.
         let mut no = run(JobStatus::Completed, Some(false), vec![full()]);
         no.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
-        let changed = "New mail arrived in the source mailbox, or mail was moved there, after this run had listed it.";
-        assert_eq!(said(&no), [answer, KEEP, changed, CHECKED, NEXT]);
-        no.results.matched = None;
-        no.mailboxes[0].error_code = Some(ErrorCode::new("engine:not-checked"));
+        let answer = "The two mailboxes do not match yet.";
+        assert_eq!(said(&no), [answer, KEEP, NEXT, CHANGED, &checked]);
+        // The check could not read a destination folder.
+        let mut unread = run(
+            JobStatus::Partial,
+            None,
+            vec![full(), folder("Sent", [1, 0, 0], None)],
+        );
+        unread.mailboxes[0].error_code = Some(ErrorCode::new("engine:not-checked"));
         let answer = "Not checked: not every folder was compared.";
-        let unread = "A folder of the new mailbox could not be read, so nobody knows whether every copy is there.";
-        assert_eq!(said(&no), [answer, KEEP, unread, NUMBERS, NEXT]);
+        assert_eq!(said(&unread), [answer, KEEP, NEXT, UNREAD, NUMBERS]);
         assert_eq!(
-            again(&no),
+            again(&unread),
             "Result: not checked. Not every folder was compared."
+        );
+        // The engine keeps one code for each mailbox, and this one comes first.
+        unread.mailboxes[0].error_code = Some(ErrorCode::new("engine:missing-at-destination"));
+        unread.results.folders[0].dest_missing = Some(1);
+        let answer = "Not complete: 1 message is missing at the destination and not every folder was compared.";
+        let missing = "The missing message is in row 1.";
+        assert_eq!(
+            said(&unread),
+            [answer, KEEP, NEXT, missing, UNREAD, NUMBERS]
+        );
+    }
+
+    #[test]
+    fn the_headline_has_every_fact() {
+        let mut all = partial();
+        all.results.matched = None;
+        all.results.folders[1].dest_missing = Some(2);
+        let compared = "not every folder was compared";
+        let answer = format!(
+            "Not complete: 3 messages could not be copied, 2 are missing at the destination and {compared}."
+        );
+        assert_eq!(said(&all)[0], answer);
+        all.results.folders.push(refused("A"));
+        let answer = "Not complete: 1 folder could not be read at the source, 3 messages could not be copied and 2 are missing at the destination.";
+        assert_eq!(said(&all)[0], answer);
+        all.results.counts.failed = 0;
+        all.results.folders.push(refused("B"));
+        let answer = "Not complete: 2 folders could not be read at the source and 2 messages are missing at the destination.";
+        assert_eq!(said(&all)[..3], [answer, "A (row 3)", "B (row 4)"]);
+    }
+
+    /// A new run fails on the same messages, so nobody has to wait for a better report.
+    #[test]
+    fn messages_that_are_too_large_have_to_be_saved_by_hand() {
+        let look = format!(
+            "{} Look for new mail there before you delete it.",
+            checked("old mailbox")
+        );
+        let mut large = partial();
+        large.results.failures = vec![
+            (ErrorCode::new("graph:413"), 2),
+            (ErrorCode::new("graph:too-large-signed"), 1),
+        ];
+        large.records_go_at = Some(datetime!(2027-03-27 05:00 UTC));
+        let answer = "Not complete: 3 messages were too large to copy.";
+        let keep =
+            "Keep the old mailbox until you have saved the messages that were too large to copy.";
+        let rows = "The failed messages are in row 1. The message log in the program lists them until the next run, at most until 27 March 2027.";
+        assert_eq!(said(&large), [answer, keep, rows, &look]);
+        assert_eq!(
+            again(&large),
+            "Result: not complete. 3 messages were too large to copy."
+        );
+        let mut one = large.clone();
+        one.results.counts.failed = 1;
+        one.results.failures = vec![(ErrorCode::new("imap:too-big"), 1)];
+        let answer = "Not complete: 1 message was too large to copy.";
+        let keep =
+            "Keep the old mailbox until you have saved the message that was too large to copy.";
+        assert_eq!(said(&one)[..2], [answer, keep]);
+
+        // Anything else that is open needs a new run.
+        for open in [
+            |run: &mut RunResult| run.results.failures[0].1 = 1,
+            |run: &mut RunResult| run.results.folders[1].dest_missing = Some(1),
+            |run: &mut RunResult| run.results.matched = None,
+            |run: &mut RunResult| {
+                run.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
+            },
+        ] {
+            let mut run = large.clone();
+            open(&mut run);
+            let said = said(&run);
+            assert!(
+                said[0].contains("3 messages could not be copied"),
+                "{said:?}"
+            );
+            assert_eq!(said[1..3], [KEEP, NEXT]);
+        }
+
+        // In a batch another mailbox has to stay for longer.
+        large.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
+        large.records_go_at = None;
+        let keep =
+            "Keep the old mailboxes until you have saved the messages that were too large to copy.";
+        assert_eq!(
+            said(&large)[1..7],
+            [
+                keep,
+                "The failed messages are in row 1.",
+                "2 of 2 mailboxes need a look:",
+                "a@example.com: 3 messages were too large to copy",
+                "b@old.com: no folder that this migration covers, so nothing was copied",
+                "Keep 1 old mailbox for now: b@old.com."
+            ]
         );
     }
 
@@ -524,21 +813,17 @@ mod tests {
         let mut stopped = partial();
         stopped.results.matched = None;
         let answer =
-            "Not complete: 3 messages could not be copied, and not every folder was compared.";
-        let failed = "3 messages could not be copied (row 1).";
-        assert_eq!(said(&stopped), [answer, KEEP, failed, NUMBERS, NEXT]);
-        let last = "Result: not complete. 3 messages could not be copied, and not every folder was compared.";
-        assert_eq!(again(&stopped), last);
+            "Not complete: 3 messages could not be copied and not every folder was compared.";
+        let failed = "The failed messages are in row 1.";
+        assert_eq!(said(&stopped), [answer, KEEP, NEXT, failed, NUMBERS]);
         for status in [MailboxStatus::Failed, MailboxStatus::Cancelled] {
             stopped.mailboxes[0].status = status;
-            assert_eq!(said(&stopped), [answer, KEEP, failed, OPEN, NUMBERS, NEXT]);
+            assert_eq!(said(&stopped), [answer, KEEP, NEXT, failed, OPEN, NUMBERS]);
         }
         stopped.job.run_no = 2;
-        let earlier = "also include messages of an earlier run that this run did not look at.";
-        let they = format!("They can {earlier}");
         assert_eq!(
             said(&stopped),
-            [answer, KEEP, failed, OPEN, &they, NUMBERS, NEXT]
+            [answer, KEEP, NEXT, failed, OPEN, EARLIER, NUMBERS]
         );
 
         // A folder that this run could not read keeps the numbers of the run before.
@@ -546,12 +831,19 @@ mod tests {
         let answer = "Not complete: 1 folder could not be read at the source.";
         assert_eq!(said(&second), [answer, "A (row 1)", KEEP, NEXT]);
         second.job.run_no = 2;
-        let these = format!("These numbers can {earlier}");
-        assert_eq!(said(&second), [answer, "A (row 1)", KEEP, &these, NEXT]);
+        assert_eq!(said(&second), [answer, "A (row 1)", KEEP, NEXT, EARLIER]);
+        // A part of the mail is no reason to delete anything while the result is not good.
+        second.job.since = Some(datetime!(2026-01-01 00:00 UTC));
+        let part = "This migration covers only this part of the mail. Check the rest yourself before you delete the old mailbox.";
+        assert_eq!(
+            said(&second),
+            [answer, "A (row 1)", KEEP, NEXT, EARLIER, part]
+        );
+        second.job.since = None;
         second.mailboxes[0].status = MailboxStatus::Failed;
         second.results.folders.clear();
         let answer = "Not checked: not every folder was compared.";
-        assert_eq!(said(&second), [answer, KEEP, OPEN, NEXT]);
+        assert_eq!(said(&second), [answer, KEEP, NEXT, OPEN]);
 
         let empty = run(JobStatus::Completed, None, vec![]);
         let answer = "No folder was in the scope of this migration.";
@@ -576,12 +868,13 @@ mod tests {
             vec![
                 of(1, full()),
                 of(2, folder("Inbox", [3, 0, 3], live)),
+                of(2, folder("Sent", [1, 0, 0], None)),
                 of(3, full()),
                 of(4, refused("A")),
                 of(4, refused("B")),
                 of(4, folder("C", [0, 0, 1], Some([1, 0, 1]))),
                 of(6, folder("Inbox", [0, 5, 0], None)),
-                of(8, full()),
+                of(8, folder("Inbox", [0, 5, 0], None)),
             ],
         );
         job.mailboxes = vec![
@@ -597,48 +890,51 @@ mod tests {
         job.mailboxes[5].status = MailboxStatus::Failed;
         job.mailboxes[6].status = MailboxStatus::Failed;
         job.mailboxes[6].started_at = None;
-        let look = |job: &RunResult| job.verdict(str::to_owned, ToString::to_string).look;
+        let look = |job: &RunResult| {
+            let said = said(job);
+            let head = said.iter().position(|text| text.ends_with("a look:"));
+            said[head.unwrap()..].to_vec()
+        };
         let named = [
+            "7 of 8 mailboxes need a look:",
             "f@old.com: did not finish",
             "g@old.com: not started in this run",
             "d@old.com: 2 folders could not be read at the source, 1 message could not be copied, 1 message is missing at the destination",
+            // This one has two reasons, and the engine has one code.
+            "b@old.com: a folder of the new mailbox could not be read, 3 messages could not be copied, 2 messages are missing at the destination",
             "m8@old.com: a folder of the new mailbox could not be read",
-            "b@old.com: 3 messages could not be copied, 2 messages are missing at the destination",
-            "m3@old.com: mail arrived or was moved there after this run had listed it",
+            "m3@old.com: changed after this run had read its list of messages, for example by new mail",
             "e@old.com: no folder that this migration covers, so nothing was copied",
         ];
-        assert_eq!(look(&job), named);
+        assert_eq!(look(&job)[..8], named);
         job.job.run_no = 2;
         assert_eq!(
-            look(&job)[0],
+            look(&job)[1],
             "f@old.com: did not finish, its numbers can include an earlier run"
         );
-        assert_eq!(look(&job)[1..], named[1..]);
+        assert_eq!(look(&job)[2..8], named[2..]);
 
         let said = said(&job);
-        let answer = "Not complete: 2 folders could not be read at the source.";
+        let answer = "Not complete: 2 folders could not be read at the source, 4 messages could not be copied and 3 are missing at the destination.";
         assert_eq!(
-            said[..4],
+            said[..5],
             [
                 answer,
-                "A (d@old.com, row 4)",
-                "B (d@old.com, row 5)",
-                KEEP_ALL
+                "A (d@old.com, row 5)",
+                "B (d@old.com, row 6)",
+                KEEP_ALL,
+                NEXT
             ]
         );
         // The list says it, with the address.
-        assert!(
-            !said
-                .iter()
-                .any(|text| text.starts_with("New mail") || text.starts_with("A folder of"))
-        );
-        assert_eq!(said.last().unwrap(), NEXT);
+        assert!(!said.iter().any(|text| [CHANGED, UNREAD].contains(&&**text)));
+        // Nothing but new mail.
         job.results.matched = Some(false);
-        job.results.folders.retain(|row| row.error.is_none());
-        let answer = "Not every mailbox matches yet.";
+        job.results.folders.truncate(1);
+        job.results.counts.failed = 0;
         assert_eq!(
             job.verdict(str::to_owned, ToString::to_string).answer,
-            answer
+            "Not every mailbox matches yet."
         );
     }
 
@@ -651,8 +947,14 @@ mod tests {
         job.mailboxes = vec![mailbox(1, "A@old.com", "a@OLD.com")];
         let one = "Mailbox: A@old.com, the same address at the source (the old mailbox) and the destination (the new mailbox).";
         assert_eq!(whose(&job, str::to_owned), one);
+        // How many there are, when the list below does not say it.
         job.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
         let many = "Source means the old mailboxes, destination the new ones.";
         assert_eq!(whose(&job, str::to_owned), many);
+        let mut good = run(JobStatus::Completed, Some(true), vec![full(), full()]);
+        good.results.folders[1].mailbox = Uuid::from_u128(2);
+        good.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
+        let many = "Source means the 2 old mailboxes, destination the new ones.";
+        assert_eq!(whose(&good, str::to_owned), many);
     }
 }
