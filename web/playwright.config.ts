@@ -10,13 +10,14 @@ export default defineConfig({
   timeout: 90_000,
   expect: { timeout: 10_000 },
   // No retries, so an unsteady test is seen.
-  use: { ...devices["Desktop Chrome"], baseURL: "http://localhost:4180", trace: "retain-on-failure" },
+  use: { ...devices["Desktop Chrome"], baseURL: "http://localhost:4180", actionTimeout: 15_000, trace: "retain-on-failure" },
   projects: [
     { name: "install", testMatch: "install.setup.ts" },
     { name: "chromium", dependencies: ["install"], use: { storageState: ADMIN } },
   ],
   webServer: {
-    command: "cargo run -q -p emaigrator --example e2e_server",
+    // The program too, which one test starts by itself. One set of targets, or Cargo builds the crates twice.
+    command: "cargo build -q -p emaigrator --bins --example e2e_server && cargo run -q -p emaigrator --example e2e_server",
     cwd: "..",
     url: "http://127.0.0.1:4180/health",
     // The setup link of an older one was used.

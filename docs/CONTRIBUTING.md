@@ -107,7 +107,7 @@ table, and the credential-free error-normalization rule).
   `EMaigrator.Core.Tests` (Core may reference only the BCL) and the **NuGet vulnerability gate**
   (`scripts/check-vulnerable.ps1`).
 - Web gates: `npm run build`, `npm run test -- --run`, `npm run scan:bundle` (bundle secret-scan), and
-  `npm run e2e` (Playwright vs the MSW mock) all run in CI.
+  `npm run e2e` (Playwright vs the real server with fake mail servers; needs `TEST_DATABASE_URL`) all run in CI.
 
 ## Reporting issues
 

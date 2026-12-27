@@ -89,6 +89,16 @@ fn every_job_of_the_contract_exists() {
         runs(&job("ci.yml", "openapi-drift"), check),
         "job openapi-drift does not run {check}"
     );
+    // This step ends well also when a test fails, so that the traces are kept. The last step of the job fails then.
+    let web = job("ci.yml", "web");
+    let browser = r#"if npm run e2e; then echo "E2E=passed" >> "$GITHUB_ENV"; fi"#;
+    assert!(runs(&web, browser), "job web does not run {browser}");
+    let last = web.lines().rfind(|line| !line.trim().is_empty());
+    assert_eq!(
+        last.map(str::trim),
+        Some(r#"run: test "$E2E" = passed"#),
+        "the last step of job web"
+    );
     // GitHub reports a skipped job as a success, and a skipped step leaves its job green.
     assert!(
         !workflow("ci.yml")

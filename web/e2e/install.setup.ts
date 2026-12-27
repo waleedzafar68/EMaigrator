@@ -1,6 +1,9 @@
 import { expect } from "@playwright/test";
 import { ADMIN, register, server, test } from "./support";
 
+// The link is used for the second time.
+test.use({ refusals: ["403 /api/v1/auth/register"] });
+
 test("the setup link makes the first admin, once", async ({ page }) => {
   const { setupLink } = server();
   await register(page, setupLink);

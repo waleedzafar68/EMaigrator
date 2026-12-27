@@ -82,7 +82,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let link = prepare(&state).await?.ok_or("the database has a user")?;
 
     // Before the first answer: the tests start as soon as `/health` gives one.
-    let told = json!({ "setupLink": link, "imapPort": imap.port(), "emptyDatabaseUrls": empty });
+    let told = json!({
+        "setupLink": link, "imapPort": imap.port(), "graphUrl": graph.urls().graph, "emptyDatabaseUrls": empty,
+    });
     fs::write(&file, told.to_string())?;
     serve(state, listener, CancellationToken::new()).await?;
     Ok(())

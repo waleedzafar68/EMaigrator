@@ -8,7 +8,7 @@ const inState = (name: string) => fileURLToPath(new URL(`.state/${name}`, import
 export const ADMIN = inState("admin.json");
 
 /** What `e2e_server.rs` tells about itself. */
-export const server = (): { setupLink: string; imapPort: number; emptyDatabaseUrls: string[] } =>
+export const server = (): { setupLink: string; imapPort: number; graphUrl: string; emptyDatabaseUrls: string[] } =>
   JSON.parse(readFileSync(inState("server.json"), "utf8"));
 
 // As in `e2e_server.rs` and `FakeGraph`.
@@ -19,15 +19,19 @@ export const TENANT = "11111111-2222-3333-4444-555555555555";
 export const CLIENT = "66666666-7777-8888-9999-000000000000";
 const SECRET = "fake~client+secret&1=";
 
-/** A browser writes one for every 4xx answer and every request that broke off. */
-const HARMLESS = /^Failed to load resource: (the server responded with a status of 4|net::ERR_)/;
-
 /** Fails when any tab of the test has an error on its console, or asks another host. */
-export const test = plain.extend({
-  context: async ({ context, baseURL }, provide) => {
+export const test = plain.extend<{ refusals: string[] }>({
+  /** The 4xx answers that belong to the test, such as "403 /api/v1/auth/register". */
+  refusals: [[], { option: true }],
+  context: async ({ context, baseURL, refusals }, provide) => {
     const wrong: string[] = [];
     context.on("console", (line) => {
-      if (line.type() === "error" && !HARMLESS.test(line.text())) wrong.push(line.text());
+      const text = line.text();
+      // A browser writes one for every request that broke off.
+      if (line.type() !== "error" || text.startsWith("Failed to load resource: net::ERR_")) return;
+      const status = /^Failed to load resource: the server responded with a status of (4\d\d)/.exec(text)?.[1];
+      const { url } = line.location();
+      if (!status || !refusals.includes(`${status} ${new URL(url).pathname}`)) wrong.push(`${text} ${url}`);
     });
     context.on("weberror", (error) => wrong.push(String(error.error())));
     context.on("request", (request) => {
@@ -103,11 +107,12 @@ export async function plan(page: Page, source: string, mailbox: string, look = a
   if (source === ALICE) await exclude(page, "Archive");
   await look();
   await goOn(page);
-  await expectPlan(page, source === ALICE ? ["2 folders", "12 messages"] : ["1 folder", "60 messages"]);
+  await expectPlan(page, source);
   await look();
 }
 
-export async function expectPlan(page: Page, numbers: string[]) {
+export async function expectPlan(page: Page, source: string) {
+  const numbers = source === ALICE ? ["2 folders", "12 messages"] : ["1 folder", "60 messages"];
   await expect(page.getByText("No problem found. Everything is ready to start.")).toBeVisible({ timeout: 30_000 });
   for (const text of numbers) await expect(page.getByRole("listitem").filter({ hasText: new RegExp(`^${text}$`) })).toBeVisible();
 }
@@ -122,16 +127,25 @@ export async function expectCopied(page: Page, all: number) {
   }
 }
 
-/** How many messages a mailbox of the fake Microsoft 365 holds: the program counts them when it tests a connection. */
-export async function held(page: Page, mailbox: string): Promise<number> {
-  const ask = async (method: string, path: string, data?: object) => {
-    const answer = await page.request.fetch(`/api/v1/migrations${path}`, { method, data });
-    expect(answer.status(), `${method} ${path}`).toBeLessThan(300);
-    return answer.json();
-  };
-  const { id } = await ask("POST", "");
-  await ask("PATCH", `/${id}/endpoints`, { from: "imap", to: "graph" });
-  const settings = { tenantId: TENANT, clientId: CLIENT, accountEmail: mailbox };
-  await ask("PUT", `/${id}/connection/to`, { auth: "GraphAppOAuth", settings, secret: SECRET });
-  return (await ask("POST", `/${id}/connection/to/test`)).messageCount;
+/** From the run page to the results. `follow` uses the link. */
+export async function openResults(page: Page, follow: () => Promise<void>) {
+  const answer = page.waitForResponse(/\/api\/.*\/results$/);
+  await follow();
+  expect((await answer).status()).toBe(200);
+  await expect(heading(page, "Copy complete")).toBeHidden();
+  await expect(page.locator("main").getByRole("heading", { level: 2 }).first()).toBeVisible();
+}
+
+/** The folders of a mailbox at the fake Microsoft 365, each with its number of messages. */
+export async function held(mailbox: string): Promise<Record<string, number>> {
+  const { graphUrl } = server();
+  const body = new URLSearchParams({
+    grant_type: "client_credentials", scope: "https://graph.microsoft.com/.default", client_id: CLIENT, client_secret: SECRET,
+  });
+  const signedIn = await fetch(`${graphUrl}/${TENANT}/oauth2/v2.0/token`, { method: "POST", body });
+  const headers = { Authorization: `Bearer ${(await signedIn.json()).access_token}` };
+  const answer = await fetch(`${graphUrl}/v1.0/users/${mailbox}/mailFolders?$top=100`, { headers });
+  expect(answer.status).toBe(200);
+  const { value }: { value: { displayName: string; totalItemCount: number }[] } = await answer.json();
+  return Object.fromEntries(value.map((folder) => [folder.displayName, folder.totalItemCount]));
 }
