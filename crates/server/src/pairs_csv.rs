@@ -47,11 +47,25 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
         };
         let (source, dest) = (column("source_mailbox")?, column("destination_mailbox")?);
         let password = column("source_password").map(|at| (at, header.len()));
-        Some((rows, source, dest, password, open))
+        let mut names = header
+            .iter()
+            .map(|name| name.trim_ascii().to_ascii_lowercase());
+        let of_passwords = names
+            .clone()
+            .filter(|name| name == b"source_password")
+            .count();
+        let is_unclear =
+            of_passwords != 1 && names.any(|name| name.windows(8).any(|part| part == b"password"));
+        Some((rows, separator, [source, dest], password, open, is_unclear))
     });
-    let Some((mut rows, source, dest, password, open)) = found else {
+    let Some((mut rows, separator, [source, dest], password, open, is_unclear)) = found else {
         return refused("CSV header must contain 'source_mailbox' and 'destination_mailbox'.");
     };
+    if is_unclear {
+        return refused(
+            "CSV header must name the column of the passwords 'source_password', and only once.",
+        );
+    }
     let text = |row| format!("Row {row} opens a quote that does not end in the same line.");
     let (mut pairs, mut errors) = (Vec::new(), Vec::new());
     if open {
@@ -67,7 +81,7 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
                 str::from_utf8(found.get(at).copied().unwrap_or_default()).unwrap_or("\u{FFFD}")
             };
             let secret = match password {
-                Some((_, columns)) if found.len() > columns => Err(
+                Some((_, columns)) if found.len() > columns || has_text_after_quote(line, separator) => Err(
                     "has more fields than the header. Put a password with a separator or a quote in double quotes.",
                 ),
                 // Taken as it is: a space can be a part of a password.
@@ -113,6 +127,33 @@ fn lines(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
             .unwrap_or_default();
         ended.then_some(line)
     })
+}
+
+/// Whether text follows a closing quote, as in `"hun"ter2`. The parser would only leave the quotes out.
+fn has_text_after_quote(line: &[u8], separator: u8) -> bool {
+    let mut rest = line;
+    loop {
+        if let Some(mut quoted) = rest.strip_prefix(b"\"") {
+            // A doubled quote is a sign of the text.
+            loop {
+                let Some(end) = quoted.iter().position(|&byte| byte == b'"') else {
+                    return false;
+                };
+                rest = &quoted[end + 1..];
+                match rest.strip_prefix(b"\"") {
+                    Some(more) => quoted = more,
+                    None => break,
+                }
+            }
+            if rest.first().is_some_and(|&byte| byte != separator) {
+                return true;
+            }
+        }
+        match rest.iter().position(|&byte| byte == separator) {
+            Some(end) => rest = &rest[end + 1..],
+            None => return false,
+        }
+    }
 }
 
 /// Reads line after line with one parser. `csv::Reader` would have to be made anew for each, 5 MiB took it 30 s.
@@ -416,9 +457,56 @@ mod tests {
             a@n.c;\" x;y \";a@o.c\r\nb@n.c;1,5;b@o.c\r\n";
         assert_eq!(passwords(file), [" x;y ", "1,5"]);
         assert_eq!(read(file).unwrap(), ["a@o.c a@n.c", "b@o.c b@n.c"]);
-        // Without the column nobody has a password, whatever else is there.
-        let file = format!("{H},password\na@o.c,a@n.c,hunter2\n");
+        // Without the column nobody has a password.
+        let file = format!("{H},note\na@o.c,a@n.c,hunter2\n");
         assert_eq!(passwords(file), ["-"]);
+    }
+
+    /// Else the passwords of a whole file would be left out without a word.
+    #[test]
+    fn a_password_column_with_another_name_is_refused() {
+        let text =
+            "CSV header must name the column of the passwords 'source_password', and only once.";
+        for names in [
+            "password",
+            " Source PassWord ",
+            "source_passwords",
+            "source_password,SOURCE_PASSWORD",
+        ] {
+            let file = format!("{H},{names}\na@o.c,a@n.c,hunter2,hunter2\n");
+            refused(file, &[text]);
+        }
+        let file = format!("{H},source_password,password_hint\na@o.c,a@n.c,right,wrong\n");
+        assert_eq!(passwords(file), ["right"]);
+    }
+
+    /// The parser would drop the quotes, and `"hun"ter2` be stored as `hunter2`.
+    #[test]
+    fn text_after_a_closing_quote_is_refused_when_there_are_passwords() {
+        let text = |row| {
+            format!(
+                "Row {row} has more fields than the header. Put a password with a separator or a quote in double quotes."
+            )
+        };
+        let bad = ["\"hun\"ter2", "\"\"hunter2", "\"hunter2\" ", "\"a\"\"b\"c"];
+        for password in bad {
+            let file = format!("{H},source_password\na@o.c,a@n.c,x\nb@o.c,b@n.c,{password}\n");
+            refused(file, &[&text(3)]);
+        }
+        let file = "source_password;source_mailbox;destination_mailbox\n\"hun\"ter2;a@o.c;a@n.c\n";
+        refused(file, &[&text(2)]);
+        let good = [
+            ("hun\"ter\"2", "hun\"ter\"2"),
+            ("\"\"\"hunter2\"\"\"", "\"hunter2\""),
+            ("\"a,\"\"b\"", "a,\"b"),
+        ];
+        for (written, password) in good {
+            let file = format!("{H},source_password\na@o.c,a@n.c,{written}\n");
+            assert_eq!(passwords(file), [password]);
+        }
+        // Such a file was read before there were passwords.
+        let file = format!("{H},note\na@o.c,a@n.c,\"5\" wide\n");
+        is(file, &["a@o.c a@n.c"]);
     }
 
     /// A part of a password would be stored, and the rest of it be taken for something else. No text shows either.
