@@ -565,7 +565,7 @@ async fn work(hold: &Hold) -> R<()> {
     // To open a mailbox may ask nobody. Before any work: while one side is away the other one still answers, and
     // what it brings must not look like progress.
     hold.call(|| unit.to.list_folders()).await?;
-    let folders = hold.call(|| unit.from.list_folders()).await?;
+    let folders = unit.shown_folders().await?;
     _ = unit.source_folders.set(folders.clone());
     _ = hold.answered.set(Instant::now());
     let mut dests = HashMap::new();
@@ -646,6 +646,13 @@ pub(super) fn wanted(meta: &MessageMeta, window: Window) -> bool {
 
 /// Step 2: folders and messages.
 impl Unit<'_> {
+    /// The folders of the source, and the only way to them. Nothing is copied out of a hidden one: the plan names those.
+    pub(super) async fn shown_folders(&self) -> R<Vec<Folder>> {
+        let mut folders = self.hold.call(|| self.from.list_folders()).await?;
+        folders.retain(|folder| !folder.hidden);
+        Ok(folders)
+    }
+
     /// `folders`: all of the source. Fills `dests`: the destination folder of each row of `folders`.
     async fn list(&self, mut folders: Vec<Folder>, dests: &mut HashMap<i64, Folder>) -> R<()> {
         let (hold, run) = (self.hold, self.hold.run_no());

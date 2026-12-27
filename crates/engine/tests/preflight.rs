@@ -1201,6 +1201,43 @@ async fn a_dead_server_does_not_rename_what_the_scan_found_before() {
     assert_eq!(errors(&db, job).await, named);
 }
 
+/// The folder lists decide about them too. For the program a hidden folder has no name that a list can hold.
+#[tokio::test]
+async fn hidden_folders_are_named_when_the_job_takes_them() {
+    for (include, exclude, issues) in [
+        (&[][..], &[][..], &[IssueType::HiddenFolders][..]),
+        (&["Inbox"], &[], &[]),
+        (&[], &["Files"], &[IssueType::ScopeNotFound]),
+        (
+            &["Inbox", "Files"],
+            &[],
+            &[IssueType::HiddenFolders, IssueType::ScopeNotFound],
+        ),
+    ] {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(A.0, &["Inbox"], vec![msg(1)]);
+        fake.put(A.0, &["Files"], vec![msg(2), msg(3)]);
+        fake.hide(A.0, &["Files"]);
+        let job = ready(&db, &[A]).await;
+        let list = |names: &[&str]| names.iter().map(|&name| path(&[name])).collect();
+        let lists = Scope {
+            include: list(include),
+            exclude: list(exclude),
+            ..scope(&[A])
+        };
+        db.store.set_scope(db.me, job, lists).await.unwrap();
+        let plan = scan_in_turn(&db, &fake, job).await.plan.unwrap();
+        let found = plan.issues.iter().map(|issue| issue.issue_type);
+        let found = found.filter(|issue| *issue != IssueType::MissingCapability);
+        assert_eq!(found.collect::<Vec<_>>(), issues, "{include:?} {exclude:?}");
+        let estimate = &plan.estimate;
+        assert_eq!((estimate.folder_count, estimate.message_count), (1, 1));
+        let mut named = plan.issues.iter();
+        let named = named.find(|issue| issue.issue_type == IssueType::HiddenFolders);
+        assert!(named.is_none_or(|issue| issue.count == Some(2)));
+    }
+}
+
 /// The limit of a mailbox comes at once and is its own: it says nothing about the server.
 #[tokio::test]
 async fn mailboxes_at_their_limit_do_not_end_the_scan() {

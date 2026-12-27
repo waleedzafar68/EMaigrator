@@ -28,7 +28,6 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 pub use auth::Tokens;
-pub(crate) use source::visible;
 
 use self::{auth::SignIn, folders::Tree, source::Listings, write::Drafts};
 use crate::{

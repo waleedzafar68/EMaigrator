@@ -680,7 +680,7 @@ export interface components {
             newName?: string;
         };
         /** @enum {string} */
-        IssueType: "FolderTooDeep" | "IllegalFolderName" | "FolderPathTooLong" | "ReservedFolderName" | "FolderCollision" | "MessageTooLarge" | "MessageLarge" | "MissingCapability" | "SlowRun" | "ScopeNotFound" | "FolderNotRead" | "SharedDestination";
+        IssueType: "FolderTooDeep" | "IllegalFolderName" | "FolderPathTooLong" | "ReservedFolderName" | "FolderCollision" | "MessageTooLarge" | "MessageLarge" | "MissingCapability" | "SlowRun" | "ScopeNotFound" | "FolderNotRead" | "SharedDestination" | "HiddenFolders";
         /** @enum {string} */
         JobStatus: "Draft" | "PreFlight" | "AwaitingApproval" | "Running" | "Paused" | "Completed" | "Partial" | "Failed" | "Cancelled";
         /** @enum {string} */

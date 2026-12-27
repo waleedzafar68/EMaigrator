@@ -30,6 +30,7 @@ pub enum IssueType {
     ScopeNotFound,
     FolderNotRead,
     SharedDestination,
+    HiddenFolders,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -103,6 +104,8 @@ pub struct ScannedMailbox {
     /// Entries of the include and exclude lists that are the path of no folder here.
     pub scope_missing: BTreeSet<FolderPath>,
     pub folders: Vec<ScannedFolder>,
+    /// Those of the source that people cannot see, as it lists them. Nothing is copied from there.
+    pub hidden: Vec<Folder>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -208,7 +211,42 @@ fn mailbox_issues(mailbox: &ScannedMailbox, seconds: u64) -> Vec<Issue> {
         let text = format!("This mailbox needs about {hours} hours.");
         issues.push(Issue::new(IssueType::SlowRun, &whole, &[], text));
     }
+    let with_mail = mailbox
+        .hidden
+        .iter()
+        .filter(|folder| folder.count.is_some_and(|n| n > 0));
+    let messages: u64 = with_mail.clone().filter_map(|folder| folder.count).sum();
+    if messages > 0 {
+        let names = with_mail
+            .map(|folder| format!("\"{}\"", folder.path))
+            .collect();
+        // Only Microsoft 365 has such folders.
+        let text = format!(
+            "Mail in hidden folders is not copied. Messages: {messages}. Folders: {}. Outlook does not show such \
+             folders. Mostly programs keep their own data there. There is nothing to do now. If you miss mail after \
+             the copy, keep the old mailbox and ask your administrator to search it with eDiscovery in Microsoft \
+             Purview. That also finds messages in hidden folders.",
+            first_three(names)
+        );
+        issues.push(Issue {
+            count: Some(messages),
+            ..Issue::new(IssueType::HiddenFolders, &whole, &[], text)
+        });
+    }
     issues
+}
+
+/// "a, b and c", or "a, b, c and 4 more".
+fn first_three(mut names: Vec<String>) -> String {
+    if names.len() > 3 {
+        let more = names.split_off(3).len();
+        names.push(format!("{more} more"));
+    }
+    match names.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, names)) => format!("{} and {last}", names.join(", ")),
+        None => String::new(),
+    }
 }
 
 /// One for each filter entry that a mailbox lacks, at the first mailbox without it. An entry that all lack is most
@@ -253,22 +291,25 @@ fn shared_issues(mailboxes: &[ScannedMailbox]) -> Vec<Issue> {
     }
     let shared = into.into_values().filter(|sources| sources.len() > 1);
     let issues = shared.map(|sources| {
-        let mut named: Vec<_> = sources.iter().map(|mailbox| mailbox.source.as_str().to_owned()).collect();
-        if named.len() > 3 {
-            let more = named.split_off(3).len();
-            named.push(format!("{more} more"));
-        }
-        let last = named.pop().unwrap_or_default();
+        let named = sources
+            .iter()
+            .map(|mailbox| mailbox.source.as_str().to_owned())
+            .collect();
         let text = format!(
-            "{} mailboxes go into {}: {} and {last}. If this is not what you want, correct the list.",
+            "{} mailboxes go into {}: {}. If this is not what you want, correct the list.",
             sources.len(),
             sources[0].dest.as_str(),
-            named.join(", ")
+            first_three(named)
         );
         Issue {
             mailbox_id: sources[0].mailbox_id,
             count: Some(sources.len() as u64),
-            ..Issue::new(IssueType::SharedDestination, &FolderPath::default(), &[], text)
+            ..Issue::new(
+                IssueType::SharedDestination,
+                &FolderPath::default(),
+                &[],
+                text,
+            )
         }
     });
     issues.collect()

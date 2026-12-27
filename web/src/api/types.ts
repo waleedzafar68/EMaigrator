@@ -16,7 +16,8 @@ export type RemediationAction =
   | "RenameFolder" | "MergeFolder" | "SkipMessage";
 export type IssueType =
   | "FolderTooDeep" | "IllegalFolderName" | "FolderPathTooLong" | "ReservedFolderName" | "FolderCollision"
-  | "MessageTooLarge" | "MessageLarge" | "MissingCapability" | "SlowRun" | "ScopeNotFound" | "FolderNotRead" | "SharedDestination";
+  | "MessageTooLarge" | "MessageLarge" | "MissingCapability" | "SlowRun" | "ScopeNotFound" | "FolderNotRead" | "SharedDestination"
+  | "HiddenFolders";
 /** Folder segments, outermost first. Join with "/" for display only. */
 export type FolderPath = string[];
 

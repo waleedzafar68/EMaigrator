@@ -215,14 +215,10 @@ fn filter(window: Window) -> String {
     format!("&$filter={}", encode(&parts.join(" and ")))
 }
 
-/// Hidden folders are not for people: Microsoft 365 keeps its own things there. The paths are by the
-/// rules of every source: no two are the same, and the database can take each of them.
-pub(crate) fn visible(folders: Vec<Folder>) -> Vec<Folder> {
+/// The paths are by the rules of every source: no two are the same, and the database can take each of them. Hidden
+/// folders come last and as they are: programs keep their own things there, so nobody copies them.
+fn by_the_rules(folders: Vec<Folder>) -> Vec<Folder> {
     let (hidden, shown): (Vec<_>, Vec<_>) = folders.into_iter().partition(|folder| folder.hidden);
-    let messages: u64 = hidden.iter().filter_map(|folder| folder.count).sum();
-    if messages > 0 {
-        tracing::warn!(messages, "hidden folders are left out with their mail");
-    }
     let named = shown.into_iter().map(|mut folder| {
         let id = folder.native.clone().into_bytes();
         folder.path = FolderPath(not_too_heavy(folder.path.0.into_iter(), &id));
@@ -230,7 +226,8 @@ pub(crate) fn visible(folders: Vec<Folder>) -> Vec<Folder> {
     });
     let mut named: Vec<_> = named.collect();
     part_equal_paths(&mut named);
-    named.into_iter().map(|(_, folder)| folder).collect()
+    let shown = named.into_iter().map(|(_, folder)| folder);
+    shown.chain(hidden).collect()
 }
 
 impl GraphMailbox {
@@ -685,8 +682,9 @@ impl MailSource for GraphMailbox {
 
     /// Read anew each time: the check at the end must see a folder that has come since.
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
-        let folders = visible(self.read_tree(None).await?.folders());
-        let with_mail = folders.iter().filter(|folder| folder.count != Some(0));
+        let folders = by_the_rules(self.read_tree(None).await?.folders());
+        let shown = folders.iter().filter(|folder| !folder.hidden);
+        let with_mail = shown.filter(|folder| folder.count != Some(0));
         self.listings().folders = with_mail.map(|folder| folder.native.clone()).collect();
         Ok(folders)
     }

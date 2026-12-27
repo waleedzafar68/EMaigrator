@@ -70,7 +70,7 @@ async fn forget_old(unit: &Unit<'_>) -> R<u64> {
 /// Counts every folder that has no number of this run.
 async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
     let (hold, settings) = (unit.hold, &unit.settings);
-    let mut source = hold.call(|| unit.from.list_folders()).await?;
+    let mut source = unit.shown_folders().await?;
     source.retain(|folder| in_scope(&folder.path, &settings.include, &settings.exclude));
     let source = source.into_iter().filter(|folder| folder.selectable);
     let mut source: HashMap<_, _> = source.map(|f| (f.path.clone(), f)).collect();

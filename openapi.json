@@ -2350,7 +2350,8 @@
           "SlowRun",
           "ScopeNotFound",
           "FolderNotRead",
-          "SharedDestination"
+          "SharedDestination",
+          "HiddenFolders"
         ]
       },
       "JobStatus": {

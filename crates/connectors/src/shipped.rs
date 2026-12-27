@@ -17,7 +17,7 @@ use tokio::time::{Instant, timeout};
 use crate::{
     BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError, Waits,
     gmail::GmailSource,
-    graph::{GraphMailbox, Tokens, visible},
+    graph::{GraphMailbox, Tokens},
     http::Http,
     imap,
     spec::unbracketed,
@@ -110,8 +110,9 @@ impl Connectors {
             }
             Side::From if at.spec.provider() == ProviderId::Graph => {
                 let mailbox = self.graph(at)?;
-                let (folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
-                (visible(folders), all)
+                let (mut folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
+                folders.retain(|folder| !folder.hidden);
+                (folders, all)
             }
             Side::From => {
                 let limits = imap::Limits {

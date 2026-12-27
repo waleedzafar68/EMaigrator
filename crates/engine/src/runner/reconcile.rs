@@ -348,8 +348,8 @@ async fn names_of(unit: &Unit<'_>, folder: &FolderRow) -> R<Option<Names>> {
     if known.is_some() {
         return Ok(known);
     }
-    let all = async || hold.call(|| unit.from.list_folders()).await;
-    let all = unit.source_folders.get_or_try_init(all).await?;
+    let all = unit.source_folders.get_or_try_init(|| unit.shown_folders());
+    let all = all.await?;
     let source = all.iter().find(|at| at.path == folder.source);
     let Some(source) = source.filter(|at| at.selectable) else {
         return Ok(None);

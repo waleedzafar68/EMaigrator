@@ -1876,6 +1876,7 @@ async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
         folders: [&["Projects"], &["a:b"]]
             .map(|path| scanned_folder(path))
             .into(),
+        hidden: Vec::new(),
     };
     let plan = analyze(ProviderId::Imap, ProviderId::Graph, &[scan]);
     db.store.start_preflight(db.me, job).await.unwrap();
@@ -1921,6 +1922,7 @@ fn a_merge_of_the_folder_above_leaves_the_name_free() {
         folders: [archive, below, &["Archive", "Old"]]
             .map(scanned_folder)
             .into(),
+        hidden: Vec::new(),
     };
     let folders: Vec<_> = scan.folders.iter().map(|it| it.folder.clone()).collect();
     let plan = analyze(ProviderId::Imap, ProviderId::Graph, &[scan]);

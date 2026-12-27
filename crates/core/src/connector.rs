@@ -53,6 +53,7 @@ pub enum ListItem {
 #[async_trait]
 pub trait MailSource: Send + Sync {
     fn caps(&self) -> SourceCaps;
+    /// Hidden ones too: the plan names those that hold mail, and nothing is copied from there.
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError>;
     /// No bodies, except to build an `h2:` key. Always from the first message, in a stable order.
     /// An `Err` item ends the stream: a failed command is never an empty result (MAIL-S16). `Gone`: the folder vanished.

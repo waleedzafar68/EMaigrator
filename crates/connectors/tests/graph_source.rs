@@ -1378,28 +1378,39 @@ async fn a_listing_ends_with_its_error() {
 }
 
 #[tokio::test]
-async fn hidden_folders_are_left_out() {
+async fn hidden_folders_come_last_and_with_their_mark() {
     let fake = start().await;
     add(&fake, &INBOX, &mail("m1"));
-    add(&fake, &["PersonMetadata"], &mail("m2"));
+    add(&fake, &["Files"], &mail("m2"));
+    add(&fake, &["PersonMetadata"], &mail("m3"));
+    add(&fake, &["Outbox"], &mail("m4"));
     fake.hide(USER, &["PersonMetadata"]);
-    let (log, _guard) = Log::start();
+    // A hidden folder takes no name from one that people see.
+    fake.hide(USER, &["Outbox"]);
+    fake.rename(USER, "outbox", "Files");
     let source = open(fake.urls()).await;
-    let expected = ("m1@example.com".to_owned(), "Inbox".to_owned());
-    assert_eq!(whole(&*source).await, [expected]);
-    // Its mail stays behind, and the log says so without a name.
-    let text = log.text();
-    let line = text.lines().find(|line| line.contains("hidden folders"));
-    let line = line.unwrap();
-    assert!(
-        line.contains("messages=1") && !line.contains("PersonMetadata"),
-        "{line}"
+    let folders = source.list_folders().await.unwrap();
+    let folders = folders.iter().filter(|folder| folder.count != Some(0));
+    let folders = folders.map(|folder| (folder.path.to_string(), folder.hidden));
+    let mut folders: Vec<_> = folders.collect();
+    folders[..2].sort();
+    folders[2..].sort();
+    let expected = [
+        ("Files", false),
+        ("Inbox", false),
+        ("Files", true),
+        ("PersonMetadata", true),
+    ];
+    assert_eq!(
+        folders,
+        expected.map(|(name, hidden)| (name.to_owned(), hidden))
     );
 
+    // The test of a connection says what a person can count.
     let probe = connectors(fake.urls()).probe(Side::From, &endpoint()).await;
     let expected = Probe {
         folders: 6,
-        messages: Some(1),
+        messages: Some(2),
     };
     assert_eq!(probe, Ok(expected));
     only_reads(&fake);

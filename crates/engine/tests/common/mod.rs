@@ -424,6 +424,7 @@ struct Place {
     native: String,
     selectable: bool,
     counted: bool,
+    hidden: bool,
     held: Vec<Held>,
 }
 
@@ -434,7 +435,7 @@ impl Place {
             native: self.native.clone(),
             role: known_role(self.path.name()),
             selectable: self.selectable,
-            hidden: false,
+            hidden: self.hidden,
             count: self.counted.then_some(self.held.len() as u64),
         }
     }
@@ -475,6 +476,7 @@ impl World {
                 path,
                 selectable: true,
                 counted: true,
+                hidden: false,
                 held: vec![],
             });
             places.len() - 1
@@ -613,6 +615,7 @@ impl Fake {
             path,
             selectable: true,
             counted: true,
+            hidden: false,
             held,
         });
     }
@@ -620,6 +623,11 @@ impl Fake {
     /// A folder that holds only other folders.
     pub fn put_container(&self, account: &str, folder: &[&str]) {
         self.world().place(account, folder).selectable = false;
+    }
+
+    /// Makes the folder. People do not see it.
+    pub fn hide(&self, account: &str, folder: &[&str]) {
+        self.world().place(account, folder).hidden = true;
     }
 
     /// The server does not say how many messages the folder holds.

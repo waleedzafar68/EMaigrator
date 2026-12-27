@@ -524,6 +524,7 @@ mod tests {
             caps_missing: BTreeSet::new(),
             scope_missing: BTreeSet::new(),
             folders,
+            hidden: Vec::new(),
         }
     }
 
@@ -1447,6 +1448,60 @@ mod tests {
                 format!("7 mailboxes go into {bob}: {one}, {two}, {three} and 4 more. {end}")
             )]
         );
+    }
+
+    #[test]
+    fn hidden_folders_with_messages_are_named_once_for_each_mailbox() {
+        let plan = |hidden: &[(&str, Option<u64>)]| {
+            let hidden = hidden.iter().map(|&(name, count)| Folder {
+                hidden: true,
+                count,
+                ..folder(path(name))
+            });
+            let one = mailbox(1, vec![scanned("Inbox", 2, 0)]);
+            let two = ScannedMailbox {
+                hidden: hidden.collect(),
+                ..mailbox(2, vec![scanned("Inbox", 3, 0)])
+            };
+            analyze(ProviderId::Graph, ProviderId::Graph, &[one, two])
+        };
+        for empty in [&[][..], &[("Files", Some(0)), ("Yammer", Some(0))]] {
+            assert_eq!(plan(empty).issues, []);
+        }
+        let end = "Outlook does not show such folders. Mostly programs keep their own data there. There is nothing to \
+                   do now. If you miss mail after the copy, keep the old mailbox and ask your administrator to search \
+                   it with eDiscovery in Microsoft Purview. That also finds messages in hidden folders.";
+        let (a, b, c) = (("a", Some(1)), ("b", Some(20)), ("c/d", Some(300)));
+        for (hidden, count, names) in [
+            (vec![("0", Some(0)), a], 1, r#""a""#),
+            (vec![b, a], 21, r#""b" and "a""#),
+            (vec![a, b, c], 321, r#""a", "b" and "c/d""#),
+            (
+                vec![a, b, c, b, ("0", Some(0)), b],
+                361,
+                r#""a", "b", "c/d" and 2 more"#,
+            ),
+        ] {
+            let found = plan(&hidden);
+            // They are no part of the work.
+            let estimate = &found.estimate;
+            assert_eq!((estimate.folder_count, estimate.message_count), (2, 5));
+            let [issue] = &found.issues[..] else {
+                panic!("{:?}", found.issues);
+            };
+            assert_eq!(issue.issue_type, IssueType::HiddenFolders);
+            assert_eq!(issue.severity, Severity::Warning);
+            assert_eq!(issue.recommended_action, RemediationAction::None);
+            assert_eq!(
+                (&issue.options[..], &issue.path),
+                (&[][..], &FolderPath::default())
+            );
+            assert_eq!((issue.mailbox_id.as_u128(), issue.count), (2, Some(count)));
+            let begin = format!(
+                "Mail in hidden folders is not copied. Messages: {count}. Folders: {names}."
+            );
+            assert_eq!(issue.description, format!("{begin} {end}"));
+        }
     }
 
     /// One line for each name, however many mailboxes lack it.

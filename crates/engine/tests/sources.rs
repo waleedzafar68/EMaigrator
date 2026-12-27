@@ -16,8 +16,8 @@ use std::{
 use common::{Db, FAST, db, finished, scope};
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, Waits};
 use emaigrator_core::{
-    AuthMethod, EngineSettings, ErrorCode, FolderPath, GraphSettings, ImapSettings, JobStatus,
-    LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
+    AuthMethod, EngineSettings, ErrorCode, FolderPath, GraphSettings, ImapSettings, IssueType,
+    JobStatus, LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
 };
 use emaigrator_engine::{AuditFilter, Engine, NewConnection, Page, Resolution, Scope};
 use emaigrator_testkit::{FakeGmail, FakeGraph, Fault, message};
@@ -329,6 +329,45 @@ async fn a_mailbox_of_microsoft_365_arrives_byte_for_byte() {
     let mut requests = world.graph.requests();
     requests.retain(|line| line.contains(OLD) && !line.starts_with("GET "));
     assert_eq!(requests, Vec::<String>::new());
+}
+
+/// People do not see them, and programs keep their own data there.
+#[tokio::test]
+async fn hidden_folders_are_named_in_the_plan_and_stay_where_they_are() {
+    let world = world().await;
+    let mails: [(&[&str], usize); 5] = [
+        (&["Inbox"], 1),
+        (&["Work"], 2),
+        (&["Files"], 3),
+        (&["Files"], 4),
+        (&["Yammer"], 5),
+    ];
+    for (folder, n) in mails {
+        world.put(folder, &mail(n), AT);
+    }
+    for hidden in ["Files", "Yammer"] {
+        world.graph.hide(OLD, &[hidden]);
+    }
+    let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
+    assert_eq!(world.approved(job).await, 2);
+    let plan = world.db.store.job(world.db.me, job).await.unwrap().plan;
+    let mut issues = plan.unwrap().issues;
+    issues.retain(|issue| issue.issue_type == IssueType::HiddenFolders);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].count, Some(3));
+    let names = r#"Folders: "Files" and "Yammer"."#;
+    assert!(issues[0].description.contains(names), "{issues:?}");
+
+    // The copy, then check and repair. Nobody calls the rest new or missing.
+    for run in 0..2 {
+        assert_eq!(world.end(job).await, (JobStatus::Completed, None), "{run}");
+        assert_eq!(world.mail_of(NEW).len(), 2);
+        let folders = world.graph.folders(NEW);
+        assert!(!folders.contains(&vec!["Files".to_owned()]), "{folders:?}");
+        let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+        assert_eq!((results.counts.total, results.matched), (2, Some(true)));
+        world.db.store.reconcile(world.db.me, job).await.unwrap();
+    }
 }
 
 /// Bad for good: Microsoft 365 answers 500 for each of them, always.
