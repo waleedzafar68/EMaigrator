@@ -717,7 +717,11 @@ async fn the_answer_is_as_old_as_the_first_look_of_this_run() {
         run: 3,
         ..case.clone()
     };
-    let ids = insert(&db, &[case, never]).await;
+    let goes_on = Case {
+        status: "Running",
+        ..case.clone()
+    };
+    let ids = insert(&db, &[case, never, goes_on]).await;
     // Oldest first: of run 1, then the second mailbox, then the first.
     let times = "update folders f set verified_at = case when f.verified_run = 1 then timestamptz '2027-01-31 08:00Z'
                      when m.position = 1 then '2027-01-31 09:00Z' else '2027-01-31 10:00Z' end
@@ -733,6 +737,7 @@ async fn the_answer_is_as_old_as_the_first_look_of_this_run() {
     // 2027-01-31 09:00 UTC.
     assert_eq!(checked(ids[0]).await, Some(1_801_386_000));
     assert_eq!(checked(ids[1]).await, None);
+    assert_eq!(checked(ids[2]).await, Some(1_801_386_000));
     db.store.delete_data(db.me, ids[0]).await.unwrap();
     assert_eq!(checked(ids[0]).await, None);
 }
@@ -846,27 +851,39 @@ async fn a_cancelled_run_tells_only_of_the_mailbox_that_it_started() {
 /// Two workers died: one had not saved its last progress, the other had not begun. The cancel counts for the first only.
 #[tokio::test]
 async fn a_cancel_after_a_dead_worker_counts_what_was_copied() {
-    let db = db().await;
-    let job = approved(&db, &[A, B]).await;
-    let claimed = queue::claim(&db.pool, "dead", LEASE, Some(job)).await;
-    let mailbox = claimed.unwrap().unwrap().mailbox.unwrap();
-    let left = "update jobs set run_no = 2;
-        insert into folders (mailbox_id, source_path, native, dest_path) select id, '[\"F\"]', 'n', '[\"F\"]' from mailboxes;
-        insert into ledger (mailbox_id, folder_id, identity_key, source_ref, status, run_no, error_code)
-        select f.mailbox_id, f.id, k, k, s, r, c from folders f, (values ('1', 'Migrated', 2, null), ('2', 'Migrated', 2, null),
-            ('3', 'Migrated', 1, null), ('4', 'Failed', 2, 'graph:413'), ('5', 'Skipped', 2, 'engine:source-gone'),
-            ('6', 'Pending', 2, null)) v(k, s, r, c);
-        update work set state = 'leased', lease_token = gen_random_uuid(), lease_until = now() - interval '1 s'
-        where kind = 'mailbox'";
-    sqlx::raw_sql(left).execute(&db.pool).await.unwrap();
-    let stale = "update mailboxes set status = 'Running', started_at = now(), total = 6, migrated = 1, skipped = 1 where id = $1";
-    let stale = sqlx::query(stale).bind(mailbox).execute(&db.pool);
-    stale.await.unwrap();
-    db.store.cancel(db.me, job).await.unwrap();
-    let now = shown(&db, job).await;
-    assert_eq!(now, (JobStatus::Cancelled, None, [5, 2, 1, 1]));
-    for row in results(&db, job).await.1 {
-        assert_eq!(row.counts.total, if row.id == mailbox { 5 } else { 0 });
+    // `emaigrator run` for another job gives back what blocks its lane. Then no item is leased any more.
+    for is_given_back in [false, true] {
+        let db = db().await;
+        let other = approved(&db, &[A, B]).await;
+        let job = approved(&db, &[A, B]).await;
+        let claimed = queue::claim(&db.pool, "dead", LEASE, Some(job)).await;
+        let mailbox = claimed.unwrap().unwrap().mailbox.unwrap();
+        let left = format!(
+            "update jobs set run_no = 2 where id = '{job}';
+            insert into folders (mailbox_id, source_path, native, dest_path)
+            select id, '[\"F\"]', 'n', '[\"F\"]' from mailboxes where job_id = '{job}';
+            insert into ledger (mailbox_id, folder_id, identity_key, source_ref, status, run_no, error_code)
+            select f.mailbox_id, f.id, k, k, s, r, c from folders f, (values ('1', 'Migrated', 2, null), ('2', 'Migrated', 2, null),
+                ('3', 'Migrated', 1, null), ('4', 'Failed', 2, 'graph:413'), ('5', 'Skipped', 2, 'engine:source-gone'),
+                ('6', 'Pending', 2, null)) v(k, s, r, c);
+            update work set state = 'leased', lease_token = gen_random_uuid(), lease_until = now() - interval '1 s'
+            where kind = 'mailbox' and job_id = '{job}';
+            update mailboxes set status = 'Running', started_at = now(), total = 6, migrated = 1, skipped = 1 where id = '{mailbox}'"
+        );
+        let left = sqlx::raw_sql(AssertSqlSafe(left));
+        left.execute(&db.pool).await.unwrap();
+        if is_given_back {
+            assert_eq!(queue::free_lane(&db.pool, other).await.unwrap(), 2);
+        }
+        db.store.cancel(db.me, job).await.unwrap();
+        let now = shown(&db, job).await;
+        assert_eq!(now, (JobStatus::Cancelled, None, [5, 2, 1, 1]));
+        for row in results(&db, job).await.1 {
+            assert_eq!(row.counts.total, if row.id == mailbox { 5 } else { 0 });
+        }
+        // The cancel leaves the work of other jobs alone.
+        let next = queue::claim(&db.pool, "live", LEASE, Some(other)).await;
+        assert_eq!(next.unwrap().unwrap().job, other);
     }
 }
 

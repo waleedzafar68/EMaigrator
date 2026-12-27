@@ -329,15 +329,26 @@ async fn new_mail_at_the_source_has_its_line() {
     let expected = desk.text(job, "IMAP", "Microsoft 365", "Completed", [9, 2, 0]);
     assert_eq!(text, expected.replace("Failed: 0\n\n", &line));
 
-    // Another code of a mailbox has no line.
-    let other = desk.app.draft(&desk.client).await;
-    desk.over_again(other, "Partial", &[[1, 0, 0]]).await;
-    desk.sql("update mailboxes set error_code = 'engine:not-checked' where error_code is null")
+    // It comes for each end of a run, and another code of a mailbox has no line.
+    let codes = [
+        ("engine:source-changed", line.as_str()),
+        ("engine:not-checked", "Failed: 0\n\n"),
+    ];
+    for (nr, (code, line)) in (1..).zip(codes) {
+        let other = desk.app.draft(&desk.client).await;
+        desk.over_again(other, "Partial", &[[1, 0, 0]]).await;
+        desk.sql(&format!(
+            "update mailboxes set error_code = '{code}' where job_id = '{other}'"
+        ))
         .await;
-    desk.let_go().await;
-    desk.mail_is_over(other).await;
-    let expected = desk.text(other, "IMAP", "Microsoft 365", "Partly done", [1, 0, 0]);
-    assert_eq!(read(&server.mails()[1]).2, expected);
+        desk.let_go().await;
+        desk.mail_is_over(other).await;
+        let expected = desk.text(other, "IMAP", "Microsoft 365", "Partly done", [1, 0, 0]);
+        assert_eq!(
+            read(&server.mails()[nr]).2,
+            expected.replace("Failed: 0\n\n", line)
+        );
+    }
 }
 
 /// The run is good: the source holds nothing that the destination does not have.
