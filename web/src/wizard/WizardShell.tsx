@@ -76,7 +76,7 @@ function JobShell({ id }: { id: string }) {
 
   // Between two steps the old answer stays on the page. A step that took its first values from it would show them for good.
   const isFresh = fetched?.visit === visit;
-  const needsProviders = /\/(from-to|scope)\/?$/.test(pathname);
+  const needsProviders = /\/from-to\/?$/.test(pathname);
   const isDrawn = !error && isFresh && (!needsProviders || providers !== null);
   const isLocked = isDrawn && takesNoChange(fetched.migration, pathname);
 

@@ -5,13 +5,21 @@ import type { MailboxProgress, Migration, ScopeRequest } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { aMigration } from "../test/fixtures";
-import { aPlan, batchProviders, m365, openStep, ready, workmail } from "../test/wizard";
+import { aPlan, m365, openStep, ready, workmail } from "../test/wizard";
 
 const plain = {
   isBatch: false, pairs: [], includeFolders: [], excludeFolders: [], since: null, before: null, storeSubjects: false,
   keepSecretsUntil: null,
 };
-const batch = () => json(200, batchProviders);
+const sourceConnection = { auth: workmail.auth, settings: workmail.settings };
+/** One secret of this source opens every mailbox. */
+const impersonation: Partial<Migration> = { ...ready, connections: { from: { ...workmail, auth: "WorkMailImpersonation" }, to: m365 } };
+const passwordOf = (user: string) => screen.queryByLabelText(`Password for ${user}@old.com`);
+const addPair = async (user: string) => {
+  await userEvent.type(screen.getByLabelText("Source mailbox"), `${user}@old.com`);
+  await userEvent.type(screen.getByLabelText("Destination mailbox"), `${user}@new.com{Enter}`);
+};
+const many = () => userEvent.click(screen.getByRole("radio", { name: /^Many mailboxes/ }));
 const next = () => screen.getByRole("button", { name: "Continue" });
 const csv = (name = "pairs.csv") => new File(["a@old.com,a@new.com\n"], name, { type: "text/csv" });
 const mailbox = (user: string) => ({ source: `${user}@old.com`, dest: `${user}@new.com` }) as MailboxProgress;
@@ -196,16 +204,14 @@ describe("StepScope", () => {
     expect(cleared.sent()[0][1]).toMatchObject({ since: null, before: other.before });
   });
 
-  it("offers no batch when a side cannot do it, and says why", async () => {
+  it("names the two accounts while one mailbox is copied", async () => {
     await openStep("scope", ready);
     expect(screen.getByRole("radio", { name: /^One mailbox/ })).toBeChecked();
-    expect(screen.getByRole("radio", { name: /^Many mailboxes/ })).toBeDisabled();
-    expect(screen.getByText(/Make one migration for each mailbox/)).toBeInTheDocument();
     expect(screen.getByText("Copies alice@example.com to alice@example.org.")).toBeInTheDocument();
   });
 
   it("api_new_21_single_sends_no_pairs", async () => {
-    const page = await openStep("scope", ready, { "GET /providers": batch, "PUT /scope": (save) => save({}) });
+    const page = await openStep("scope", ready, { "PUT /scope": (save) => save({}) });
     await userEvent.click(screen.getByRole("radio", { name: /^Many mailboxes/ }));
     expect(next()).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Source mailbox"), " a@old.com");
@@ -222,7 +228,7 @@ describe("StepScope", () => {
     page.unmount();
 
     const single = await openStep("scope", { ...ready, isBatch: true }, {
-      "GET /providers": batch, "GET /mailboxes": () => json(200, [mailbox("a")]), "PUT /scope": (save) => save({}),
+      "GET /mailboxes": () => json(200, [mailbox("a")]), "PUT /scope": (save) => save({}),
     });
     await userEvent.click(screen.getByRole("radio", { name: /^One mailbox/ }));
     await userEvent.click(next());
@@ -232,7 +238,7 @@ describe("StepScope", () => {
   it("shows the first 200 pairs and sends all", async () => {
     const all = Array.from({ length: 201 }, (_, n) => mailbox(`u${n}`));
     const page = await openStep("scope", { ...ready, isBatch: true }, {
-      "GET /providers": batch, "GET /mailboxes": () => json(200, all), "PUT /scope": (save) => save({}),
+      "GET /mailboxes": () => json(200, all), "PUT /scope": (save) => save({}),
     });
     expect(await screen.findByText("The first 200 of 201 pairs. All are part of the migration.")).toBeInTheDocument();
     expect(screen.queryByText("u200@old.com")).not.toBeInTheDocument();
@@ -274,7 +280,6 @@ describe("StepScope", () => {
   it("api_new_21_wrong_csv_rows_block_the_step", async () => {
     const pairs = ["Row 3: the source mailbox a@old.com is there twice."];
     const page = await openStep("scope", { ...ready, excludeFolders: [["Archive"]] }, {
-      "GET /providers": batch,
       "PUT /scope": () => refusal(400, "INVALID_CSV", "The file has mistakes. Correct it, then choose it again.", { pairs }),
     });
     await userEvent.click(screen.getByRole("radio", { name: /^Many mailboxes/ }));
@@ -288,7 +293,7 @@ describe("StepScope", () => {
     expect(call).toBe("PUT /scope");
     expect([...body.keys()]).toEqual(["file", "scope"]);
     expect(body.get("file")).toMatchObject({ name: "pairs.csv", size: file.size });
-    expect(JSON.parse(body.get("scope") as string)).toEqual({ ...plain, isBatch: true, excludeFolders: [["Archive"]] });
+    expect(JSON.parse(body.get("scope") as string)).toEqual({ ...plain, isBatch: true, excludeFolders: [["Archive"]], sourceConnection });
 
     // The file was corrected and has its old name. A browser reports only a change of the field.
     expect(screen.getByLabelText<HTMLInputElement>("CSV file").files).toHaveLength(1);
@@ -299,7 +304,6 @@ describe("StepScope", () => {
 
   it("shows the pairs that the server read from the file before it goes on", async () => {
     const page = await openStep("scope", { ...ready, mode: "reconcile" }, {
-      "GET /providers": batch,
       "PUT /scope": (save) => save({ isBatch: true, mailboxCount: 2 }),
       "GET /mailboxes": () => json(200, [mailbox("a"), mailbox("b")]),
       "POST /reconcile": (save) => save({ status: "Running" }),
@@ -329,7 +333,7 @@ describe("StepScope", () => {
 
   it("never sends an empty list because the saved one could not be read", async () => {
     let answer = () => refusal(500, "INTERNAL", "Something went wrong on the server.");
-    await openStep("scope", { ...ready, isBatch: true }, { "GET /providers": batch, "GET /mailboxes": () => answer() });
+    await openStep("scope", { ...ready, isBatch: true }, { "GET /mailboxes": () => answer() });
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
     expect(next()).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Source mailbox"), "b@old.com");
@@ -354,5 +358,157 @@ describe("StepScope", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("A connection must be tested again, or its password typed again.");
     expect(screen.getByRole("link", { name: "Connect the source" })).toHaveAttribute("href", expect.stringMatching(/\/connect\/from$/));
     expect(page.step()).toBe("scope");
+  });
+
+  it("f1_a_password_field_for_each_pair", async () => {
+    // `canBatch` of this source is false, which says only that no one secret opens every mailbox.
+    const page = await openStep("scope", ready, { "PUT /scope": (save) => save({}) });
+    await many();
+    await addPair("a");
+    await addPair("b");
+    for (const user of ["a", "b"]) {
+      expect(passwordOf(user)).toHaveAttribute("type", "password");
+      expect(passwordOf(user)).toHaveAttribute("autocomplete", "new-password");
+      expect(passwordOf(user)).toHaveValue("");
+    }
+    expect(screen.getByText("Passwords are kept encrypted and deleted when the run ends.")).toBeInTheDocument();
+    await userEvent.type(passwordOf("b")!, " pw-b ");
+    expect(document.body.innerHTML).not.toContain("pw-b"); // not in a `value` attribute
+    await userEvent.click(next());
+    expect(page.sent()).toEqual([["PUT /scope", {
+      ...plain, isBatch: true, sourceConnection,
+      pairs: [{ sourceMailbox: "a@old.com", destMailbox: "a@new.com" }, { sourceMailbox: "b@old.com", destMailbox: "b@new.com", sourceSecret: " pw-b " }],
+    }]]);
+    page.unmount();
+
+    const one = await openStep("scope", impersonation, { "PUT /scope": (save) => save({}) });
+    await many();
+    await addPair("a");
+    expect(passwordOf("a")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Passwords are kept/)).not.toBeInTheDocument();
+    await userEvent.upload(screen.getByLabelText("CSV file"), csv());
+    await waitFor(() => expect(next()).toBeEnabled());
+    await userEvent.click(next());
+    const scope = (one.sent()[0][1] as FormData).get("scope") as string;
+    expect(JSON.parse(scope)).toEqual({ ...plain, isBatch: true });
+  });
+
+  it("keeps each password with its pair when another pair is removed", async () => {
+    const page = await openStep("scope", ready, { "PUT /scope": (save) => save({}) });
+    await many();
+    for (const user of ["a", "b", "c"]) await addPair(user);
+    await userEvent.type(passwordOf("a")!, "pw-a");
+    await userEvent.type(passwordOf("c")!, "pw-c");
+    await userEvent.click(screen.getByRole("button", { name: "Remove a@old.com" }));
+    expect(passwordOf("b")).toHaveValue("");
+    await userEvent.click(next());
+    expect((page.sent()[0][1] as ScopeRequest).pairs).toEqual([
+      { sourceMailbox: "b@old.com", destMailbox: "b@new.com" },
+      { sourceMailbox: "c@old.com", destMailbox: "c@new.com", sourceSecret: "pw-c" },
+    ]);
+  });
+
+  it("puts the refusal of a pair without a password at its field", async () => {
+    const pairs = ["No password for 'b@old.com' at row 2.", "Row 3: a mailbox address is not valid."];
+    await openStep("scope", ready, { "PUT /scope": () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { pairs }) });
+    await many();
+    for (const user of ["a", "b", "c"]) await addPair(user);
+    await userEvent.type(passwordOf("a")!, "pw-a");
+    await userEvent.click(next());
+    await waitFor(() => expect(passwordOf("b")).toHaveFocus());
+    expect(passwordOf("b")).toHaveAccessibleDescription("Type the password of this mailbox.");
+    expect(passwordOf("a")).toHaveValue("pw-a");
+    expect(passwordOf("a")).not.toHaveAttribute("aria-invalid");
+    expect(screen.getAllByRole("alert")[0]).toHaveTextContent(pairs[1]);
+    expect(screen.getAllByRole("alert")[0]).not.toHaveTextContent("No password for");
+  });
+
+  it("says which passwords are saved, only while the server has them", async () => {
+    const saved = { "GET /mailboxes": () => json(200, [mailbox("a"), { ...mailbox("b"), source: "Alice@example.com" }]) };
+    const page = await openStep("scope", { ...ready, isBatch: true }, saved);
+    await waitFor(() => expect(passwordOf("a")).toHaveAccessibleDescription(/^Password saved\./));
+    expect(passwordOf("a")).toHaveValue("");
+    await addPair("c");
+    expect(passwordOf("c")).not.toHaveAccessibleDescription();
+    page.unmount();
+
+    const gone = { from: { ...workmail, hasSecret: false }, to: m365 };
+    const later = await openStep("scope", { ...ready, isBatch: true, connections: gone }, saved);
+    await waitFor(() => expect(passwordOf("a")).toBeInTheDocument());
+    expect(passwordOf("a")).not.toHaveAccessibleDescription();
+    later.unmount();
+
+    // Its password was typed in the step before.
+    await openStep("scope", ready);
+    await many();
+    await userEvent.type(screen.getByLabelText("Source mailbox"), "ALICE@example.com");
+    await userEvent.type(screen.getByLabelText("Destination mailbox"), "a@new.com{Enter}");
+    expect(screen.getByLabelText("Password for ALICE@example.com")).toHaveAccessibleDescription("Leave it empty to use the password of the source connection.");
+  });
+
+  it("sends the source connection that the page had before the first password was typed", async () => {
+    const other = { from: { ...workmail, settings: { ...workmail.settings, region: "us-east-1" } }, to: m365 };
+    const page = await openStep("scope", ready, {
+      "PUT /scope": (save) => save({ isBatch: true, mailboxCount: 2, connections: other }),
+      "GET /mailboxes": () => json(200, [mailbox("a"), mailbox("b")]),
+    });
+    await many();
+    await userEvent.upload(screen.getByLabelText("CSV file"), csv());
+    await waitFor(() => expect(next()).toBeEnabled());
+    await userEvent.click(next());
+    await userEvent.type(await screen.findByLabelText("Password for a@old.com"), "pw-a");
+    await userEvent.click(next());
+    await waitFor(() => expect(page.sent()).toHaveLength(2));
+    expect((page.sent()[1][1] as ScopeRequest).sourceConnection).toEqual(sourceConnection);
+  });
+
+  it("offers an empty CSV file with the right header", async () => {
+    const page = await openStep("scope", ready);
+    await many();
+    const header = () => decodeURIComponent(screen.getByRole<HTMLAnchorElement>("link", { name: /empty CSV file/ }).href.split(",").slice(1).join(","));
+    expect(screen.getByRole("link", { name: /empty CSV file/ })).toHaveAttribute("download", "mailboxes.csv");
+    expect(header()).toBe("source_mailbox,destination_mailbox,source_password\r\n");
+    expect(screen.getByLabelText("CSV file")).toHaveAccessibleDescription(/^Three columns: source_mailbox, destination_mailbox and source_password\./);
+    page.unmount();
+    await openStep("scope", impersonation);
+    await many();
+    expect(header()).toBe("source_mailbox,destination_mailbox\r\n");
+    expect(screen.getByLabelText("CSV file")).toHaveAccessibleDescription(/^Two columns: source_mailbox and destination_mailbox\./);
+  });
+
+  it("sends what the file held when it was chosen", async () => {
+    const page = await openStep("scope", ready, { "PUT /scope": () => refusal(400, "INVALID_CSV", "No.", { pairs: ["Row 2: a mailbox is missing."] }) });
+    await many();
+    // A browser refuses to send a file that was changed on disk after it was chosen.
+    const file = csv();
+    await userEvent.upload(screen.getByLabelText("CSV file"), file);
+    await waitFor(() => expect(next()).toBeEnabled());
+    await userEvent.click(next());
+    const sent = (page.sent()[0][1] as FormData).get("file") as File;
+    expect(sent).not.toBe(file);
+    expect([sent.name, await sent.text()]).toEqual(["pairs.csv", await file.text()]);
+
+    const broken = csv();
+    broken.arrayBuffer = () => Promise.reject(new DOMException("changed", "NotReadableError"));
+    await userEvent.upload(screen.getByLabelText("CSV file"), broken);
+    expect(await screen.findByText("The browser cannot read this file. Choose it again.")).toBeInTheDocument();
+    expect(next()).toBeDisabled();
+  });
+
+  it("does not save the old list in place of a file that is still being read or cannot be read", async () => {
+    const page = await openStep("scope", { ...ready, isBatch: true }, { "GET /mailboxes": () => json(200, [mailbox("a")]), "PUT /scope": (save) => save({}) });
+    await waitFor(() => expect(passwordOf("a")).toBeInTheDocument());
+    const slow = csv();
+    let end = () => {};
+    slow.arrayBuffer = () => new Promise((_, refuse) => { end = () => refuse(new DOMException("gone", "NotReadableError")); });
+    await userEvent.upload(screen.getByLabelText("CSV file"), slow);
+    await userEvent.click(next());
+    end();
+    await screen.findByText("The browser cannot read this file. Choose it again.");
+    await userEvent.click(next());
+    expect(page.sent()).toEqual([]);
+    await userEvent.click(screen.getByLabelText("CSV file")); // without a file the list counts again
+    await userEvent.click(next());
+    await waitFor(() => expect(page.sent()).toHaveLength(1));
   });
 });

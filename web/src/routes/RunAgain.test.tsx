@@ -43,6 +43,15 @@ async function openEnded(job: Partial<Migration>, answers: Answers = {}) {
   return page;
 }
 
+/** Another answer for the list of mailboxes from now on, or `null` for the one of before. */
+function fakeMailboxes(answer: () => Response | null) {
+  const { fetch } = globalThis;
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+    const other = url.endsWith("/mailboxes") ? answer() : null;
+    return other ? Promise.resolve(other) : fetch(url, init);
+  });
+}
+
 const button = (name: string) => screen.getByRole("button", { name });
 const press = (name: string) => userEvent.click(button(name));
 const field = (label: string) => screen.queryByLabelText(label);
@@ -318,13 +327,131 @@ describe("RunAgain", () => {
     expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
   });
 
-  it.each<[string, Partial<Migration>]>([["three mailboxes", { mailboxCount: 3 }], ["a batch of one", { isBatch: true }]])(
-    "has no button when each mailbox needs its own password: %s", async (_, job) => {
-      await openEnded({ ...deleted, ...job });
-      const text = screen.getByRole("heading", { name: "Start a new migration" }).closest("section")!;
-      expect(text).toHaveTextContent("it needs a password for each mailbox, and the passwords were deleted when the run ended.");
-      expect(within(text).getByRole("link")).toHaveAttribute("href", "/migrations/new");
-      expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
-    },
-  );
+  const three: Answers = {
+    "GET /mailboxes": () => json(200, ["alice@example.com", "b@example.com", "c@example.com"].map((source, i) =>
+      aMailbox({ id: `m${i}`, source, dest: source.replace(".com", ".org"), status: "Completed" }))),
+  };
+  const batch: Partial<Migration> = { ...deleted, isBatch: true, mailboxCount: 3 };
+  const passwordOf = (user: string) => field(`Password for ${user}@example.com`);
+  const sourceConnection = { auth: from.auth, settings: from.settings };
+  const scope = {
+    isBatch: true, includeFolders: [], excludeFolders: [], since: null, before: null, storeSubjects: false, keepSecretsUntil: null, sourceConnection,
+  };
+  const pair = (user: string) => ({ sourceMailbox: `${user}@example.com`, destMailbox: `${user}@example.org`, sourceSecret: `pw-${user}` });
+  const taken: Answers = { ...three, "PUT /scope": (save) => save({}) };
+
+  it("g63_run_again_asks_for_every_password", async () => {
+    for (const [name, call] of both) {
+      const { sent, step, unmount } = await openEnded(batch, taken);
+      await press(name);
+      await waitFor(() => expect(field(SOURCE)).toHaveFocus());
+      const fields = [passwordOf("alice"), passwordOf("b"), passwordOf("c"), field(DEST)];
+      expect(document.querySelectorAll("main input[type=password]")).toHaveLength(4);
+      expect(button("Start")).toHaveAccessibleDescription(`${name} Fill in the 4 fields to start.`);
+      for (const [i, text] of ["pw-alice", "pw-b", "pw-c", "cs-1"].entries()) {
+        expect(button("Start")).toHaveAttribute("aria-disabled", "true");
+        await userEvent.type(fields[i]!, text);
+      }
+      expect(button("Start")).not.toHaveAttribute("aria-disabled", "true");
+      await press("Start");
+      await waitFor(() => expect(step()).toBe("run"));
+      expect(sent()).toEqual([
+        ["PUT /scope", { ...scope, pairs: [pair("b"), pair("c")] }],
+        ["PUT /connection/from", bodyOf(from, "pw-alice")], ["PUT /connection/to", bodyOf(to, "cs-1")], [call, undefined],
+      ]);
+      unmount();
+    }
+  });
+
+  it("g63_run_again_asks_for_every_password: from a CSV file", async () => {
+    const { sent, step } = await openEnded(batch, taken);
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    await userEvent.type(passwordOf("b")!, "typed before");
+    const file = new File(["x"], "pairs.csv", { type: "text/csv" });
+    await userEvent.upload(screen.getByLabelText("CSV file"), file);
+    await waitFor(() => expect(passwordOf("b")).not.toBeInTheDocument());
+    expect(button("Start")).toHaveAccessibleDescription(/Fill in the 2 fields to start\.$/);
+    // Without the file its fields are back, and empty.
+    await userEvent.click(screen.getByLabelText("CSV file"));
+    expect(passwordOf("b")).toHaveValue("");
+    expect(button("Start")).toHaveAccessibleDescription(/Fill in the 4 fields to start\.$/);
+    await userEvent.upload(screen.getByLabelText("CSV file"), file);
+    await userEvent.type(field(SOURCE)!, "pw-alice");
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(step()).toBe("run"));
+    expect(sent().map(([call]) => call)).toEqual(["PUT /scope", "PUT /connection/from", "PUT /connection/to", "POST /rerun"]);
+    const body = sent()[0][1] as FormData;
+    expect([...body.keys()]).toEqual(["file", "scope"]);
+    expect(await (body.get("file") as File).text()).toBe("x");
+    expect(JSON.parse(body.get("scope") as string)).toEqual({ ...scope, pairs: [] });
+  });
+
+  it("sends every password again after a call that failed", async () => {
+    let isRefused = true;
+    const { sent, step } = await openEnded(batch, {
+      ...taken,
+      "PUT /connection/to": (save) => (isRefused ? refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { secret: ["This is too long."] }) : save({})),
+    });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    for (const user of ["alice", "b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(field(DEST)).toHaveAccessibleDescription("This is too long."));
+    expect(document.querySelectorAll("main input[type=password]")).toHaveLength(4);
+    isRefused = false;
+    await press("Start");
+    await waitFor(() => expect(step()).toBe("run"));
+    const calls = ["PUT /scope", "PUT /connection/from", "PUT /connection/to"];
+    expect(sent().map(([call]) => call)).toEqual([...calls, ...calls, "POST /rerun"]);
+    expect(sent()[3]).toEqual(sent()[0]);
+  });
+
+  it("asks for all passwords when only those of the pairs are gone", async () => {
+    const { sent } = await openEnded({ ...batch, connections: { from: workmail, to: m365 } }, {
+      ...taken, "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first."),
+    });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    expect(field(SOURCE)).toBeInTheDocument();
+    expect(field(DEST)).not.toBeInTheDocument();
+    expect(sent()).toHaveLength(1);
+  });
+
+  it("saves no pair when the batch has only the mailbox of the connection", async () => {
+    const { sent, step } = await openEnded({ ...batch, mailboxCount: 1 }, { "GET /mailboxes": () => json(200, [aMailbox({ source: "Alice@example.com" })]) });
+    await press("Run again");
+    await waitFor(() => expect(field(SOURCE)).toBeInTheDocument());
+    expect(screen.queryByLabelText("CSV file")).not.toBeInTheDocument();
+    await userEvent.type(field(SOURCE)!, "pw-alice");
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(step()).toBe("run"));
+    expect(sent().map(([call]) => call)).toEqual(["PUT /connection/from", "PUT /connection/to", "POST /rerun"]);
+  });
+
+  it("takes the passwords of more than 200 mailboxes only from a file", async () => {
+    const boxes = Array.from({ length: 202 }, (_, n) => aMailbox({ id: `m${n}`, source: `u${n}@example.com` }));
+    await openEnded({ ...batch, mailboxCount: 202 }, { "GET /mailboxes": () => json(200, boxes) });
+    await press("Run again");
+    await waitFor(() => expect(screen.getByLabelText("CSV file")).toBeRequired());
+    expect(document.querySelectorAll("main input[type=password]")).toHaveLength(2);
+    expect(button("Start")).toHaveAccessibleDescription(/Choose the CSV file and fill in the 2 fields to start\.$/);
+  });
+
+  it("stays closed when the mailboxes cannot be read", async () => {
+    let isFirst = true;
+    const boxes = three["GET /mailboxes"];
+    const { sent } = await openEnded(batch, { "GET /mailboxes": boxes });
+    fakeMailboxes(() => (isFirst ? refusal(500, "INTERNAL", "Something went wrong on the server.") : null));
+    await press("Run again");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
+    expect(button("Run again")).toHaveAttribute("aria-expanded", "false");
+    isFirst = false;
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    expect(sent()).toEqual([]);
+  });
 });

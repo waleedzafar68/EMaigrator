@@ -168,7 +168,7 @@ describe("Results", () => {
     await openResults({ job: { status: "Partial" }, results: { matched: false, ...failed(1) } });
     expect(points()).toEqual(["The section Why messages failed says what to do about the message that could not be copied."]);
     cleanup();
-    // In a batch with their mailbox. And without the advice when the migration cannot run again.
+    // In a batch with their mailbox. The same when the passwords are gone: Run again asks for them.
     const five = Array.from({ length: 5 }, (_, i) => ({ ...done, id: `m${i}`, source: `m${i}@old.com`, failed: 1 }));
     const WHAT = "The section Why messages failed says what to do about";
     const ways: [MailboxProgress[], number, string][] = [
@@ -184,9 +184,9 @@ describe("Results", () => {
     for (const n of [3, 1]) {
       await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes: [{ ...done, failed: n }, other], results: { matched: null, folders: [aFolder(), closed(["Team"])], ...failed(n) } });
       expect(points()).toEqual([
-        "Folder that could not be read: Team (a@old.com). The table Folders says why.",
-        n === 3 ? "The messages that could not be copied are from a@old.com. The section Why messages failed says why they could not be copied."
-          : "The message that could not be copied is from a@old.com. The section Why messages failed says why it could not be copied.",
+        "Folder that could not be read: Team (a@old.com). The table Folders says what to do.",
+        n === 3 ? "The messages that could not be copied are from a@old.com. The section Why messages failed says what to do about them."
+          : "The message that could not be copied is from a@old.com. The section Why messages failed says what to do about it.",
       ]);
       cleanup();
     }
@@ -347,7 +347,7 @@ describe("Results", () => {
       cleanup();
     }
     await openResults({ job: { ...batch, connections: noSecret }, boxes: [{ ...done, error: changed }, other], results: { matched: false } });
-    expect(says(NOTE.slice(0, NOTE.indexOf(" Run again")))).toBe(true); // there is no such button
+    expect(says(NOTE)).toBe(true);
   });
 
   it("says below the table what else a number means", async () => {
@@ -561,14 +561,13 @@ describe("Results", () => {
     }
   });
 
-  it("gives no advice that needs a new run when each mailbox needs its password again", async () => {
+  it("gives the advice of a new run also when each mailbox needs its password again", async () => {
     const boxes = [{ ...done, status: "Partial" as const, error: changed }, other];
     const folders = [aFolder({ destMissing: 2 }), aFolder({ mailboxId: "b2" }), closed(["Team"])];
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes, results: { matched: false, folders, failures: [{ error: lost, count: 1 }] } });
-    expect(says(`a@old.com: ${CHANGED}`)).toBe(true);
-    expect(says("The missing messages are from a@old.com.")).toBe(true);
-    expect(page()).not.toMatch(/Choose Run again|New mail arrived|Ask for access|Use Check and repair|Check and repair copies/);
-    expect(screen.getAllByText(/This migration cannot run again: it needs a password for each mailbox/)).toHaveLength(1);
+    expect(says(`a@old.com: ${CHANGED} Check and repair copies what is new there too.`)).toBe(true);
+    expect(says("The missing messages are from a@old.com. Check and repair copies them again.")).toBe(true);
+    expect(page()).not.toMatch(/cannot run again|says why/);
   });
 
   it("shows no result of an older run after its line was cut during a whole run", async () => {
@@ -993,8 +992,10 @@ describe("Results", () => {
     const { save, status } = await openResults({ job: { ...batch, status: "Running", finishedAt: null }, boxes: [done, other] });
     save({ status: "Partial", finishedAt: "2026-12-27T12:00:00Z", connections: noSecret });
     status("Partial");
-    expect(await screen.findByText(/This one cannot run again: it needs a password for each mailbox/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
+    // Without a try first, which the server would refuse.
+    for (const name of ["Run again", "Check and repair"]) {
+      await waitFor(() => expect(screen.getByRole("button", { name })).toHaveAttribute("aria-expanded", "false"));
+    }
   });
 
   it("starts anew for another job", async () => {
@@ -1192,7 +1193,7 @@ describe("Results", () => {
       [{}, tooBig, PROVES],
       [{}, { matched: false }, `${SIDES} ${NEXT}`],
       [{}, { matched: null }, `${PART} ${NEXT}`],
-      [{ ...batch, connections: noSecret }, { matched: false }, SIDES], // there is no next run
+      [{ ...batch, connections: noSecret }, { matched: false }, `${SIDES} ${NEXT}`],
       [{}, { matched: null, folders: [] }, PART],
     ];
     for (const [job, results, text] of ways) {
@@ -1226,8 +1227,7 @@ describe("Results", () => {
     expect(steps()).toEqual([AGAIN, THEIRS, PROOF]);
     cleanup();
     await openResults({ job: { ...batch, connections: noSecret }, boxes: [done, other] });
-    expect(steps()).toEqual([ANEW, THEIRS, PROOF]);
-    expect(screen.queryByRole("button", { name: "Run again" })).not.toBeInTheDocument();
+    expect(steps()).toEqual([AGAIN, THEIRS, PROOF]);
     cleanup();
     await openResults({ job: { ...batch, since: "2024-01-01T00:00:00Z" }, boxes: [done, other] });
     expect(steps()).toEqual([REST.replace("its", "their"), AGAIN, THEIRS, PROOF]);
@@ -1313,10 +1313,10 @@ describe("Results", () => {
     }
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes: [{ ...done, failed: 1 }, other], results: failed(1, { failures: [tooLarge(1)] }) });
     expect(screen.getByText("Keep the old mailboxes until you have done these steps:")).toBeInTheDocument();
-    expect(steps()).toEqual([ONE.replace("See", "It is from a@old.com. See"), ANEW, "Save their contacts, calendars and mail rules. Only mail was copied.", PROOF]);
-    expect(page()).not.toContain(NEVER); // there is no such button
-    expect(section("Why messages failed")).toHaveTextContent(tooLarge(1).error.suggestion); // it needs no new run
-    expect(isFilled(newJob(section("Start a new migration")))).toBe(false);
+    expect(steps()).toEqual([ONE.replace("See", "It is from a@old.com. See"), AGAIN, "Save their contacts, calendars and mail rules. Only mail was copied.", PROOF]);
+    expect(says(RAISED)).toBe(true);
+    expect(section("Why messages failed")).toHaveTextContent(tooLarge(1).error.suggestion);
+    expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(false);
     cleanup();
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [{ ...done, failed: 1 }, { ...other, failed: 1 }], results: failed(2, { failures: [tooLarge(2)] }) });
     expect(steps()![0]).toBe(LARGE.replace("See", "They are from a@old.com, b@old.com. See"));
@@ -1397,31 +1397,14 @@ describe("Results", () => {
     await openResults({ job: { status: "Failed", connections: noSecret }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }], results: { matched: null, folders: [] } });
     expect(says(stored("client secret"))).toBe(true);
     cleanup();
-    for (const job of [{ dataDeletedAt: "2027-03-27T12:00:00Z" }, { ...batch, connections: noSecret }]) {
-      await openResults({ job: { status: "Failed", ...job }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }, other], results: { matched: null, folders: [] } });
-      expect(page()).not.toMatch(/Run again|Check the user/);
-      cleanup();
-    }
-  });
-
-  it("leads to a new migration when each mailbox needs its password again", async () => {
-    const boxes = [{ ...done, status: "Failed" as const, error: denied }, other];
-    await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes, results: { matched: null } });
-    await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
-    expect(screen.getByRole("heading", { name: "Start a new migration" })).toHaveFocus();
-    const next = section("Start a new migration");
-    expect(next).toHaveTextContent("This migration cannot run again: it needs a password for each mailbox, and the passwords were deleted when the run ended. Start a new migration for the same mailboxes.Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.");
-    expect(newJob(next)).toHaveAttribute("href", "/migrations/new");
-    expect(isFilled(newJob(next))).toBe(true);
-    expect(section("What went wrong")).toHaveTextContent("Check the username and the password of this mailbox when you set up the new migration.");
-    expect(page()).not.toContain("You can enter a new password");
+    await openResults({
+      job: { status: "Failed", dataDeletedAt: "2027-03-27T12:00:00Z" }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }, other], results: { matched: null, folders: [] },
+    });
+    expect(page()).not.toMatch(/Run again|Check the user/);
     cleanup();
-    await openResults({ job: { ...batch, status: "Failed", connections: noSecret }, boxes: [boxes[0], { ...boxes[0], id: "b2" }], results: { matched: null, folders: [] } });
-    expect(section("What went wrong")).toHaveTextContent("Check the usernames and the passwords of these mailboxes when you set up the new migration.");
-    cleanup();
-    await openResults({ job: { ...batch, connections: noSecret }, boxes: [done, other] });
-    expect(section("Start a new migration")).toHaveTextContent("To copy new mail, start a new migration for the same mailboxes. This one cannot run again: it needs a password for each mailbox, and the passwords were deleted when the run ended.");
-    expect(isFilled(newJob(section("Start a new migration")))).toBe(false); // nothing is open
+    // In a batch the fields of Run again are for all mailboxes.
+    await openResults({ job: { ...batch, status: "Failed", connections: noSecret }, boxes: both, results: { matched: null, folders: [] } });
+    expect(says("You can enter a new password with Run again. To change the username or the region, start a new migration.")).toBe(true);
   });
 
   it("names the mailboxes whose copies are missing", async () => {

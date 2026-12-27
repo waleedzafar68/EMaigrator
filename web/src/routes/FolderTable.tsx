@@ -28,11 +28,9 @@ interface Props {
   hasNewMail: boolean;
   /** Only mail of some dates is copied. */
   hasDates: boolean;
-  /** The page has the button "Run again". */
-  hasRunAgain: boolean;
 }
 
-export function FolderTable({ folders, sources, hasNewMail, hasDates, hasRunAgain }: Props) {
+export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
   const [more, setMore] = useState(0);
   const body = useRef<HTMLTableSectionElement>(null);
   if (!folders.length) return null;
@@ -118,7 +116,7 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates, hasRunAgai
       {hasNewMail && isCounted ? (
         <p className="text-sm text-fg-muted">
           In source can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had read its list of messages.
-          {hasRunAgain ? " Run again copies mail that you moved to another folder in between to that folder too." : ""}
+          {" "}Run again copies mail that you moved to another folder in between to that folder too.
         </p>
       ) : null}
     </section>

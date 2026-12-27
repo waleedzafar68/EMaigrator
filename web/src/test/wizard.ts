@@ -8,7 +8,6 @@ export const providers: ProviderCapability[] = [
   { id: "imap", canBeSource: true, canBeDestination: false, canBatch: false, supportedAuth: ["ImapBasic"] },
   { id: "graph", canBeSource: false, canBeDestination: true, canBatch: true, supportedAuth: ["GraphAppOAuth"] },
 ];
-export const batchProviders = providers.map((p) => ({ ...p, canBatch: true }));
 
 const tested = { hasSecret: true, testedAt: "2027-01-04T09:05:00Z", testOk: true, testError: null };
 export const workmail: ConnectionView = {

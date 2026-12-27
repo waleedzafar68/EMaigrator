@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link, Navigate } from "react-router-dom";
 import { CheckCircle2, Loader2, TriangleAlert } from "lucide-react";
 import { ApiError } from "../api/client";
-import { approve, getMigration, getPreflight, startPreflight } from "../api/migrations";
-import type { IssueType, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
+import { approve, getMailboxes, getMigration, getPreflight, startPreflight } from "../api/migrations";
+import type { IssueType, MailboxProgress, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
 import { ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
 import { Field, Form, SelectField } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
@@ -55,6 +55,7 @@ export function StepReview() {
   const [isDue, setIsDue] = useState(status === "Draft" && !migration.error);
   const [plan, setPlan] = useState<PreflightPlan | null>(null);
   const [answers, setAnswers] = useState<Record<string, Answer>>({});
+  const [isRecommended, setIsRecommended] = useState(false);
   const { run, busy, error } = useAction();
   const [lost, setLost] = useState<ApiError | null>(null);
   const title = useRef<HTMLHeadingElement>(null);
@@ -82,6 +83,7 @@ export function StepReview() {
       if (next.scanning) return setMigration({ ...migration, status: "PreFlight" });
       setPlan(next);
       setAnswers({});
+      setIsRecommended(false);
     });
   }, [migration, run, id, setMigration]);
   // Each answer is a new job and each lost one a new error, so this looks again until the scan has ended.
@@ -150,7 +152,15 @@ export function StepReview() {
             plan={shown}
             answerTo={answerTo}
             missing={missing}
-            setAnswer={(issue, answer) => setAnswers((all) => ({ ...all, [issue]: answer }))}
+            setAnswer={(issue, answer) => {
+              setAnswers((all) => ({ ...all, [issue]: answer }));
+              setIsRecommended(false);
+            }}
+            isRecommended={isRecommended}
+            recommend={() => {
+              setAnswers({});
+              setIsRecommended(true);
+            }}
             onChanged={() => void readJob()}
           />
           {again("Scan again", scan)}
@@ -158,6 +168,7 @@ export function StepReview() {
       ) : isIdle ? (
         migration.error ? (
           <ExplainedAlert error={migration.error}>
+            {migration.isBatch ? <Unopened id={id} /> : null}
             <p className="flex flex-wrap gap-x-4">
               {(["from", "to"] as const).map((side) => (
                 <Link key={side} to={`/migrations/${id}/connect/${side}`} className="py-0.5 text-accent-hover underline">
@@ -175,11 +186,37 @@ export function StepReview() {
   );
 }
 
-function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer, onChanged }: {
+const MOST_LINES = 50;
+
+/** The scan goes on after a mailbox that it could not open, so there can be more than the one that the job names. */
+function Unopened({ id }: { id: string }) {
+  const { run, error } = useAction();
+  const [all, setAll] = useState<MailboxProgress[]>([]);
+  const title = useId();
+  useEffect(() => { void run(() => getMailboxes(id), setAll); }, [run, id]);
+  const failed = all.filter((box) => box.error);
+  if (error) return <p>{error.message}</p>;
+  if (!failed.length) return null;
+  return (
+    <div className="space-y-2">
+      <p id={title} className="font-medium">{failed.length.toLocaleString()} of {count(all.length, "mailbox")} could not be scanned</p>
+      <ul aria-labelledby={title} className="list-disc space-y-1 pl-5 [overflow-wrap:anywhere]">
+        {failed.slice(0, MOST_LINES).map((box) => <li key={box.id}><span className="mono">{box.source}</span>: {box.error!.diagnosis}</li>)}
+      </ul>
+      {failed.length > MOST_LINES ? <p>and {(failed.length - MOST_LINES).toLocaleString()} more</p> : null}
+      <Link to={`/migrations/${id}/scope`} className="inline-block py-0.5 text-accent-hover underline">Correct the mailboxes or their passwords</Link>
+    </div>
+  );
+}
+
+function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer, isRecommended, recommend, onChanged }: {
   plan: PreflightPlan;
   answerTo: (issue: PreflightIssue) => Answer;
   missing: ReturnType<typeof missingIn>;
   setAnswer: (issue: string, answer: Answer) => void;
+  isRecommended: boolean;
+  /** Takes the recommended choice for every note. */
+  recommend: () => void;
   /** The server has a newer plan. */
   onChanged: () => void;
 }) {
@@ -235,6 +272,12 @@ function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer
             : `${each} already has the usual answer, so you can start now or change ${change}.`}
         </p>
       )}
+      {open.length > 1 ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="button" variant="outline" onClick={recommend}>Use the recommended choice for all</Button>
+          <p role="status" className="text-sm text-fg-muted">{isRecommended ? "Every note has the recommended choice." : null}</p>
+        </div>
+      ) : null}
       <ul className="space-y-3">
         {issues.map((issue) => {
           const path = nameOf(issue);

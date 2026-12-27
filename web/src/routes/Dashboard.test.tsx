@@ -155,9 +155,9 @@ describe("Dashboard", () => {
     const one = aMigration({ id: "m2", ...ends, status: "Paused", progress: aProgress({ total: 1000, migrated: 999, percent: 99.9 }) });
     await openDashboard(() => page([running, one, draft, aMigration({ id: "d0" })]));
     await screen.findByText("218 mailboxes");
-    expect(within(jobs()[0]).getByText("57% done (of the messages counted so far)")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText("57% done")).toBeInTheDocument();
     expect(within(jobs()[0]).getByText("1,402 messages a minute")).toBeInTheDocument();
-    expect(within(jobs()[0]).getByRole("progressbar")).toHaveAttribute("aria-valuetext", "126 of 218 messages, 57% done (of the messages counted so far)");
+    expect(within(jobs()[0]).getByRole("progressbar")).toHaveAttribute("aria-valuetext", "126 of 218 messages, 57% done");
     expect(within(jobs()[1]).getByText("alice@example.com")).toBeInTheDocument();
     expect(within(jobs()[1]).getByText("99%")).toBeInTheDocument();
     expect(within(jobs()[2]).getByText("No mailbox yet")).toBeInTheDocument();
@@ -222,7 +222,7 @@ describe("Dashboard", () => {
     await screen.findByText("218 mailboxes");
     await userEvent.click(screen.getByRole("button", { name: /list view/i }));
     expect(localStorage.getItem("em-dash-layout")).toBe("list");
-    expect(within(jobs()[0]).getByText("57% done (of the messages counted so far)")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText("57% done")).toBeInTheDocument();
   });
 
   it("follows every job over one stream", async () => {

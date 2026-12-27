@@ -93,12 +93,12 @@ describe("StepRun", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const waiting = { ...b, status: "Pending" as const, total: 0 };
     const done = { ...a, status: "Completed" as const, migrated: 10 };
-    const page = await openRun({ ...batch, progress: aProgress({ total: 11, migrated: 9, msgPerMin: 5 }) }, {}, [done, waiting]);
+    const page = await openRun({ ...batch, progress: aProgress({ total: 10, migrated: 9, msgPerMin: 5 }) }, {}, [done, waiting]);
     const note = /^1 of 2 mailboxes is not counted yet\./;
     expect(screen.getByText(note)).toBeInTheDocument();
     expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
-    expect(screen.getByText("81% done (of the messages counted so far)")).toBeInTheDocument();
-    expect(screen.queryByText("81%")).not.toBeInTheDocument();
+    expect(screen.getByText("90% done")).toBeInTheDocument();
+    expect(screen.queryByText("90%")).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Copying your mail. 1 of 2 mailboxes complete.");
     expect(row("b@old.com")).toHaveTextContent("Not counted yet");
     expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
@@ -112,6 +112,16 @@ describe("StepRun", () => {
     expect(screen.queryByText(note)).not.toBeInTheDocument();
     expect(screen.queryByText("100%")).not.toBeInTheDocument();
     expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
+  });
+
+  it("counts with the plan while mailboxes of a batch are not counted", async () => {
+    const waiting = { ...b, status: "Pending" as const, total: 0 };
+    const page = await openRun({ ...batch, progress: aProgress({ total: 100, migrated: 10, msgPerMin: 30 }) }, {}, [{ ...a, status: "Completed", migrated: 10 }, waiting]);
+    expect(screen.getByText("10%")).toBeInTheDocument();
+    expect(screen.getByText("10 of 100 messages")).toBeInTheDocument();
+    expect(screen.getByText("About 3 minutes left")).toBeInTheDocument();
+    expect(page.container).not.toHaveTextContent(/not counted yet\.|counted so far/);
+    expect(row("b@old.com")).toHaveTextContent("Not counted yet");
   });
 
   it("g58_the_run_screen_lists_every_mailbox", async () => {

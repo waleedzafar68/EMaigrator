@@ -12,7 +12,7 @@ import { aMigration } from "../test/fixtures";
 const nav = vi.fn();
 vi.mock("react-router-dom", () => ({
   useParams: () => ({ id: "m1" }),
-  useLocation: () => ({ pathname: "/migrations/m1/scope" }),
+  useLocation: () => ({ pathname: "/migrations/m1/scope", key: "here" }),
   useNavigate: () => nav,
   Outlet: () => <h2>The step</h2>,
   Link: () => null,

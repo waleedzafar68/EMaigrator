@@ -93,9 +93,11 @@ export function StepRun() {
 
   const open = mailboxes.filter((box) => box.status === "Pending" || box.status === "Running");
   const failed = mailboxes.filter((box) => box.status === "Failed");
-  const uncounted = isRunning && progress?.total ? open.filter((box) => box.total === 0).length : 0;
+  // Then the total is that of the plan, and does not grow when a mailbox is counted.
+  const hasEstimate = isRunning && mode === "migrate" && !!progress && progress.total > mailboxes.reduce((sum, box) => sum + box.total, 0);
+  const uncounted = isRunning && progress?.total && !hasEstimate ? open.filter((box) => box.total === 0).length : 0;
   // Not only while it runs: a mailbox that failed or was cancelled before its count is in no percentage.
-  const isPart = isBatch && status !== "Completed" && !!progress?.total && mailboxes.some((box) => box.total === 0 && box.status !== "Completed");
+  const isPart = isBatch && status !== "Completed" && !!progress?.total && !hasEstimate && mailboxes.some((box) => box.total === 0 && box.status !== "Completed");
   const complete = `${mailboxes.filter((box) => box.status === "Completed").length.toLocaleString()} of ${count(mailboxes.length, "mailbox")} complete`;
 
   const heading = headingOf(job);
@@ -204,7 +206,7 @@ export function StepRun() {
 
       {error && isRunning && (hasControls || error.status) ? <ErrorAlert {...errorAlertProps(error)} /> : null}
 
-      {mailboxes.length ? <MailboxTable job={job} mailboxes={[...failed, ...mailboxes.filter((box) => box.status !== "Failed")]} /> : (
+      {mailboxes.length ? <MailboxTable job={job} mailboxes={mailboxes} /> : (
         <p className="text-sm text-fg-muted">The mailboxes are not here yet. This page goes on asking.</p>
       )}
 

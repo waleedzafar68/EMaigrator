@@ -22,7 +22,7 @@ import { useRun } from "../wizard/useRun";
 import { MessageLog } from "./AuditTable";
 import { FailureList, isTooLarge } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
-import { missing as missingSecrets, needsNewJob, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
+import { missing as missingSecrets, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
 
 const clockOf = (time: string) => new Date(time).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
@@ -220,7 +220,7 @@ const isProven = ({ matched, folders, counts }: ResultsData) =>
 /** A job that cannot run again shows what went wrong without the advice, which is mostly to run it again. */
 function withAdvice(outcome: Outcome): Outcome {
   const { job, mailboxes, results } = outcome;
-  if (!job.dataDeletedAt && !needsNewJob(job)) return outcome;
+  if (!job.dataDeletedAt) return outcome;
   const bare = <T extends { error: Explained | null }>(row: T): T => (row.error ? { ...row, error: { ...row.error, suggestion: "" } } : row);
   // What to do about a message that is too large needs no run.
   const failures = results.failures.map((row) => (isTooLarge(row) ? row : bare(row)));
@@ -286,15 +286,15 @@ function reasonsOf({ job, mailboxes, results }: Outcome) {
 }
 
 /** Whose copies are missing, and what brings them back. */
-function lostText(missing: number, owners: string | null, canRepair: boolean) {
+function lostText(missing: number, owners: string | null) {
   const [messages, them] = missing === 1 ? ["message", "it"] : ["messages", "them"];
-  if (!owners) return canRepair ? `Check and repair copies the missing ${messages} again.` : null;
-  return `The missing ${messages} ${missing === 1 ? "is" : "are"} from ${owners}.${canRepair ? ` Check and repair copies ${them} again.` : ""}`;
+  if (!owners) return `Check and repair copies the missing ${messages} again.`;
+  return `The missing ${messages} ${missing === 1 ? "is" : "are"} from ${owners}. Check and repair copies ${them} again.`;
 }
 
 /** Whose messages failed, and where the reasons stand. */
-function failedText({ counts: { failed }, failures }: ResultsData, owners: string | null, areLarge: boolean, hasAdvice: boolean) {
-  const [messages, are, they, them] = failed === 1 ? ["message", "is", "it", "it"] : ["messages", "are", "they", "them"];
+function failedText({ counts: { failed }, failures }: ResultsData, owners: string | null, areLarge: boolean) {
+  const [messages, are, them] = failed === 1 ? ["message", "is", "it"] : ["messages", "are", "them"];
   const what = `${messages} that could not be copied`;
   const said = [
     owners ? `The ${what} ${are} from ${owners}.` : null,
@@ -302,9 +302,7 @@ function failedText({ counts: { failed }, failures }: ResultsData, owners: strin
   ].filter((text) => text !== null);
   if (failures.length) {
     const all = failed === 1 ? messages : count(failed, "message");
-    said.push(`The section Why messages failed says ${hasAdvice
-      ? `what to do about ${said.length ? them : `the ${all} that could not be copied`}`
-      : `why ${said.length ? they : `the ${all}`} could not be copied`}.`);
+    said.push(`The section Why messages failed says what to do about ${said.length ? them : `the ${all} that could not be copied`}.`);
   }
   return said.join(" ");
 }
@@ -324,7 +322,6 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   const due = dueOf(logDeletesAt, now);
   const isDeleted = Boolean(job.dataDeletedAt);
   const missing = missingOf(results);
-  const canRunAgain = !needsNewJob(job);
   const failing = sources && some(mailboxes.filter(({ failed }) => failed).map(({ source }) => source));
   const lossy = mailboxes.filter(({ id }) => folders.some(({ mailboxId, destMissing }) => mailboxId === id && destMissing));
   const changed = mailboxes.filter(({ error }) => isSource(error));
@@ -344,14 +341,14 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   const [Icon, cls] = isDeleted ? [HelpCircle, "text-fg-muted"] as const : matched ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
   // The headline has the numbers.
   const reasons: ReactNode[] = isDeleted || matched ? [] : [
-    refused.length ? `${refused.length === 1 ? "Folder" : "Folders"} that could not be read: ${some(refused)}. The table Folders says ${canRunAgain ? "what to do" : "why"}.` : null,
-    counts.failed && !isLarge ? failedText(results, failing, areAllTooLarge(results), canRunAgain) : null,
-    missing ? lostText(missing, sources && some(lossy.map(({ source }) => source)), canRunAgain) : null,
+    refused.length ? `${refused.length === 1 ? "Folder" : "Folders"} that could not be read: ${some(refused)}. The table Folders says what to do.` : null,
+    counts.failed && !isLarge ? failedText(results, failing, areAllTooLarge(results)) : null,
+    missing ? lostText(missing, sources && some(lossy.map(({ source }) => source))) : null,
     ...why.slice(0, 3).map(({ error, sources: names }) => of(names) + error.diagnosis),
     why.length > 3 ? `and ${count(why.length - 3, "more reason")} below` : null,
     unread.length ? `${of(unread.map(({ source }) => source))}A folder of the new mailbox could not be read, so nobody knows whether every copy is there.` : null,
     changed.length ? `${of(changed.map(({ source }) => source))}The old mailbox changed after this run had read its list of messages, for example by new mail.${
-      !canRunAgain ? "" : missing ? " Check and repair copies what is new there too." : " Choose Run again to copy what is new there."}` : null,
+      missing ? " Check and repair copies what is new there too." : " Choose Run again to copy what is new there."}` : null,
     waiting.length ? (
       <>
         {count(waiting.length, "mailbox")} {waiting.length === 1 ? "was" : "were"} not started in this run{sources ? <>: {some(waiting)}. <EachMailbox id={job.id} /></> : "."}
@@ -368,7 +365,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
             <strong className="font-semibold">Keep the {old} for now.</strong>{" "}
             {isEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
               // First why, then what to do. Without a button to run it again, the reasons have no advice.
-              <span className="print:hidden"><JumpLink to={isDeleted || needsNewJob(job) ? ["run-again"] : [...(refused.length ? ["folders"] : []), "what-went-wrong", "why-failed", "run-again"]}>See what to do next</JumpLink></span>
+              <span className="print:hidden"><JumpLink to={isDeleted ? ["run-again"] : [...(refused.length ? ["folders"] : []), "what-went-wrong", "why-failed", "run-again"]}>See what to do next</JumpLink></span>
             )}
           </p>
         )}
@@ -409,7 +406,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
               {hasLimits(job) ? <li>Look at the rest of {its} mail in your mail program, and save what you need. This page says nothing about that mail.</li> : null}
               {/* The deletion takes the folder lists, and leaves the dates. */}
               {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
-              {hasNewMailStep ? <li className={isDeleted ? undefined : "print:hidden"}>If new mail has arrived there since, {isDeleted || needsNewJob(job) ? "start a new migration for it" : "choose Run again"}.</li> : null}
+              {hasNewMailStep ? <li className={isDeleted ? undefined : "print:hidden"}>If new mail has arrived there since, {isDeleted ? "start a new migration for it" : "choose Run again"}.</li> : null}
               <li>Save {its} contacts, calendars and mail rules. Only mail was copied.</li>
               {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink> as your proof{due ? `, ${due}` : ""}.</li>}
             </ol>
@@ -455,8 +452,8 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
         {missing ? <p className="text-sm">Copied and Already there also count the {count(missing, "message")} that {missing === 1 ? "is" : "are"} missing at the destination now.</p> : null}
       </section>
       <MailboxErrors {...outcome} />
-      <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} hasRunAgain={!needsNewJob(job)} />
-      {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} hasRunAgain={!needsNewJob(job)} onShow={onShowFailed} />}
+      <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
+      {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
       {isEmpty(outcome) ? null : (
         <Again job={job} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isOnlyTooLarge(outcome)} isInVain={isInVain(outcome)} purpose={purposeOf(outcome)} onRefused={onRefused} />
       )}
@@ -491,21 +488,6 @@ function Again({ job, isRepair, needsRun, isInVain, purpose, onRefused }: { job:
           The data of this migration was deleted, so it cannot run again.{" "}
           {needsRun ? "Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice." : "To copy new mail, start a new migration."}
         </p>
-        <NewJobLink isMain={needsRun} />
-      </NextStep>
-    );
-  }
-  if (needsNewJob(now)) {
-    return (
-      <NextStep heading="Start a new migration">
-        <div className="space-y-2 text-sm">
-          <p>
-            {needsRun ? "" : "To copy new mail, start a new migration for the same mailboxes. "}
-            This {needsRun ? "migration" : "one"} cannot run again: it needs a password for each mailbox, and the passwords were deleted when the run ended.
-            {needsRun ? " Start a new migration for the same mailboxes." : ""}
-          </p>
-          <p>Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.</p>
-        </div>
         <NewJobLink isMain={needsRun} />
       </NextStep>
     );
@@ -571,7 +553,6 @@ const isInVain = ({ job, mailboxes }: Outcome) =>
 function SignInHelp({ error, job, isOne }: { error: Explained; job: Migration; isOne: boolean }) {
   const provider = REFUSED_BY[error.code];
   if (!provider || job.dataDeletedAt) return null;
-  if (needsNewJob(job)) return provider !== "imap" ? null : <p>Check the {isOne ? "username and the password of this mailbox" : "usernames and the passwords of these mailboxes"} when you set up the new migration.</p>;
   const isAsked = asksFor(error, job);
   if (isAsked === null) return null;
   const secret = SECRETS[provider] ?? "password";
@@ -616,7 +597,7 @@ function Downloads(outcome: Outcome) {
       <p>
         {isProof ? "Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages."
           : `The report has the result of this run and the numbers of each folder ${matched === null ? "that was compared" : "on both sides"}. It does not list single messages.`}
-        {isProof || needsNewJob(job) || isEmpty(outcome) ? "" : " After the next run, download a new report."}
+        {isProof || isEmpty(outcome) ? "" : " After the next run, download a new report."}
       </p>
       {/* The server can come to it some time after that day. */}
       {due ? <p>Download it {due}. {due === "today" ? "The message log and the folder numbers are deleted here today." : "On that day the message log and the folder numbers are deleted here."}</p> : null}

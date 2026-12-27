@@ -18,17 +18,26 @@ use tokio_util::sync::CancellationToken;
 const STATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/e2e/.state");
 /// Bytes `00` to `1F`. A published test key.
 const TEST_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-/// As in `web/e2e/support.ts`, like the two accounts.
-const PASSWORD: &str = "imap-hunter2";
+/// As in `web/e2e/support.ts`. In a batch each mailbox has a password of its own.
+const USERS: [(&str, &str); 4] = [
+    ("alice@example.com", "imap-hunter2"),
+    ("bob@example.com", "imap-hunter2"),
+    ("batch-a@example.com", "first, of a"),
+    ("batch-b@example.com", "second of b "),
+];
 /// Account, folder, how many messages it holds.
-const MAIL: [(&str, &str, u32); 4] = [
+const MAIL: [(&str, &str, u32); 6] = [
     ("alice@example.com", "INBOX", 10),
     ("alice@example.com", "Projects", 2),
     ("alice@example.com", "Archive", 5),
     ("bob@example.com", "INBOX", 60),
+    ("batch-a@example.com", "INBOX", 2),
+    ("batch-b@example.com", "INBOX", 2),
 ];
 /// Each test has a destination of its own in each round of `--repeat-each`: a second copy finds its mail there.
-const TESTS: [&str; 6] = ["wizard", "reload", "phone", "lost", "pause", "keyboard"];
+const TESTS: [&str; 8] = [
+    "wizard", "reload", "phone", "lost", "pause", "keyboard", "batch-a", "batch-b",
+];
 const ROUNDS: u32 = 10;
 
 #[tokio::main]
@@ -42,8 +51,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:4180").await?;
 
     let imap = FakeImap::start('/').await;
-    for account in ["alice@example.com", "bob@example.com"] {
-        imap.add_user(account, PASSWORD);
+    for (account, password) in USERS {
+        imap.add_user(account, password);
     }
     for (account, folder, count) in MAIL {
         imap.add_folder(account, folder, "");

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IssueType, Migration, RemediationAction } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
-import { aMigration } from "../test/fixtures";
+import { aMailbox, aMigration } from "../test/fixtures";
 import { aPlan, anIssue, authFailed, m365, openStep, ready, soon, workmail } from "../test/wizard";
 
 const waiting = { ...ready, status: "AwaitingApproval" } as const;
@@ -49,6 +49,24 @@ describe("StepReview", () => {
       ],
     }]]);
     await waitFor(() => expect(page.step()).toBe("run"));
+  });
+
+  it("uses the recommended choice for all, and starts nothing by itself", async () => {
+    const page = await openStep("review", { ...waiting, isBatch: true, mailboxCount: 2 }, {
+      "GET /preflight": () => json(200, aPlan({ issues: two })), "POST /approve": (save) => save({ status: "Running" }),
+    });
+    await screen.findByText("Work › Rechnungen? 2024");
+    await userEvent.selectOptions(item("Work › Rechnungen? 2024").getByRole("combobox"), "Rename");
+    expect(item("Work › Rechnungen? 2024").getByRole("combobox")).toHaveDisplayValue("Rename");
+    await userEvent.click(screen.getByRole("button", { name: "Use the recommended choice for all" }));
+    for (const box of screen.getAllByRole("combobox")) expect(box).toHaveDisplayValue(CLEAN);
+    expect(screen.getByText("Every note has the recommended choice.")).toHaveAttribute("role", "status");
+    expect(page.sent()).toEqual([]);
+    await userEvent.selectOptions(item("Work › Rechnungen? 2024").getByRole("combobox"), "Rename");
+    expect(screen.queryByText("Every note has the recommended choice.")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Use the recommended choice for all" }));
+    await userEvent.click(start());
+    expect(page.sent()).toEqual([["POST /approve", { scanNo: 1, resolutions: two.map(({ id }) => ({ issueId: id, action: "SanitizeFolderName" })) }]]);
   });
 
   it("names the notes that need a new name, and leaves the focus where it was when the scan ends", async () => {
@@ -315,6 +333,20 @@ describe("StepReview", () => {
     await userEvent.click(screen.getByRole("button", { name: "Scan again" }));
     expect(await screen.findByText(/Reading the folders/)).toBeInTheDocument();
     expect(page.sent()).toHaveLength(1);
+  });
+
+  it("names each mailbox of a batch that the scan could not open", async () => {
+    const box = (n: number, error: typeof authFailed | null) => aMailbox({ id: `m${n}`, source: `u${n}@old.example.com`, error });
+    const page = await openStep("review", { ...ready, isBatch: true, mailboxCount: 3, error: authFailed }, {
+      "GET /mailboxes": () => json(200, [box(1, null), box(2, authFailed), box(3, authFailed)]),
+    });
+    const list = await screen.findByRole("list", { name: "2 of 3 mailboxes could not be scanned" });
+    expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      expect.stringContaining("u2@old.example.com"), expect.stringContaining("u3@old.example.com"),
+    ]);
+    expect(list).toHaveTextContent(authFailed.diagnosis);
+    expect(screen.getByRole("link", { name: "Correct the mailboxes or their passwords" })).toHaveAttribute("href", expect.stringMatching(/\/scope$/));
+    expect(page.sent()).toEqual([]);
   });
 
   it("does not start over by itself when the settings changed during the scan", async () => {

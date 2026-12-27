@@ -11,14 +11,12 @@ interface Props {
   failures: Results["failures"];
   /** How many the log shows. `null` when it can also hold some of an earlier run. */
   total: number | null;
-  /** The page has the button "Run again". */
-  hasRunAgain: boolean;
   /** Shows them in the message log. */
   onShow: () => void;
 }
 
 /** Why messages failed, one entry for each reason. */
-export function FailureList({ failures, total, hasRunAgain, onShow }: Props) {
+export function FailureList({ failures, total, onShow }: Props) {
   if (!failures.length) return null;
   return (
     <section className="space-y-3">
@@ -33,7 +31,7 @@ export function FailureList({ failures, total, hasRunAgain, onShow }: Props) {
           <li key={failure.error.detail}>
             <ExplainedAlert
               error={{ ...failure.error, diagnosis: `${count(failure.count, "message")}: ${failure.error.diagnosis}` }} isQuiet
-              advice={hasRunAgain && isTooLarge(failure) ? <p>Run again does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p> : null}
+              advice={isTooLarge(failure) ? <p>Run again does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p> : null}
             />
           </li>
         ))}

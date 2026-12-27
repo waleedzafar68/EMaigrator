@@ -15,6 +15,8 @@ export const server = (): { setupLink: string; imapPort: number; graphUrl: strin
 export const ALICE = "alice@example.com";
 export const BOB = "bob@example.com";
 const PASSWORD = "imap-hunter2";
+/** Two mailboxes with a password each. */
+export const BATCH = { "batch-a@example.com": "first, of a", "batch-b@example.com": "second of b " };
 export const TENANT = "11111111-2222-3333-4444-555555555555";
 export const CLIENT = "66666666-7777-8888-9999-000000000000";
 const SECRET = "fake~client+secret&1=";
@@ -57,14 +59,13 @@ export const goOn = (page: Page) => page.getByRole("button", { name: "Continue" 
 /** The test of a connection takes some seconds on a busy computer. */
 const TESTED = { timeout: 30_000 };
 
-export async function connectSource(page: Page, account: string) {
+export async function connectSource(page: Page, account: string, password = PASSWORD, found = account === ALICE ? "Found 3 folders, 17 messages." : "Found 1 folder, 60 messages.") {
   await page.getByRole("radio", { name: "Other IMAP server" }).check();
   await page.getByLabel("Server", { exact: true }).fill("localhost");
   await page.getByLabel("Port").fill(String(server().imapPort));
   await page.getByLabel("Username").fill(account);
-  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByLabel("Password", { exact: true }).fill(password);
   await page.getByRole("button", { name: "Test connection" }).click();
-  const found = account === ALICE ? "Found 3 folders, 17 messages." : "Found 1 folder, 60 messages.";
   await expect(page.getByText(`Connected. ${found}`)).toBeVisible(TESTED);
 }
 

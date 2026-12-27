@@ -55,7 +55,7 @@ export function Field({ label, hint, isRule, type, ...input }: ComponentProps<"i
         {type === "password" ? (
           <button
             type="button"
-            aria-label={`${visible ? "Hide" : "Show"} ${label.toLowerCase()}`}
+            aria-label={`${visible ? "Hide" : "Show"} ${(input["aria-label"] ?? label).toLowerCase()}`}
             onClick={() => setVisible((v) => !v)}
             className="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-fg-muted hover:text-fg"
           >

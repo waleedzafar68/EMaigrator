@@ -52,6 +52,7 @@ export interface ResetRequest { email: string }
 export interface ResetConfirm { code: string; password: string }
 
 // ---------- jobs ----------
+/** `canBatch`: one secret opens every mailbox. Without it a batch works too, and each pair brings its own password. */
 export interface ProviderCapability {
   id: ProviderId; canBeSource: boolean; canBeDestination: boolean; canBatch: boolean; supportedAuth: AuthMethod[];
 }
@@ -62,6 +63,7 @@ export interface MailboxProgress extends Counts {
   startedAt: string | null; finishedAt: string | null; error: Explained | null;
 }
 export interface ReconcileProgress { foldersDone: number; folderTotal: number; copied: number; backfilled: number; skipped: number }
+/** `total`: while a mailbox of the run is not counted yet, at least the number of messages that the scan found. */
 export interface Progress extends Counts {
   /** floor((migrated + skipped + failed) * 1000 / total) / 10, and 0 when total is 0. */
   percent: number; msgPerMin: number; throttled: boolean;

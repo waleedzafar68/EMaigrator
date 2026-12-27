@@ -57,9 +57,9 @@ export const doneOf = ({ migrated, skipped, failed }: Counts) => migrated + skip
 /**
  * A copy goes by its messages, a check and repair by its folders. 100 percent: nothing is open any more. `percent` is null when no bar
  * is true, and `share`, the percentage in words, when there is none to show. The server counts a mailbox when its copy starts, so the
- * total of a batch grows.
+ * total of a batch grows. While a copy runs, the total is at least what the scan found.
  */
-export function howFar({ status, isBatch, progress }: Migration): { percent: number | null; share: string | null; text: string } | null {
+export function howFar({ status, mode, isBatch, progress }: Migration): { percent: number | null; share: string | null; text: string } | null {
   if (!progress || isOpen({ status }) || status === "PreFlight") return null; // nothing has begun
   const { reconcile, total: messages, failed } = progress;
   const [done, total, thing] = reconcile ? [reconcile.foldersDone, reconcile.folderTotal, "folder"] : [doneOf(progress), messages, "message"];
@@ -70,7 +70,8 @@ export function howFar({ status, isBatch, progress }: Migration): { percent: num
   const many = `${done.toLocaleString()} of ${count(total, thing)}`;
   const tried = failed ? (reconcile ? `${many} checked, ${count(failed, "message")} failed` : `${many} tried, ${failed.toLocaleString()} failed`) : null;
   if (status === "Partial") return { percent: null, share: null, text: tried ?? "Some mail may be missing" };
-  return { percent, share: `${percent}%${isBatch && status !== "Completed" ? ` done (of the ${thing}s counted so far)` : ""}`, text: tried ?? many };
+  const ofWhat = isLive({ status }) && mode === "migrate" ? "" : ` (of the ${thing}s counted so far)`;
+  return { percent, share: `${percent}%${isBatch && status !== "Completed" ? ` done${ofWhat}` : ""}`, text: tried ?? many };
 }
 
 /** "About 3 minutes left", "About 2 h 5 min left". `null` when nobody can know it. */

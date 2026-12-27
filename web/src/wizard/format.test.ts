@@ -49,7 +49,7 @@ describe("format", () => {
       share({ isBatch: true, mode: "reconcile", progress: aProgress({ reconcile }) }), share({ status: "Partial" }),
       share({ progress: aProgress({ total: 0, migrated: 0 }) }), share({ isBatch: true, status: "Failed", progress: aProgress({ total: 0, migrated: 0 }) }),
     ]).toEqual([
-      "25%", "25% done (of the messages counted so far)", "25% done (of the messages counted so far)", "25%", "50% done (of the folders counted so far)", null, null, null,
+      "25%", "25% done", "25% done (of the messages counted so far)", "25%", "50% done (of the folders counted so far)", null, null, null,
     ]);
   });
   it("says how long a copy still takes, rounded up", () => {

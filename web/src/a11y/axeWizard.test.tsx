@@ -6,7 +6,7 @@ import type { Migration } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { aMailbox } from "../test/fixtures";
-import { aPlan, anIssue, authFailed, batchProviders, m365, openStep, ready, workmail } from "../test/wizard";
+import { aPlan, anIssue, authFailed, m365, openStep, ready, workmail } from "../test/wizard";
 
 const broken = () => refusal(500, "INTERNAL", "Something went wrong on the server.");
 const wrong = (field: string) => () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { [field]: ["No."] });
@@ -54,7 +54,6 @@ describe("axe a11y: every wizard step, with and without errors", () => {
     ];
     for (const [step, job, button] of pages) {
       const { container, unmount } = await openStep(step, job, {
-        "GET /providers": () => json(200, batchProviders),
         "GET /mailboxes": () => json(200, [aMailbox()]),
         "GET /preflight": () => json(200, aPlan({ issues })),
       });
