@@ -9,7 +9,7 @@ use emaigrator_connectors::{ConnectionSpec, Credential, Endpoint, ImapTls, Pacer
 use emaigrator_core::{
     Account, AttachmentMeta, Attachments, AuthMethod, ErrorClass, Flags, Folder, FolderRole,
     IdentityFields, IdentityKey, ImapSettings, LimitSettings, ListItem, ListQuery, MailError,
-    MailSource, MessageMeta, SourceRef, Window, missing_attachments,
+    MailSource, MessageMeta, SourceRef, Window,
 };
 use emaigrator_testkit::{FakeImap, Fault, message};
 use futures_util::StreamExt as _;
@@ -249,7 +249,6 @@ async fn g26_attachment_names_come_with_the_listing() {
     assert_eq!(files[0].content_type.as_deref(), Some("application/pdf"));
     assert_eq!(files[0].size, Some(6));
     assert_eq!(found[1].attachments, Attachments::Known(Vec::new()));
-    assert_eq!(missing_attachments(files, &files[..1]), files[1..]);
     // No body was needed for that.
     assert!(
         !fake
@@ -323,8 +322,11 @@ async fn the_listing_names_files_as_the_body_does() {
         let raw = source.open(&inbox, &meta.at).await.unwrap().raw;
         let of_the_body = emaigrator_core::mime::attachments(&raw);
         let of_the_listing = known(&meta.attachments);
-        assert_eq!(of_the_listing.len(), of_the_body.len());
-        assert_eq!(missing_attachments(of_the_listing, &of_the_body), []);
+        let known_by = |files: &[AttachmentMeta]| -> Vec<_> {
+            let of = |file: &AttachmentMeta| (file.name.clone(), file.content_type.clone());
+            files.iter().map(of).collect()
+        };
+        assert_eq!(known_by(of_the_listing), known_by(&of_the_body));
     }
 }
 

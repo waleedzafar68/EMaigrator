@@ -1,12 +1,12 @@
-//! One message as the engine sees it, and the attachment comparison.
+//! One message as the engine sees it.
 
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::{IdentityKey, lower};
+use crate::IdentityKey;
 
 /// Opaque, stable across sessions, at most 1,024 bytes (MAIL-S11). IMAP: `<uidvalidity>:<uid>`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -96,32 +96,4 @@ pub struct Part {
     pub content_id: Option<String>,
     pub inline: bool,
     pub bytes: Bytes,
-}
-
-/// What makes two attachments the same one: trimmed lowercase name + NUL + content type.
-fn attachment_key(meta: &AttachmentMeta) -> String {
-    let part = |text: &Option<String>| lower(text.as_deref().unwrap_or_default().trim());
-    format!("{}\0{}", part(&meta.name), part(&meta.content_type))
-}
-
-/// Multiset difference by trimmed lowercase name + NUL + content type. Source order kept (CORE-18).
-pub fn missing_attachments(
-    source: &[AttachmentMeta],
-    dest: &[AttachmentMeta],
-) -> Vec<AttachmentMeta> {
-    let mut there: HashMap<String, usize> = HashMap::new();
-    for meta in dest {
-        *there.entry(attachment_key(meta)).or_default() += 1;
-    }
-    source
-        .iter()
-        .filter(|meta| match there.get_mut(&attachment_key(meta)) {
-            Some(left) if *left > 0 => {
-                *left -= 1;
-                false
-            }
-            _ => true,
-        })
-        .cloned()
-        .collect()
 }

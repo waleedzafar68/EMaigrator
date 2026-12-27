@@ -30,7 +30,7 @@ pub use identity::{
 pub use limits::{Limits, destination_limits};
 pub use message::{
     AttachmentMeta, Attachments, DestId, Flags, ItemKind, MessageMeta, Opened, Part, RawMessage,
-    SourceRef, missing_attachments,
+    SourceRef,
 };
 pub use preflight::{
     Estimate, Issue, IssueType, Plan, ScannedFolder, ScannedMailbox, analyze, messages_per_minute,

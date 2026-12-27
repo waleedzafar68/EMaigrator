@@ -7,16 +7,29 @@
 //! missing, nothing is changed and the row fails with a code. A copy with our key was complete, because the key
 //! comes last, so it is never repaired: what the user took out of it stays out.
 //!
+//! A file is added only when one message and one entry have the Message-ID. Several messages with one Message-ID
+//! are paired by the same second and the same files.
+//!
 //! Known limits:
 //! - Copied again: a message with neither a Message-ID nor a key of ours. A message that lay in another folder
 //!   than ours before the first reconcile, or was moved there while `note_copies` ran: the same Message-ID in
 //!   another folder can be another message of the source. The mail of a folder that was renamed at the source.
-//!   Mail that a retention rule moved to the online archive.
+//!   Mail that a retention rule moved to the online archive. Mail that the user moved to Drafts. The copy of
+//!   another tool whose repair failed, once the user has moved it: a row that was written forgets it.
 //! - Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as
 //!   one text, so each of their copies is right for each of them.
-//! - One message and one entry with its Message-ID are a match, whatever they hold. So a draft that was written
-//!   on after the other tool had copied it counts as copied, and of two equal Message-IDs in two source folders
-//!   that go to one folder the wrong one can count as missing.
+//! - One of two messages with one Message-ID counts as copied by mistake: when a tool that lost the dates copied one
+//!   twice and the other not at all. When a tool stored the time of the Date field, and the other message
+//!   came in just that second. When the other message lies outside the folders or dates of this migration.
+//! - Of two folders that become one, only the files of the messages in the folder at work are known.
+//!   So when copies with one Message-ID lack files, the warning can be at the wrong message of them.
+//! - The files of messages with one Message-ID are compared up to `MOST_PAIRS`. In a larger group those without
+//!   a copy fail.
+//! - The half copy that a stop left behind stays when the row takes the copy of another tool afterwards. Only
+//!   `write` removes one.
+//! - After each stop `note_copies` starts again, and a folder that misses a message is listed again.
+//! - A folder that refuses its listing ends the mailbox at the first folder that misses a message, because that
+//!   message is looked for in every folder.
 //! - A text part that the source marks as inline is no attachment (`mime::attachments`), so nobody misses it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,9 +37,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use emaigrator_core::{
     AttachmentMeta, Attachments, DestEntry, DestId, ErrorClass, ErrorCode, Folder, IdentityKey,
     ListItem, ListQuery, MailError, MigrationKey, RawMessage, SourceRef, lower, mime,
+    standard_folder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 use sqlx::PgTransaction;
+use time::OffsetDateTime;
 use tokio::sync::SemaphorePermit;
 
 use super::mailbox::{
@@ -58,6 +73,16 @@ impl Row {
     }
 }
 
+/// What the ledger says before the look at a destination folder.
+struct Rows {
+    here: Vec<Row>,
+    /// Messages with a Message-ID of these rows that go to the same destination folder and need no answer here,
+    /// with their copies. They come from other folders, failed in this run, or left the source.
+    others: Vec<(OpenRow, Option<DestId>)>,
+    /// Ids that are no copy of the rows here: other rows hold them, or they are drafts.
+    foreign: HashSet<DestId>,
+}
+
 #[derive(Clone)]
 struct Place {
     /// `None`: in the own destination folder of its row.
@@ -65,6 +90,22 @@ struct Place {
     id: DestId,
     /// It has our key.
     ours: bool,
+    /// Nothing else can be its copy.
+    is_sure: bool,
+}
+
+/// By folder all those that go to its destination folder. The names are compared as in `resolve_destinations`,
+/// because the ledger can have several spellings of one folder.
+pub(super) fn merged(folders: &[FolderRow]) -> HashMap<i64, Vec<i64>> {
+    let mut merged: HashMap<_, Vec<_>> = HashMap::new();
+    for folder in folders {
+        let (role, named) = standard_folder(&folder.dest);
+        let rest = folder.dest.segments()[named..].iter();
+        let rest: Vec<_> = rest.map(|name| lower(name)).collect();
+        merged.entry((role, rest)).or_default().push(folder.id);
+    }
+    let by_folder = |ids: Vec<i64>| ids.clone().into_iter().map(move |id| (id, ids.clone()));
+    merged.into_values().flat_map(by_folder).collect()
 }
 
 /// This run has nothing to do in the folder.
@@ -78,36 +119,47 @@ fn is_over(unit: &Unit<'_>, folder: &FolderRow) -> bool {
 pub(super) async fn note_copies(
     unit: &Unit<'_>,
     folders: &[FolderRow],
+    merged: &HashMap<i64, Vec<i64>>,
     dests: &mut HashMap<i64, Folder>,
 ) -> R<()> {
     let hold = unit.hold;
     for folder in folders.iter().filter(|folder| !is_over(unit, folder)) {
-        let (rows, foreign) = rows_of(unit, folder).await?;
+        let rows = rows_of(unit, folder, &merged[&folder.id]).await?;
         let is_new = |row: &Row| !row.done && row.copy.is_none();
-        if !rows.iter().any(is_new) {
+        if !rows.here.iter().any(is_new) {
             continue;
         }
         let route = unit.route(folder, dests).await?;
-        let mut entries = entries_of(unit, &route).await?;
+        let mut entries = match entries_of(unit, &route).await {
+            // Its own turn says so, after the folders before it.
+            Err(error) if matches!(error.class, ErrorClass::Rejected | ErrorClass::Fatal) => {
+                continue;
+            }
+            entries => entries?,
+        };
         // Not there after a restart. Then fewer copies are certain here, and the folder itself lists again.
         let names = lock(&unit.names).remove(&folder.id);
         let none = Names::new();
-        let mut found = Found::new(&rows, names.as_ref().unwrap_or(&none), foreign);
-        found.by_held_id(&entries);
+        let mut found = Found::new(&rows, names.as_ref().unwrap_or(&none));
+        found.by_ledger(&entries);
         found.by_match(unit, &route, &mut entries).await?;
-        // Only these: a look that finds nothing new is no progress.
-        let copies = rows.iter().zip(&found.places);
+        let copies = rows.here.iter().zip(&found.places);
         let copies = copies.filter(|(row, _)| is_new(row));
-        let copies =
-            copies.filter_map(|(row, place)| Some((row.message.id, place.as_ref()?.id.0.clone())));
+        let copies = copies.filter_map(|(row, place)| {
+            let place = place.as_ref().filter(|place| place.is_sure)?;
+            Some((row.message.id, place.id.0.clone()))
+        });
         let (ids, copies): (Vec<_>, Vec<_>) = copies.unzip();
         lock(&unit.names).extend(names.map(|names| (folder.id, names)));
         for (ids, copies) in ids.chunks(CHUNK).zip(copies.chunks(CHUNK)) {
             let mut tx = hold.fenced().await?;
             let store = sqlx::query_file!("src/sql/note_copies.sql", folder.id, ids, copies);
-            hold.db(store.execute(&mut *tx)).await?;
+            let noted = hold.db(store.execute(&mut *tx)).await?.rows_affected();
             hold.db(tx.commit()).await?;
-            hold.made_progress().await?;
+            // A look that finds nothing new is no progress.
+            if noted > 0 {
+                hold.made_progress().await?;
+            }
         }
     }
     Ok(())
@@ -115,16 +167,17 @@ pub(super) async fn note_copies(
 
 pub(super) async fn reconcile_folder(
     unit: &Unit<'_>,
-    folder: FolderRow,
+    folder: &FolderRow,
+    merged: &[i64],
     dests: &mut HashMap<i64, Folder>,
 ) -> R<()> {
     let (hold, id) = (unit.hold, folder.id);
-    if is_over(unit, &folder) {
+    if is_over(unit, folder) {
         return Ok(());
     }
-    let (mut rows, foreign) = rows_of(unit, &folder).await?;
-    if !rows.is_empty() {
-        let names = match names_of(unit, &folder).await {
+    let mut rows = rows_of(unit, folder, merged).await?;
+    if !rows.here.is_empty() {
+        let names = match names_of(unit, folder).await {
             Err(error) if error.class == ErrorClass::Rejected => {
                 return unit.leave_out(id, &error.code).await;
             }
@@ -132,11 +185,14 @@ pub(super) async fn reconcile_folder(
         };
         if names.is_none() {
             // The source has the folder no more, so nothing of it can be repaired.
-            rows.retain(|row| !row.done);
+            for row in rows.here.extract_if(.., |row| row.done) {
+                rows.foreign.extend(row.copy.clone());
+                rows.others.push((row.message, row.copy));
+            }
         }
-        if !rows.is_empty() {
-            let route = unit.route(&folder, dests).await?;
-            repair(unit, id, &route, &rows, foreign, &names.unwrap_or_default()).await?;
+        if !rows.here.is_empty() {
+            let route = unit.route(folder, dests).await?;
+            repair(unit, id, &route, &rows, &names.unwrap_or_default()).await?;
         }
     }
     let mut tx = hold.fenced().await?;
@@ -147,36 +203,54 @@ pub(super) async fn reconcile_folder(
     hold.made_progress().await
 }
 
-/// The rows to look at, and the ids at the destination that belong to other rows or are drafts.
-async fn rows_of(unit: &Unit<'_>, folder: &FolderRow) -> R<(Vec<Row>, HashSet<DestId>)> {
+/// `merged`: the folders that go to the same destination folder.
+async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &[i64]) -> R<Rows> {
     let hold = unit.hold;
     let read = async {
         let mut conn = hold.pool().acquire().await?;
-        let elsewhere = sqlx::query_file_scalar!("src/sql/ids_elsewhere.sql", folder.id);
-        let elsewhere = elsewhere.fetch_all(&mut *conn).await?;
-        let mut foreign: HashSet<_> = elsewhere.into_iter().flatten().map(DestId).collect();
-        let mut rows = Vec::new();
+        let (mut here, mut others) = (Vec::new(), Vec::new());
+        let mut foreign = HashSet::new();
+        let query = sqlx::query_file!("src/sql/rows_elsewhere.sql", folder.id, merged);
+        let mut elsewhere = query.fetch(&mut *conn);
+        while let Some(row) = elsewhere.try_next().await? {
+            let is_draft = row.attempts > 0 && row.status != "Migrated";
+            let copy = row.dest_id.filter(|_| row.status != "Skipped");
+            let copy = copy.map(DestId);
+            foreign.extend(copy.clone());
+            if row.is_merged {
+                others.push((open_row!(row), copy.filter(|_| !is_draft)));
+            }
+        }
+        drop(elsewhere);
         let mut stored = sqlx::query_file!("src/sql/folder_rows.sql", folder.id).fetch(&mut *conn);
         while let Some(row) = stored.try_next().await? {
             let done = row.status == "Migrated";
             let is_open = matches!(row.status.as_str(), "Pending" | "Writing");
+            let is_draft = row.attempts > 0 && !done;
             let mut copy = row.dest_id.map(DestId);
-            // The id of an open row that was ever written is its draft. A Failed one failed in this run.
-            if (is_open && row.attempts > 0) || row.status == "Failed" {
-                foreign.extend(copy.take());
-            }
             if !done && !is_open {
+                // It failed in this run, or the source has it no more. Then another row can get its copy.
+                let copy = copy.filter(|_| row.status == "Failed");
+                foreign.extend(copy.clone());
+                others.push((open_row!(row), copy.filter(|_| !is_draft)));
                 continue;
             }
+            if is_draft {
+                foreign.extend(copy.take());
+            }
             let message = open_row!(row);
-            rows.push(Row {
+            here.push(Row {
                 key: MigrationKey::new(&message.identity, &folder.source, message.occurrence),
                 message,
                 done,
                 copy,
             });
         }
-        Ok::<_, sqlx::Error>((rows, foreign))
+        Ok::<_, sqlx::Error>(Rows {
+            here,
+            others,
+            foreign,
+        })
     };
     hold.db(read).await
 }
@@ -216,32 +290,28 @@ async fn names_of(unit: &Unit<'_>, folder: &FolderRow) -> R<Option<Names>> {
 }
 
 /// Finds the copy of each row, then does what is left to do for it.
-async fn repair(
-    unit: &Unit<'_>,
-    folder: i64,
-    route: &Route,
-    rows: &[Row],
-    foreign: HashSet<DestId>,
-    names: &Names,
-) -> R<()> {
+async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names: &Names) -> R<()> {
     let hold = unit.hold;
-    let found = find(unit, route, rows, foreign, names).await?;
+    let found = find(unit, route, rows, names).await?;
     let (mut complete, mut work, mut unclear) = (Vec::new(), Vec::new(), Vec::new());
-    for (at, (row, place)) in rows.iter().zip(&found.places).enumerate() {
+    for (at, (row, place)) in rows.here.iter().zip(&found.places).enumerate() {
         let files = files_of(names, row);
+        // A moved copy is not among the entries here.
+        let is_moved = place.as_ref().is_some_and(|place| place.folder.is_some());
+        let is_alone = found.crowd[at] + usize::from(is_moved) <= 1;
         match place {
             Some(place) if place.ours || has_none(files) => complete.push((row, &place.id)),
             None if found.unclear.contains(&at) => unclear.push((row, None)),
-            place => work.push((row.message.identity.clone(), (row, place, files))),
+            place => work.push((row.message.identity.clone(), (row, place, files, is_alone))),
         }
     }
     for chunk in complete.chunks(CHUNK) {
         hold.check().await?;
         settle(unit, folder, chunk).await?;
     }
-    unit.in_groups(work, |(row, place, files)| async move {
+    unit.in_groups(work, |(row, place, files, is_alone)| async move {
         match place {
-            Some(place) => add_missing(unit, folder, route, row, place, files).await,
+            Some(place) => add_missing(unit, folder, route, row, place, files, is_alone).await,
             None => copy_again(unit, route, row).await,
         }
     })
@@ -264,21 +334,20 @@ async fn entries_of(unit: &Unit<'_>, route: &Route) -> R<Vec<DestEntry>> {
     or_gone(unit.hold.call(list).await)
 }
 
-/// Where the copy of each row is. `foreign`: ids that are no copy of `rows`.
+/// Where the copy of each row is.
 async fn find<'a>(
     unit: &Unit<'_>,
     route: &Route,
-    rows: &'a [Row],
-    foreign: HashSet<DestId>,
+    rows: &'a Rows,
     names: &'a Names,
 ) -> R<Found<'a>> {
     let mut entries = entries_of(unit, route).await?;
     let known: HashSet<_> = {
-        let mut found = Found::new(rows, names, foreign.clone());
-        let keys = found.by_held_id(&entries);
+        let mut found = Found::new(rows, names);
+        let keys = found.by_ledger(&entries);
         // When the user moved the copy of a row, an equal one here belongs to another row.
         let is_moved = |(row, place): (&Row, &Option<Place>)| place.is_none() && row.lost(&keys);
-        if !rows.iter().zip(&found.places).any(is_moved) {
+        if !rows.here.iter().zip(&found.places).any(is_moved) {
             found.by_match(unit, route, &mut entries).await?;
             if found.places.iter().all(Option::is_some) {
                 return Ok(found);
@@ -290,8 +359,8 @@ async fn find<'a>(
     // The pages of a list shift when the user deletes a message meanwhile, and then one is left out.
     let again = entries_of(unit, route).await?.into_iter();
     entries.extend(again.filter(|entry| !known.contains(&entry.id)));
-    let mut found = Found::new(rows, names, foreign);
-    let keys = found.by_held_id(&entries);
+    let mut found = Found::new(rows, names);
+    let keys = found.by_ledger(&entries);
     found.moved(unit, |row| row.lost(&keys)).await?;
     found.by_match(unit, route, &mut entries).await?;
     found.moved(unit, |_| true).await?;
@@ -300,46 +369,56 @@ async fn find<'a>(
 
 /// The copies found so far. No copy answers for two rows.
 struct Found<'a> {
-    rows: &'a [Row],
+    rows: &'a Rows,
     names: &'a Names,
     places: Vec<Option<Place>>,
     /// Rows without a place that may have a copy all the same.
     unclear: HashSet<usize>,
+    /// For each row the entries and the other messages with its Message-ID.
+    crowd: Vec<usize>,
     /// Without a key of ours an entry may be the copy of only one row.
     taken: HashSet<DestId>,
 }
 
 impl<'a> Found<'a> {
-    fn new(rows: &'a [Row], names: &'a Names, taken: HashSet<DestId>) -> Self {
+    fn new(rows: &'a Rows, names: &'a Names) -> Self {
         Self {
             rows,
             names,
-            places: vec![None; rows.len()],
+            places: vec![None; rows.here.len()],
             unclear: HashSet::new(),
-            taken,
+            crowd: Vec::new(),
+            taken: rows.foreign.clone(),
         }
     }
 
-    /// A row keeps the copy that it had. One with the key of another row was never its own. Returns the keys
-    /// that are here: `by_match` finds those.
-    fn by_held_id(&mut self, entries: &[DestEntry]) -> HashSet<MigrationKey> {
-        let keys: HashSet<_> = entries.iter().filter_map(|entry| entry.key).collect();
-        let others = entries.iter().filter(|entry| entry.key.is_none());
-        let others: HashSet<_> = others.map(|entry| &entry.id).collect();
-        for (row, place) in self.rows.iter().zip(&mut self.places) {
-            if let Some(id) = &row.copy
-                && !keys.contains(&row.key)
-                && others.contains(id)
-                && self.taken.insert(id.clone())
-            {
-                *place = Some(Place {
-                    folder: None,
-                    id: id.clone(),
-                    ours: false,
-                });
-            }
+    /// The entry with the key of a row is its copy, else the one that it had. One with the key of another row
+    /// was never its own. Returns the keys that are here.
+    fn by_ledger(&mut self, entries: &[DestEntry]) -> HashSet<MigrationKey> {
+        let mut keys: HashMap<_, Vec<_>> = HashMap::new();
+        for entry in entries {
+            keys.entry(entry.key).or_default().push(&entry.id);
         }
-        keys
+        let others: HashSet<_> = keys.remove(&None).into_iter().flatten().collect();
+        for (row, place) in self.rows.here.iter().zip(&mut self.places) {
+            let held = row.copy.as_ref();
+            let id = match keys.get(&Some(row.key)) {
+                // The user can have made a second one.
+                Some(ours) => ours
+                    .iter()
+                    .find(|&&id| Some(id) == held)
+                    .or(ours.first())
+                    .copied(),
+                None => held.filter(|id| others.contains(id) && self.taken.insert((*id).clone())),
+            };
+            *place = id.map(|id| Place {
+                folder: None,
+                id: id.clone(),
+                ours: !others.contains(id),
+                is_sure: true,
+            });
+        }
+        keys.into_keys().flatten().collect()
     }
 
     async fn by_match(
@@ -348,27 +427,28 @@ impl<'a> Found<'a> {
         route: &Route,
         entries: &mut [DestEntry],
     ) -> R<()> {
-        let open = |at: &usize| self.places[*at].is_none();
-        let open: Vec<_> = (0..self.rows.len()).filter(open).collect();
-        let wanted = open.iter().map(|&at| Wanted {
-            row: &self.rows[at],
-            files: match files_of(self.names, &self.rows[at]) {
+        let here = self.rows.here.iter().zip(&self.places);
+        let here = here.map(|(row, place)| Wanted {
+            message: &row.message,
+            files: match files_of(self.names, row) {
                 Attachments::Known(files) => Some(files),
                 Attachments::Unknown => None,
             },
+            has_copy: place.is_some(),
+            is_other: false,
         });
-        let wanted: Vec<_> = wanted.collect();
-        let is_free = |entry: &DestEntry| entry.key.is_some() || !self.taken.contains(&entry.id);
-        let free = (0..entries.len()).filter(|&at| is_free(&entries[at]));
-        let free: Vec<_> = free.collect();
-        let look = |entries: &[DestEntry]| {
-            let free: Vec<_> = free.iter().map(|&at| &entries[at]).collect();
-            match_rows(&wanted, &free)
-        };
-        let mut found = look(entries);
+        let there: HashSet<_> = entries.iter().map(|entry| &entry.id).collect();
+        let others = self.rows.others.iter().map(|(message, copy)| Wanted {
+            message,
+            files: None,
+            has_copy: copy.as_ref().is_some_and(|copy| there.contains(copy)),
+            is_other: true,
+        });
+        let wanted: Vec<_> = here.chain(others).collect();
+        let mut found = match_rows(&wanted, entries, &self.taken);
         if !found.ask.is_empty() {
             for &at in &found.ask {
-                let entry = &mut entries[free[at]];
+                let entry = &mut entries[at];
                 let files = || unit.to.attachments_of(&route.dest, &entry.id);
                 match unit.hold.call(files).await {
                     // It vanished meanwhile, or the server cannot show it.
@@ -377,28 +457,31 @@ impl<'a> Found<'a> {
                     files => entry.attachments = files?,
                 }
             }
-            found = look(entries);
+            found = match_rows(&wanted, entries, &self.taken);
         }
-        for (at, found) in open.into_iter().zip(found.rows) {
-            match found {
-                Match::Entry(entry) => {
-                    let entry = &entries[free[entry]];
-                    self.places[at] = Some(Place {
+        for (at, place) in self.places.iter_mut().enumerate() {
+            match found.rows[at] {
+                Match::Entry { at, is_sure } => {
+                    let id = entries[at].id.clone();
+                    self.taken.insert(id.clone());
+                    *place = Some(Place {
                         folder: None,
-                        id: entry.id.clone(),
-                        ours: entry.key.is_some(),
+                        id,
+                        ours: false,
+                        is_sure,
                     });
                 }
                 Match::Missing => {}
                 Match::Unclear => _ = self.unclear.insert(at),
             }
         }
+        self.crowd = found.crowd;
         Ok(())
     }
 
     /// Looks in every folder for the rows without a copy that `which` names.
     async fn moved(&mut self, unit: &Unit<'_>, which: impl Fn(&Row) -> bool) -> R<()> {
-        for (row, place) in self.rows.iter().zip(&mut self.places) {
+        for (row, place) in self.rows.here.iter().zip(&mut self.places) {
             if place.is_none() && which(row) {
                 let held = row.copy.as_ref().filter(|&id| !self.taken.contains(id));
                 let ours = find_moved(unit, row.key, None).await?;
@@ -412,6 +495,7 @@ impl<'a> Found<'a> {
                         folder: Some(folder),
                         id,
                         ours: is_ours,
+                        is_sure: true,
                     });
                 }
             }
@@ -420,216 +504,189 @@ impl<'a> Found<'a> {
     }
 }
 
-/// A row without a place yet, and the attachments of its message as the listing names them.
-pub(super) struct Wanted<'a> {
-    row: &'a Row,
-    /// `None`: nobody knows.
-    files: Option<&'a [AttachmentMeta]>,
+/// Two times are the same when their second is: no list of a server says more.
+fn second(date: Option<OffsetDateTime>) -> Option<i64> {
+    date.map(OffsetDateTime::unix_timestamp)
 }
 
-impl Wanted<'_> {
-    /// Nobody could tell the two messages apart, so each copy is right for either.
-    fn is_like(&self, other: &Self) -> bool {
-        let (one, two) = (&self.row.message, &other.row.message);
-        (one.date, one.size, &one.subject) == (two.date, two.size, &two.subject)
-            && self.files.is_some()
-            && self.files == other.files
-    }
-
-    fn is_complete_in(&self, entry: &DestEntry) -> bool {
-        self.files.is_some_and(|files| match &entry.attachments {
-            _ if files.is_empty() => true,
-            Attachments::Known(there) => has_all(files, there),
-            Attachments::Unknown => false,
-        })
-    }
+/// A message that goes to this destination folder, from this source folder or another one.
+struct Wanted<'a> {
+    message: &'a OpenRow,
+    /// `None`: nobody knows.
+    files: Option<&'a [AttachmentMeta]>,
+    /// Its row needs no answer here: it has its copy, or it is in another folder.
+    has_copy: bool,
+    is_other: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Match {
-    /// The index of its copy.
-    Entry(usize),
+enum Match {
+    /// The index of its copy. `is_sure`: no other entry and no other message can be meant.
+    Entry {
+        at: usize,
+        is_sure: bool,
+    },
     Missing,
     Unclear,
 }
 
-pub(super) struct Matched {
+struct Matched {
     rows: Vec<Match>,
+    /// For each message how many entries and other messages have its Message-ID.
+    crowd: Vec<usize>,
     /// Entries whose attachments would tell more.
     ask: Vec<usize>,
 }
 
-/// To compare the attachments of more pairs than this, only for messages with one Message-ID, takes too long.
-const LARGEST_GROUP: usize = 10_000;
+/// To compare more files with one another than this, only for one Message-ID, takes too long.
+const MOST_PAIRS: usize = 10_000;
 
-/// Pure: what the own destination folder has for each row. No entry is used twice. First by our key. Then by
-/// Message-ID, but only an entry without a key: one with a key is the copy of another message.
-pub(super) fn match_rows(rows: &[Wanted<'_>], entries: &[&DestEntry]) -> Matched {
-    let mut by_key: HashMap<_, Vec<_>> = HashMap::new();
-    let mut groups: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
+/// Pure: what the destination folder has for each message without a copy, by Message-ID. `taken`: entries
+/// that have a row.
+fn match_rows(all: &[Wanted<'_>], entries: &[DestEntry], taken: &HashSet<DestId>) -> Matched {
+    let mut groups: HashMap<_, (Vec<_>, Vec<_>)> = HashMap::new();
+    for (at, wanted) in all.iter().enumerate() {
+        let group = groups.entry(&wanted.message.identity).or_default();
+        group.0.push(at);
+    }
     for (at, entry) in entries.iter().enumerate() {
-        if let Some(key) = entry.key {
-            by_key.entry(key).or_default().push(at);
-        } else if let Some(id) = &entry.message_id
-            && let Some(identity) = IdentityKey::from_message_id(id)
-        {
-            let group = groups.entry(identity.as_str().to_owned()).or_default();
+        let id = entry.message_id.as_deref();
+        let id = id.and_then(IdentityKey::from_message_id);
+        if let Some(group) = id.and_then(|id| groups.get_mut(&id)) {
             group.1.push(at);
         }
     }
     let mut found = Matched {
-        rows: vec![Match::Missing; rows.len()],
+        rows: vec![Match::Missing; all.len()],
+        crowd: vec![0; all.len()],
         ask: Vec::new(),
     };
-    for (at, Wanted { row, .. }) in rows.iter().enumerate() {
-        if let Some(ours) = by_key.get(&row.key) {
-            // The user can have made a second one.
-            let own = ours
-                .iter()
-                .find(|&&at| Some(&entries[at].id) == row.copy.as_ref());
-            found.rows[at] = Match::Entry(*own.unwrap_or(&ours[0]));
-        } else if let Some(group) = groups.get_mut(row.message.identity.as_str()) {
-            group.0.push(at);
+    for (twins, there) in groups.into_values() {
+        for &at in &twins {
+            found.crowd[at] = twins.len() - 1 + there.len();
         }
-    }
-    for (_, (open, free)) in groups {
-        match_group(rows, entries, open, free, &mut found);
+        let is_free = |at: &usize| entries[*at].key.is_none() && !taken.contains(&entries[*at].id);
+        let free = there.iter().copied().filter(is_free).collect();
+        match_group(all, &twins, entries, &there, free, &mut found);
     }
     found
 }
 
-/// Pure: messages with one Message-ID, and the entries with it. Repeats what is certain until nothing changes.
+/// Pure: the messages and the entries with one Message-ID. `free`: the entries without a row. What is not
+/// certain is unclear.
 fn match_group(
-    rows: &[Wanted<'_>],
-    entries: &[&DestEntry],
-    mut open: Vec<usize>,
+    all: &[Wanted<'_>],
+    twins: &[usize],
+    entries: &[DestEntry],
+    there: &[usize],
     mut free: Vec<usize>,
     found: &mut Matched,
 ) {
-    loop {
-        if open.is_empty() || free.is_empty() {
-            return;
-        }
-        let mut pairs = by_date(rows, entries, &open, &free);
-        if pairs.is_empty() {
-            pairs = by_files(rows, entries, &open, &free);
-        }
-        if pairs.is_empty() {
-            break;
-        }
-        for (row, entry) in pairs {
-            found.rows[row] = Match::Entry(entry);
-            open.retain(|&at| at != row);
-            free.retain(|&at| at != entry);
-        }
+    let is_open = |at: &usize| !all[*at].has_copy && !all[*at].is_other;
+    let open: Vec<_> = twins.iter().copied().filter(is_open).collect();
+    if open.is_empty() || free.is_empty() {
+        return;
     }
-
-    let is_equal = open.len() == 1 || open.iter().all(|&at| rows[at].is_like(&rows[open[0]]));
-    let equal = is_equal && free.len() <= open.len();
-    let pairs = if equal {
-        Some(open.iter().copied().zip(free.iter().copied()).collect())
-    } else {
-        all_complete(rows, entries, &open, &free)
+    let is_alone = twins.len() == 1;
+    if is_alone && free.len() == 1 {
+        let is_sure = there.len() == 1;
+        found.rows[open[0]] = Match::Entry {
+            at: free[0],
+            is_sure,
+        };
+        return;
+    }
+    for &at in &open {
+        found.rows[at] = Match::Unclear;
+    }
+    let files = |at: usize| all[at].files.unwrap_or_default();
+    let shown = |at: usize| match &entries[at].attachments {
+        Attachments::Known(files) => Some(&files[..]),
+        Attachments::Unknown => None,
     };
-    if let Some(pairs) = pairs {
-        for (row, entry) in pairs {
-            found.rows[row] = Match::Entry(entry);
+    let left: usize = open.iter().map(|&at| files(at).len() + 1).sum();
+    let right = free
+        .iter()
+        .map(|&at| shown(at).unwrap_or_default().len() + 1);
+    if left * right.sum::<usize>() > MOST_PAIRS {
+        return;
+    }
+    found
+        .ask
+        .extend(free.iter().filter(|&&at| shown(at).is_none()));
+    let is_whole = |row: usize, at: usize| {
+        all[row].files.is_some() && is_whole(files(row), shown(at).unwrap_or_default())
+    };
+    let is_same = |row: usize, at: usize| {
+        is_whole(row, at)
+            && shown(at).is_some_and(|there| is_wrapped(there) || has_all(there, files(row)))
+    };
+    let sent = |at: usize| second(all[at].message.date);
+    let received = |at: usize| second(entries[at].received_at);
+    if is_alone {
+        // The one of its second, then one without other files.
+        let whole = free.into_iter().filter(|&at| is_whole(open[0], at));
+        if let Some(at) =
+            whole.min_by_key(|&at| (received(at) != sent(open[0]), !is_same(open[0], at)))
+        {
+            found.rows[open[0]] = Match::Entry { at, is_sure: false };
         }
         return;
     }
-    let has_files = open
-        .iter()
-        .any(|&at| rows[at].files.is_some_and(|files| !files.is_empty()));
-    if has_files && open.len() * free.len() <= LARGEST_GROUP {
-        let unknown = |at: &usize| entries[*at].attachments == Attachments::Unknown;
-        found.ask.extend(free.into_iter().filter(unknown));
-    }
-    for at in open {
-        found.rows[at] = Match::Unclear;
-    }
-}
 
-/// One row and one entry were received in the same second, and no other one of the group.
-fn by_date(
-    rows: &[Wanted<'_>],
-    entries: &[&DestEntry],
-    open: &[usize],
-    free: &[usize],
-) -> Vec<(usize, usize)> {
-    let mut dates: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
-    for &at in open {
-        if let Some(date) = rows[at].row.message.date {
-            let date = dates.entry(date.unix_timestamp()).or_default();
-            date.0.push(at);
-        }
-    }
-    for &at in free {
-        if let Some(date) = entries[at].received_at {
-            let date = dates.entry(date.unix_timestamp()).or_default();
-            date.1.push(at);
-        }
-    }
-    let pair = |(rows, entries): (Vec<_>, Vec<_>)| match (&rows[..], &entries[..]) {
-        (&[row], &[entry]) => Some((row, entry)),
-        _ => None,
-    };
-    dates.into_values().filter_map(pair).collect()
-}
-
-/// An entry with a file that a message does not have is no copy of that message. When this leaves one row, the
-/// entry is its copy, whatever it lacks.
-fn by_files(
-    rows: &[Wanted<'_>],
-    entries: &[&DestEntry],
-    open: &[usize],
-    free: &[usize],
-) -> Vec<(usize, usize)> {
-    let mut copies: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for &at in free {
-        let Attachments::Known(there) = &entries[at].attachments else {
-            return Vec::new();
+    let dates: HashSet<_> = twins.iter().filter_map(|&at| sent(at)).collect();
+    let has_date = |at: usize| received(at).is_some_and(|date| dates.contains(&date));
+    let is_dated = there.iter().any(|&at| has_date(at));
+    // A tool that lost the dates says nothing with them: then all are as of one second.
+    let mut seconds: Vec<_> = open.iter().map(|&row| sent(row)).collect();
+    seconds.sort_unstable();
+    seconds.dedup();
+    seconds.truncate(if is_dated { seconds.len() } else { 1 });
+    for date in seconds {
+        let is_near = |other: Option<i64>| !is_dated || (other == date && date.is_some());
+        let near = |rows: &[usize]| -> Vec<_> {
+            rows.iter()
+                .copied()
+                .filter(|&at| is_near(sent(at)))
+                .collect()
         };
-        let mut can = Vec::new();
-        for &row in open {
-            let Some(files) = rows[row].files else {
-                return Vec::new();
-            };
-            if has_all(there, files) {
-                can.push(row);
+        let (twins, open) = (near(twins), near(&open));
+        let there: Vec<_> = there.iter().filter(|&&at| is_near(received(at))).collect();
+        let mut left = free.clone();
+        left.retain(|&at| is_near(received(at)));
+        let copies = left.len();
+        let mut pairs = Vec::new();
+        for &row in &open {
+            if let Some(at) = left.iter().position(|&at| is_same(row, at)) {
+                pairs.push((row, left.remove(at)));
             }
         }
-        if let [row] = can[..] {
-            copies.entry(row).or_default().push(at);
+        // Several messages have either all their copies or none that is certain: one that lost a file can look
+        // like the copy of another. And beside our own copy of a message may lie that of another tool.
+        let waiting = twins.iter().filter(|&&at| !all[at].has_copy).count();
+        let is_whole = pairs.len() == open.len()
+            && copies == waiting
+            && there.iter().all(|&&at| entries[at].key.is_none());
+        let text = |at: usize| (sent(at), all[at].message.size, &all[at].message.subject);
+        let is_one_text = twins
+            .iter()
+            .all(|&at| all[at].message.size.is_some() && text(at) == text(twins[0]));
+        if twins.len() == 1 || is_whole || is_one_text {
+            let is_sure = twins.len() == 1 && there.len() == 1;
+            for (row, at) in pairs {
+                found.rows[row] = Match::Entry { at, is_sure };
+                free.retain(|&other| other != at);
+            }
         }
     }
-    let choose = |(row, copies): (usize, Vec<usize>)| {
-        if let [one] = copies[..] {
-            return Some((row, one));
+    for row in open {
+        // Each entry that is left has the date of another message.
+        let is_elsewhere =
+            |&at: &usize| sent(row).is_some() && has_date(at) && received(at) != sent(row);
+        if found.rows[row] == Match::Unclear && free.iter().all(is_elsewhere) {
+            found.rows[row] = Match::Missing;
         }
-        let complete = |&at: &usize| rows[row].is_complete_in(entries[at]);
-        Some((row, copies.into_iter().find(complete)?))
-    };
-    copies.into_iter().filter_map(choose).collect()
-}
-
-/// An entry for each row, and none of them lacks a file: then nothing is missing, whichever is whose.
-fn all_complete(
-    rows: &[Wanted<'_>],
-    entries: &[&DestEntry],
-    open: &[usize],
-    free: &[usize],
-) -> Option<Vec<(usize, usize)>> {
-    if open.len() > free.len() {
-        return None;
     }
-    let (mut open, mut free) = (open.to_vec(), free.to_vec());
-    // A row without files takes any entry, so it comes last.
-    open.sort_by_key(|&at| std::cmp::Reverse(rows[at].files.map_or(0, <[_]>::len)));
-    let choose = |row: usize| {
-        let complete = |&at: &usize| rows[row].is_complete_in(entries[at]);
-        Some((row, free.remove(free.iter().position(complete)?)))
-    };
-    open.into_iter().map(choose).collect()
 }
 
 /// Stores the copies that need nothing.
@@ -702,7 +759,8 @@ struct Tries<'h> {
     added: bool,
 }
 
-/// Adds the attachments that the copy lacks, and stores what happened. `Err`: the whole claim ends.
+/// Adds the attachments that the copy lacks, and stores what happened. `is_alone`: no other message and no other
+/// entry has its Message-ID, else nothing is added. `Err`: the whole claim ends.
 async fn add_missing(
     unit: &Unit<'_>,
     folder: i64,
@@ -710,12 +768,13 @@ async fn add_missing(
     row: &Row,
     place: &Place,
     files: &Attachments,
+    is_alone: bool,
 ) -> R<()> {
     let hold = unit.hold;
     let (mut tries, mut failures) = (Tries::default(), 0);
     while let Err(error) = caught(
         row.message.id,
-        try_add(unit, route, row, place, files, &mut tries),
+        try_add(unit, route, row, place, files, is_alone, &mut tries),
     )
     .await
     {
@@ -769,6 +828,7 @@ async fn try_add<'h>(
     row: &Row,
     place: &Place,
     files: &Attachments,
+    is_alone: bool,
     tries: &mut Tries<'h>,
 ) -> R<()> {
     if *files == Attachments::Unknown && opened(unit, route, row, tries).await?.is_none() {
@@ -781,7 +841,7 @@ async fn try_add<'h>(
         return Err(failure(ErrorClass::Rejected, code.as_str()));
     }
     if let (Attachments::Known(files), Attachments::Known(there)) = (files, &there)
-        && (has_all(files, there) || (is_sealed(files, there) && !there.is_empty()))
+        && is_whole(files, there)
     {
         return Ok(());
     }
@@ -791,7 +851,11 @@ async fn try_add<'h>(
     // The listing may read a file name in another way, and it does not know the sizes.
     let missing = match missing_files(&raw, &there) {
         Missing::Nothing => return Ok(()),
-        Missing::These(files) => files,
+        Missing::These(files) if is_alone => files,
+        Missing::These(_) => {
+            let code = "engine:same-message-id";
+            return Err(failure(ErrorClass::Rejected, code));
+        }
         Missing::Unclear => {
             let code = "engine:attachments-differ";
             return Err(failure(ErrorClass::Rejected, code));
@@ -882,10 +946,10 @@ fn missing_files(raw: &RawMessage, there: &Attachments) -> Missing {
     }
     match there {
         Attachments::Known(there) if is_sealed(&files, there) || mime::is_sealed(raw) => {
-            if there.is_empty() {
-                Missing::Unclear
-            } else {
+            if has_all(&files, there) || is_wrapped(there) {
                 Missing::Nothing
+            } else {
+                Missing::Unclear
             }
         }
         Attachments::Known(there) => compare(&files, there, |one, two| {
@@ -899,6 +963,21 @@ fn missing_files(raw: &RawMessage, there: &Attachments) -> Missing {
 fn is_sealed(source: &[AttachmentMeta], there: &[AttachmentMeta]) -> bool {
     source.iter().any(|file| is(file, &SEALED))
         || there.iter().any(|file| is(file, &["multipart/signed"]))
+}
+
+/// Microsoft 365 shows a signed or encrypted message as one file.
+fn is_wrapped(there: &[AttachmentMeta]) -> bool {
+    let is_whole = |file: &AttachmentMeta| {
+        let kind = lower(file.content_type.as_deref().unwrap_or_default().trim());
+        let name = lower(file.name.as_deref().unwrap_or_default().trim());
+        kind == "multipart/signed" || kind.ends_with("pkcs7-mime") || name == "smime.p7m"
+    };
+    matches!(there, [file] if is_whole(file))
+}
+
+/// Pure: the copy with these files lacks none.
+fn is_whole(files: &[AttachmentMeta], there: &[AttachmentMeta]) -> bool {
+    has_all(files, there) || (is_sealed(files, there) && is_wrapped(there))
 }
 
 /// Pure: the second list has a file for each one of the first.
@@ -928,6 +1007,8 @@ fn compare(
         files.iter().map(|file| !is(file, &TAKEN_IN)).collect()
     };
     let (mut open, mut free) = (counts(source), counts(there));
+    // Pairs by name that say little: the copy has no bytes, or it has the size of another file.
+    let (mut is_empty, mut is_other) = (false, false);
     let text = |text: &Option<String>| lower(text.as_deref().unwrap_or_default().trim());
     let name = |file: &AttachmentMeta| Some(text(&file.name)).filter(|name| !name.is_empty());
     let rules: [Rule<'_>; 3] = [
@@ -961,14 +1042,25 @@ fn compare(
                     && (enough || rest.iter().all(|&other| same(*first, other)))
                 {
                     (open[*first], free[at]) = (false, false);
+                    let (file, there) = (&source[*first], &there[at]);
+                    if !is(file, &MAIL) {
+                        is_empty |= there.size == Some(0) && file.size != Some(0);
+                        is_other |= file.size.and(there.size).is_some() && !has_size(file, there);
+                    }
                 }
             }
         }
     }
-    // A renamed file.
+    // A renamed file. `ATT00001.txt` is the name of a server for a part that had none.
+    let is_numbered = |file: &AttachmentMeta| {
+        let name = text(&file.name);
+        name.strip_prefix("att")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
     let is_like = |file: usize, at: usize| {
         let kind = text(&there[at].content_type);
-        !kind.is_empty()
+        let has_own_name = name(&source[file]).is_some() && !is_numbered(&source[file]);
+        !(kind.is_empty() || has_own_name && is_numbered(&there[at]))
             && kind == text(&source[file].content_type)
             && has_size(&source[file], &there[at])
     };
@@ -983,8 +1075,9 @@ fn compare(
         }
     }
     match (left(&open), left(&free)) {
+        _ if is_empty => Missing::Unclear,
         (files, _) if files.is_empty() => Missing::Nothing,
-        (files, others) if others.is_empty() => Missing::These(files),
+        (files, others) if others.is_empty() && !is_other => Missing::These(files),
         _ => Missing::Unclear,
     }
 }
@@ -1134,6 +1227,30 @@ mod tests {
                 &[("x.png", PNG, 50 * KB)],
                 These(vec![1]),
             ),
+            // `a:b` was stored as `a_b`, and the real `a_b` is lost.
+            (
+                &[("a:b.pdf", PDF, 90 * KB), ("a_b.pdf", PDF, 9 * KB)],
+                &[("a_b.pdf", PDF, 90 * KB)],
+                Unclear,
+            ),
+            (
+                &[("a.pdf", PDF, 9 * KB)],
+                &[("a.pdf", PDF, 90 * KB)],
+                Nothing,
+            ),
+            // A name that a server gave to a part without one.
+            (
+                &[("notes.txt", TEXT, KB)],
+                &[("ATT00001.txt", TEXT, KB)],
+                Unclear,
+            ),
+            (&[("", TEXT, KB)], &[("ATT00001.txt", TEXT, KB)], Nothing),
+            (
+                &[("ATT00007.txt", TEXT, KB)],
+                &[("ATT00001.txt", TEXT, KB)],
+                Nothing,
+            ),
+            (&[("n.txt", TEXT, KB)], &[("attic.txt", TEXT, KB)], Nothing),
             // What a server takes in is on neither side.
             (
                 &[
@@ -1163,6 +1280,14 @@ mod tests {
                 "{source:?} {there:?}"
             );
         }
+        // No bytes at all, and nobody knows whether that is right.
+        let (mut full, mut empty) = (files(&[("a.pdf", PDF, KB)]), files(&[("a.pdf", PDF, 0)]));
+        empty[0].size = Some(0);
+        assert_eq!(compare(&full, &empty, |_, _| false), Unclear);
+        full[0].size = None;
+        assert_eq!(compare(&full, &empty, |_, _| false), Unclear);
+        full[0].size = Some(0);
+        assert_eq!(compare(&full, &empty, |_, _| false), Nothing);
     }
 
     #[test]
@@ -1175,26 +1300,47 @@ mod tests {
         let pdf = part("application/pdf; name=a.pdf");
         let known = |list: &[File<'_>]| Attachments::Known(files(list));
         let (none, one) = (known(&[]), known(&[("x", "application/x", 0)]));
+        // Microsoft 365 shows a signed message as one of these.
+        let wrapped = [
+            ("x", "Multipart/Signed", 0),
+            ("x", "application/x-pkcs7-mime", 0),
+            ("SMIME.p7m", "application/x", 0),
+        ];
         for kind in SEALED
             .into_iter()
             .chain(["application/pkcs7-mime", "application/x-pkcs7-mime"])
         {
             let sealed = mail(
                 "multipart/mixed",
-                &(pdf.clone() + &part(&kind.to_uppercase())),
+                &(pdf.clone() + &part(&(kind.to_uppercase() + "; name=s"))),
             );
-            assert_eq!(missing_files(&sealed, &one), Missing::Nothing, "{kind}");
-            assert_eq!(missing_files(&sealed, &none), Missing::Unclear, "{kind}");
+            for file in wrapped {
+                let whole = missing_files(&sealed, &known(&[file]));
+                assert_eq!(whole, Missing::Nothing, "{kind} {file:?}");
+                let more = missing_files(&sealed, &known(&[file, file]));
+                assert_eq!(more, Missing::Unclear, "{kind} {file:?}");
+            }
+            let every = known(&[("a.pdf", PDF, 0), ("s", kind, 0)]);
+            assert_eq!(missing_files(&sealed, &every), Missing::Nothing, "{kind}");
+            for part in [&one, &none, &known(&[("a.pdf", PDF, 0)])] {
+                assert_eq!(missing_files(&sealed, part), Missing::Unclear, "{kind}");
+            }
         }
         let signed = pdf.clone() + &part("application/octet-stream; name=smime.p7s");
         let signed = mail("multipart/signed", &signed);
-        assert_eq!(missing_files(&signed, &one), Missing::Nothing);
+        assert_eq!(
+            missing_files(&signed, &known(&wrapped[..1])),
+            Missing::Nothing
+        );
+        assert_eq!(missing_files(&signed, &one), Missing::Unclear);
         assert_eq!(missing_files(&signed, &none), Missing::Unclear);
 
-        // Microsoft 365 shows a signed message so.
+        // Only the copy says that it was signed.
         let plain = mail("multipart/mixed", &pdf);
-        let whole = known(&[("smime.p7m", "Multipart/Signed", 0)]);
-        assert_eq!(missing_files(&plain, &whole), Missing::Nothing);
+        assert_eq!(
+            missing_files(&plain, &known(&wrapped[..1])),
+            Missing::Nothing
+        );
         assert_eq!(missing_files(&plain, &one), Missing::Unclear);
         assert_eq!(missing_files(&plain, &none), Missing::These(vec![0]));
         assert_eq!(
@@ -1221,173 +1367,291 @@ mod tests {
         OffsetDateTime::UNIX_EPOCH + Duration::seconds(second)
     }
 
-    fn row(n: u32, second: i64) -> Row {
-        let identity = IdentityKey::from_message_id(SAME).unwrap();
-        let folder = FolderPath(vec!["Inbox".into()]);
-        Row {
-            key: MigrationKey::new(&identity, &folder, n),
-            message: OpenRow {
-                id: n.into(),
-                identity,
-                occurrence: n,
-                at: SourceRef(n.to_string()),
-                message_id: Some(SAME.into()),
-                size: Some(1),
-                date: Some(at(second)),
-                subject: None,
-            },
-            done: false,
-            copy: None,
-        }
-    }
-
-    /// Two equal messages need no more than their number. The program must know that they are equal.
-    #[test]
-    fn messages_that_differ_in_anything_known_are_not_equal() {
-        let (one, two) = (row(1, 1), row(2, 1));
-        let (mut size, mut subject) = (row(2, 1), row(2, 1));
-        size.message.size = Some(2);
-        subject.message.subject = Some("Re: plan".into());
-        let is_like =
-            |row: &Row, files| Wanted { row, files }.is_like(&Wanted { row: &one, files });
-        assert!(is_like(&two, Some(&[])));
-        assert!(!is_like(&two, None), "nobody knows their files");
-        assert!(!is_like(&size, Some(&[])));
-        assert!(!is_like(&subject, Some(&[])));
-        // One and one are a match all the same.
-        let entry = DestEntry {
-            id: DestId("1".into()),
+    /// Two messages of the same size are equal when their second is.
+    fn message(n: u32, second: i64, size: u64) -> OpenRow {
+        OpenRow {
+            id: n.into(),
+            identity: IdentityKey::from_message_id(SAME).unwrap(),
+            occurrence: n,
+            at: SourceRef(n.to_string()),
             message_id: Some(SAME.into()),
-            key: None,
-            received_at: None,
-            attachments: Attachments::Unknown,
-        };
-        let row = Wanted {
-            row: &one,
-            files: None,
-        };
-        assert_eq!(match_rows(&[row], &[&entry]).rows, [Match::Entry(0)]);
+            size: Some(size),
+            date: Some(at(second)),
+            subject: None,
+        }
     }
 
     /// Received in this second, with these files.
     type One<'a> = (i64, &'a [File<'a>]);
 
-    /// All have one Message-ID. An entry without files is `Unknown` where `asked` is false.
-    fn matched(rows: &[One<'_>], entries: &[One<'_>], asked: bool) -> (Vec<Match>, Vec<usize>) {
+    /// All have one Message-ID. `others`: messages of another folder, and whether they have a copy.
+    /// Without `asked` nobody knows the files of the entries.
+    fn matched(
+        rows: &[One<'_>],
+        others: &[(i64, bool)],
+        entries: &[One<'_>],
+        asked: bool,
+    ) -> (Vec<Match>, usize) {
         let known: Vec<_> = rows.iter().map(|(_, list)| files(list)).collect();
-        let rows = (1..).zip(rows).map(|(n, (date, _))| row(n, *date));
-        let rows: Vec<_> = rows.collect();
-        let wanted = rows.iter().zip(&known);
-        let wanted = wanted.map(|(row, files)| Wanted {
-            row,
-            files: Some(files),
+        let here = (1..)
+            .zip(rows)
+            .map(|(n, (date, _))| message(n, *date, n.into()));
+        let here: Vec<_> = here.collect();
+        let there = (100..)
+            .zip(others)
+            .map(|(n, (date, _))| message(n, *date, n.into()));
+        let there: Vec<_> = there.collect();
+        let wanted = |message, files, has_copy, is_other| Wanted {
+            message,
+            files,
+            has_copy,
+            is_other,
+        };
+        let here = here.iter().zip(&known);
+        let here = here.map(|(message, files)| wanted(message, Some(&files[..]), false, false));
+        let there = there.iter().zip(others);
+        let there = there.map(|(message, (_, has_copy))| wanted(message, None, *has_copy, true));
+        let wanted: Vec<_> = here.chain(there).collect();
+        let entries = (0..).zip(entries).map(|(n, (date, list))| DestEntry {
+            attachments: if asked {
+                Attachments::Known(files(list))
+            } else {
+                Attachments::Unknown
+            },
+            ..entry(n, *date)
         });
-        let wanted: Vec<_> = wanted.collect();
-        let entries = entries
-            .iter()
-            .enumerate()
-            .map(|(n, (date, list))| DestEntry {
-                id: DestId(n.to_string()),
-                message_id: Some(SAME.into()),
-                key: None,
-                received_at: Some(at(*date) + Duration::milliseconds(300)),
-                attachments: if asked {
-                    Attachments::Known(files(list))
-                } else {
-                    Attachments::Unknown
-                },
-            });
         let entries: Vec<_> = entries.collect();
-        let found = match_rows(&wanted, &entries.iter().collect::<Vec<_>>());
-        (found.rows, found.ask)
+        let mut found = match_rows(&wanted, &entries, &HashSet::new());
+        found.rows.truncate(rows.len());
+        (found.rows, found.ask.len())
+    }
+
+    fn entry(n: u32, second: i64) -> DestEntry {
+        DestEntry {
+            id: DestId(n.to_string()),
+            message_id: Some(SAME.into()),
+            key: None,
+            received_at: Some(at(second) + Duration::milliseconds(300)),
+            attachments: Attachments::Known(vec![]),
+        }
+    }
+
+    /// The one and only, and one that can be changed for another one.
+    const fn sure(at: usize) -> Match {
+        Match::Entry { at, is_sure: true }
+    }
+
+    const fn one(at: usize) -> Match {
+        Match::Entry { at, is_sure: false }
+    }
+
+    const NONE: &[File<'_>] = &[];
+    const PDF_A: &[File<'_>] = &[("a.pdf", PDF, 0)];
+    const PDF_B: &[File<'_>] = &[("b.pdf", PDF, 0)];
+    const BOTH: &[File<'_>] = &[("a.pdf", PDF, 0), ("b.pdf", PDF, 0)];
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one table of cases")]
+    fn several_messages_with_one_message_id_are_paired_only_when_it_is_certain() {
+        use Match::{Missing, Unclear};
+        const A: &[File<'_>] = PDF_A;
+        const B: &[File<'_>] = PDF_B;
+        type Case<'a> = (&'a [One<'a>], &'a [(i64, bool)], &'a [One<'a>], &'a [Match]);
+        let cases: &[Case<'_>] = &[
+            // One message. One entry is its copy, whatever it holds.
+            (&[(1, A)], &[], &[(9, B)], &[sure(0)]),
+            (&[(1, A)], &[], &[], &[Missing]),
+            // Of several the one that lacks nothing: that of its second, then one with no other file.
+            (&[(1, A)], &[], &[(9, NONE), (9, A)], &[one(1)]),
+            (&[(1, A)], &[], &[(9, A), (1, BOTH)], &[one(1)]),
+            (&[(1, NONE)], &[], &[(9, A), (9, NONE)], &[one(1)]),
+            (&[(1, A)], &[], &[(1, NONE), (9, B)], &[Unclear]),
+            // Several messages: the second and the files.
+            (
+                &[(1, A), (2, NONE)],
+                &[],
+                &[(2, NONE), (1, A)],
+                &[sure(1), sure(0)],
+            ),
+            (
+                &[(1, A), (2, NONE)],
+                &[],
+                &[(2, NONE), (1, NONE)],
+                &[Unclear, sure(0)],
+            ),
+            (
+                &[(1, A), (2, NONE)],
+                &[],
+                &[(2, NONE), (1, BOTH)],
+                &[Unclear, sure(0)],
+            ),
+            // Missing: each entry that is left has the date of another message.
+            (
+                &[(1, NONE), (2, NONE)],
+                &[],
+                &[(2, NONE)],
+                &[Missing, sure(0)],
+            ),
+            (
+                &[(1, NONE), (2, NONE)],
+                &[],
+                &[(2, NONE), (2, NONE)],
+                &[Missing, one(0)],
+            ),
+            (&[(1, NONE), (2, A)], &[], &[(2, NONE)], &[Missing, Unclear]),
+            (
+                &[(1, NONE), (2, NONE)],
+                &[],
+                &[(2, NONE), (9, NONE)],
+                &[Unclear, sure(0)],
+            ),
+            (&[(1, NONE), (2, NONE)], &[], &[], &[Missing, Missing]),
+            // One second, and other texts.
+            (
+                &[(1, NONE), (1, A)],
+                &[],
+                &[(1, A), (1, NONE)],
+                &[one(1), one(0)],
+            ),
+            (&[(1, NONE), (1, A)], &[], &[(1, A)], &[Unclear, Unclear]),
+            (
+                &[(1, NONE), (1, NONE)],
+                &[],
+                &[(1, NONE)],
+                &[Unclear, Unclear],
+            ),
+            (
+                &[(1, NONE), (1, NONE)],
+                &[],
+                &[(1, NONE); 3],
+                &[Unclear, Unclear],
+            ),
+            // The tool lost the dates.
+            (
+                &[(1, NONE), (1, A)],
+                &[],
+                &[(8, A), (9, NONE)],
+                &[one(1), one(0)],
+            ),
+            (
+                &[(1, B), (2, A)],
+                &[],
+                &[(8, A), (9, NONE)],
+                &[Unclear, Unclear],
+            ),
+            (&[(1, NONE), (2, A)], &[], &[(9, A)], &[Unclear, Unclear]),
+            (
+                &[(1, NONE), (2, NONE)],
+                &[],
+                &[(9, NONE); 3],
+                &[Unclear, Unclear],
+            ),
+            // Messages of other folders count, and their files are not known.
+            (&[(1, A)], &[(2, false)], &[(2, NONE)], &[Missing]),
+            (
+                &[(1, A)],
+                &[(2, false)],
+                &[(1, NONE), (2, NONE)],
+                &[Unclear],
+            ),
+            (&[(1, A)], &[(2, true)], &[(9, NONE)], &[Unclear]),
+            (&[(1, NONE)], &[(1, false)], &[(1, NONE)], &[Unclear]),
+            (&[(1, NONE)], &[(1, true)], &[(1, NONE)], &[one(0)]),
+            (&[(1, A)], &[(2, false)], &[(8, NONE), (9, A)], &[one(1)]),
+            (&[(1, A)], &[(2, false)], &[(9, A)], &[Unclear]),
+        ];
+        for (rows, others, entries, expected) in cases {
+            let (found, _) = matched(rows, others, entries, true);
+            assert_eq!(found, *expected, "{rows:?} {others:?} {entries:?}");
+        }
+
+        // One and one need no look at the files, and too many are left alone at once.
+        assert_eq!(matched(&[(1, A)], &[], &[(9, A)], false).1, 0);
+        assert_eq!(
+            matched(&[(1, A), (2, A)], &[], &[(1, A), (2, A)], false).1,
+            2
+        );
+        let (rows, entries) = ([(1, BOTH); 40], [(1, BOTH); 40]);
+        assert_eq!(
+            matched(&rows, &[], &entries, true).0,
+            [one(0); 40].map(|_| Unclear)
+        );
+        assert_eq!(matched(&rows[1..], &[], &entries[..1], true).0.len(), 39);
+    }
+
+    /// Two equal messages need no more than their number. The program must know that they are equal.
+    #[test]
+    fn equal_messages_share_their_copies() {
+        let copies = |two: &OpenRow| {
+            let one = message(1, 1, 1);
+            let wanted = [&one, two].map(|message| Wanted {
+                message,
+                files: Some(&[]),
+                has_copy: false,
+                is_other: false,
+            });
+            match_rows(&wanted, &[entry(0, 1)], &HashSet::new()).rows
+        };
+        let unclear = [Match::Unclear; 2];
+        assert_eq!(copies(&message(2, 1, 1)), [one(0), Match::Missing]);
+        assert_eq!(copies(&message(2, 1, 2)), unclear);
+        let subject = Some("Re: plan".into());
+        let other = OpenRow {
+            subject,
+            ..message(2, 1, 1)
+        };
+        assert_eq!(copies(&other), unclear);
+        let unknown = OpenRow {
+            size: None,
+            ..message(2, 1, 1)
+        };
+        assert_eq!(copies(&unknown), unclear);
+    }
+
+    /// Another tool copied message 1, and so did we. Its twin of the same second has no copy.
+    #[test]
+    fn an_entry_beside_our_own_copy_is_not_certain() {
+        let [one, two] = [message(1, 1, 1), message(2, 1, 2)];
+        let wanted = [(&one, true), (&two, false)].map(|(message, has_copy)| Wanted {
+            message,
+            files: Some(&[]),
+            has_copy,
+            is_other: false,
+        });
+        let key = MigrationKey::new(&one.identity, &FolderPath(vec!["Inbox".into()]), 1);
+        let ours = DestEntry {
+            key: Some(key),
+            ..entry(0, 1)
+        };
+        let entries = [ours, entry(1, 1)];
+        let found = match_rows(&wanted, &entries, &HashSet::new());
+        assert_eq!(found.rows[1], Match::Unclear);
+        // What a row holds is not free.
+        let taken = HashSet::from([entries[1].id.clone()]);
+        let found = match_rows(&wanted, &entries, &taken);
+        assert_eq!(found.rows[1], Match::Missing);
+        assert_eq!(found.crowd, [3, 3]);
+        // The copy that a row holds has the right date, so this tool keeps dates, and the other entry is a stranger.
+        let entries = [entry(0, 1), entry(1, 9)];
+        let taken = HashSet::from([entries[0].id.clone()]);
+        let found = match_rows(&wanted, &entries, &taken);
+        assert_eq!(found.rows[1], Match::Unclear);
     }
 
     #[test]
-    fn several_messages_with_one_message_id_are_paired_only_when_it_is_certain() {
-        use Match::{Entry, Missing, Unclear};
-        const NONE: &[File<'_>] = &[];
-        const A: &[File<'_>] = &[("a.pdf", PDF, 0)];
-        const B: &[File<'_>] = &[("b.pdf", PDF, 0)];
-        const AB: &[File<'_>] = &[("a.pdf", PDF, 0), ("b.pdf", PDF, 0)];
-        let cases: &[(&[One<'_>], &[One<'_>], &[Match])] = &[
-            // One and one are a match, whatever they hold.
-            (&[(1, A)], &[(9, B)], &[Entry(0)]),
-            (&[(1, A)], &[], &[Missing]),
-            // The date.
-            (
-                &[(1, A), (2, NONE)],
-                &[(2, NONE), (1, NONE)],
-                &[Entry(1), Entry(0)],
-            ),
-            (&[(1, NONE), (2, NONE)], &[(2, NONE)], &[Missing, Entry(0)]),
-            // What is left of it is one and one.
-            (
-                &[(1, A), (2, NONE)],
-                &[(8, NONE), (2, NONE)],
-                &[Entry(0), Entry(1)],
-            ),
-            // No file is missing, whichever is whose.
-            (
-                &[(1, NONE), (1, NONE)],
-                &[(8, NONE), (9, NONE), (9, A)],
-                &[Entry(0), Entry(1)],
-            ),
-            (
-                &[(1, NONE), (1, A)],
-                &[(9, AB), (9, NONE)],
-                &[Entry(1), Entry(0)],
-            ),
-            // The files.
-            (
-                &[(1, NONE), (1, A)],
-                &[(9, A), (9, NONE)],
-                &[Entry(1), Entry(0)],
-            ),
-            (&[(1, A), (1, NONE)], &[(9, A)], &[Entry(0), Missing]),
-            (&[(1, AB), (1, NONE)], &[(9, B)], &[Entry(0), Missing]),
-            (&[(1, A)], &[(9, NONE), (9, A)], &[Entry(1)]),
-            // An entry without files can be the copy of any of them.
-            (
-                &[(1, A), (1, NONE)],
-                &[(9, NONE), (9, NONE)],
-                &[Unclear, Unclear],
-            ),
-            (&[(1, A), (1, NONE)], &[(9, NONE)], &[Unclear, Unclear]),
-            (
-                &[(1, A), (1, B), (1, NONE)],
-                &[(9, NONE), (9, B)],
-                &[Unclear, Entry(1), Unclear],
-            ),
-            (&[(1, A)], &[(9, NONE), (9, NONE)], &[Unclear]),
-            (&[(1, A), (1, AB)], &[(9, A)], &[Unclear, Unclear]),
-            // Equal messages.
-            (
-                &[(1, A), (1, A), (1, A)],
-                &[(9, NONE), (9, A)],
-                &[Entry(0), Entry(1), Missing],
-            ),
-            (&[(1, NONE), (2, NONE)], &[(9, NONE)], &[Unclear, Unclear]),
-        ];
-        for (rows, entries, expected) in cases {
-            let (found, ask) = matched(rows, entries, true);
-            assert_eq!(
-                (&found[..], &ask[..]),
-                (*expected, &[][..]),
-                "{rows:?} {entries:?}"
-            );
-        }
-        // Only where the files would tell more.
-        let entries: &[One<'_>] = &[(9, A), (9, NONE)];
-        assert_eq!(matched(&[(1, A), (1, NONE)], entries, false).1, [0, 1]);
-        assert_eq!(
-            matched(&[(1, NONE), (2, NONE), (2, NONE)], entries, false).1,
-            [0; 0]
-        );
-        assert_eq!(
-            matched(&[(1, A), (9, NONE)], &[(9, A), (1, NONE)], false).1,
-            [0; 0]
-        );
-        let many = vec![(1, A); 101];
-        assert_eq!(matched(&many, &[(9, NONE); 102], false).1, [0; 0]);
+    fn a_message_without_a_date_is_not_missing_beside_a_copy_of_its_twin() {
+        let undated = OpenRow {
+            date: None,
+            ..message(2, 1, 2)
+        };
+        let dated = message(1, 1, 1);
+        let wanted = [&dated, &undated].map(|message| Wanted {
+            message,
+            files: Some(&[]),
+            has_copy: false,
+            is_other: false,
+        });
+        let found = match_rows(&wanted, &[entry(0, 1), entry(1, 1)], &HashSet::new());
+        assert_eq!(found.rows, [one(0), Match::Unclear]);
     }
 }

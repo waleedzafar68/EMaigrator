@@ -4,8 +4,7 @@ use bytes::Bytes;
 use emaigrator_core::{
     Account, AttachmentMeta, Attachments, AuthMethod, Flags, FolderPath, FolderRole,
     IdentityFields, IdentityKey, ItemKind, MessageMeta, MigrationKey, Opened, RawMessage,
-    SourceRef, TenantId, bracketed_message_id, has_unseen, in_scope, known_role,
-    missing_attachments, standard_folder,
+    SourceRef, TenantId, bracketed_message_id, has_unseen, in_scope, known_role, standard_folder,
 };
 use time::{OffsetDateTime, macros::datetime};
 use uuid::Uuid;
@@ -353,25 +352,6 @@ fn graph_new_9_an_id_with_and_without_brackets_is_one() {
         assert_eq!(bracketed_message_id(raw).as_deref(), Some(bracketed));
     }
     assert_eq!(bracketed_message_id("<>"), None);
-}
-
-#[test]
-fn missing_attachments_vector() {
-    let file = |name: &str, content_type: &str| AttachmentMeta {
-        name: Some(name.into()),
-        content_type: Some(content_type.into()),
-        size: None,
-    };
-    let pdf = file("a.pdf", "application/pdf");
-    let png = file("b.png", "image/png");
-    let source = [pdf.clone(), png.clone(), pdf.clone()];
-    let dest = [file(" A.PDF", "Application/PDF")];
-    assert_eq!(missing_attachments(&source, &dest), [png, pdf.clone()]);
-    let other_type = [file("a.pdf", "text/plain")];
-    assert_eq!(
-        missing_attachments(std::slice::from_ref(&pdf), &other_type),
-        [pdf]
-    );
 }
 
 #[test]

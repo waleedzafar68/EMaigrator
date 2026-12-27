@@ -16,7 +16,7 @@ use emaigrator_core::{
     IdentityKey, Issue, ItemKind, JobStatus, ListItem, ListQuery, MailDestination, MailError,
     MailSource, MessageMeta, MigrationKey, Opened, Part, Plan, Probe, ProviderId, RawMessage,
     RetentionSettings, SecretMode, SecretSettings, Side, SourceCaps, SourceRef, TenantId,
-    WriteJournal, WriteRequest, Written, known_role, mime,
+    WriteJournal, WriteRequest, Written, known_role, lower, mime,
 };
 use emaigrator_engine::{
     Engine, KeyWrapper, LEASE, NewConnection, Pair, Scope, SecretError, Store, Timing, control,
@@ -1055,10 +1055,22 @@ impl MailDestination for Open {
 
     async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError> {
         self.fake.call(format!("ensure_folder {path}")).await?;
-        let names: Vec<_> = path.segments().iter().map(String::as_str).collect();
         let mut kept = self.kept.lock().unwrap();
         let kept = kept.get_or_insert_with(|| self.folders());
-        let folder = self.fake.world().place(&self.account, &names).folder();
+        let mut world = self.fake.world();
+        // As at Microsoft 365, letter case makes no other folder.
+        let known = world.accounts.get(&self.account).into_iter().flatten();
+        let known: Vec<_> = known.map(|place| place.path.clone()).collect();
+        let name = |path: &FolderPath| lower(&path.to_string());
+        let same = known.iter().find(|at| name(at) == name(path));
+        let path = if known.contains(path) {
+            path
+        } else {
+            same.unwrap_or(path)
+        };
+        let names: Vec<_> = path.segments().iter().map(String::as_str).collect();
+        let folder = world.place(&self.account, &names).folder();
+        drop(world);
         if kept.iter().all(|known| known.native != folder.native) {
             kept.push(folder.clone());
         }
@@ -1093,12 +1105,14 @@ impl MailDestination for Open {
         };
         journal.draft_created(&id).await?;
         let message_id = meta.message_id.clone();
+        let own = msg(meta.at.0.parse().unwrap());
         let msg = Msg {
             message_id: message_id.clone(),
+            received: meta.received_at.unwrap_or(own.received),
             flags: meta.flags,
             labels: meta.labels.clone(),
             raw: request.raw.0.to_vec(),
-            ..msg(meta.at.0.parse().unwrap())
+            ..own
         };
         let line = (
             message_id.unwrap_or_default(),

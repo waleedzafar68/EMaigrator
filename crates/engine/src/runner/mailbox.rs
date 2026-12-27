@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use super::{
     Engine, LeaseGuard, Rate, Timing,
-    reconcile::{note_copies, reconcile_folder},
+    reconcile::{merged, note_copies, reconcile_folder},
     retry_wait, server_away, sql_state,
     verify::verify_mailbox,
 };
@@ -388,7 +388,7 @@ impl Hold {
         waits[index]
     }
 
-    /// After a commit that made a row Migrated.
+    /// After a commit that made a row Migrated, or noted in open rows the copies that another tool had made.
     pub(super) async fn made_progress(&self) -> R<()> {
         if !self.copied.load(Ordering::Relaxed) {
             self.db(queue::made_progress(self.pool(), &self.lease))
@@ -819,14 +819,15 @@ impl Unit<'_> {
         lock(&hold.progress).rate = Rate::new(Instant::now());
         let folders = self.folders().await?;
         if self.settings.mode == Mode::Reconcile {
-            note_copies(self, &folders, dests).await?;
+            let merged = merged(&folders);
+            note_copies(self, &folders, &merged, dests).await?;
+            for row in &folders {
+                reconcile_folder(self, row, &merged[&row.id], dests).await?;
+            }
+            return Ok(());
         }
         for row in folders {
-            if self.settings.mode == Mode::Reconcile {
-                reconcile_folder(self, row, dests).await?;
-            } else {
-                self.copy_folder(row, dests).await?;
-            }
+            self.copy_folder(row, dests).await?;
         }
         Ok(())
     }

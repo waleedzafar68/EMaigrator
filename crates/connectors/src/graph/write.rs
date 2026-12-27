@@ -31,7 +31,7 @@ use super::{
     folders::{Page, is_lost},
     mail_error, no_answer, read,
 };
-use crate::http::NoAnswer;
+use crate::{content_key::unfolded, http::NoAnswer};
 
 /// Fixed for ever: a later run finds our mail by it.
 const KEY: &str = "String {3b74794e-38b4-45dd-850a-9732dc65db17} Name MigrationKey";
@@ -557,7 +557,10 @@ impl GraphMailbox {
         Ok(DestEntry {
             key: item.key().and_then(parse_key),
             id: DestId(item.id),
-            message_id: item.internet_message_id,
+            // As the source gives it: without the line break of a long header.
+            message_id: item
+                .internet_message_id
+                .map(|id| String::from_utf8_lossy(&unfolded(id.as_bytes())).into_owned()),
             received_at: item
                 .received_date_time
                 .and_then(|date| OffsetDateTime::parse(&date, &Rfc3339).ok()),

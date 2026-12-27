@@ -1782,6 +1782,18 @@ async fn list_entries_reads_every_page() {
     assert_eq!(stream.try_next().await, Ok(None));
 }
 
+/// The source gives it without the line break, and the two are compared.
+#[tokio::test]
+async fn list_entries_gives_a_folded_message_id_on_one_line() {
+    let setup = Setup::new().await;
+    let raw = message(Some("<long\r\n @example.com>"), "s", "hello", &[]);
+    setup.fake.add_message(USER, &TARGET, &raw, RECEIVED, 9);
+    let folded = setup.target()[0].internet_message_id.clone();
+    assert!(folded.unwrap().contains('\n'));
+    let listed = entries(&setup, false).await;
+    assert_eq!(listed[0].message_id.as_deref(), Some("<long @example.com>"));
+}
+
 /// The user may delete a folder at any time, and that is no fault of the mailbox.
 #[tokio::test]
 async fn list_entries_of_a_deleted_folder_says_that_it_is_gone() {
