@@ -79,7 +79,7 @@ select pg_temp.ok(:n_total = 3 and :n_migrated = 1 and :n_failed = 1, 'counts of
 execute seed(:'d_mailbox_id', :fid, 2, '{mid:1,mid:1}', '{1,2}', '{9:1,9:2}', '{<1>,<1>}', '{10,10}', '{now,now}', '{null,null}');
 execute close_gone(:fid, 2);
 execute counts(:'d_mailbox_id', 2) \gset n_
-select pg_temp.ok(:n_migrated = 0 and :n_skipped = 2 and :n_failed = 0, 'run 2: old success is skipped, failed row is open again, vanished row is skipped');
+select pg_temp.ok(:n_total = 2 and :n_migrated = 0 and :n_skipped = 1 and :n_failed = 0, 'run 2: old success is skipped, failed row is open again, vanished row is in no count');
 select pg_temp.ok((select status = 'Pending' from ledger where id = :l2), 'failed row is pending in run 2');
 execute seed(:'d_mailbox_id', :fid, 3, '{mid:2}', '{1}', '{9:7}', '{<2>}', '{20}', '{now}', '{null}');
 select pg_temp.ok((select status = 'Pending' and run_no = 3 from ledger where id = :l3), 'a vanished message that comes back is copied');

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare results_folders(uuid)\n-- The counts as in `counts`. The numbers of the check, and the refusal, only when they are of this run: the first claim of a mailbox in a run\n-- clears the refusals, and a run that was cancelled before it has opened no folder.\nselect f.mailbox_id, f.source_path, f.dest_path, case when m.started_at is not null then f.error_code end as error_code, count(l.id)::int as \"total!\",\n       (count(l.id) filter (where l.status = 'Migrated' and l.run_no = j.run_no))::int as \"migrated!\",\n       (count(l.id) filter (where l.status = 'Skipped' or (l.status = 'Migrated' and l.run_no < j.run_no)))::int as \"skipped!\",\n       (count(l.id) filter (where l.status = 'Failed'))::int as \"failed!\",\n       case when f.verified_run = j.run_no then f.source_count end as source_count,\n       case when f.verified_run = j.run_no then f.dest_found end as dest_found,\n       case when f.verified_run = j.run_no then f.dest_missing end as dest_missing\nfrom jobs j join mailboxes m on m.job_id = j.id join folders f on f.mailbox_id = m.id left join ledger l on l.folder_id = f.id\nwhere j.id = $1 group by j.id, m.id, f.id order by m.position, f.source_path\n",
+  "query": "-- prepare results_folders(uuid)\n-- The counts as in `counts`, and as there only of mailboxes that this run has started. The numbers of the check only when they are of this run.\n-- In the order of a tree: a folder comes before its subfolders.\nselect f.mailbox_id, f.source_path, f.dest_path, f.error_code, count(l.id)::int as \"total!\",\n       (count(l.id) filter (where l.status = 'Migrated' and l.run_no = j.run_no))::int as \"migrated!\",\n       (count(l.id) filter (where l.status = 'Skipped' or (l.status = 'Migrated' and l.run_no < j.run_no)))::int as \"skipped!\",\n       (count(l.id) filter (where l.status = 'Failed'))::int as \"failed!\",\n       case when f.verified_run = j.run_no then f.source_count end as source_count,\n       case when f.verified_run = j.run_no then f.dest_found end as dest_found,\n       case when f.verified_run = j.run_no then f.dest_missing end as dest_missing\nfrom jobs j join mailboxes m on m.job_id = j.id join folders f on f.mailbox_id = m.id\nleft join ledger l on l.folder_id = f.id and l.error_code is distinct from 'engine:source-gone'\nwhere j.id = $1 and m.started_at is not null group by j.id, m.id, f.id\norder by m.position, array(select jsonb_array_elements_text(f.source_path))\n",
   "describe": {
     "columns": [
       {
@@ -40,7 +40,12 @@
         "ordinal": 3,
         "name": "error_code",
         "type_info": "Text",
-        "origin": "Expression"
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "error_code"
+          }
+        }
       },
       {
         "ordinal": 4,
@@ -94,7 +99,7 @@
       false,
       false,
       false,
-      null,
+      true,
       null,
       null,
       null,
@@ -104,5 +109,5 @@
       null
     ]
   },
-  "hash": "6021b7f78849f3a151b339cf0b381f51cebba34bbcfe0e62b13a522baaf0ce3d"
+  "hash": "c5d8c51357ac2fe984a244b24285f9d4665501feddb2772f202bdebd833a245b"
 }

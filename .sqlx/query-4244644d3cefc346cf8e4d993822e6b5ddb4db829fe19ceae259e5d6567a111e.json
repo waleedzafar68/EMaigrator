@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare counts(uuid, int)\n-- $1 mailbox, $2 run. \"skipped\" holds rows done in earlier runs.\nselect count(*)::int as total,\n       (count(*) filter (where status = 'Migrated' and run_no = $2))::int as migrated,\n       (count(*) filter (where status = 'Skipped' or (status = 'Migrated' and run_no < $2)))::int as skipped,\n       (count(*) filter (where status = 'Failed'))::int as failed\nfrom ledger where mailbox_id = $1\n",
+  "query": "-- prepare counts(uuid, int)\n-- $1 mailbox, $2 run. \"skipped\" holds rows done in earlier runs. A message that vanished before its copy is in no count.\nselect count(*)::int as total,\n       (count(*) filter (where status = 'Migrated' and run_no = $2))::int as migrated,\n       (count(*) filter (where status = 'Skipped' or (status = 'Migrated' and run_no < $2)))::int as skipped,\n       (count(*) filter (where status = 'Failed'))::int as failed\nfrom ledger where mailbox_id = $1 and error_code is distinct from 'engine:source-gone'\n",
   "describe": {
     "columns": [
       {
@@ -41,5 +41,5 @@
       null
     ]
   },
-  "hash": "6018a6d9cd2c24a411d35c8d97293121cd4f86756e17b13c19515441242ab5bf"
+  "hash": "4244644d3cefc346cf8e4d993822e6b5ddb4db829fe19ceae259e5d6567a111e"
 }

@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use emaigrator_core::{Access, JobStatus, SmtpSettings, SmtpTls};
-use emaigrator_testkit::{FakeSmtp, columns_holding, database, message};
+use emaigrator_testkit::{FakeSmtp, Fault, columns_holding, database, message};
 use mail_parser::MessageParser;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -150,11 +150,15 @@ impl Desk {
         tx.commit().await.unwrap();
     }
 
+    async fn get(&self, job: Uuid, path: &str) -> Value {
+        let url = format!("{}/api/v1/migrations/{job}{path}", self.app.url);
+        let shown = self.client.get(url).send().await.unwrap();
+        shown.json().await.unwrap()
+    }
+
     /// "Copied", "already there" and "failed" of the results page.
     async fn page(&self, job: Uuid) -> [i32; 3] {
-        let url = format!("{}/api/v1/migrations/{job}/results", self.app.url);
-        let shown = self.client.get(url).send().await.unwrap();
-        let shown: Value = shown.json().await.unwrap();
+        let shown = self.get(job, "/results").await;
         ["migrated", "skipped", "failed"]
             .map(|key| shown["counts"][key].to_string().parse().unwrap())
     }
@@ -303,6 +307,39 @@ async fn api_new_2_counts_are_for_the_whole_job() {
     let expected = desk.text(job, "IMAP", "Microsoft 365", "Partly done", [8, 2, 3]);
     assert_eq!(text, expected);
     assert_eq!(desk.page(job).await, [8, 2, 3]);
+}
+
+/// The run is good: the source holds nothing that the destination does not have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_only_message_vanished_ends_completed_with_0_of_0() {
+    let server = FakeSmtp::start(&[]).await;
+    let desk = Desk::start(server.port(), SmtpTls::None).await;
+    let job = desk.app.job_ready_to_scan(&desk.client).await;
+    desk.arrive(1..=1);
+    let open = "UID FETCH 101 (UID FLAGS BODY.PEEK[])";
+    let imap = &desk.app.imap;
+    imap.fault(open, 1, Fault::Delay(Duration::from_secs(5)));
+    let vanishes = async {
+        while !imap.commands().iter().any(|asked| asked == open) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        // The mailbox is empty from now on.
+        imap.add_user(SOURCE, SECRET);
+    };
+    let (status, ()) = tokio::join!(desk.run(job), vanishes);
+    assert_eq!(status, JobStatus::Completed);
+    let shown = desk.get(job, "/results").await;
+    let none = json!({ "total": 0, "migrated": 0, "skipped": 0, "failed": 0 });
+    assert_eq!((&shown["counts"], &shown["matched"]), (&none, &json!(true)));
+    assert_eq!(desk.get(job, "").await["progress"]["percent"], 0.0);
+    let log = desk.get(job, "/audit").await;
+    let error = &log["items"][0]["error"];
+    assert_eq!(error["code"], "SOURCE_MESSAGE_GONE");
+    desk.mail_is_over(job).await;
+    let (_, subject, text) = read(&server.mails()[0]);
+    assert_eq!(subject, "Your IMAP → Microsoft 365 migration is complete");
+    let expected = desk.text(job, "IMAP", "Microsoft 365", "Completed", [0; 3]);
+    assert_eq!(text, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -10,7 +10,7 @@ use std::{fmt::Write as _, sync::Arc};
 
 use common::{Db, Fake, approved, awaiting, db, msg, ready, run_to_end, tenant};
 use emaigrator_core::{Access, ErrorClass, ErrorCode, JobStatus, MailError};
-use emaigrator_engine::{Counts, Job, Mailbox, Results, StoreError};
+use emaigrator_engine::{AuditFilter, Counts, Job, Mailbox, Page, Results, StoreError};
 use sqlx::AssertSqlSafe;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -25,6 +25,7 @@ const NOT_CHECKED: Option<&str> = Some("engine:not-checked");
 const MISSING: Option<&str> = Some("engine:missing-at-destination");
 const REFUSED: Option<&str> = Some("imap:command-no");
 const TOO_LARGE: &str = "graph:413";
+const GONE: Option<&str> = Some("engine:source-gone");
 
 /// One row of `ledger`: status, run, code.
 type Message = (&'static str, i32, Option<&'static str>);
@@ -146,23 +147,32 @@ async fn matched(db: &Db, case: Case) -> Option<bool> {
     results(db, job).await.2.matched
 }
 
+/// The four counts of these messages in this run. One that vanished before its copy is in none.
+fn tally(messages: &[Message], run: i32) -> [i32; 4] {
+    let mut four = [0; 4];
+    for (status, of_run, code) in messages {
+        if *code == GONE {
+            continue;
+        }
+        four[0] += 1;
+        match *status {
+            "Migrated" if *of_run == run => four[1] += 1,
+            "Migrated" | "Skipped" => four[2] += 1,
+            "Failed" => four[3] += 1,
+            _ => {}
+        }
+    }
+    four
+}
+
 /// A mailbox with one folder, as run 1 leaves it.
 fn ended(status: &'static str, code: Option<&'static str>, dir: Dir) -> Pair {
-    let of = |wanted: &[&str]| {
-        let all = dir.messages.iter();
-        i32::try_from(all.filter(|row| wanted.contains(&row.0)).count()).unwrap()
-    };
     Pair {
         status,
         started: true,
         enumerated: Some(1),
         code,
-        counts: [
-            i32::try_from(dir.messages.len()).unwrap(),
-            of(&["Migrated"]),
-            of(&["Skipped"]),
-            of(&["Failed"]),
-        ],
+        counts: tally(&dir.messages, 1),
         dirs: vec![dir],
     }
 }
@@ -272,7 +282,7 @@ async fn g55_matched_follows_the_truth_table() {
         (
             "one vanished before its copy",
             counted([9, 9, 0]),
-            1,
+            0,
             0,
             "Completed",
             None,
@@ -310,6 +320,9 @@ async fn g55_matched_follows_the_truth_table() {
     for (line, mut dir, already, failed, status, code, expected) in table {
         let total = if line == "empty folder" { 0 } else { 10 };
         dir.messages = vec![("Migrated", 1, None); total - already - failed];
+        if line == "one vanished before its copy" {
+            dir.messages[0] = ("Skipped", 1, GONE);
+        }
         dir.messages.extend(vec![("Skipped", 1, None); already]);
         dir.messages
             .extend(vec![("Failed", 1, Some(TOO_LARGE)); failed]);
@@ -425,7 +438,7 @@ impl Dice {
         ]);
         let code = match status {
             "Failed" => Some(self.pick(&[TOO_LARGE, "imap:timeout"])),
-            "Skipped" => Some("engine:source-gone"),
+            "Skipped" => self.pick(&[GONE, None]),
             _ => None,
         };
         (status, self.pick(&[run, run - 1]), code)
@@ -472,14 +485,16 @@ async fn random_jobs_get_the_answer_of_the_table_and_the_numbers_of_their_run() 
             let sum = |at: usize| case.pairs.iter().map(|pair| pair.counts[at]).sum();
             assert_eq!(found.counts, counts([0, 1, 2, 3].map(sum)), "{case:?}");
 
+            // A run says nothing of a mailbox that it has not started.
             let pairs = case.pairs.iter().zip(&mailboxes);
-            let dirs = pairs.flat_map(|(pair, mailbox)| {
+            let dirs = pairs.filter(|(pair, _)| pair.started);
+            let dirs = dirs.flat_map(|(pair, mailbox)| {
                 let dirs = pair.dirs.iter().enumerate();
-                dirs.map(move |(n, dir)| (pair.started, mailbox.id, n, dir))
+                dirs.map(move |(n, dir)| (mailbox.id, n, dir))
             });
             let dirs: Vec<_> = dirs.collect();
             assert_eq!(found.folders.len(), dirs.len(), "{case:?}");
-            for (shown, (started, mailbox, n, dir)) in found.folders.iter().zip(&dirs) {
+            for (shown, (mailbox, n, dir)) in found.folders.iter().zip(&dirs) {
                 assert_eq!(shown.mailbox, *mailbox);
                 assert_eq!(shown.source.segments(), [format!("F{n}")]);
                 assert_eq!(shown.dest.segments(), [format!("D{n}")]);
@@ -492,20 +507,13 @@ async fn random_jobs_get_the_answer_of_the_table_and_the_numbers_of_their_run() 
                     "{case:?}"
                 );
                 let error = shown.error.as_ref().map(ErrorCode::as_str);
-                assert_eq!(error, dir.error.filter(|_| *started), "{case:?}");
-                let of = |wanted: &dyn Fn(&Message) -> bool| {
-                    i32::try_from(dir.messages.iter().filter(|row| wanted(row)).count()).unwrap()
-                };
-                let expected = counts([
-                    of(&|_| true),
-                    of(&|row| row.0 == "Migrated" && row.1 == case.run),
-                    of(&|row| row.0 == "Skipped" || row.0 == "Migrated" && row.1 < case.run),
-                    of(&|row| row.0 == "Failed"),
-                ]);
+                assert_eq!(error, dir.error, "{case:?}");
+                let expected = counts(tally(&dir.messages, case.run));
                 assert_eq!(shown.counts, expected, "{case:?}");
             }
 
-            let messages = dirs.iter().flat_map(|(.., dir)| &dir.messages);
+            let messages = case.pairs.iter().flat_map(|pair| &pair.dirs);
+            let messages = messages.flat_map(|dir| &dir.messages);
             let codes: Vec<_> = messages
                 .filter(|row| row.0 == "Failed")
                 .map(|row| row.2)
@@ -537,8 +545,8 @@ async fn every_part_is_of_the_same_moment() {
     let db = db().await;
     let id = approved(&db, &[A]).await;
     let begin = "update jobs set status = 'Running', run_no = run_no + 1, finished_at = null;
-                 update mailboxes set status = 'Pending', total = 0, migrated = 0;";
-    let end = "update mailboxes set status = 'Completed', total = 1, migrated = 1, enumerated_run = j.run_no from jobs j;
+                 update mailboxes set status = 'Pending', started_at = null, total = 0, migrated = 0;";
+    let end = "update mailboxes set status = 'Completed', started_at = now(), total = 1, migrated = 1, enumerated_run = j.run_no from jobs j;
                update folders set verified_run = j.run_no, source_count = 1, dest_found = 1, dest_missing = 0 from jobs j;
                update ledger set run_no = j.run_no from jobs j;
                update jobs set status = 'Completed', finished_at = now();";
@@ -560,8 +568,11 @@ async fn every_part_is_of_the_same_moment() {
                 assert_eq!(found.matched, over.then_some(true));
                 assert_eq!(found.counts, counts([now, now, 0, 0]));
                 assert_eq!(mailboxes[0].counts, found.counts);
-                assert_eq!(found.folders[0].source_count, over.then_some(1));
-                assert_eq!(found.folders[0].counts.migrated, now);
+                assert_eq!(found.folders.len(), usize::from(over));
+                for folder in found.folders {
+                    assert_eq!(folder.source_count, Some(1));
+                    assert_eq!(folder.counts.migrated, 1);
+                }
             }
         });
     }
@@ -605,17 +616,24 @@ async fn results_of_another_tenant_and_of_no_job_are_not_found() {
     }
 }
 
-/// A run with the engine, then what the page says: status, matched, the four counts of the job, and those of all folders.
-async fn shown(db: &Db, job: Uuid) -> (JobStatus, Option<bool>, [i32; 4], [i32; 4]) {
+const fn four(of: Counts) -> [i32; 4] {
+    [of.total, of.migrated, of.skipped, of.failed]
+}
+
+/// What the page says: status, matched, and the four counts. Those of the job are the sums over its folders.
+async fn shown(db: &Db, job: Uuid) -> (JobStatus, Option<bool>, [i32; 4]) {
     let (job, _, found) = results(db, job).await;
-    let four = |of: &Counts| [of.total, of.migrated, of.skipped, of.failed];
-    let mut folders = [0; 4];
-    for folder in &found.folders {
-        for (sum, count) in folders.iter_mut().zip(four(&folder.counts)) {
+    let sum = found.folders.iter().fold([0; 4], |mut sum, folder| {
+        for (sum, count) in sum.iter_mut().zip(four(folder.counts)) {
             *sum += count;
         }
+        sum
+    });
+    let counts = four(found.counts);
+    if job.data_deleted_at.is_none() {
+        assert_eq!(sum, counts, "the folders and the job");
     }
-    (job.status, found.matched, four(&found.counts), folders)
+    (job.status, found.matched, counts)
 }
 
 /// What each kind of run leaves for the reader.
@@ -646,34 +664,99 @@ async fn the_four_counts_after_each_kind_of_run() {
         run(job).await;
         (job, shown(&db, job).await)
     };
-    let both = |status, matched, counts: [i32; 4]| (status, matched, counts, counts);
 
     let (job, now) = first(1..=4, None).await;
-    assert_eq!(now, both(Completed, Some(true), [4, 4, 0, 0]));
-    assert_eq!(again(job).await, both(Completed, Some(true), [4, 0, 4, 0]));
+    assert_eq!(now, (Completed, Some(true), [4, 4, 0, 0]));
+    assert_eq!(again(job).await, (Completed, Some(true), [4, 0, 4, 0]));
     // Deleted at the source since: the source holds 3, and "already there" goes on to count 4.
     fake.remove(OLD, INBOX, 1);
-    assert_eq!(again(job).await, both(Completed, Some(true), [4, 0, 4, 0]));
+    assert_eq!(again(job).await, (Completed, Some(true), [4, 0, 4, 0]));
     assert_eq!(results(&db, job).await.2.folders[0].source_count, Some(3));
-    // Cancelled before any worker took it: the job counts from 0, the folders know what was copied before.
+    // Cancelled before any worker took it: this run has seen nothing.
     db.store.rerun(db.me, job).await.unwrap();
+    assert_eq!(shown(&db, job).await.2, [0; 4]);
     db.store.cancel(db.me, job).await.unwrap();
-    let untouched = (Cancelled, None, [0; 4], [4, 0, 4, 0]);
-    assert_eq!(shown(&db, job).await, untouched);
+    assert_eq!(shown(&db, job).await, (Cancelled, None, [0; 4]));
     db.store.rerun(db.me, job).await.unwrap();
     run(job).await;
     db.store.delete_data(db.me, job).await.unwrap();
-    let deleted = (Completed, None, [4, 0, 4, 0], [0; 4]);
-    assert_eq!(shown(&db, job).await, deleted);
+    assert_eq!(shown(&db, job).await, (Completed, None, [4, 0, 4, 0]));
+    assert!(results(&db, job).await.2.folders.is_empty());
 
-    // Vanished between the listing and its copy: it counts as already there, and it is not there.
-    let gone = error(ErrorClass::Gone, "imap:message-gone");
-    let (_, now) = first(1..=4, Some(("open Inbox 2", gone))).await;
-    assert_eq!(now.2, [4, 3, 1, 0]);
+    // Vanished between the listing and its copy: it is in no count, and the log knows it.
+    for (all, left) in [(4, 3), (1, 0)] {
+        let open = fake.block("open Inbox 1");
+        let vanishes = async {
+            open.reached().await;
+            fake.remove(OLD, INBOX, 1);
+            drop(open);
+        };
+        let ((job, now), ()) = tokio::join!(first(1..=all, None), vanishes);
+        assert_eq!(now, (Completed, Some(true), [left, left, 0, 0]));
+        let log = (db.store).audit(db.me, job, AuditFilter::default(), Page::default());
+        let codes = log.await.unwrap().into_iter().map(|row| row.error_code);
+        let codes: Vec<_> = codes.flatten().map(|code| code.to_string()).collect();
+        assert_eq!(codes, ["engine:source-gone"]);
+    }
+
     let refused = || error(ErrorClass::Rejected, TOO_LARGE);
     let (job, now) = first(1..=4, Some(("write 2", refused()))).await;
-    assert_eq!(now, both(Partial, Some(false), [4, 3, 0, 1]));
-    assert_eq!(again(job).await, both(Completed, Some(true), [4, 1, 3, 0]));
+    assert_eq!(now, (Partial, Some(false), [4, 3, 0, 1]));
+    assert_eq!(again(job).await, (Completed, Some(true), [4, 1, 3, 0]));
+}
+
+/// One mailbox at a time. The second run is cancelled while the first mailbox is copied, and never sees the second.
+#[tokio::test]
+async fn a_cancelled_run_tells_only_of_the_mailbox_that_it_started() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, INBOX, vec![msg(1), msg(2)]);
+    fake.put(B.0, INBOX, (3..=5).map(msg).collect());
+    let job = approved(&db, &[A, B]).await;
+    run_to_end(&db, &fake, job).await;
+    assert_eq!(shown(&db, job).await.2, [5, 5, 0, 0]);
+
+    fake.put(OLD, INBOX, (1..=2).chain([6]).map(msg).collect());
+    let write = fake.block("write 6");
+    db.store.rerun(db.me, job).await.unwrap();
+    let later =
+        "update work set run_at = now() + interval '1 hour' where state = 'ready' and mailbox_id =
+                     (select id from mailboxes where position = 2)";
+    sqlx::query(later).execute(&db.pool).await.unwrap();
+    let ends = async {
+        write.reached().await;
+        db.store.cancel(db.me, job).await.unwrap();
+        drop(write);
+    };
+    let (status, ()) = tokio::join!(run_to_end(&db, &fake, job), ends);
+    assert_eq!(status, JobStatus::Cancelled);
+    let (_, matched, counts) = shown(&db, job).await;
+    assert_eq!((matched, counts), (None, [3, 1, 2, 0]));
+    let (_, mailboxes, found) = results(&db, job).await;
+    assert_eq!(found.folders.len(), 1);
+    assert_eq!(found.folders[0].mailbox, mailboxes[0].id);
+}
+
+/// A folder comes before its subfolders, and they come before the next folder.
+#[tokio::test]
+async fn folders_come_in_the_order_of_a_tree() {
+    let db = db().await;
+    let pair = ended("Completed", None, Dir::default());
+    let id = insert(&db, &[job("Completed", vec![pair.clone(), pair])]).await[0];
+    let paths = "delete from folders;
+        insert into folders (mailbox_id, source_path, native, dest_path)
+        select m.id, p, 'n', p from mailboxes m, unnest(array['[\"B\"]', '[\"A\",\"B\",\"C\"]', '[\"A\"]', '[\"A B\"]',
+            '[\"A\",\"C\"]', '[\"A\",\"B\"]']::jsonb[]) p order by m.position desc";
+    sqlx::raw_sql(paths).execute(&db.pool).await.unwrap();
+    let (_, mailboxes, found) = results(&db, id).await;
+    let shown = found.folders.iter();
+    let shown: Vec<_> = shown
+        .map(|folder| (folder.mailbox, folder.source.segments().join("/")))
+        .collect();
+    let tree = ["A", "A/B", "A/B/C", "A/C", "A B", "B"];
+    let expected = mailboxes
+        .iter()
+        .flat_map(|mailbox| tree.map(|path| (mailbox.id, path.to_owned())));
+    assert_eq!(shown, expected.collect::<Vec<_>>());
 }
 
 /// A run that was cancelled before a worker took the mailbox has opened no folder, so it can name no refusal.
@@ -694,12 +777,13 @@ async fn a_refusal_of_an_earlier_run_is_not_shown_for_this_one() {
         let errors = folders.iter().map(|folder| folder.error.is_some());
         errors.collect::<Vec<_>>()
     };
+    let none: Vec<bool> = vec![];
     assert_eq!(errors().await, [false, true]);
     assert_eq!(results(&db, job).await.2.matched, None);
     db.store.rerun(db.me, job).await.unwrap();
-    assert_eq!(errors().await, [false, false]);
+    assert_eq!(errors().await, none);
     db.store.cancel(db.me, job).await.unwrap();
-    assert_eq!(errors().await, [false, false]);
+    assert_eq!(errors().await, none);
 }
 
 /// The first run of a job can be a check and repair from a draft, without a scan and an approval.
@@ -707,10 +791,7 @@ async fn a_refusal_of_an_earlier_run_is_not_shown_for_this_one() {
 async fn a_job_that_begins_with_a_check_and_repair_has_results() {
     let (db, fake): (_, Arc<Fake>) = (db().await, Fake::new());
     let job = ready(&db, &[A, B]).await;
-    assert_eq!(
-        shown(&db, job).await,
-        (JobStatus::Draft, None, [0; 4], [0; 4])
-    );
+    assert_eq!(shown(&db, job).await, (JobStatus::Draft, None, [0; 4]));
     awaiting(&db, job, vec![]).await;
     assert_eq!(results(&db, job).await.2.matched, None);
     db.store
@@ -722,7 +803,6 @@ async fn a_job_that_begins_with_a_check_and_repair_has_results() {
     fake.put(OLD, INBOX, vec![msg(1)]);
     fake.put(B.0, INBOX, vec![msg(2), msg(3)]);
     run_to_end(&db, &fake, job).await;
-    let (_, matched, counts, folders) = shown(&db, job).await;
+    let (_, matched, counts) = shown(&db, job).await;
     assert_eq!((matched, counts), (Some(true), [3, 3, 0, 0]));
-    assert_eq!(folders, counts);
 }

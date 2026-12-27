@@ -556,13 +556,13 @@ async fn an_unreachable_server_fails_no_message() {
 }
 
 #[tokio::test]
-async fn a_vanished_message_is_skipped() {
+async fn a_vanished_message_is_skipped_and_in_no_count() {
     let (db, fake, job) = one_job(1..=3).await;
     let gone = error(ErrorClass::Gone, "imap:message-gone");
     fake.fail("open Inbox 2", 1, gone);
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     assert_eq!(row(&db, job, 2).await, "Skipped engine:source-gone");
-    assert_eq!(first(&db, job).await.counts, counts(3, 2, 1, 0));
+    assert_eq!(first(&db, job).await.counts, counts(2, 2, 0, 0));
 }
 
 /// Nobody knows whether it is gone, so the user must hear of it.

@@ -245,7 +245,8 @@ async fn a_message_that_vanished_before_its_copy_is_no_fault() {
     fake.after_writes(3, |fake| fake.remove(OLD, INBOX, 10));
     ends(&db, &fake, job, JobStatus::Completed, None).await;
     assert_eq!(row(&db, job, INBOX).await, "9 9 0");
-    assert_eq!(mailbox(&db, job).await.counts.skipped, 1);
+    let counts = mailbox(&db, job).await.counts;
+    assert_eq!((counts.total, counts.migrated, counts.skipped), (9, 9, 0));
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use std::{
 };
 
 use clap::CommandFactory;
-use common::{DATE, Fakes, NEW, OLD, Output, TEST_KEY, cli, fakes, program, start};
+use common::{DATE, Fakes, NEW, OLD, Output, PASSWORD, TEST_KEY, cli, fakes, program, start};
 use emaigrator::{
     build::build,
     cli::{Cli, Exit},
@@ -1512,4 +1512,25 @@ async fn a_batch_of_the_browser_is_refused_before_a_secret_is_asked_for() {
         .await;
     let refused = cli(&fakes, &["resume", "--id", &id], &env).exits(7);
     assert!(refused.err.contains("deleted"), "{refused:?}");
+}
+
+/// The run is good: everything that the old mailbox still has is in the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_only_message_vanished_is_completed_with_0_of_0() {
+    let fakes = fakes().await;
+    fakes.mail(1..=1);
+    let open = "UID FETCH 101 (UID FLAGS BODY.PEEK[])";
+    let held = Fault::Delay(Duration::from_secs(5));
+    fakes.imap.fault(open, 1, held);
+    let running = start(&fakes, &["run"], &[]);
+    until(async || fakes.imap.commands().iter().any(|asked| asked == open)).await;
+    // The mailbox is empty from now on.
+    fakes.imap.add_user(OLD, PASSWORD);
+    let ran = running.end().exits(0);
+    let counts = "status=Completed migrated=0 skipped=0 failed=0 pending=0.\n";
+    assert!(ran.out.ends_with(counts), "{ran:?}");
+    let code = "select coalesce(error_code, '') from mailboxes";
+    assert_eq!(fakes.sql(code).await, "");
+    let row = "select status || ' ' || error_code from ledger";
+    assert_eq!(fakes.sql(row).await, "Skipped engine:source-gone");
 }
