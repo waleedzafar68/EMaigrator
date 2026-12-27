@@ -75,6 +75,7 @@ describe("AppShell", () => {
     expect(screen.queryByRole("link", { name: "Invite" })).not.toBeInTheDocument();
     await waitFor(() => expect(document.getElementById("open-m-second")).toBeInTheDocument());
     expect(document.getElementById("open-m-first")).not.toBeInTheDocument();
+    await waitFor(() => expect(streams).toHaveLength(2));
   });
 
   it("drops an answer that a later one has overtaken, also one of the page before", async () => {

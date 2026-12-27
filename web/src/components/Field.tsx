@@ -87,12 +87,12 @@ export function SelectField({ label, hint, options, ...select }: ComponentProps<
   );
 }
 
-export function AreaField({ label, hint, ...area }: ComponentProps<"textarea"> & Labels) {
-  const { id, aria, notes } = useLabels(area.name, hint);
+export function AreaField({ label, hint, isWrong, ...area }: ComponentProps<"textarea"> & Labels & { isWrong?: boolean }) {
+  const { id, aria, notes } = useLabels(area.name, hint, false, isWrong);
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-sm font-medium">{label}</label>
-      <textarea id={id} rows={3} spellCheck={false} {...aria} {...area} className={`${box} mono py-2`} />
+      <textarea id={id} rows={3} spellCheck={false} {...aria} {...area} className={cn(box, "mono py-2", isWrong && "border-destructive")} />
       {notes}
     </div>
   );
@@ -172,14 +172,18 @@ const focus = (element: HTMLElement | null) => element?.focus();
 /** Nothing in a closed part of the page can take the focus. */
 const reveal = (element: Element) => element.closest("details")?.setAttribute("open", "");
 
-/** Sends its fields. After a refusal the focus goes to the first wrong field, else to the message; and to a `notice`. */
+/** Sends its fields. The focus begins at the first one that has to be filled in. After a refusal it goes to the first wrong field, else to the message; and to a `notice`. */
 export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, button, onCancel, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
   const form = useRef<HTMLFormElement>(null);
   const send = useRef<HTMLButtonElement>(null);
   const [sent, setSent] = useState<string[]>([]);
 
-  useEffect(() => { if (!isStart) form.current?.querySelector<HTMLElement>("[role=status], input, textarea")?.focus(); }, [isStart]);
+  useEffect(() => {
+    if (isStart) return;
+    const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);
+    (find("[role=status], input:required, textarea:required") ?? find("input, textarea"))?.focus();
+  }, [isStart]);
   useEffect(() => {
     if (!error) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);

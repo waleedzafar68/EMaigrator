@@ -22,7 +22,11 @@ const missing = ({ connections }: Migration) => SIDES.filter((side) => connectio
 const isPasswordBatch = (job: Migration) => (job.isBatch || job.mailboxCount > 1) && hasOwnPasswords(job.connections.from);
 
 /** What a batch with a password for each mailbox asks for, as it was when its fields opened: a try that fails takes nothing away. */
-interface Asked { job: Migration; sides: ConnectionSide[]; others: MailboxProgress[] }
+interface Asked {
+  job: Migration; sides: ConnectionSide[]; others: MailboxProgress[];
+  /** No password of the source is stored any more. */
+  isAll: boolean;
+}
 
 export const REFUSED_BY: Partial<Record<string, ProviderId>> = { IMAP_AUTH_FAILED: "imap", GRAPH_SIGN_IN_REFUSED: "graph", GMAIL_ADDRESS_OR_KEY_REFUSED: "gmail" };
 
@@ -61,17 +65,19 @@ function secretsOf(connections: ConnectionView[]): string {
 }
 
 /** What stands above the fields: only what is gone is called gone. */
-function introOf(label: string, { job, others }: Asked): string {
+function introOf(label: string, { job, others, isAll }: Asked): string {
   const sides = missing(job);
   if (!others.length) return sides.length ? `${secretsOf(sides.map((side) => job.connections[side]!))} can no longer be used. Enter ${sides.length === 1 ? "it" : "them"} again to start.` : "";
   const gone = others.filter((box) => !box.hasSecret).length + (sides.includes("from") ? 1 : 0);
-  const isAll = gone >= job.mailboxCount;
+  // Without a field for each there is no other place for the reason.
+  const refused = others.length > MOST_FIELDS ? others.filter((box) => refusalOf(box, job)).length : 0;
   const names = [
     ...(gone ? [`the ${gone === 1 ? "password" : "passwords"}${isAll ? "" : ` of ${count(gone, "mailbox")}`}`] : []),
     ...(sides.includes("to") ? [`the ${SECRETS[job.connections.to!.provider] ?? "password of the destination"}`] : []),
   ].join(" and ");
   return `${label} opens ${job.mailboxCount === 1 ? "the mailbox" : `all ${count(job.mailboxCount, "mailbox")}`}${isAll ? ", so it needs every password again" : ""}. `
     + `Mail that is already there is not copied twice. You can use the CSV file of step 5 again. ${names ? `T${names.slice(1)} can no longer be used. ` : ""}`
+    + (refused ? `The mail server refused the sign-in of ${count(refused, "mailbox")}. Choose a CSV file with the right passwords${others.every((box) => box.hasSecret) ? ", or start without a file to use the stored ones again" : ""}. ` : "")
     + "The mailbox passwords are those of the old mailboxes.";
 }
 
@@ -123,8 +129,11 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
     const all = await getMailboxes(id);
     const { accountEmail } = now.connections.from!.settings;
     const others = all.filter((box) => !isSameAddress(accountEmail, box.source) && (!box.hasSecret || refusalOf(box, now)));
-    return { job: now, sides: sidesToAsk(now, all), others };
+    return { job: now, sides: sidesToAsk(now, all), others, isAll: missing(now).includes("from") && !all.some((box) => box.hasSecret) };
   }
+
+  /** The fields that stay on the page keep their text, and every other one is empty when it comes back. */
+  const keep = (names: string[]) => setFilled((last) => Object.fromEntries(names.map((name) => [name, last[name] ?? false])));
 
   /** With the fields for `all`, or for the secrets of the connections. */
   function ask(all: Asked | null) {
@@ -162,9 +171,18 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
       await putScope(id, file ? csvForm(file, scope) : scope);
     }
     for (const side of sides) if (secrets[side]) await putSecret(side, connections[side]!, secrets[side]);
-    await start().catch((refused: unknown) => {
-      throw !isUntested(refused) ? refused : new ApiError(409, file
-        ? "The CSV file has no password for at least one mailbox. Add a row for each mailbox of this migration, then choose the file again."
+    await start().catch(async (refused: unknown) => {
+      if (!isUntested(refused)) throw refused;
+      const all = await readAll(await getMigration(id));
+      const sides = missing(all.job);
+      const isPair = all.others.some((box) => !box.hasSecret);
+      if (!sides.length && !isPair) throw refused;
+      onAnswer(all.job);
+      setAsked(all);
+      keep([...all.sides, ...all.others.map(passwordOf)]);
+      if (!all.others.length) setFile(null); // its field has gone
+      throw new ApiError(409, !isPair ? `${secretsOf(sides.map((side) => all.job.connections[side]!))} ${sides.length === 1 ? "is" : "are"} still missing.`
+        : file ? "The CSV file has no password for at least one mailbox. Add a row for each mailbox of this migration, then choose the file again."
         : "A password is still missing. Each mailbox of this migration needs one.");
     });
   }
@@ -189,7 +207,7 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
     } catch (refused) {
       if (isUntested(refused)) {
         onAnswer(await getMigration(id)); // with a field for each secret that is gone again
-        setFilled({});
+        keep(SIDES.filter((side) => refusalAt(side, job, mailboxes)));
       }
       throw refused;
     }
@@ -197,7 +215,7 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
 
   const isBatch = isPasswordBatch(job);
   const isOpen = sidesToAsk(job, mailboxes).length > 0 || (isBatch && mailboxes.some((box) => refusalOf(box, job)));
-  const all: Asked = asked ?? { job, sides: sidesToAsk(job, mailboxes), others: [] };
+  const all: Asked = asked ?? { job, sides: sidesToAsk(job, mailboxes), others: [], isAll: false };
   const { sides, others } = all;
   const onlyFile = others.length > MOST_FIELDS;
   const boxes = onlyFile ? [] : others;
@@ -234,7 +252,7 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
           if (event.detail > 1 || isStarting.current) return;
           if (isAsking) setIsAsking(false);
           else if (isOpen && !isBatch) ask(null);
-          else if (isOpen) void run(() => readAll(job), ask);
+          else if (isOpen) void run(async () => readAll(await getMigration(id)), (now) => { onAnswer(now.job); ask(now); });
           else void run(startNow, (refused) => (refused ? ask(refused.all) : opens()));
         }}
       >
@@ -307,13 +325,15 @@ function SecretField({ side, isMany, hasHint = true, connection, required, refus
 }) {
   const { provider } = connection;
   const label = labelOf(connection);
-  const hint = `For the ${side === "from" ? "old" : "new"} ${isMany ? "mailboxes" : "mailbox"}`;
-  if (provider === "gmail") return <AreaField name={side} label={label} hint={refusal ?? hint} rows={6} required={required} autoComplete="off" />;
-  const field = { name: side, label, type: "password", autoComplete: "new-password", required, isWrong: refusal !== undefined };
-  if (provider !== "graph") return <Field {...field} hint={refusal ?? (hasHint ? hint : undefined)} />;
+  const place = hasHint ? `For the ${side === "from" ? "old" : "new"} ${isMany ? "mailboxes" : "mailbox"}` : undefined;
+  const hint = refusal && place ? `${refusal} ${place}.` : refusal ?? place;
+  const isWrong = refusal !== undefined;
+  if (provider === "gmail") return <AreaField name={side} label={label} hint={hint} isWrong={isWrong} rows={6} required={required} autoComplete="off" />;
+  const field = { name: side, label, type: "password", autoComplete: "new-password", required, isWrong };
+  if (provider !== "graph") return <Field {...field} hint={hint} />;
   return (
     <div>
-      <Field {...field} hint={refusal ?? `${hint}. This is the secret that you entered when you set up the connection.`} />
+      <Field {...field} hint={refusal ? hint : `${place}. This is the secret that you entered when you set up the connection.`} />
       <HelpLink href={HELP.graph}>How to get a client secret</HelpLink>
     </div>
   );

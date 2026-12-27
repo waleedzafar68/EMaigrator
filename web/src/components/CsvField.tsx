@@ -1,4 +1,4 @@
-import { type Ref, useRef, useState } from "react";
+import { type Ref, useEffect, useRef, useState } from "react";
 import { Field } from "./Field";
 
 const columns = (hasPasswords: boolean) => ["source_mailbox", "destination_mailbox", ...(hasPasswords ? ["source_password"] : [])];
@@ -9,6 +9,7 @@ export function CsvField({ hasPasswords, hint, required = false, onFile, ref }: 
 }) {
   const [wrong, setWrong] = useState("");
   const latest = useRef(0);
+  useEffect(() => () => { latest.current++; }, []); // what is still being read when the field goes belongs to nobody
   const names = columns(hasPasswords);
 
   async function read(input: HTMLInputElement) {

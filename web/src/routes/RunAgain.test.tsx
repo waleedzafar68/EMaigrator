@@ -462,6 +462,7 @@ describe("RunAgain", () => {
     await press("Run again");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     expect(fields()).toBe(2);
+    expect(passwordOf("b")).toHaveFocus(); // and not the file, which nobody has to choose
     expect(screen.getByText(/can no longer be used/).textContent).toBe(
       "Run again opens all 3 mailboxes. Mail that is already there is not copied twice. You can use the CSV file of step 5 again. "
       + "The password of 1 mailbox and the client secret can no longer be used. The mailbox passwords are those of the old mailboxes.",
@@ -480,8 +481,9 @@ describe("RunAgain", () => {
       await press("Run again");
       expect(sent()).toEqual([]);
       expect(fields()).toBe(1);
-      expect(field(SOURCE)).toHaveAccessibleDescription(REASON);
-      expect(screen.getByText(REASON)).toHaveClass("text-error");
+      expect(field(SOURCE)).toHaveFocus();
+      expect(field(SOURCE)).toHaveAccessibleDescription(`${REASON} For the old mailbox.`);
+      expect(screen.getByText(`${REASON} For the old mailbox.`)).toHaveClass("text-error");
       expect(screen.queryByText(/can no longer be used/)).not.toBeInTheDocument();
       expect(button("Start")).not.toHaveAttribute("aria-disabled", "true");
       if (typed) await userEvent.type(field(SOURCE)!, typed);
@@ -525,16 +527,34 @@ describe("RunAgain", () => {
     const secret = { ...authFailed, code: "GRAPH_SIGN_IN_REFUSED", diagnosis: "Microsoft 365 refused the sign-in of the app." };
     const page = await openEnded({ ...deleted, status: "Failed" }, { "GET /mailboxes": () => json(200, [aMailbox({ status: "Failed", error: secret })]) });
     await press("Run again");
-    expect(field(DEST)).toHaveAccessibleDescription("Microsoft 365 refused the sign-in of the app. Enter the right client secret.");
+    expect(field(DEST)).toHaveAccessibleDescription("Microsoft 365 refused the sign-in of the app. Enter the right client secret. For the new mailbox.");
     expect(field(SOURCE)).toHaveAccessibleDescription("For the old mailbox");
     page.unmount();
-    // Nobody can know which of the two it was.
-    await openEnded({ ...ended, status: "Failed", connections: { from: workmail, to: { ...workmail, settings: { accountEmail: "new@example.org" } } } }, {
-      "GET /mailboxes": () => json(200, [aMailbox(refused)]),
-    });
+    // Nobody can know which of the two it was. Only the hint tells two fields for the same address apart.
+    await openEnded({ ...ended, status: "Failed", connections: { from: workmail, to: workmail } }, { "GET /mailboxes": () => json(200, [aMailbox(refused)]) });
     await press("Run again");
-    expect(fields()).toBe(2);
-    for (const box of [field(SOURCE), field("Password for new@example.org")]) expect(box).toHaveAccessibleDescription(/^One of the two sign-ins was refused\. /);
+    const [old, other] = screen.getAllByLabelText(SOURCE);
+    expect(old).toHaveAccessibleDescription(/^One of the two sign-ins was refused\. .* For the old mailbox\.$/);
+    expect(other).toHaveAccessibleDescription(/^One of the two sign-ins was refused\. .* For the new mailbox\.$/);
+  });
+
+  it("marks the refused key of Google like a refused password", async () => {
+    const key: ConnectionView = { ...m365, provider: "gmail", auth: "GmailServiceAccountDwd" };
+    const error = { ...authFailed, code: "GMAIL_ADDRESS_OR_KEY_REFUSED", diagnosis: "Google refused the key." };
+    await openEnded({ ...ended, status: "Failed", connections: { from: workmail, to: key } }, { "GET /mailboxes": () => json(200, [aMailbox({ status: "Failed", error })]) });
+    await press("Run again");
+    expect(field("Service account JSON")).toHaveClass("border-destructive");
+    expect(screen.getByText(/^Google refused the key\. Enter/)).toHaveClass("text-error");
+  });
+
+  it("does not say that every password is needed while one is stored", async () => {
+    // The account of the connection is not in the list.
+    const boxes = [gone, { hasSecret: true }].map((more, i) => aMailbox({ id: `m${i}`, source: `${"bc"[i]}@example.com`, status: "Completed", ...more }));
+    await openEnded({ ...batch, mailboxCount: 2, connections: { from, to: m365 } }, { "GET /mailboxes": () => json(200, boxes) });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    expect(screen.getByText(/can no longer be used/)).toHaveTextContent(/^Run again opens all 2 mailboxes\. .* The passwords of 2 mailboxes can no longer be used\./);
+    expect(passwordOf("c")).not.toBeInTheDocument();
   });
 
   it("speaks of the mailbox when the list has only one", async () => {
@@ -569,6 +589,27 @@ describe("RunAgain", () => {
     expect(button("Start")).toHaveAccessibleDescription(/ Choose the CSV file to start\.$/);
   });
 
+  it("says that more than 200 mailboxes were refused, and can start with their stored passwords", async () => {
+    const REFUSED = "The mail server refused the sign-in of 201 mailboxes. Choose a CSV file with the right passwords";
+    for (const isOneGone of [false, true]) {
+      const boxes = Array.from({ length: 202 }, (_, n) => aMailbox({ id: `m${n}`, source: `u${n}@example.com`, hasSecret: n > 0 || !isOneGone, ...(n ? refused : {}) }));
+      const { sent, step, unmount } = await openEnded({ ...batch, mailboxCount: 202, connections: { from: workmail, to: m365 } }, { "GET /mailboxes": () => json(200, boxes) });
+      await press("Run again");
+      await waitFor(() => expect(screen.getByLabelText("CSV file")).toBeInTheDocument());
+      const text = screen.getByText(/^Run again opens/).textContent;
+      if (isOneGone) {
+        expect(text).toContain(`${REFUSED}. The mailbox`);
+        expect(button("Start")).toHaveAttribute("aria-disabled", "true");
+      } else {
+        expect(text).toContain(`${REFUSED}, or start without a file to use the stored ones again. The mailbox`);
+        await press("Start");
+        await waitFor(() => expect(step()).toBe("run"));
+        expect(sent()).toEqual([["POST /rerun", undefined]]);
+      }
+      unmount();
+    }
+  });
+
   it("stays closed when the mailboxes cannot be read", async () => {
     let isFirst = true;
     const boxes = three["GET /mailboxes"];
@@ -601,6 +642,81 @@ describe("RunAgain", () => {
     expect(sent().map(([call]) => call)).toEqual(["POST /rerun", "PUT /scope", "PUT /connection/from", "PUT /connection/to", "POST /rerun"]);
   });
 
+  it("reads the job anew when its fields open, because a secret can be gone since the page was read", async () => {
+    const page = await openEnded({ ...batch, status: "Partial", connections: { from: workmail, to: m365 } }, stored(gone, refused));
+    page.save({ connections: { from, to } });
+    await press("Run again");
+    await waitFor(() => expect(fields()).toBe(4));
+    expect(page.sent()).toEqual([]);
+  });
+
+  it("gives a secret that goes while the fields are open its field at once, and keeps what was typed", async () => {
+    let boxes = stored(gone, refused);
+    let tries = 0;
+    const { sent, step } = await openEnded({ ...batch, status: "Partial", connections: { from: workmail, to } }, {
+      ...taken,
+      "GET /mailboxes": (save) => boxes!["GET /mailboxes"](save),
+      "PUT /scope": (save) => { boxes = stored({}, refused); return save({}); },
+      "POST /rerun": (save) => {
+        if (++tries > 1) return save({ status: "Running" });
+        save({ connections: { from, to: m365 } });
+        return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.");
+      },
+    });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    expect(field(SOURCE)).not.toBeInTheDocument();
+    for (const user of ["b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The password is still missing.");
+    expect(field(SOURCE)).toHaveValue("");
+    expect(passwordOf("c")).toHaveValue("pw-c");
+    for (const taken of [passwordOf("b"), field(DEST)]) expect(taken).not.toBeInTheDocument();
+    expect(button("Start")).toHaveAccessibleDescription(`Run again Still empty: ${SOURCE}.`);
+    await userEvent.type(field(SOURCE)!, "pw-alice");
+    await press("Start");
+    await waitFor(() => expect(step()).toBe("run"));
+    expect(sent().slice(3)).toEqual([["PUT /scope", { ...scope, pairs: [pair("c")] }], ["PUT /connection/from", bodyOf(from, "pw-alice")], ["POST /rerun", undefined]]);
+  });
+
+  it("forgets the file when its field goes", async () => {
+    let boxes = stored(gone, gone);
+    let isSaved = false;
+    const { sent } = await openEnded({ ...batch, connections: { from: workmail, to: m365 } }, {
+      ...taken,
+      "GET /mailboxes": (save) => boxes!["GET /mailboxes"](save),
+      "PUT /scope": (save) => { boxes = stored({}, {}); isSaved = true; return save({}); },
+      "POST /rerun": (save) => { if (isSaved) save({ connections: { from: workmail, to } }); return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first."); },
+    });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    await userEvent.upload(screen.getByLabelText("CSV file"), new File(["x"], "pairs.csv", { type: "text/csv" }));
+    await waitFor(() => expect(passwordOf("b")).not.toBeVisible());
+    await press("Start");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The client secret is still missing.");
+    expect(screen.queryByLabelText("CSV file")).not.toBeInTheDocument();
+    const before = sent().length;
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(sent()).toHaveLength(before + 2));
+    expect(sent().slice(before).map(([call]) => call)).toEqual(["PUT /connection/to", "POST /rerun"]);
+  });
+
+  it("does not call a field empty that still shows its text", async () => {
+    const { sent } = await openEnded({ ...ended, status: "Failed" }, {
+      "GET /mailboxes": () => json(200, [aMailbox(refused)]),
+      "POST /rerun": (save) => { save({ connections: { from, to } }); return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first."); },
+    });
+    await press("Run again");
+    await userEvent.type(field(SOURCE)!, "pw-new");
+    await press("Start");
+    await waitFor(() => expect(field(DEST)).toHaveValue(""));
+    expect(field(SOURCE)).toHaveValue("pw-new");
+    expect(button("Start")).toHaveAccessibleDescription(`Run again 1 of 2 fields is empty. Next: ${DEST}.`);
+    expect(sent()).toHaveLength(2);
+  });
+
   it("says where a password is missing: in the file or in the fields", async () => {
     await openEnded({ ...batch, connections: { from, to: m365 } }, { ...taken, "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.") });
     await press("Run again");
@@ -608,6 +724,8 @@ describe("RunAgain", () => {
     for (const user of ["alice", "b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
     await press("Start");
     expect(await screen.findByRole("alert")).toHaveTextContent("A password is still missing. Each mailbox of this migration needs one.");
+    expect(passwordOf("b")).toHaveValue("pw-b");
+    expect(button("Start")).not.toHaveAttribute("aria-disabled", "true"); // no field is empty
     await userEvent.upload(screen.getByLabelText("CSV file"), new File(["x"], "pairs.csv", { type: "text/csv" }));
     await waitFor(() => expect(passwordOf("b")).not.toBeVisible());
     await press("Start");
