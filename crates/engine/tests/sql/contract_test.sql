@@ -45,9 +45,14 @@ update credentials set sealed = '\x02' where mailbox_id = :M2;
 
 -- the end of a scan: a code for each pair that failed
 update mailboxes set error_code = 'imap:old' where id = :M1;
-execute note_mailbox_errors(:J, array[:M1, :M2]::uuid[], array[null, 'imap:auth-failed']);
+begin; update jobs set status = 'PreFlight', preflight_no = 2;
+execute note_mailbox_errors(:J, array[:M1, :M2]::uuid[], array[null, 'imap:auth-failed'], 1);
+select pg_temp.ok(:ROW_COUNT = 0, 'a scan that is out of date notes nothing');
+execute note_mailbox_errors(:J, array[:M1, :M2]::uuid[], array[null, 'imap:auth-failed'], 2);
 select pg_temp.ok((select error_code is null from mailboxes where id = :M1) and (select error_code = 'imap:auth-failed' from mailboxes where id = :M2), 'a scan notes the error of one mailbox and clears the one of the other');
-update mailboxes set error_code = null;
+execute forget_errors(:J);
+select pg_temp.ok((select count(*) = 0 from mailboxes where error_code is not null), 'the next scan begins without the old errors');
+rollback; update mailboxes set error_code = null;
 
 -- start: only from an allowed status
 begin; execute start_run(:J, 'migrate', '{Draft}'); rollback;

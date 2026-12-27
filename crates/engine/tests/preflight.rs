@@ -1171,6 +1171,114 @@ async fn a_dead_server_ends_a_long_scan_early() {
     assert!((60..=144).contains(&asked), "{asked}");
 }
 
+/// One pair after the other, so that their order is known.
+async fn scan_in_turn(db: &Db, fake: &Arc<Fake>, job: Uuid) -> Job {
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let settings = EngineSettings {
+        max_mailboxes: 1,
+        ..EngineSettings::default()
+    };
+    let running = start(engine_on(&db.store, fake, settings, FAST));
+    let found = ended(db, job).await;
+    running.stop().await;
+    found
+}
+
+#[tokio::test]
+async fn a_dead_server_does_not_rename_what_the_scan_found_before() {
+    let (db, fake) = (db().await, Fake::new());
+    let all = many(9);
+    let pairs: Vec<_> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    fake.put(pairs[0].0, &["Inbox"], vec![msg(1)]);
+    let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+    fake.fail(&format!("source {}", pairs[1].0), 1000, wrong);
+    for (source, _) in &pairs[2..] {
+        let dead = failing(ErrorClass::Unavailable, "imap:unavailable");
+        fake.fail(&format!("source {source}"), 1000, dead);
+    }
+    let job = ready(&db, &pairs).await;
+    let found = scan_in_turn(&db, &fake, job).await;
+    assert_eq!(code(&found), Some("imap:unavailable"));
+    let away = Some("imap:unavailable".to_owned());
+    let mut named = vec![None, Some("imap:auth-failed".to_owned())];
+    named.resize(9, away);
+    assert_eq!(errors(&db, job).await, named);
+}
+
+/// The limit of a mailbox comes at once and is its own: it says nothing about the server.
+#[tokio::test]
+async fn mailboxes_at_their_limit_do_not_end_the_scan() {
+    let (db, fake) = (db().await, Fake::new());
+    let all = many(7);
+    let pairs: Vec<_> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    for (source, _) in &pairs[..6] {
+        let full = failing(ErrorClass::Unavailable, "imap:limit");
+        fake.fail(&format!("source {source}"), 1000, full);
+    }
+    let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+    fake.fail(&format!("source {}", pairs[6].0), 1000, wrong);
+    let job = ready(&db, &pairs).await;
+    scan_in_turn(&db, &fake, job).await;
+    let mut named = vec![Some("imap:limit".to_owned()); 6];
+    named.push(Some("imap:auth-failed".to_owned()));
+    assert_eq!(errors(&db, job).await, named);
+}
+
+/// A provider can lock an account after some wrong passwords.
+#[tokio::test]
+async fn a_refused_password_is_sent_once_in_each_scan() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(C.0, &["Inbox"], vec![msg(1)]);
+    let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+    let full = failing(ErrorClass::Unavailable, "imap:limit");
+    fake.fail(&format!("source {}", A.0), 1000, wrong);
+    fake.fail(&format!("source {}", B.0), 1000, full);
+    let job = ready(&db, &[A, B, C]).await;
+    let asked = || [A, B, C].map(|(source, _)| called(&fake, &format!("source {source}")));
+    let named = ["imap:auth-failed", "imap:limit"].map(|code| Some(code.to_owned()));
+    let named = [named[0].clone(), named[1].clone(), None];
+    let found = scan_in_turn(&db, &fake, job).await;
+    assert_eq!(code(&found), Some("imap:limit"));
+    assert_eq!(items(&db, job).await, "dead 3");
+    assert_eq!(asked(), [1, 3, 3]);
+    assert_eq!(errors(&db, job).await, named);
+    // Somebody presses "Scan again": the password may be good now.
+    scan_in_turn(&db, &fake, job).await;
+    assert_eq!(asked(), [2, 6, 6]);
+    assert_eq!(errors(&db, job).await, named);
+}
+
+/// The scan was started anew while an older one was on its way.
+#[tokio::test]
+async fn a_late_try_of_an_old_scan_refuses_nobody() {
+    let (db, fake) = (db().await, Fake::new());
+    let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+    let full = failing(ErrorClass::Unavailable, "imap:limit");
+    fake.fail(&format!("source {}", A.0), 1, wrong);
+    let last = format!("source {}", B.0);
+    fake.fail(&last, 1, full);
+    let block = fake.block(&last);
+    let job = ready(&db, &[A, B]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    // No look at the job comes before the answer, and no second try.
+    let timing = Timing {
+        poll: Duration::from_secs(60),
+        unit_waits: [Duration::from_secs(60); 4],
+        ..FAST
+    };
+    let settings = EngineSettings::default();
+    let running = start(engine_on(&db.store, &fake, settings, timing));
+    block.reached().await;
+    change(&db, job, "update jobs set preflight_no = 2 where id = $1").await;
+    drop(block);
+    until("the end of the try", async || {
+        items(&db, job).await == "ready 1"
+    })
+    .await;
+    running.stop().await;
+    assert_eq!(errors(&db, job).await, [None, None]);
+}
+
 /// Five that are away are a dead server only when nothing else comes between them.
 #[tokio::test]
 async fn mailboxes_that_are_away_here_and_there_do_not_end_the_scan() {
@@ -1286,6 +1394,8 @@ async fn passing_faults_cost_no_attempt() {
     let sign_in = format!("source {OLD}");
     fake.fail(&sign_in, 1, transient.clone());
     fake.fail("list_folders", 1, transient.clone());
+    fake.fail(&format!("destination {}", A.1), 1, transient.clone());
+    fake.fail("list_folders at the destination", 1, transient.clone());
     // It breaks after one message, so a folder that does not start from zero counts 3.
     fake.fail("list_messages Inbox before 2", 1, transient.clone());
     fake.fail("list_messages Sent", 1, transient);

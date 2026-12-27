@@ -395,6 +395,9 @@ impl Store {
         sqlx::query_file!("src/sql/start_preflight.sql", job)
             .fetch_one(&mut *tx)
             .await?;
+        sqlx::query_file!("src/sql/forget_errors.sql", job)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query_file!("src/sql/enqueue_preflight.sql", job)
             .execute(&mut *tx)
             .await?;

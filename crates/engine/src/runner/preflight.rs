@@ -35,6 +35,9 @@ const ESTIMATED_SIZE: u64 = 75_000;
 /// only some mailboxes of it. Each one waits minutes, so a scan of hundreds stops there.
 const AWAY: usize = 5;
 
+/// The limit of one mailbox. It comes at once and says nothing about the server.
+const LIMIT: &str = "imap:limit";
+
 /// Any database error: the scan is tried again.
 fn database(error: impl Into<StoreError>) -> MailError {
     let error = error.into();
@@ -148,17 +151,31 @@ impl Engine {
         if !held {
             return Ok(());
         }
+        // What a refused mailbox said holds for the next try too: its password is not sent again.
+        let (ids, codes): (Vec<_>, Vec<_>) = scanned
+            .errors
+            .iter()
+            .map(|(id, error)| {
+                let is_noted =
+                    |e: &&MailError| result.is_some() || matches!(e.class, ErrorClass::Fatal);
+                let noted = error.as_ref().filter(is_noted);
+                (*id, noted.map(|error| error.code.as_str().to_owned()))
+            })
+            .unzip();
+        sqlx::query_file!(
+            "src/sql/note_mailbox_errors.sql",
+            job,
+            &ids,
+            &codes as _,
+            lease.run_no
+        )
+        .execute(&mut *tx)
+        .await?;
         // `false` also when the scan is out of date: cancelled, or started anew.
         let stored = match result {
             Some(result) => control::finish_preflight(&mut tx, job, lease.run_no, result).await?,
             None => false,
         };
-        if stored {
-            let (ids, codes): (Vec<_>, Vec<_>) = scanned.errors.iter().cloned().unzip();
-            sqlx::query_file!("src/sql/note_mailbox_errors.sql", job, &ids, &codes as _)
-                .execute(&mut *tx)
-                .await?;
-        }
         ring(&mut tx, "em_events", &job.to_string()).await?;
         tx.commit().await?;
         if let Some(Err(code)) = result
@@ -174,8 +191,8 @@ impl Engine {
 pub(super) struct Scanned {
     /// The error is that of the first pair that was away, because then the scan is tried again. Else of the first failed one.
     plan: Result<Plan, MailError>,
-    /// The code of each mailbox of the job. `None`: nothing is known against it.
-    errors: Vec<(Uuid, Option<String>)>,
+    /// The error of each mailbox of the job. `None`: nothing is known against it.
+    errors: Vec<(Uuid, Option<MailError>)>,
 }
 
 /// Reads every mailbox of the job and says what a run would do. Writes nothing.
@@ -199,10 +216,19 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
     let mailboxes = store.mailboxes(Access::System, lease.job);
     let mailboxes = engine.in_lease(mailboxes).await.map_err(database)?;
     let limits = &destination_limits(to);
+    let is_away = |error: &MailError| matches!(error.class, ErrorClass::Unavailable);
     let mut errors: Vec<_> = mailboxes.iter().map(|mailbox| (mailbox.id, None)).collect();
-    let pairs = (0..)
-        .zip(mailboxes)
-        .map(|(at, mailbox)| async move { (at, scan_mailbox(engine, job, limits, mailbox).await) });
+    let pairs = (0..).zip(mailboxes).map(|(at, mut mailbox)| async move {
+        // An earlier try of this scan has noted it.
+        let found = match mailbox.error_code.take() {
+            Some(code) => Err(MailError {
+                class: ErrorClass::Fatal,
+                code,
+            }),
+            None => scan_mailbox(engine, job, limits, mailbox).await,
+        };
+        (at, found)
+    });
     let mut pairs = stream::iter(pairs).buffer_unordered(engine.settings.max_mailboxes);
     let (mut scanned, mut failed) = (BTreeMap::new(), BTreeMap::new());
     // The last code of `Unavailable`, and how many pairs in a row ended with it.
@@ -217,28 +243,28 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
             Err(error) => error,
         };
         // The job gets one code only: this line says which pair it was.
-        let (id, note): &mut (Uuid, Option<String>) = &mut errors[at];
+        let (id, note): &mut (Uuid, Option<MailError>) = &mut errors[at];
         let (job, code) = (lease.job, &error.code);
         tracing::warn!(%job, mailbox = %id, %code, "the scan of a mailbox failed");
-        *note = Some(code.as_str().to_owned());
-        let last = matches!(error.class, ErrorClass::Unavailable).then(|| error.code.clone());
+        *note = Some(error.clone());
+        let is_server = is_away(&error) && code.as_str() != LIMIT;
+        let last = is_server.then(|| error.code.clone());
         away = match last {
             Some(code) if away.0.as_ref() == Some(&code) => (Some(code), away.1 + 1),
             last => (last, 1),
         };
-        failed.insert(at, error);
+        failed.insert(at, error.clone());
         if let (Some(code), AWAY) = &away {
             tracing::warn!(%job, %code, "a scan stops: the server is away");
             // Nobody looked at the others, so none of them counts as good.
             for (at, (_, note)) in errors.iter_mut().enumerate() {
                 if !scanned.contains_key(&at) && note.is_none() {
-                    *note = Some(code.as_str().to_owned());
+                    *note = Some(error.clone());
                 }
             }
             break;
         }
     }
-    let is_away = |error: &MailError| matches!(error.class, ErrorClass::Unavailable);
     let first = failed.values().find(|error| is_away(error));
     let plan = match first.or_else(|| failed.values().next()) {
         Some(first) => Err(first.clone()),

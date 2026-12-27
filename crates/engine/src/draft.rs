@@ -204,6 +204,9 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(checked)?;
+            sqlx::query_file!("src/sql/forget_errors.sql", job)
+                .execute(&mut *tx)
+                .await?;
         }
         if let Some(sealed) = sealed {
             put_credential(&mut tx, job, side, None, sealed).await?;

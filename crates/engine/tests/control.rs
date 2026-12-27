@@ -1337,6 +1337,26 @@ async fn the_password_typed_last_wins() {
     assert_eq!(renew(both).await, "field 2");
 }
 
+/// What the last scan said was about the old connection.
+#[tokio::test]
+async fn a_new_connection_forgets_the_errors_of_the_mailboxes() {
+    let db = db().await;
+    let job = ready(&db, &[A, B]).await;
+    let refused = "update mailboxes set error_code = 'imap:auth-failed'";
+    let named = "select count(*)::text from mailboxes where error_code is not null";
+    for connection in [imap(A.0), graph()] {
+        assert_eq!(sql(&db, refused).await, 2);
+        // Saved without a change: the error is still true.
+        let mut same = connection.clone();
+        same.secret = None;
+        db.store.set_connection(db.me, job, same).await.unwrap();
+        assert_eq!(ask(&db, named).await, "2");
+        let saved = db.store.set_connection(db.me, job, connection).await;
+        saved.unwrap();
+        assert_eq!(ask(&db, named).await, "0");
+    }
+}
+
 /// A save of the scope is no new password: the 30 days of the old one go on.
 #[tokio::test]
 async fn a_kept_password_keeps_its_date() {
