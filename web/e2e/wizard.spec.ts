@@ -1,7 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 import {
-  ALICE, BOB, CLIENT, connectDestination, connectSource, exclude, expectCopied, expectPlan, goOn, heading, held, openResults, plan, server,
-  TENANT, test,
+  ALICE, BOB, CLIENT, connectDestination, connectSource, EMPTY, exclude, expectCopied, expectPlan, goOn, heading, held, openResults, plan,
+  server, TENANT, test,
 } from "./support";
 
 const start = (page: Page) => page.getByRole("button", { name: "Start migration" }).click();
@@ -11,8 +11,7 @@ test("g100_the_shipped_build_scans_and_copies_in_a_browser", async ({ page }, { 
   await plan(page, ALICE, mailbox);
   await start(page);
   await expectCopied(page, 12);
-  const empty = { "Sent Items": 0, Drafts: 0, "Deleted Items": 0, "Junk Email": 0, Outbox: 0 };
-  expect(await held(mailbox)).toEqual({ Inbox: 10, Projects: 2, ...empty });
+  expect(await held(mailbox)).toEqual({ ...EMPTY, Inbox: 10, Projects: 2 });
 
   const [, id] = /\/migrations\/([^/]+)\/run$/.exec(page.url())!;
   const job = await page.evaluate(async (id) => (await fetch(`/api/v1/migrations/${id}`)).json(), id);

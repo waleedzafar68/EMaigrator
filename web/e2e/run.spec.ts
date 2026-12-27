@@ -1,5 +1,5 @@
 import { expect, type Page } from "@playwright/test";
-import { BOB, expectCopied, heading, held, openResults, plan, test } from "./support";
+import { BOB, EMPTY, expectCopied, heading, held, openResults, plan, test } from "./support";
 
 /** The copy of Bob's 60 messages, which takes at least 12 s. */
 async function run(page: Page, mailbox: string) {
@@ -8,12 +8,13 @@ async function run(page: Page, mailbox: string) {
   await expect(heading(page, "Copying your mail")).toBeVisible();
 }
 
+/** How many of the 60 messages the page shows as done. */
+const shown = async (page: Page) => parseInt(await page.getByText(/^\d+ of 60 messages$/).filter({ visible: true }).innerText());
+
 /** The page shows more and more messages, so it hears from the server. */
 async function moves(page: Page, timeout?: number) {
-  const far = page.getByText(/^\d+ of 60 messages$/).filter({ visible: true });
-  const done = async () => parseInt(await far.innerText());
-  const before = await done();
-  await expect.poll(done, { timeout, intervals: [100] }).toBeGreaterThan(before);
+  const before = await shown(page);
+  await expect.poll(() => shown(page), { timeout, intervals: [100] }).toBeGreaterThan(before);
 }
 
 test("a_lost_connection_heals", async ({ page, context }, { repeatEachIndex }) => {
@@ -27,18 +28,28 @@ test("a_lost_connection_heals", async ({ page, context }, { repeatEachIndex }) =
   // Not the hidden one for screen readers.
   const notice = page.locator("p:not([role])", { hasText: "This page lost its connection to EMaigrator" });
   await expect(notice).toBeVisible();
+  const before = await shown(page);
+  await expect.poll(() => shown(second), { intervals: [100] }).toBeGreaterThan(before);
   // The other tab pauses, so the copy is not over when the next poll, up to 10 s later, tells this one.
   await second.getByRole("button", { name: "Pause" }).click();
   await expect(heading(page, "Copy paused")).toBeVisible({ timeout: 15_000 });
+  // The poll brings the numbers too. A message that ended just after it comes with the next one.
+  await expect.poll(async () => (await shown(page)) - (await shown(second)), { timeout: 15_000 }).toBe(0);
+  expect(await shown(page)).toBeGreaterThan(before);
   await expect(notice).toBeVisible();
 
   await page.unroute(events);
   await expect(notice).toBeHidden();
+  const streams: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/events") streams.push(request.url());
+  });
   await page.getByRole("button", { name: "Resume" }).click();
   // The answer to Resume is here, which can bring a number of its own.
   await expect(page.getByRole("button", { name: "Pause" })).toBeVisible();
   await moves(page, 5_000); // sooner than by polling
   await expectCopied(page, 60);
+  expect(streams).toEqual([]); // one stream until the end, not a new one again and again
 });
 
 test("pause_shows_in_a_second_tab", async ({ page, context }, { repeatEachIndex }) => {
@@ -66,7 +77,7 @@ test("pause_shows_in_a_second_tab", async ({ page, context }, { repeatEachIndex 
   await page.getByRole("button", { name: "Resume" }).click();
   await expect(heading(second, "Copying your mail")).toBeVisible();
   await expectCopied(page, 60);
-  expect((await held(mailbox)).Inbox).toBe(60);
+  expect(await held(mailbox)).toEqual({ ...EMPTY, Inbox: 60 });
   await expectCopied(second, 60);
 });
 

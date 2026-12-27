@@ -136,6 +136,9 @@ export async function openResults(page: Page, follow: () => Promise<void>) {
   await expect(page.locator("main").getByRole("heading", { level: 2 }).first()).toBeVisible();
 }
 
+/** What `held` tells of a new mailbox. */
+export const EMPTY = { Inbox: 0, "Sent Items": 0, Drafts: 0, "Deleted Items": 0, "Junk Email": 0, Outbox: 0 };
+
 /** The folders of a mailbox at the fake Microsoft 365, each with its number of messages. */
 export async function held(mailbox: string): Promise<Record<string, number>> {
   const { graphUrl } = server();
