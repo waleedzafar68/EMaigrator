@@ -171,7 +171,7 @@ impl Desk {
         let ([copied, already, failed], url) = (counts, &self.app.url);
         let end = match status {
             "Complete" => "is complete",
-            "Needs your decision" => "needs your decision",
+            "Needs your attention" => "needs your attention",
             "Nothing was copied" => "copied nothing",
             "Failed" => "failed",
             _ => "was cancelled",
@@ -313,13 +313,13 @@ async fn api_new_2_counts_are_for_the_whole_job() {
     let (_, subject, text) = read(&server.mails()[0]);
     assert_eq!(
         subject,
-        "Your IMAP → Microsoft 365 migration needs your decision"
+        "Your IMAP → Microsoft 365 migration needs your attention"
     );
     let expected = desk.text(
         job,
         "IMAP",
         "Microsoft 365",
-        "Needs your decision",
+        "Needs your attention",
         [8, 2, 3],
     );
     assert_eq!(text, expected);
@@ -365,7 +365,7 @@ async fn new_mail_at_the_source_has_its_line() {
     let (_, subject, text) = read(&server.mails()[0]);
     assert_eq!(
         subject,
-        "Your IMAP → Microsoft 365 migration needs your decision"
+        "Your IMAP → Microsoft 365 migration needs your attention"
     );
     let rule = explain(&ErrorCode::new("engine:source-changed")).unwrap();
     let line = format!("Failed: 0\n{} {}\n\n", rule.diagnosis, rule.suggestion);
@@ -379,7 +379,7 @@ async fn new_mail_at_the_source_has_its_line() {
         job,
         "IMAP",
         "Microsoft 365",
-        "Needs your decision",
+        "Needs your attention",
         [9, 2, 0],
     );
     assert_eq!(text, expected.replace("Failed: 0\n\n", &of_three));
@@ -402,7 +402,7 @@ async fn new_mail_at_the_source_has_its_line() {
             other,
             "IMAP",
             "Microsoft 365",
-            "Needs your decision",
+            "Needs your attention",
             [1, 0, 0],
         );
         assert_eq!(

@@ -5,7 +5,7 @@ import { statusBar, StatusChip } from "./StatusChip";
 
 const WORDS: Record<JobStatus | MailboxStatus, string> = {
   Draft: "Draft", PreFlight: "Scanning", AwaitingApproval: "Needs your approval", Running: "Copying", Paused: "Paused",
-  Completed: "Complete", Partial: "Needs your decision", Failed: "Failed", Cancelled: "Cancelled", Pending: "Not started",
+  Completed: "Complete", Partial: "Needs your attention", Failed: "Failed", Cancelled: "Cancelled", Pending: "Not started",
 };
 
 describe("StatusChip", () => {

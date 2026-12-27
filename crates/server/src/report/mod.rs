@@ -16,7 +16,7 @@ fn status(run: &RunResult) -> &'static str {
     match run.job.status {
         JobStatus::Completed if run.is_empty() => "Nothing was copied",
         JobStatus::Completed if run.results.matched == Some(true) => "Complete",
-        JobStatus::Completed | JobStatus::Partial => "Needs your decision",
+        JobStatus::Completed | JobStatus::Partial => "Needs your attention",
         JobStatus::Cancelled => "Cancelled",
         // No other status has a report.
         _ => "Failed",
@@ -356,10 +356,10 @@ mod tests {
     fn each_end_has_the_words_of_the_page() {
         for (end, matched, word) in [
             (JobStatus::Completed, Some(true), "Complete"),
-            (JobStatus::Completed, Some(false), "Needs your decision"),
-            (JobStatus::Completed, None, "Needs your decision"),
-            (JobStatus::Partial, Some(false), "Needs your decision"),
-            (JobStatus::Partial, None, "Needs your decision"),
+            (JobStatus::Completed, Some(false), "Needs your attention"),
+            (JobStatus::Completed, None, "Needs your attention"),
+            (JobStatus::Partial, Some(false), "Needs your attention"),
+            (JobStatus::Partial, None, "Needs your attention"),
             (JobStatus::Failed, None, "Failed"),
             (JobStatus::Cancelled, None, "Cancelled"),
         ] {

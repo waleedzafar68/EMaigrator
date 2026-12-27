@@ -1466,7 +1466,7 @@ mod tests {
             "Dates: all",
             "Folders left out: none",
             "Mail only. Contacts, calendars and mail rules are not part of it.",
-            "Status in the program: Needs your decision. Run: 1 of this migration (Copy).",
+            "Status in the program: Needs your attention. Run: 1 of this migration (Copy).",
             "Started: 27 December 2026 at 04:53 UTC. Finished: 27 December 2026 at 05:06 UTC.",
             "What the migration did",
         ];

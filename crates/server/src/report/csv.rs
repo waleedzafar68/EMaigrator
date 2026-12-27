@@ -352,7 +352,7 @@ mod tests {
                 "Dates,all",
                 "Folders left out,none",
                 ",\"Mail only. Contacts, calendars and mail rules are not part of it.\"",
-                "Status in the program,Needs your decision",
+                "Status in the program,Needs your attention",
                 "Run,1 of this migration (Copy)",
                 "Started (UTC),2026-12-27 04:53",
                 "Finished (UTC),2026-12-27 05:06",

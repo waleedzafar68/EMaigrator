@@ -910,7 +910,7 @@ async fn a_mail_says_how_many_mailboxes_are_not_finished() {
         (
             two,
             false,
-            ("Needs your decision", "needs your decision"),
+            ("Needs your attention", "needs your attention"),
             "1 of 2",
             1,
         ),

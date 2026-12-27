@@ -12,7 +12,7 @@ const MAP: Record<Status, { text: string; Icon: LucideIcon; cls: string; bar: st
   Running: { text: "Copying", Icon: Play, cls: "text-accent", bar: "bg-accent" },
   Paused: { text: "Paused", Icon: Pause, cls: "text-idle", bar: "bg-idle" },
   Completed: { text: "Complete", Icon: Check, cls: "text-success", bar: "bg-success" },
-  Partial: { text: "Needs your decision", Icon: AlertTriangle, cls: "text-warning", bar: "bg-warning" },
+  Partial: { text: "Needs your attention", Icon: AlertTriangle, cls: "text-warning", bar: "bg-warning" },
   Failed: { text: "Failed", Icon: X, cls: "text-error", bar: "bg-error" },
   Cancelled: { text: "Cancelled", Icon: Ban, cls: "text-idle", bar: "bg-idle" },
 };

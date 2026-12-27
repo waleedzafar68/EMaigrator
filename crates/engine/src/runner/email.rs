@@ -97,7 +97,7 @@ impl Engine {
             }
             JobStatus::Completed if !changed => ("Complete", "is complete"),
             JobStatus::Completed | JobStatus::Partial => {
-                ("Needs your decision", "needs your decision")
+                ("Needs your attention", "needs your attention")
             }
             JobStatus::Failed => ("Failed", "failed"),
             JobStatus::Cancelled => ("Cancelled", "was cancelled"),

@@ -160,7 +160,7 @@ function Page({ first }: { first: Migration }) {
         <div>
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <h2 ref={title} tabIndex={-1} className="text-[length:var(--fs-h1)] font-semibold outline-none!">{heading}</h2>
-            {isShort || isUnknown ? null : <StatusChip status={job.status} mode={job.mode} cancelling={job.cancelling} />}
+            {isNone || isUnknown ? null : <StatusChip status={shown.status} mode={job.mode} cancelling={job.cancelling} />}
           </div>
           <div className="mt-1 text-sm text-fg-muted [overflow-wrap:anywhere]">
             <ProviderRoute from={job.from} to={job.to} />

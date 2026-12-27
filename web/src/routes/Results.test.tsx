@@ -788,7 +788,8 @@ describe("Results", () => {
     const first = await openResults({ boxes: [{ ...done, error: changed }], results: { matched: false } });
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(SHORT);
     expect(chip("Complete")).not.toBeInTheDocument();
-    expect(document.title).toBe("Needs your decision: alice@example.com - EMaigrator");
+    expect(chip("Needs your attention")).toBeInTheDocument(); // the word of a run that ended this way by itself
+    expect(document.title).toBe("Needs your attention: alice@example.com - EMaigrator");
     expect(says(KEEP)).toBe(true);
     first.unmount();
     await openResults({ results: { matched: false } }); // no mailbox says why
@@ -1149,7 +1150,7 @@ describe("Results", () => {
 
   it("names its job in the tab, and starts at its heading", async () => {
     await openResults({ job: { status: "Partial" }, results: { matched: false } });
-    expect(document.title).toBe("Needs your decision: alice@example.com - EMaigrator");
+    expect(document.title).toBe("Needs your attention: alice@example.com - EMaigrator");
     expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
     expect(screen.getAllByRole("status")[0]).toHaveTextContent(`Copy ended: some mail may be missing. ${FALSE}`);
   });

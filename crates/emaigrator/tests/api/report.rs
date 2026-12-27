@@ -104,7 +104,7 @@ async fn api_new_18_report_and_results_agree() {
         ",The missing message is in row 2.",
         ",1 of 2 mailboxes needs a look:",
         ",\"b@old.example.com: 1 message could not be copied, 1 message is missing at the destination\"",
-        "Status in the program,Needs your decision",
+        "Status in the program,Needs your attention",
         "Duration (min),1.5",
         "Run,1 of this migration (Copy)",
         "Started (UTC),2027-01-31 08:00",
@@ -186,7 +186,7 @@ async fn api_new_18_report_and_results_agree() {
     let csv = desk.report("").await;
     assert!(
         csv.text()
-            .contains("\r\nStatus in the program,Needs your decision\r\n")
+            .contains("\r\nStatus in the program,Needs your attention\r\n")
     );
 }
 

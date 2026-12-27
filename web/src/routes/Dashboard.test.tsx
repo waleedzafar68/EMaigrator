@@ -393,6 +393,6 @@ describe("Dashboard", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     answer = () => page([{ ...running, status: "Partial" }]);
     await act(() => vi.advanceTimersByTimeAsync(5000)); // by itself
-    expect(within(jobs()[0]).getByText("Needs your decision")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText("Needs your attention")).toBeInTheDocument();
   });
 });

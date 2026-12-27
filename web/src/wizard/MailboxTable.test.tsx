@@ -71,7 +71,7 @@ describe("MailboxTable", () => {
   it("names the states as the rows do", () => {
     render(<MailboxTable job={job} mailboxes={users(12, { 1: { status: "Pending" }, 2: { status: "Partial" } })} />);
     const options = within(screen.getByLabelText("Status")).getAllByRole("option").map((option) => option.textContent);
-    expect(options).toEqual(["All (12)", "Needs your decision (1)", "Not started (1)", "Complete (10)"]);
+    expect(options).toEqual(["All (12)", "Needs your attention (1)", "Not started (1)", "Complete (10)"]);
   });
 
   it("goes to the first new row when the last part is shown, without a jump", async () => {
@@ -141,8 +141,8 @@ describe("MailboxTable", () => {
     const cells = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[0].textContent);
     const { rerender } = render(<MailboxTable job={job} mailboxes={boxes} />);
     expect(cells()).toEqual([
-      expect.stringMatching(/^Needs your decision.*Some messages failed\. The results show why when this run has ended\.$/),
-      expect.stringMatching(/^Needs your decision.*Some mail may be missing\. The results show why when this run has ended\.$/),
+      expect.stringMatching(/^Needs your attention.*Some messages failed\. The results show why when this run has ended\.$/),
+      expect.stringMatching(/^Needs your attention.*Some mail may be missing\. The results show why when this run has ended\.$/),
       expect.not.stringContaining("The results show"),
     ]);
     rerender(<MailboxTable job={{ ...job, status: "Partial" }} mailboxes={boxes} />);
