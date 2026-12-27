@@ -129,16 +129,16 @@ function Page({ first }: { first: Migration }) {
   const heading = isNone ? "Nothing was copied" : isUnknown ? `${job.mode === "reconcile" ? "Check and repair" : "Copy"} ended` : headingOf(shown);
   useTitle(`${isNone || isUnknown ? heading : statusText(shown)}: ${nameOf(job)}`);
   useEffect(() => { title.current?.focus(); }, []);
-  // While the result is in doubt its details are hidden and not gone, or a half-written password would be lost at each snapshot.
+  // While the result is in doubt its details are hidden and not gone, or a half-written password would be lost at each snapshot. They keep their height, so a reader stays at the same place.
   const details = useRef<HTMLDivElement>(null);
   const place = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const now = document.activeElement as HTMLElement | null;
     if (isDoubted && details.current?.contains(now)) {
       place.current = now;
-      title.current?.focus();
+      title.current?.focus({ preventScroll: true });
     } else if (!isDoubted) {
-      if (now === title.current) place.current?.focus();
+      if (now === title.current) place.current?.focus({ preventScroll: true });
       place.current = null;
     }
   }, [isDoubted]);
@@ -187,7 +187,7 @@ function Page({ first }: { first: Migration }) {
           : <Skeleton label="Loading the results" />}
       </div>
 
-      {held ? <div ref={details} hidden={isDoubted} className="space-y-8"><Details {...held} sources={sources} onRefused={look} onShowFailed={showFailed} /></div> : null}
+      {held ? <div ref={details} inert={isDoubted} style={isDoubted ? { visibility: "hidden" } : undefined} className="space-y-8"><Details {...held} sources={sources} onRefused={look} onShowFailed={showFailed} /></div> : null}
       {outcome && !isDeleted ? <Downloads id={job.id} deletesAt={outcome.results.logDeletesAt} /> : null}
       {hasRun && !isDeleted ? (
         <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
@@ -221,8 +221,8 @@ const areAllTooLarge = ({ counts, failures }: ResultsData) =>
 /** A new run fails on the same messages, so a person has to save them. */
 const isOnlyTooLarge = ({ mailboxes, results }: Outcome) =>
   results.matched === false && !missingOf(results) && areAllTooLarge(results) && mailboxes.every(({ error }) => !error);
-/** The last day of the mail to copy was over when the run ended, so no other run finds new mail. */
-const isClosed = ({ before, finishedAt }: Migration) => before !== null && finishedAt !== null && Date.parse(before) <= Date.parse(finishedAt);
+/** The last day of the mail to copy was over before the run listed any folder, so no other run finds new mail. */
+const isClosed = ({ before, startedAt }: Migration) => before !== null && startedAt !== null && Date.parse(before) <= Date.parse(startedAt);
 const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissing }) => sum + (destMissing ?? 0), 0);
 
 /** Whether all mail arrived, in one sentence. */
@@ -331,9 +331,10 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
             {/* What a person can only press is not on paper. */}
             <ol className="list-decimal space-y-1 pl-5">
               {isLarge ? <li>Save the messages that were too large to copy.<span className="print:hidden"> <JumpLink to={["why-failed"]}>See which ones</JumpLink></span></li> : null}
-              {hasLimits(job) ? <li>Check the rest of {its} mail. This page says nothing about it.</li>
-                : isDeleted ? <li>If this migration was set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
-              {hasNewMailStep ? <li className="print:hidden">If new mail has arrived there since, {isDeleted || needsNewJob(job) ? "start a new migration for it" : "choose Run again"}.</li> : null}
+              {hasLimits(job) ? <li>Check the rest of {its} mail. This page says nothing about it.</li> : null}
+              {/* The deletion takes the folder lists, and leaves the dates. */}
+              {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
+              {hasNewMailStep ? <li className={isDeleted ? undefined : "print:hidden"}>If new mail has arrived there since, {isDeleted || needsNewJob(job) ? "start a new migration for it" : "choose Run again"}.</li> : null}
               <li>Save {its} contacts, calendars and mail rules. Only mail was copied.</li>
               {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink> as your proof.</li>}
             </ol>
@@ -399,11 +400,11 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
 function purposeOf(outcome: Outcome): string {
   const { job, mailboxes, results: { matched } } = outcome;
   if (matched === null) return "It copies the mail that was not copied yet and tries failed messages once more.";
-  const outside = isClosed(job) ? ` Mail from ${day(job.before!)} on is outside this migration.` : "";
+  const outside = isClosed(job) ? `Mail from ${day(job.before!)} on is outside this migration.` : "";
   const isLarge = isOnlyTooLarge(outcome);
-  if (outside && (matched || isLarge)) return `There is nothing more to copy now.${outside}`;
-  if (isLarge) return "Use this for new mail.";
-  if (outside && !mailboxes.some(({ error }) => isSource(error))) return `Use this for messages that failed. It tries them once more.${outside}`;
+  if (isLarge) return outside || "Use this for new mail."; // the limit for large messages can have been raised
+  if (outside && matched) return `There is nothing more to copy now. ${outside}`;
+  if (outside && !mailboxes.some(({ error }) => isSource(error))) return `Use this for messages that failed. It tries them once more. ${outside}`;
   return "Use this for new mail and for messages that failed. It copies mail that is new and tries failed messages once more.";
 }
 
@@ -482,12 +483,14 @@ function Choice({ text, children, ...button }: { text: string; children?: ReactN
 
 const REFUSED_BY: Partial<Record<string, ProviderId>> = { IMAP_AUTH_FAILED: "imap", GRAPH_SIGN_IN_REFUSED: "graph", GMAIL_ADDRESS_OR_KEY_REFUSED: "gmail" };
 
+const refusedSides = ({ code }: Explained, job: Migration) => (["from", "to"] as const).filter((side) => {
+  const connection = job.connections[side];
+  return connection && connection.provider === REFUSED_BY[code] && connection.auth !== "WorkMailImpersonation"; // that one has no secret of its own
+});
+
 /** Whether "Run again" asks for the secret that was refused. `null` when nobody can say it, or when it is another error. */
-function asksFor({ code }: Explained, job: Migration): boolean | null {
-  const sides = (["from", "to"] as const).filter((side) => {
-    const connection = job.connections[side];
-    return connection && connection.provider === REFUSED_BY[code] && connection.auth !== "WorkMailImpersonation"; // that one has no secret of its own
-  });
+function asksFor(error: Explained, job: Migration): boolean | null {
+  const sides = refusedSides(error, job);
   const asked = missingSecrets(job).filter((side) => sides.includes(side));
   return !sides.length || (asked.length > 0 && asked.length < sides.length) ? null : asked.length > 0;
 }
@@ -503,11 +506,14 @@ function SignInHelp({ error, job, isOne }: { error: Explained; job: Migration; i
   if (needsNewJob(job)) return provider !== "imap" ? null : <p>Check the {isOne ? "username and the password of this mailbox" : "usernames and the passwords of these mailboxes"} when you set up the new migration.</p>;
   const isAsked = asksFor(error, job);
   if (isAsked === null) return null;
+  const secret = SECRETS[provider] ?? "password";
+  // Both sides can have one, and in a batch each mailbox has a password of its own.
+  const isMany = refusedSides(error, job).length > 1 || (provider === "imap" && !isOne);
   return (
     <p>
-      {!isAsked ? "Run again uses the stored sign-in details. To change them"
+      {!isAsked ? `Run again uses the stored ${secret}${isMany ? "s" : ""}. To change ${isMany ? "them" : "it"}`
         : provider === "imap" ? "You can enter a new password with Run again. To change the username or the region"
-        : `You can enter the ${SECRETS[provider]} again with Run again. To change anything else of the connection`},{" "}
+        : `You can enter the ${secret} again with Run again. To change anything else of the connection`},{" "}
       <Link to="/migrations/new" className="text-accent-hover underline">start a new migration</Link>.
     </p>
   );

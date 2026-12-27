@@ -399,9 +399,10 @@ describe("Results", () => {
     // There is no report any more, and the server has forgotten the folder lists.
     const FORGOTTEN = "If this migration was set to copy only some folders, check the rest of its mail. This page no longer knows it.";
     expect(steps()).toEqual([FORGOTTEN, ANEW, SAVE]);
+    expect(box().querySelector("ol .print\\:hidden")).toBeNull(); // no grey line says it on paper
     cleanup();
     await openResults({ job: { ...failed, status: "Completed", since: "2024-01-01T00:00:00Z" }, results: { matched: null, folders: [] } });
-    expect(steps()).toEqual([REST, ANEW, SAVE]);
+    expect(steps()).toEqual([REST, FORGOTTEN.replace("was set", "was also set"), ANEW, SAVE]);
     expect(points()).toEqual(["Only mail since 1 January 2024"]);
     expect(page()).not.toContain("No folder was in the scope");
   });
@@ -543,6 +544,7 @@ describe("Results", () => {
     await user.click(await screen.findByRole("button", { name: "Run again" }));
     const field = document.querySelector<HTMLInputElement>("main input[type=password]")!;
     await user.type(field, "pw-1");
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
     isSlow = true;
     if (way.includes("cut")) cut();
     if (way.includes("tab")) {
@@ -559,13 +561,19 @@ describe("Results", () => {
     await waitFor(() => expect(answer).not.toBeNull());
     // The result can be old, so nobody sees it now, and the focus is not on something that is hidden.
     expect(field).not.toBeVisible();
+    // It keeps its height, and nothing scrolls, so a reader stays at the same place.
+    expect(field.closest("[hidden]")).toBeNull();
+    expect(field.closest("[inert]")).not.toBeNull(); // a button with a transition can be reached for a moment without it
+    expect(focus.mock.lastCall).toEqual([{ preventScroll: true }]);
     expect(screen.queryByRole("term")).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
     isSlow = false;
     act(() => answer!());
     await waitFor(() => expect(field).toBeVisible());
+    expect(field.closest("[inert]")).toBeNull();
     expect(field).toHaveValue("pw-1");
     expect(field).toHaveFocus();
+    expect(focus.mock.lastCall).toEqual([{ preventScroll: true }]);
     // A newer run ends it.
     save(job = { ...job, finishedAt: "2026-12-27T12:00:00Z" });
     status("Partial");
@@ -588,6 +596,15 @@ describe("Results", () => {
     act(() => answer!());
     await waitFor(() => expect(field).toBeVisible());
     expect(screen.getByRole("searchbox")).toHaveFocus();
+    // The field is forgotten, also by the next doubt.
+    const title = screen.getByRole("heading", { level: 2 });
+    act(() => title.focus());
+    answer = null;
+    snapshot("Partial");
+    await waitFor(() => expect(answer).not.toBeNull());
+    act(() => answer!());
+    await waitFor(() => expect(field).toBeVisible());
+    expect(title).toHaveFocus();
   });
 
   it("doubts the result also after the first snapshot, and says why the job could not be read", async () => {
@@ -876,7 +893,7 @@ describe("Results", () => {
       ["Recommended now. It copies the mail that was not copied yet and tries failed messages once more.", { job: partial, results: { matched: null } }],
       ["Recommended now. It copies the mail that was not copied yet and tries failed messages once more.", { job: { ...partial, ...day }, results: { matched: null } }],
       ["Use this for new mail.", { job: partial, results: large }],
-      [`There is nothing more to copy now. ${OUTSIDE}`, { job: { ...partial, ...day }, results: large }],
+      [OUTSIDE, { job: { ...partial, ...day }, results: large }],
       [`There is nothing more to copy now. ${OUTSIDE}`, { job: day }],
       [`Recommended now. Use this for messages that failed. It tries them once more. ${OUTSIDE}`, { job: { ...partial, ...day }, results: { matched: false } }],
       [`Recommended now. ${BOTH}`, { job: { ...partial, ...day }, boxes: [{ ...done, status: "Partial", error: changed }], results: { matched: false } }],
@@ -1050,9 +1067,13 @@ describe("Results", () => {
     }
   });
 
-  it("counts a last day only when it was over at the end of the run", async () => {
+  it("counts a last day only when it was over before the run began", async () => {
     const checkedAt = ended.finishedAt!;
-    const ways: [string, boolean][] = [["2027-01-01T00:00:00Z", false], [ended.finishedAt!, true], ["2026-07-01T00:00:00Z", true]];
+    const ways: [string, boolean][] = [
+      ["2027-01-01T00:00:00Z", false], [ended.finishedAt!, false],
+      ["2026-12-27T10:11:00Z", false], // a folder that was compared before it can have got mail since
+      [START, true], ["2026-07-01T00:00:00Z", true],
+    ];
     for (const [before, isOver] of ways) {
       await openResults({ job: { before }, results: { checkedAt } });
       expect(steps(), before).toEqual(isOver ? [REST, SAVE, PROOF] : [REST, AGAIN, SAVE, PROOF]);
@@ -1134,7 +1155,8 @@ describe("Results", () => {
   });
 
   it("says how to change a sign-in that was refused, for each kind of mail server", async () => {
-    const STORED = "Run again uses the stored sign-in details. To change them, start a new migration.";
+    const stored = (secret: string) => `Run again uses the stored ${secret}. To change it, start a new migration.`;
+    const PASSWORDS = "Run again uses the stored passwords. To change them, start a new migration.";
     const { from, to } = ready.connections!;
     const gmail = { ...to!, provider: "gmail" as const, auth: "GmailServiceAccountDwd" as const };
     const error = (code: string) => anExplained({ code, detail: code, diagnosis: "Refused.", suggestion: "Check it.", helpUrl });
@@ -1147,7 +1169,7 @@ describe("Results", () => {
       const failed = { status: "Failed" as const, connections: { from, to: dest } };
       const boxes = [{ ...done, status: "Failed" as const, error: error(code) }];
       await openResults({ job: failed, boxes, results: { matched: null, folders: [] } });
-      expect(says(STORED), code).toBe(true);
+      expect(says(stored(secret ?? "password")), code).toBe(true);
       const card = section("What went wrong");
       expect(within(card).getByRole("link", { name: "start a new migration" })).toHaveAttribute("href", "/migrations/new");
       expect(card.textContent.indexOf("Run again uses")).toBeLessThan(card.textContent.indexOf("Read the guide"));
@@ -1163,12 +1185,20 @@ describe("Results", () => {
     // The run helps the other mailbox.
     const mixed = [{ ...done, status: "Failed" as const, error: error("IMAP_AUTH_FAILED") }, { ...other, status: "Partial" as const, error: refused }];
     await openResults({ job: { ...batch, status: "Partial" }, boxes: mixed, results: { matched: null } });
-    expect(says(STORED)).toBe(true);
+    expect(says(stored("password"))).toBe(true);
     expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
+    cleanup();
+    // Each mailbox has a password of its own, and here nobody knows which side was refused.
+    const both = [mixed[0], { ...other, status: "Failed" as const, error: mixed[0].error }];
+    await openResults({ job: { ...batch, status: "Failed" }, boxes: both, results: { matched: null, folders: [] } });
+    expect(says(PASSWORDS)).toBe(true);
+    cleanup();
+    await openResults({ job: { status: "Failed", connections: { from, to: from } }, boxes: [mixed[0]], results: { matched: null, folders: [] } });
+    expect(says(PASSWORDS)).toBe(true);
     cleanup();
     // The secret of the other side was refused, and this one is asked for.
     await openResults({ job: { status: "Failed", connections: noSecret }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }], results: { matched: null, folders: [] } });
-    expect(says(STORED)).toBe(true);
+    expect(says(stored("client secret"))).toBe(true);
     cleanup();
     for (const job of [{ dataDeletedAt: "2027-03-27T12:00:00Z" }, { ...batch, connections: noSecret }]) {
       await openResults({ job: { status: "Failed", ...job }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }, other], results: { matched: null, folders: [] } });
