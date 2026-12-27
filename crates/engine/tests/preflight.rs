@@ -1260,6 +1260,7 @@ async fn refused_mailboxes_between_dead_ones_do_not_keep_a_scan_going() {
         // As the first try left it: every second password was refused.
         let refused = "update mailboxes set error_code = 'imap:auth-failed' where job_id = $1 and position % 2 = 0";
         change(&db, job, refused).await;
+        let noted = errors(&db, job).await;
         let settings = EngineSettings {
             max_mailboxes: at_once,
             ..EngineSettings::default()
@@ -1271,6 +1272,14 @@ async fn refused_mailboxes_between_dead_ones_do_not_keep_a_scan_going() {
         let is_asked = |pair: &&(&str, &str)| called(&fake, &format!("source {}", pair.0)) > 0;
         let asked = pairs.iter().filter(is_asked).count();
         assert!((5..=most).contains(&asked), "{at_once} at once: {asked}");
+        // The scan stopped before most of them, and still knows them in its next tries and at its end.
+        let ends = errors(&db, job).await;
+        for (n, (source, _)) in pairs.iter().enumerate() {
+            if noted[n].is_some() {
+                assert_eq!(called(&fake, &format!("source {source}")), 0, "{source}");
+                assert_eq!(ends[n], noted[n], "{source}");
+            }
+        }
     }
 }
 

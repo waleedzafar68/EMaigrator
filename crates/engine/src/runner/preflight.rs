@@ -217,16 +217,18 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
     let mailboxes = engine.in_lease(mailboxes).await.map_err(database)?;
     let limits = &destination_limits(to);
     let is_away = |error: &MailError| matches!(error.class, ErrorClass::Unavailable);
-    let mut errors: Vec<_> = mailboxes.iter().map(|mailbox| (mailbox.id, None)).collect();
-    let pairs = (0..).zip(mailboxes).map(|(at, mut mailbox)| async move {
-        // An earlier try of this scan has noted it.
-        let noted = mailbox.error_code.take();
+    // What an earlier try of this scan has noted: a scan that stops early must not lose it.
+    let noted = |mailbox: &Mailbox| {
+        let code = mailbox.error_code.clone()?;
+        let class = ErrorClass::Fatal;
+        Some(MailError { class, code })
+    };
+    let mut errors: Vec<_> = mailboxes.iter().map(|one| (one.id, noted(one))).collect();
+    let pairs = (0..).zip(mailboxes).map(|(at, mailbox)| async move {
+        let noted = noted(&mailbox);
         let is_noted = noted.is_some();
         let found = match noted {
-            Some(code) => Err(MailError {
-                class: ErrorClass::Fatal,
-                code,
-            }),
+            Some(error) => Err(error),
             None => scan_mailbox(engine, job, limits, mailbox).await,
         };
         (at, is_noted, found)
