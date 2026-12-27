@@ -1,7 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { IssueType, Migration, RemediationAction } from "../api/types";
+import type { Explained, IssueType, Migration, RemediationAction } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { aMailbox, aMigration } from "../test/fixtures";
@@ -10,7 +10,7 @@ import { aPlan, anIssue, authFailed, m365, openStep, ready, soon, workmail } fro
 const waiting = { ...ready, status: "AwaitingApproval" } as const;
 const two = [
   anIssue(),
-  // The usual answer is not always the first one.
+  // The recommended answer is not always the first one.
   anIssue({ id: "i2", path: ["Work", "Rechnungen? 2024"], options: ["RenameFolder", "SanitizeFolderName"] }),
 ];
 const CLEAN = "Replace what is not allowed with _";
@@ -28,11 +28,11 @@ describe("StepReview", () => {
     });
     await screen.findByText("Work › Rechnungen? 2024");
     for (const choice of screen.getAllByRole("combobox")) expect(choice).toHaveDisplayValue(CLEAN);
-    expect(screen.getByText("2 notes from the scan. Each already has the usual answer, so you can start now or change an answer."))
+    expect(screen.getByText("2 notes from the scan. Each choice already has the recommended answer, so you can start now or change an answer."))
       .toBeInTheDocument();
     await userEvent.selectOptions(item("Work › Rechnungen? 2024").getByRole("combobox"), "Rename");
     expect(start()).toBeDisabled();
-    // Once, and without the sentence about the usual answer.
+    // Once, and without the sentence about the recommended answer.
     const intro = "2 notes from the scan. 1 needs a new name before you can start: Work › Rechnungen? 2024.";
     expect(screen.getAllByText(/Work › Rechnungen\? 2024/).map((text) => text.textContent)).toEqual([intro, "Work › Rechnungen? 2024"]);
     expect(screen.getByText(/^The scan has ended/)).toHaveTextContent(/^The scan has ended\. 2 notes\. 1 needs a new name before you can start\.$/);
@@ -54,6 +54,7 @@ describe("StepReview", () => {
   it("uses the recommended choice for all, and starts nothing by itself", async () => {
     const page = await openStep("review", { ...waiting, isBatch: true, mailboxCount: 2 }, {
       "GET /preflight": () => json(200, aPlan({ issues: two })), "POST /approve": (save) => save({ status: "Running" }),
+      "GET /mailboxes": () => json(200, [aMailbox()]),
     });
     await screen.findByText("Work › Rechnungen? 2024");
     await userEvent.selectOptions(item("Work › Rechnungen? 2024").getByRole("combobox"), "Rename");
@@ -274,7 +275,7 @@ describe("StepReview", () => {
     const issues = [anIssue({ issueType, options: [action], recommendedAction: action })];
     await openStep("review", waiting, { "GET /preflight": () => json(200, aPlan({ issues })) });
     expect(await screen.findByRole("combobox")).toHaveDisplayValue(text);
-    expect(screen.getByText("1 note from the scan. It already has the usual answer, so you can start now or change it.")).toBeInTheDocument();
+    expect(screen.getByText("1 note from the scan. It already has the recommended answer, so you can start now or change it.")).toBeInTheDocument();
   });
 
   it("names the controls of two notes for one folder differently, and marks a refused name at its field", async () => {
@@ -335,18 +336,86 @@ describe("StepReview", () => {
     expect(page.sent()).toHaveLength(1);
   });
 
+  const correct = "Correct the mailboxes or their passwords";
+  const away: Explained = { code: "IMAP_UNAVAILABLE", detail: "imap:timeout", diagnosis: "The mail server could not be reached.", suggestion: "The run tries again.", helpUrl: null };
+  const notScanned = (errors: (Explained | null)[]) => openStep("review", { ...ready, isBatch: true, mailboxCount: errors.length, error: errors.find(Boolean) }, {
+    "GET /mailboxes": () => json(200, errors.map((error, n) => aMailbox({ id: `m${n}`, source: `u${n + 1}@old.example.com`, error }))),
+  });
+
   it("names each mailbox of a batch that the scan could not open", async () => {
-    const box = (n: number, error: typeof authFailed | null) => aMailbox({ id: `m${n}`, source: `u${n}@old.example.com`, error });
-    const page = await openStep("review", { ...ready, isBatch: true, mailboxCount: 3, error: authFailed }, {
-      "GET /mailboxes": () => json(200, [box(1, null), box(2, authFailed), box(3, authFailed)]),
-    });
+    const page = await notScanned([null, authFailed, authFailed]);
     const list = await screen.findByRole("list", { name: "2 of 3 mailboxes could not be scanned" });
-    expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      expect.stringContaining("u2@old.example.com"), expect.stringContaining("u3@old.example.com"),
-    ]);
-    expect(list).toHaveTextContent(authFailed.diagnosis);
-    expect(screen.getByRole("link", { name: "Correct the mailboxes or their passwords" })).toHaveAttribute("href", expect.stringMatching(/\/scope$/));
+    expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["u2@old.example.com", "u3@old.example.com"]);
+    // What, why, and what to do, in this order. The reason that all have stands there once.
+    const parts = [
+      screen.getByText("2 of 3 mailboxes could not be scanned"), screen.getByText(`${authFailed.diagnosis} ${authFailed.suggestion}`), list,
+      screen.getByRole("link", { name: correct }), screen.getByRole("button", { name: "Scan again" }),
+      screen.getByRole("link", { name: /^Read the guide/ }), screen.getByRole("link", { name: "Check the source connection" }),
+    ];
+    for (const [i, part] of parts.slice(1).entries()) expect(parts[i].compareDocumentPosition(part)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.getByRole("alert")).toContainElement(parts[0]);
+    expect(parts[3]).toHaveAttribute("href", expect.stringMatching(/\/scope$/));
+    expect([parts[3], parts[4]].map((button) => button.dataset.variant)).toEqual(["default", "outline"]);
     expect(page.sent()).toEqual([]);
+  });
+
+  it("gives each mailbox its own reason when they differ", async () => {
+    await notScanned([away, authFailed]);
+    const list = await screen.findByRole("list", { name: "2 of 2 mailboxes could not be scanned" });
+    expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      `u1@old.example.com: ${away.diagnosis} ${away.suggestion}`, `u2@old.example.com: ${authFailed.diagnosis} ${authFailed.suggestion}`,
+    ]);
+    expect(screen.getByRole("link", { name: correct }).dataset.variant).toBe("default");
+  });
+
+  it("offers a new scan first when only waiting helps", async () => {
+    await notScanned([away, { ...away, code: "IMAP_LIMIT_REACHED" }]);
+    const again = await screen.findByRole("button", { name: "Scan again" });
+    const link = screen.getByRole("link", { name: correct });
+    expect([again.dataset.variant, link.dataset.variant]).toEqual(["default", "outline"]);
+    expect(again.compareDocumentPosition(link)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it("says why the scan of a batch failed when no mailbox has the reason or the list cannot be read", async () => {
+    const batch = { ...ready, isBatch: true, mailboxCount: 1, error: authFailed };
+    for (const answer of [() => json(200, [aMailbox()]), () => refusal(500, "INTERNAL", "Something went wrong on the server.")]) {
+      const page = await openStep("review", batch, { "GET /mailboxes": answer });
+      expect(await screen.findByRole("alert")).toHaveTextContent(authFailed.diagnosis);
+      expect(screen.getByRole("link", { name: correct })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Scan again" })).toBeInTheDocument();
+      page.unmount();
+    }
+  });
+
+  it("says in a batch which mailbox each note is about", async () => {
+    const description = "2 mailboxes go into bob@new.com: a@old.com and b@old.com. If this is not what you want, correct the list.";
+    const issues = [
+      anIssue({ id: "i1", mailboxId: "a", path: ["Outbox"] }),
+      anIssue({ id: "i2", mailboxId: "b", path: ["Outbox"], options: ["SanitizeFolderName", "RenameFolder"] }),
+      anIssue({ id: "i3", mailboxId: "a", path: ["Sent?"] }),
+      anIssue({ id: "i4", mailboxId: "a", issueType: "SharedDestination", path: [], options: [], recommendedAction: "None", count: 2, description }),
+      anIssue({ id: "i5", mailboxId: "a", issueType: "ScopeNotFound", path: ["Old"], options: [], recommendedAction: "None", description: "No folder has the name." }),
+    ];
+    await openStep("review", { ...waiting, isBatch: true, mailboxCount: 2 }, {
+      "GET /preflight": () => json(200, aPlan({ issues })),
+      "GET /mailboxes": () => json(200, [aMailbox({ id: "a", source: "a@old.com" }), aMailbox({ id: "b", source: "b@old.com" })]),
+    });
+    const heads = await screen.findAllByRole("heading", { level: 3 });
+    expect(heads.map((head) => head.textContent)).toEqual(["a@old.com", "b@old.com"]);
+    const cards = (name: string) => within(screen.getByRole("list", { name })).getAllByRole("listitem");
+    expect(cards("a@old.com").map((card) => card.querySelector("p")!.textContent)).toEqual(["Outbox", "Sent?"]);
+    expect(cards("b@old.com")).toHaveLength(1);
+    // These name their mailboxes themselves, so they stand above the first one.
+    const shared = screen.getByText(description).closest("li")!;
+    expect(shared).toHaveTextContent(/^Several mailboxes, one destination/);
+    expect(within(shared).getByRole("link", { name: "Correct the list" })).toHaveAttribute("href", expect.stringMatching(/\/scope$/));
+    expect(shared.compareDocumentPosition(heads[0])).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.getByText("Old").compareDocumentPosition(heads[0])).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.queryByText("The whole mailbox")).not.toBeInTheDocument();
+    const choice = screen.getByRole("combobox", { name: /^What to do with Outbox in b@old\.com\./ });
+    await userEvent.selectOptions(choice, "Rename");
+    expect(screen.getByRole("textbox", { name: /^New name for Outbox in b@old\.com\./ })).toBeInTheDocument();
+    expect(screen.getByText(/^5 notes from the scan/)).toHaveTextContent("1 needs a new name before you can start: Outbox in b@old.com.");
   });
 
   it("does not start over by itself when the settings changed during the scan", async () => {

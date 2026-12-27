@@ -16,8 +16,10 @@ describe("format", () => {
   });
   it("formats duration conservatively in minutes/hours", () => {
     expect(formatDuration(5)).toBe("less than a minute");
-    expect(formatDuration(720)).toBe("~12 min");
-    expect(formatDuration(7800)).toBe("~2h 10m");
+    expect(formatDuration(720)).toBe("about 12 minutes");
+    expect(formatDuration(60)).toBe("about 1 minute");
+    expect(formatDuration(7800)).toBe("about 2 hours 10 minutes");
+    expect(formatDuration(3600)).toBe("about 1 hour");
   });
   it("formats exact elapsed time in words, so that it is no time of day", () => {
     expect(formatElapsed(754)).toBe("12 min 34 s");

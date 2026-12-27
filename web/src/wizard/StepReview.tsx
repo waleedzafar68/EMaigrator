@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link, Navigate } from "react-router-dom";
 import { CheckCircle2, Loader2, TriangleAlert } from "lucide-react";
 import { ApiError } from "../api/client";
 import { approve, getMailboxes, getMigration, getPreflight, startPreflight } from "../api/migrations";
-import type { IssueType, MailboxProgress, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
-import { ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
+import type { Explained, IssueType, MailboxProgress, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
+import { ErrorAlert, ExplainedAlert, HelpLink } from "../components/ErrorAlert";
 import { Field, Form, SelectField } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
+import { Skeleton } from "../components/states/Skeleton";
 import { Button } from "../components/ui/button";
 import { useAction } from "../lib/useAction";
 import { count, formatBytes, formatDuration, some } from "./format";
+import { Address } from "./MailboxTable";
 import { stepFor } from "./ResumeStep";
 import { ScopeLines } from "./ScopeLines";
 import { useWizard } from "./useWizard";
@@ -27,7 +29,12 @@ const FIX: Partial<Record<IssueType, Partial<Record<RemediationAction, string>>>
   FolderCollision: { MergeFolder: "Merge both folders into one" },
 };
 /** An entry of the lists is written as it was typed. */
-const nameOf = ({ path, issueType }: PreflightIssue) => path.join(issueType === "ScopeNotFound" ? "/" : " › ") || "The whole mailbox";
+const nameOf = ({ path, issueType }: PreflightIssue) =>
+  issueType === "SharedDestination" ? "Several mailboxes, one destination"
+  : path.join(issueType === "ScopeNotFound" ? "/" : " › ") || "The whole mailbox";
+
+/** They are about the whole list, and their text names its mailboxes. */
+const isOfAll = ({ issueType }: PreflightIssue) => issueType === "ScopeNotFound" || issueType === "SharedDestination";
 
 interface Answer { action: RemediationAction; newName: string }
 
@@ -38,13 +45,13 @@ const firstAnswer = ({ options, recommendedAction }: PreflightIssue): Answer => 
 const isStuck = ({ severity, options }: PreflightIssue) => severity === "Blocker" && options.length === 0;
 
 /** What keeps the start closed. */
-function missingIn(issues: PreflightIssue[], answerTo: (issue: PreflightIssue) => Answer) {
+function missingIn(issues: PreflightIssue[], answerTo: (issue: PreflightIssue) => Answer, titleOf: (issue: PreflightIssue) => string) {
   const stuck = issues.filter(isStuck).length;
   if (stuck) return { text: `${stuck} must be solved before you can start`, names: [] };
   const names = issues.filter((issue) => {
     const { action, newName } = answerTo(issue);
     return action === "RenameFolder" && !newName.trim();
-  }).map(nameOf);
+  }).map(titleOf);
   return names.length ? { text: `${names.length} ${names.length === 1 ? "needs" : "need"} a new name before you can start`, names } : null;
 }
 
@@ -54,6 +61,8 @@ export function StepReview() {
   // A draft is scanned when the step is opened, but not again by itself after a scan that failed.
   const [isDue, setIsDue] = useState(status === "Draft" && !migration.error);
   const [plan, setPlan] = useState<PreflightPlan | null>(null);
+  /** Of a batch: the source address of each mailbox, by its id. */
+  const [sources, setSources] = useState<ReadonlyMap<string, string>>(new Map());
   const [answers, setAnswers] = useState<Record<string, Answer>>({});
   const [isRecommended, setIsRecommended] = useState(false);
   const { run, busy, error } = useAction();
@@ -79,8 +88,12 @@ export function StepReview() {
   useEffect(() => { if (isDue && isHere) void scan(); }, [isDue, isHere, scan]);
   useEffect(() => {
     if (migration.status !== "AwaitingApproval") return;
-    void run(() => getPreflight(id), (next) => {
+    void run(async () => {
+      const next = await getPreflight(id);
+      return { next, all: migration.isBatch && next.issues.length ? await getMailboxes(id) : [] };
+    }, ({ next, all }) => {
       if (next.scanning) return setMigration({ ...migration, status: "PreFlight" });
+      setSources(new Map(all.map((box) => [box.id, box.source])));
       setPlan(next);
       setAnswers({});
       setIsRecommended(false);
@@ -105,9 +118,9 @@ export function StepReview() {
 
   if (!isHere) return <Navigate to={`/migrations/${id}/${stepFor(migration)}`} replace />;
 
-  const again = (text: string, what: () => Promise<void>) => (
+  const again = (text: string, what: () => Promise<void>, variant: "default" | "outline" = "outline") => (
     <Button
-      type="button" variant="outline"
+      type="button" variant={variant}
       onClick={() => {
         title.current?.focus(); // this button goes away
         setPlan(null);
@@ -120,7 +133,11 @@ export function StepReview() {
 
   const shown = status === "AwaitingApproval" ? plan : null;
   const answerTo = (issue: PreflightIssue) => answers[issue.id] ?? firstAnswer(issue);
-  const missing = shown && missingIn(shown.issues, answerTo);
+  const titleOf = (issue: PreflightIssue) => {
+    const source = isOfAll(issue) ? undefined : sources.get(issue.mailboxId);
+    return nameOf(issue) + (source ? ` in ${source}` : "");
+  };
+  const missing = shown && missingIn(shown.issues, answerTo, titleOf);
   const isIdle = status === "Draft" && !isDue && !busy && !lost;
   const isScanning = !error && !shown && !isIdle && lost?.status !== 404;
 
@@ -150,6 +167,8 @@ export function StepReview() {
         <>
           <Plan
             plan={shown}
+            sources={sources}
+            titleOf={titleOf}
             answerTo={answerTo}
             missing={missing}
             setAnswer={(issue, answer) => {
@@ -166,16 +185,11 @@ export function StepReview() {
           {again("Scan again", scan)}
         </>
       ) : isIdle ? (
-        migration.error ? (
+        migration.error && migration.isBatch ? (
+          <Unopened id={id} error={migration.error} scanAgain={(variant) => again("Scan again", scan, variant)} />
+        ) : migration.error ? (
           <ExplainedAlert error={migration.error}>
-            {migration.isBatch ? <Unopened id={id} /> : null}
-            <p className="flex flex-wrap gap-x-4">
-              {(["from", "to"] as const).map((side) => (
-                <Link key={side} to={`/migrations/${id}/connect/${side}`} className="py-0.5 text-accent-hover underline">
-                  Check the {side === "from" ? "source" : "destination"} connection
-                </Link>
-              ))}
-            </p>
+            <Connections id={id} />
             {again("Scan again", scan)}
           </ExplainedAlert>
         ) : (
@@ -186,31 +200,63 @@ export function StepReview() {
   );
 }
 
+const Connections = ({ id }: { id: string }) => (
+  <p className="flex flex-wrap gap-x-4">
+    {(["from", "to"] as const).map((side) => (
+      <Link key={side} to={`/migrations/${id}/connect/${side}`} className="py-0.5 text-accent-hover underline">
+        Check the {side === "from" ? "source" : "destination"} connection
+      </Link>
+    ))}
+  </p>
+);
+
 const MOST_LINES = 50;
 
-/** The scan goes on after a mailbox that it could not open, so there can be more than the one that the job names. */
-function Unopened({ id }: { id: string }) {
-  const { run, error } = useAction();
-  const [all, setAll] = useState<MailboxProgress[]>([]);
+const reasonOf = ({ diagnosis, suggestion }: Explained) => `${diagnosis} ${suggestion}`.trim();
+
+/** The mail server is away or over a limit. The same scan can work later. */
+const isPassing = ({ code }: Explained) => /_(UNAVAILABLE|TEMPORARY_FAULT|THROTTLED|LIMIT_REACHED|DAILY_LIMIT)$/.test(code);
+
+/** Why a batch has no plan. The scan goes on after a mailbox that it could not open, so there can be more than the one that the job names. */
+function Unopened({ id, error, scanAgain }: { id: string; error: Explained; scanAgain: (variant: "default" | "outline") => ReactNode }) {
+  const { run, error: unread } = useAction();
+  const [all, setAll] = useState<MailboxProgress[] | null>(null);
   const title = useId();
   useEffect(() => { void run(() => getMailboxes(id), setAll); }, [run, id]);
-  const failed = all.filter((box) => box.error);
-  if (error) return <p>{error.message}</p>;
-  if (!failed.length) return null;
+  if (!all && !unread) return <Skeleton label="Loading the mailboxes" />;
+  const failed = (all ?? []).flatMap((box) => (box.error ? [{ ...box, error: box.error }] : []));
+  const isLater = (failed.length ? failed.map((box) => box.error) : [error]).every(isPassing);
+  const correct = (
+    <Button key="correct" asChild variant={isLater ? "outline" : "default"} className="h-auto min-h-9 text-center whitespace-normal">
+      <Link to={`/migrations/${id}/scope`}>Correct the mailboxes or their passwords</Link>
+    </Button>
+  );
+  const buttons = <div className="flex flex-wrap gap-3 py-1">{isLater ? [scanAgain("default"), correct] : [correct, scanAgain("outline")]}</div>;
+  if (!failed.length) return <ExplainedAlert error={error}>{buttons}<Connections id={id} /></ExplainedAlert>;
+  const isShared = failed.every((box) => reasonOf(box.error) === reasonOf(failed[0].error));
   return (
-    <div className="space-y-2">
-      <p id={title} className="font-medium">{failed.length.toLocaleString()} of {count(all.length, "mailbox")} could not be scanned</p>
+    <ErrorAlert
+      message={<strong id={title} className="font-semibold">{failed.length.toLocaleString()} of {count(all!.length, "mailbox")} could not be scanned</strong>}
+      technicalDetail={`${error.code} ${error.detail}`}
+    >
+      {isShared ? <p>{reasonOf(failed[0].error)}</p> : null}
       <ul aria-labelledby={title} className="list-disc space-y-1 pl-5 [overflow-wrap:anywhere]">
-        {failed.slice(0, MOST_LINES).map((box) => <li key={box.id}><span className="mono">{box.source}</span>: {box.error!.diagnosis}</li>)}
+        {failed.slice(0, MOST_LINES).map((box) => (
+          <li key={box.id}><span className="font-medium"><Address>{box.source}</Address></span>{isShared ? null : `: ${reasonOf(box.error)}`}</li>
+        ))}
       </ul>
       {failed.length > MOST_LINES ? <p>and {(failed.length - MOST_LINES).toLocaleString()} more</p> : null}
-      <Link to={`/migrations/${id}/scope`} className="inline-block py-0.5 text-accent-hover underline">Correct the mailboxes or their passwords</Link>
-    </div>
+      {buttons}
+      {error.helpUrl ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
+      <Connections id={id} />
+    </ErrorAlert>
   );
 }
 
-function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer, isRecommended, recommend, onChanged }: {
+function Plan({ plan: { scanNo, issues, estimate }, sources, titleOf, answerTo, missing, setAnswer, isRecommended, recommend, onChanged }: {
   plan: PreflightPlan;
+  sources: ReadonlyMap<string, string>;
+  titleOf: (issue: PreflightIssue) => string;
   answerTo: (issue: PreflightIssue) => Answer;
   missing: ReturnType<typeof missingIn>;
   setAnswer: (issue: string, answer: Answer) => void;
@@ -224,7 +270,16 @@ function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer
   const { isBatch, connections: { from, to } } = migration;
   const open = issues.filter((issue) => issue.options.length > 0);
   const isEmpty = estimate.folderCount === 0;
-  const [each, change] = issues.length === 1 ? ["It", "it"] : [open.length === issues.length ? "Each" : "Each choice", "an answer"];
+  const listId = useId();
+  // In a batch many mailboxes can have a folder "Outbox". What is about the whole list stands first.
+  const groups = new Map<string, PreflightIssue[]>([["", []]]);
+  for (const issue of issues) {
+    const source = (isOfAll(issue) ? "" : sources.get(issue.mailboxId)) ?? "";
+    const notes = groups.get(source);
+    if (notes) notes.push(issue);
+    else groups.set(source, [issue]);
+  }
+  const [each, change] = issues.length === 1 ? ["It", "it"] : ["Each choice", "an answer"];
 
   async function start() {
     const resolutions = open.map((issue) => {
@@ -238,6 +293,46 @@ function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer
       throw refused;
     }
   }
+
+  const card = (issue: PreflightIssue) => {
+    const about = `${titleOf(issue)}. ${issue.description}`; // two notes can be about one folder
+    const answer = answerTo(issue);
+    const isRename = answer.action === "RenameFolder";
+    const isAboutList = isOfAll(issue);
+    return (
+      <li key={issue.id} className={`space-y-3 rounded-[var(--radius)] border p-3 text-sm ${isStuck(issue) ? "border-error bg-error-bg" : "border-border"}`}>
+        <div className="space-y-1 [overflow-wrap:anywhere]">
+          {isStuck(issue) ? (
+            <p className="flex items-center gap-1.5 font-medium"><TriangleAlert size={14} aria-hidden className="text-error" />Must be solved first</p>
+          ) : null}
+          <p className="flex items-start gap-1.5 text-left font-medium">
+            {isAboutList ? <TriangleAlert size={14} aria-hidden className="mt-1 shrink-0 text-warning" /> : null}
+            <span dir="auto">{nameOf(issue)}</span>
+          </p>
+          <p>{issue.description}</p>
+          {isAboutList ? (
+            <Link to={`/migrations/${migration.id}/scope`} className="inline-block py-0.5 text-accent-hover underline">
+              {issue.issueType === "SharedDestination" ? "Correct the list" : "Change the folder lists"}
+            </Link>
+          ) : null}
+        </div>
+        {issue.options.length ? (
+          <SelectField
+            // The server names a refusal after the note. That of a new name belongs to the field below.
+            name={isRename ? "" : issue.id} label="What to do" aria-label={`What to do with ${about}`} value={answer.action}
+            options={issue.options.map((option) => [option, FIX[issue.issueType]?.[option] ?? ACTION[option]])}
+            onChange={(e) => setAnswer(issue.id, { ...answer, action: e.target.value as RemediationAction })}
+          />
+        ) : null}
+        {isRename ? (
+          <Field
+            name={issue.id} label="New name" aria-label={`New name for ${about}`} dir="auto" autoComplete="off"
+            value={answer.newName} onChange={(e) => setAnswer(issue.id, { ...answer, newName: e.target.value })}
+          />
+        ) : null}
+      </li>
+    );
+  };
 
   return (
     <Form
@@ -269,7 +364,7 @@ function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer
           {count(issues.length, "note")} from the scan.{" "}
           {missing ? `${missing.text}${missing.names.length ? `: ${some(missing.names)}` : ""}.`
             : !open.length ? null
-            : `${each} already has the usual answer, so you can start now or change ${change}.`}
+            : `${each} already has the recommended answer, so you can start now or change ${change}.`}
         </p>
       )}
       {open.length > 1 ? (
@@ -278,46 +373,12 @@ function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer
           <p role="status" className="text-sm text-fg-muted">{isRecommended ? "Every note has the recommended choice." : null}</p>
         </div>
       ) : null}
-      <ul className="space-y-3">
-        {issues.map((issue) => {
-          const path = nameOf(issue);
-          const about = `${path}. ${issue.description}`; // two notes can be about one folder
-          const answer = answerTo(issue);
-          const isRename = answer.action === "RenameFolder";
-          const isNotFound = issue.issueType === "ScopeNotFound";
-          return (
-            <li key={issue.id} className={`space-y-3 rounded-[var(--radius)] border p-3 text-sm ${isStuck(issue) ? "border-error bg-error-bg" : "border-border"}`}>
-              <div className="space-y-1 [overflow-wrap:anywhere]">
-                {isStuck(issue) ? (
-                  <p className="flex items-center gap-1.5 font-medium"><TriangleAlert size={14} aria-hidden className="text-error" />Must be solved first</p>
-                ) : null}
-                <p className="flex items-start gap-1.5 text-left font-medium">
-                  {isNotFound ? <TriangleAlert size={14} aria-hidden className="mt-1 shrink-0 text-warning" /> : null}
-                  <span dir="auto">{path}</span>
-                </p>
-                <p>{issue.description}</p>
-                {isNotFound ? (
-                  <Link to={`/migrations/${migration.id}/scope`} className="inline-block py-0.5 text-accent-hover underline">Change the folder lists</Link>
-                ) : null}
-              </div>
-              {issue.options.length ? (
-                <SelectField
-                  // The server names a refusal after the note. That of a new name belongs to the field below.
-                  name={isRename ? "" : issue.id} label="What to do" aria-label={`What to do with ${about}`} value={answer.action}
-                  options={issue.options.map((option) => [option, FIX[issue.issueType]?.[option] ?? ACTION[option]])}
-                  onChange={(e) => setAnswer(issue.id, { ...answer, action: e.target.value as RemediationAction })}
-                />
-              ) : null}
-              {isRename ? (
-                <Field
-                  name={issue.id} label="New name" aria-label={`New name for ${about}`} dir="auto" autoComplete="off"
-                  value={answer.newName} onChange={(e) => setAnswer(issue.id, { ...answer, newName: e.target.value })}
-                />
-              ) : null}
-            </li>
-          );
-        })}
-      </ul>
+      {[...groups].map(([source, notes], i) => (notes.length ? (
+        <Fragment key={source}>
+          {source ? <h3 id={`${listId}-${i}`} className="pt-2 font-semibold [overflow-wrap:anywhere]"><Address>{source}</Address></h3> : null}
+          <ul aria-labelledby={source ? `${listId}-${i}` : undefined} className="space-y-3">{notes.map(card)}</ul>
+        </Fragment>
+      ) : null))}
       {issues.some(isStuck) ? <p className="text-xs text-fg-muted">Solve the problems marked “Must be solved first”, then scan again.</p> : null}
     </Form>
   );

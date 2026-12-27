@@ -33,10 +33,9 @@ export function formatBytes(bytes: number): string {
 export function formatDuration(seconds: number): string {
   const mins = Math.round(seconds / 60);
   if (mins < 1) return "less than a minute";
-  if (mins < 60) return `~${mins} min`;
-  const h = Math.floor(mins / 60);
+  if (mins < 60) return `about ${count(mins, "minute")}`;
   const m = mins % 60;
-  return `~${h}h ${m}m`;
+  return `about ${count(Math.floor(mins / 60), "hour")}${m ? ` ${count(m, "minute")}` : ""}`;
 }
 
 /** Exact, for a run that has ended: "12 min 34 s", "1 h 0 min 5 s". */
