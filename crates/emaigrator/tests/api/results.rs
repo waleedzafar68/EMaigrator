@@ -129,21 +129,60 @@ async fn g22_failures_carry_a_diagnosis_and_a_suggestion() {
     let (failed, _) = desk.audit("?failuresOnly=true").await;
     assert_eq!(&failed[0]["error"], error);
 
-    let folder = &shown["folders"][0];
+    let checked = |shown: &Value| {
+        let at = shown["checkedAt"].as_str().unwrap();
+        OffsetDateTime::parse(at, &Rfc3339).unwrap()
+    };
+    let ended = desk.get("").await.is(200)["finishedAt"].clone();
+    let ended = OffsetDateTime::parse(ended.as_str().unwrap(), &Rfc3339).unwrap();
+    assert!(checked(&shown) <= ended, "{shown}");
+    assert_eq!(shown["folders"][0]["sourceCount"], 4);
+    assert_eq!(shown["folders"][0]["destFound"], 3);
+
+    // No number of the check is one of the ledger, and a second folder has a reason of its own.
+    desk.sql(
+        "update folders set source_count = 14, dest_found = 12, dest_missing = 2, dest_path = '[\"Post\"]',
+             verified_at = '2027-01-31 08:00Z';
+         insert into folders (mailbox_id, source_path, native, dest_path, verified_run, verified_at, source_count, dest_found, dest_missing)
+             select mailbox_id, '[\"Sent\"]', 'Sent', '[\"Sent\"]', verified_run, '2027-01-31 07:00Z', 1, 0, 0 from folders;
+         insert into ledger (mailbox_id, folder_id, identity_key, source_ref, status, run_no, error_code)
+             select mailbox_id, id, 'k', 'r', 'Failed', verified_run, 'engine:message-crashed' from folders where native = 'Sent'",
+    )
+    .await;
+    let shown = desk.results().await;
+    let expected = OffsetDateTime::parse("2027-01-31T07:00:00Z", &Rfc3339).unwrap();
+    assert_eq!(checked(&shown), expected);
+    let reasons = shown["failures"].as_array().unwrap().iter();
+    let reasons: Vec<_> = reasons.map(|row| row["error"]["code"].clone()).collect();
+    assert_eq!(reasons, ["MESSAGE_CRASHED", "GRAPH_MESSAGE_TOO_LARGE"]);
+    let folders = shown["folders"].as_array().unwrap();
+    assert_eq!(folders.len(), 2, "{shown}");
+    assert_eq!(folders[1]["source"], json!(["Sent"]));
     for (key, expected) in [
         ("source", json!(["INBOX"])),
-        ("dest", json!(["INBOX"])),
+        ("dest", json!(["Post"])),
         ("total", json!(4)),
         ("migrated", json!(3)),
         ("skipped", json!(0)),
         ("failed", json!(1)),
-        ("sourceCount", json!(4)),
-        ("destFound", json!(3)),
-        ("destMissing", json!(0)),
+        ("sourceCount", json!(14)),
+        ("destFound", json!(12)),
+        ("destMissing", json!(2)),
         ("error", json!(null)),
         ("mailboxId", failed[0]["mailboxId"].clone()),
     ] {
-        assert_eq!(folder[key], expected, "{key}");
+        assert_eq!(folders[0][key], expected, "{key}");
+    }
+    let (log, _) = desk.audit("?limit=1").await;
+    assert_eq!(log[0]["sourceFolder"], json!(["INBOX"]));
+    assert_eq!(log[0]["destFolder"], json!(["Post"]));
+
+    // Nobody has compared the folders: no number, above all no "0 missing", and no moment.
+    desk.sql("update folders set verified_run = null").await;
+    let shown = desk.results().await;
+    assert_eq!(shown["checkedAt"], json!(null));
+    for key in ["sourceCount", "destFound", "destMissing"] {
+        assert_eq!(shown["folders"][0][key], json!(null), "{key}");
     }
 
     desk.sql("update folders set error_code = 'imap:command-no'")
@@ -238,9 +277,24 @@ async fn an_odd_query_is_refused_by_name_and_never_a_500() {
     }
 
     let long = "alpha".repeat(10_000);
+    let subject = "subject".repeat(30);
+    desk.sql(&format!(
+        "update ledger set subject = '{subject}x' where subject = 'Beta'"
+    ))
+    .await;
     for (query, count) in [
         ("q=", 4),
-        ("q=%20", 0),
+        ("q=%20", 4),
+        ("q=%09%20", 4),
+        ("q=%20alpha%20", 1),
+        ("q=%3CAlpha@source.com%3E", 1),
+        ("q=%20%3CAlpha@source.com%3E%20", 1),
+        ("q=%3CAlpha", 0),
+        // Only one pair goes.
+        ("q=%3C%3CAlpha@source.com%3E%3E", 0),
+        // As long as the subject, and other only at its end.
+        (&format!("q={subject}x"), 1),
+        (&format!("q={subject}y"), 0),
         ("q=%5C", 0),
         ("q=%F0%9F%90%9F", 0),
         ("q=%27%3B--", 0),
@@ -264,12 +318,15 @@ async fn a_message_from_an_impossible_year_is_shown_without_a_date() {
     let desk = partial(&app).await;
     let first = "where id = (select min(id) from ledger)";
     desk.sql(&format!(
-        "update ledger set message_date = '0044-03-15 12:00:00+00 BC' {first}"
+        "update ledger set message_date = '0044-03-15 12:00:00+00 BC' {first};
+         update ledger set message_date = '1969-07-20 20:17Z' where id = (select id from ledger order by id offset 2 limit 1)"
     ))
     .await;
     let (items, _) = desk.audit("").await;
     assert_eq!(items.len(), 4);
     assert_eq!(items[0]["date"], json!(null));
+    // Before the first day of the computers, and a year like any other.
+    assert_eq!(items[2]["date"], "1969-07-20T20:17:00Z");
     assert_eq!(items[1]["date"], "2026-01-05T10:00:00Z");
 }
 
@@ -295,10 +352,21 @@ async fn a_run_has_its_duration_and_the_day_when_its_log_goes() {
         desk.sql(
             "insert into mailboxes (id, job_id, position, source_account, dest_account, status, started_at, finished_at, total, migrated)
                  values (gen_random_uuid(), $job, 2, 'b@old.example.com', 'b@new.example.com', 'Completed',
-                     '2027-01-31 08:00:30Z', '2027-01-31 08:01:30.9Z', 2, 2);
-             update mailboxes set status = 'Completed', total = 3, migrated = 3, started_at = '2027-01-31 08:00Z',
-                 finished_at = '2027-01-31 08:01Z' where position = 1;
-             update jobs set status = 'Completed', run_no = 1, finished_at = '2027-01-31 08:01:31Z'",
+                     '2027-01-31 08:00Z', '2027-01-31 08:01Z', 2, 2);
+             update mailboxes set status = 'Running', total = 3, migrated = 3, started_at = '2027-01-31 08:00:30Z' where position = 1;
+             update jobs set status = 'Running', run_no = 1, started_at = '2027-01-31 08:00Z'",
+        )
+        .await;
+        // The first mailbox is still at work.
+        let shown = desk.results().await;
+        for key in ["durationSeconds", "logDeletesAt", "matched"] {
+            assert_eq!(shown[key], json!(null), "{key}");
+        }
+
+        // The second began first, and the first ended last.
+        desk.sql(
+            "update mailboxes set status = 'Completed', finished_at = '2027-01-31 08:01:30.9Z' where position = 1;
+             update jobs set status = 'Completed', finished_at = '2027-01-31 08:01:31Z'",
         )
         .await;
         let shown = desk.results().await;
@@ -312,9 +380,16 @@ async fn a_run_has_its_duration_and_the_day_when_its_log_goes() {
         assert_eq!(shown["logDeletesAt"], json!(goes));
 
         // Cancelled before a worker took it.
-        desk.sql("update mailboxes set started_at = null where position = 2")
-            .await;
-        assert_eq!(desk.results().await["durationSeconds"], json!(null));
+        desk.sql(
+            "update mailboxes set started_at = null, status = 'Cancelled' where position = 2;
+             update jobs set status = 'Cancelled'",
+        )
+        .await;
+        let shown = desk.results().await;
+        assert_eq!(shown["status"], "Cancelled");
+        for key in ["durationSeconds", "matched"] {
+            assert_eq!(shown[key], json!(null), "{key}");
+        }
 
         // The records are gone, the numbers stay, and nothing is left to delete.
         let store = &app.state.store;

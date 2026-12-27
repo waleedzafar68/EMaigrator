@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare results_failures(uuid)\nselect l.error_code as \"error_code!\", count(*) as \"n!\" from ledger l join mailboxes m on m.id = l.mailbox_id\nwhere m.job_id = $1 and l.status = 'Failed' and l.error_code is not null group by l.error_code order by count(*) desc, l.error_code\n",
+  "query": "-- prepare results_failures(uuid)\n-- Only of mailboxes that this run has started, as `results_folders`.\nselect l.error_code as \"error_code!\", count(*) as \"n!\" from ledger l join mailboxes m on m.id = l.mailbox_id\nwhere m.job_id = $1 and l.status = 'Failed' and l.error_code is not null and m.started_at is not null\ngroup by l.error_code order by count(*) desc, l.error_code\n",
   "describe": {
     "columns": [
       {
@@ -31,5 +31,5 @@
       null
     ]
   },
-  "hash": "742779a3d635f6399436f75abd6d00e25737714ccdb74f1551795586fb6ec1ea"
+  "hash": "bd85df8b859f084c1280a15399cc5bb304f9181d6c2819016f48ca0d2c17e3a7"
 }

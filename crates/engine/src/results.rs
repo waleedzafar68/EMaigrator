@@ -28,8 +28,10 @@ pub struct FolderResult {
 pub struct Results {
     pub counts: Counts,
     pub folders: Vec<FolderResult>,
-    /// `None` until every folder is verified (G-55).
+    /// `None` until every folder is verified (G-55), and for a job that covered no folder.
     pub matched: Option<bool>,
+    /// The oldest `folders.verified_at` of this run.
+    pub checked_at: Option<OffsetDateTime>,
     pub failures: Vec<(ErrorCode, i64)>,
 }
 
@@ -73,7 +75,7 @@ impl Store {
         let folders = sqlx::query_file!("src/sql/results_folders.sql", job)
             .fetch_all(&mut *tx)
             .await?;
-        let matched = sqlx::query_file_scalar!("src/sql/results_matched.sql", job)
+        let check = sqlx::query_file!("src/sql/results_matched.sql", job)
             .fetch_optional(&mut *tx)
             .await?;
         let failures = sqlx::query_file!("src/sql/results_failures.sql", job)
@@ -112,7 +114,8 @@ impl Store {
         let results = Results {
             counts,
             folders: folders.collect::<Result<_, sqlx::Error>>()?,
-            matched: matched.flatten(),
+            matched: check.as_ref().and_then(|row| row.matched),
+            checked_at: check.and_then(|row| row.checked_at),
             failures: failures.collect(),
         };
         Ok((found, mailboxes, results))

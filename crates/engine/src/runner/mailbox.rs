@@ -399,7 +399,8 @@ impl Hold {
         let mut added = Counts::default();
         match outcome {
             Outcome::Migrated(_) => added.migrated = 1,
-            Outcome::Skipped(_) => added.skipped = 1,
+            // It vanished before its copy, so it is in no count.
+            Outcome::Skipped(_) => added.total = -1,
             Outcome::Failed(_) => added.failed = 1,
         }
         let mut tx = self.fenced().await?;
@@ -415,7 +416,7 @@ impl Hold {
             }
             let mut progress = lock(&self.progress);
             progress.counts.migrated += added.migrated;
-            progress.counts.skipped += added.skipped;
+            progress.counts.total += added.total;
             progress.counts.failed += added.failed;
             if added.migrated > 0 {
                 progress.rate.done(Instant::now());

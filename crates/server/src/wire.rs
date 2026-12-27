@@ -411,6 +411,11 @@ pub struct Results {
     /// `null` until every folder is verified. Show a tick only for `true`.
     #[schema(required)]
     pub matched: Option<bool>,
+    /// The oldest moment at which a folder was compared in this run. Mail that came later is not in the answer. `null` when no
+    /// folder was compared.
+    #[serde(with = "rfc3339::option")]
+    #[schema(required)]
+    pub checked_at: Option<OffsetDateTime>,
     pub failures: Vec<Failures>,
     #[schema(required)]
     pub duration_seconds: Option<i64>,
@@ -900,6 +905,7 @@ mod tests {
             counts: COUNTS,
             folders: vec![],
             matched: None,
+            checked_at: None,
             failures: vec![],
             duration_seconds: None,
             log_deletes_at: None,

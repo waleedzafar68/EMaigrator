@@ -57,6 +57,7 @@ async fn audit_pages_and_searches() {
         ("<2@x>", None, "Skipped"),
         ("<3@x>", None, "Failed"),
         ("<4@x>", None, "Pending"),
+        ("<6@x>", None, "Writing"),
     ];
     folder(&db, job, &["Inbox"], &inbox).await;
     folder(&db, job, &["Sales", "100%"], &[("<5@x>", None, "Migrated")]).await;
@@ -81,7 +82,7 @@ async fn audit_pages_and_searches() {
         [
             vec!["<1@x>", "<2@x>"],
             vec!["<3@x>", "<4@x>"],
-            vec!["<5@x>"]
+            vec!["<6@x>", "<5@x>"]
         ]
     );
 
@@ -96,7 +97,7 @@ async fn audit_pages_and_searches() {
     assert_eq!(search("%").await, ["<5@x>"]);
     assert_eq!(search("lunch ON").await, ["<1@x>"]);
     assert_eq!(search("<3@X>").await, ["<3@x>"]);
-    assert_eq!(search("").await.len(), 5);
+    assert_eq!(search("").await.len(), 6);
 
     let failures_only = AuditFilter {
         failures_only: true,
@@ -118,7 +119,7 @@ async fn audit_pages_and_searches() {
         };
         audit(filter, Page::default()).await.len()
     };
-    assert_eq!(of_mailbox(row.mailbox).await, 5);
+    assert_eq!(of_mailbox(row.mailbox).await, 6);
     assert_eq!(of_mailbox(Uuid::now_v7()).await, 0);
 
     // Input that the caller should have checked is no error of the database.
@@ -194,7 +195,13 @@ async fn mixed(db: &Db) -> Vec<(Uuid, Vec<Seen>)> {
     for n in 0..360_usize {
         let (at, mailbox, folder, folders) = places[n * 7 % places.len()];
         let message_id = format!("<{n}@X>");
-        let subject = (n % 3 > 0).then(|| format!("Fish {n} \u{1f41f} 5%"));
+        // Some of them are long.
+        let end = if n % 4 == 1 {
+            ". ".repeat(200) + "The end"
+        } else {
+            String::new()
+        };
+        let subject = (n % 3 > 0).then(|| format!("Fish {n} \u{1f41f} 5%{end}"));
         let failed = n % 5 == 0;
         let id = sqlx::query_scalar(
             "insert into ledger (mailbox_id, folder_id, identity_key, source_ref, message_id, subject, status, run_no)
@@ -250,6 +257,7 @@ async fn every_filter_finds_its_rows_among_those_of_other_jobs() {
         "5% <",
         "[",
         "migrated",
+        "the end",
         &long,
     ];
     let texts = texts.map(Some).into_iter().chain([None]);
@@ -323,6 +331,12 @@ async fn a_hidden_subject_is_not_shown_and_not_found() {
     assert!(all.iter().all(|row| row.subject.is_none()));
     assert!(rows.iter().any(|row| row.subject.is_some()));
     assert!(audit(Some("\u{1f41f} 5%")).await.is_empty());
+    // Nobody hides the message id.
+    let own = audit(Some(&rows[0].message_id)).await;
+    assert_eq!(
+        own.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [rows[0].id]
+    );
     // The rows of the folder with this name, and no other.
     let fish = audit(Some("fish")).await;
     assert!(!fish.is_empty() && fish.len() < rows.len());

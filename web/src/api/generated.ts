@@ -195,7 +195,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The message log, oldest first. `q` looks into the subject, the message id and the names of both folders, written `A/B`. */
+        /**
+         * The message log, oldest first. `q` looks into the subject, the message id and the names of both folders, written `A/B`.
+         *     While a run goes on, a row can appear behind a page that was read already. After the run nothing is missing.
+         */
         get: operations["audit"];
         put?: never;
         post?: never;
@@ -864,6 +867,12 @@ export interface components {
             email: string;
         };
         Results: {
+            /**
+             * Format: date-time
+             * @description The oldest moment at which a folder was compared in this run. Mail that came later is not in the answer. `null` when no
+             *     folder was compared.
+             */
+            checkedAt: string | null;
             counts: components["schemas"]["Counts"];
             /** Format: int64 */
             durationSeconds: number | null;

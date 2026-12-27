@@ -10,8 +10,11 @@ use std::{fmt::Write as _, sync::Arc};
 
 use common::{Db, Fake, approved, awaiting, db, msg, ready, run_to_end, tenant};
 use emaigrator_core::{Access, ErrorClass, ErrorCode, JobStatus, MailError};
-use emaigrator_engine::{AuditFilter, Counts, Job, Mailbox, Page, Results, StoreError};
+use emaigrator_engine::{
+    AuditFilter, Counts, Job, LEASE, Mailbox, Page, Results, StoreError, queue,
+};
 use sqlx::AssertSqlSafe;
+use time::OffsetDateTime;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -186,7 +189,7 @@ fn job(status: &'static str, pairs: Vec<Pair>) -> Case {
     }
 }
 
-/// Every line of the table in the plan of the check, in its order: in source now, found, missing, already there or gone,
+/// Every line of the table in the plan of the check, in its order: in source now, found, missing, already there,
 /// failed, how the mailbox ended, and what the page says.
 #[tokio::test]
 #[expect(
@@ -336,13 +339,23 @@ async fn g55_matched_follows_the_truth_table() {
     }
 
     assert_eq!(matched(&db, job("Running", vec![whole()])).await, None);
+    // A code that has no line of its own.
+    let odd = ended(
+        "Completed",
+        Some("engine:worker-gave-up"),
+        counted([10, 10, 0]),
+    );
+    assert_eq!(matched(&db, job("Completed", vec![odd])).await, Some(false));
     // The include list fits none of its folders.
     let without = Pair {
         dirs: vec![],
         ..whole()
     };
-    let both = job("Completed", vec![whole(), without]);
+    let both = job("Completed", vec![whole(), without.clone()]);
     assert_eq!(matched(&db, both).await, Some(true));
+    // Nor any other folder of the job: nothing was compared.
+    let nothing = job("Completed", vec![without.clone(), without]);
+    assert_eq!(matched(&db, nothing).await, None);
 
     let id = insert(&db, &[job("Completed", vec![whole()])]).await[0];
     assert_eq!(results(&db, id).await.2.matched, Some(true));
@@ -399,7 +412,11 @@ impl Dice {
         let runs = [Some(run), Some(run - 1), None];
         let deleted = self.roll(15) == 0;
         let pairs = (0..=self.roll(3)).map(|_| {
-            let dirs = if deleted { 0 } else { self.roll(4) };
+            let dirs = if deleted {
+                0
+            } else {
+                self.usual(&[1, 0, 2, 3])
+            };
             let dirs = (0..dirs).map(|_| {
                 let verified = self.usual(&runs);
                 let missing = self.usual(&[0, 0, 1, 3]);
@@ -449,7 +466,8 @@ impl Dice {
 /// After that one fault anywhere is a no.
 fn says(case: &Case) -> Option<bool> {
     let now = Some(case.run);
-    if !is_over(case.status) || case.deleted {
+    let no_folder = case.pairs.iter().all(|pair| pair.dirs.is_empty());
+    if !is_over(case.status) || case.deleted || no_folder {
         return None;
     }
     let mut good = true;
@@ -512,8 +530,7 @@ async fn random_jobs_get_the_answer_of_the_table_and_the_numbers_of_their_run() 
                 assert_eq!(shown.counts, expected, "{case:?}");
             }
 
-            let messages = case.pairs.iter().flat_map(|pair| &pair.dirs);
-            let messages = messages.flat_map(|dir| &dir.messages);
+            let messages = dirs.iter().flat_map(|(.., dir)| &dir.messages);
             let codes: Vec<_> = messages
                 .filter(|row| row.0 == "Failed")
                 .map(|row| row.2)
@@ -632,14 +649,98 @@ async fn shown(db: &Db, job: Uuid) -> (JobStatus, Option<bool>, [i32; 4]) {
     let counts = four(found.counts);
     if job.data_deleted_at.is_none() {
         assert_eq!(sum, counts, "the folders and the job");
+        let failed: i64 = found.failures.iter().map(|(_, count)| count).sum();
+        assert_eq!(failed, i64::from(counts[3]), "the reasons and the job");
     }
     (job.status, found.matched, counts)
+}
+
+/// Each reason and each folder is there, however many there are, also a reason that is a fault of the program.
+#[tokio::test]
+async fn every_reason_and_every_folder_is_shown() {
+    let db = db().await;
+    let codes = [
+        (TOO_LARGE, 3),
+        ("engine:message-crashed", 2),
+        ("imap:timeout", 1),
+    ];
+    let failed = codes.map(|(code, count)| vec![("Failed", 1, Some(code)); count]);
+    let mut dirs: Vec<_> = failed
+        .map(|messages| Dir {
+            messages,
+            ..Dir::default()
+        })
+        .into();
+    dirs.resize(120, Dir::default());
+    let pair = Pair {
+        counts: [6, 0, 0, 6],
+        dirs,
+        ..ended("Partial", None, Dir::default())
+    };
+    let id = insert(&db, &[job("Partial", vec![pair])]).await[0];
+    let (_, _, counts) = shown(&db, id).await;
+    assert_eq!(counts, [6, 0, 0, 6]);
+    let found = results(&db, id).await.2;
+    assert_eq!(found.folders.len(), 120);
+    let reasons = found.failures.iter();
+    let reasons: Vec<_> = reasons
+        .map(|(code, count)| (code.as_str(), usize::try_from(*count).unwrap()))
+        .collect();
+    assert_eq!(reasons, codes);
+}
+
+/// The check looks at one folder after the other, so the answer is as old as the first look.
+#[tokio::test]
+async fn the_answer_is_as_old_as_the_first_look_of_this_run() {
+    let db = db().await;
+    let dir = |verified| Dir {
+        verified,
+        numbers: verified.map(|_| [0; 3]),
+        ..Dir::default()
+    };
+    let pair = |dirs| Pair {
+        dirs,
+        ..ended("Completed", None, Dir::default())
+    };
+    // The folders of an earlier run and of no run were not compared now.
+    let case = Case {
+        run: 2,
+        ..job(
+            "Partial",
+            vec![
+                pair(vec![dir(Some(2)), dir(Some(1))]),
+                pair(vec![dir(Some(2)), dir(None)]),
+            ],
+        )
+    };
+    let never = Case {
+        run: 3,
+        ..case.clone()
+    };
+    let ids = insert(&db, &[case, never]).await;
+    // Oldest first: of run 1, then the second mailbox, then the first.
+    let times = "update folders f set verified_at = case when f.verified_run = 1 then timestamptz '2027-01-31 08:00Z'
+                     when m.position = 1 then '2027-01-31 09:00Z' else '2027-01-31 10:00Z' end
+                 from mailboxes m where m.id = f.mailbox_id and f.verified_run is not null";
+    sqlx::raw_sql(times).execute(&db.pool).await.unwrap();
+    let checked = async |id| {
+        results(&db, id)
+            .await
+            .2
+            .checked_at
+            .map(OffsetDateTime::unix_timestamp)
+    };
+    // 2027-01-31 09:00 UTC.
+    assert_eq!(checked(ids[0]).await, Some(1_801_386_000));
+    assert_eq!(checked(ids[1]).await, None);
+    db.store.delete_data(db.me, ids[0]).await.unwrap();
+    assert_eq!(checked(ids[0]).await, None);
 }
 
 /// What each kind of run leaves for the reader.
 #[tokio::test]
 async fn the_four_counts_after_each_kind_of_run() {
-    use JobStatus::{Cancelled, Completed, Partial};
+    use JobStatus::{Cancelled, Completed, Failed, Partial};
     let (db, fake) = (db().await, Fake::new());
     let error = |class, code| MailError {
         class,
@@ -648,6 +749,8 @@ async fn the_four_counts_after_each_kind_of_run() {
     let run = async |job| run_to_end(&db, &fake, job).await;
     let again = async |job| {
         db.store.rerun(db.me, job).await.unwrap();
+        // Before a worker takes it, this run has seen nothing: no count, no folder, no reason.
+        assert_eq!(shown(&db, job).await.2, [0; 4]);
         run(job).await;
         shown(&db, job).await
     };
@@ -702,6 +805,10 @@ async fn the_four_counts_after_each_kind_of_run() {
     let refused = || error(ErrorClass::Rejected, TOO_LARGE);
     let (job, now) = first(1..=4, Some(("write 2", refused()))).await;
     assert_eq!(now, (Partial, Some(false), [4, 3, 0, 1]));
+    // This run got nowhere, and the message is still not copied.
+    let sign_in = error(ErrorClass::Fatal, "imap:auth-failed");
+    fake.fail("source a@old.example.com", 1, sign_in);
+    assert_eq!(again(job).await, (Failed, None, [4, 0, 3, 1]));
     assert_eq!(again(job).await, (Completed, Some(true), [4, 1, 3, 0]));
 }
 
@@ -734,6 +841,33 @@ async fn a_cancelled_run_tells_only_of_the_mailbox_that_it_started() {
     let (_, mailboxes, found) = results(&db, job).await;
     assert_eq!(found.folders.len(), 1);
     assert_eq!(found.folders[0].mailbox, mailboxes[0].id);
+}
+
+/// Two workers died: one had not saved its last progress, the other had not begun. The cancel counts for the first only.
+#[tokio::test]
+async fn a_cancel_after_a_dead_worker_counts_what_was_copied() {
+    let db = db().await;
+    let job = approved(&db, &[A, B]).await;
+    let claimed = queue::claim(&db.pool, "dead", LEASE, Some(job)).await;
+    let mailbox = claimed.unwrap().unwrap().mailbox.unwrap();
+    let left = "update jobs set run_no = 2;
+        insert into folders (mailbox_id, source_path, native, dest_path) select id, '[\"F\"]', 'n', '[\"F\"]' from mailboxes;
+        insert into ledger (mailbox_id, folder_id, identity_key, source_ref, status, run_no, error_code)
+        select f.mailbox_id, f.id, k, k, s, r, c from folders f, (values ('1', 'Migrated', 2, null), ('2', 'Migrated', 2, null),
+            ('3', 'Migrated', 1, null), ('4', 'Failed', 2, 'graph:413'), ('5', 'Skipped', 2, 'engine:source-gone'),
+            ('6', 'Pending', 2, null)) v(k, s, r, c);
+        update work set state = 'leased', lease_token = gen_random_uuid(), lease_until = now() - interval '1 s'
+        where kind = 'mailbox'";
+    sqlx::raw_sql(left).execute(&db.pool).await.unwrap();
+    let stale = "update mailboxes set status = 'Running', started_at = now(), total = 6, migrated = 1, skipped = 1 where id = $1";
+    let stale = sqlx::query(stale).bind(mailbox).execute(&db.pool);
+    stale.await.unwrap();
+    db.store.cancel(db.me, job).await.unwrap();
+    let now = shown(&db, job).await;
+    assert_eq!(now, (JobStatus::Cancelled, None, [5, 2, 1, 1]));
+    for row in results(&db, job).await.1 {
+        assert_eq!(row.counts.total, if row.id == mailbox { 5 } else { 0 });
+    }
 }
 
 /// A folder comes before its subfolders, and they come before the next folder.

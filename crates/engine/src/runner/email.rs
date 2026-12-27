@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use emaigrator_core::{JobStatus, ProviderId};
+use emaigrator_core::{ErrorCode, JobStatus, ProviderId, explain};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -107,13 +107,18 @@ impl Engine {
             (Some(some @ 1..), Some(all)) => format!("Mailboxes not finished: {some} of {all}\n"),
             _ => String::new(),
         };
+        let changed = facts.source_changed.unwrap_or_default();
+        let changed = changed.then(|| explain(&ErrorCode::new("engine:source-changed")));
+        let changed = changed.flatten().map_or_else(String::new, |rule| {
+            format!("{} {}\n", rule.diagnosis, rule.suggestion)
+        });
         Ok(Some(Mail {
             id: format!("{job}.{run}"),
             to: word(facts.email)?,
             subject: format!("Your {from} → {to} migration {end}"),
             text: format!(
                 "Your migration from {from} to {to} has ended.\n\n\
-                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n\n\
+                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n{changed}\n\
                  Results and report: {url}/migrations/{job}/results\n"
             ),
         }))

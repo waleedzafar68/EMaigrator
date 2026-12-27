@@ -14,6 +14,7 @@ const results: ResultsData = {
   counts: { total: 3201, migrated: 3180, skipped: 18, failed: 3 },
   folders: [],
   matched: false,
+  checkedAt: "2026-06-05T00:00:00Z",
   failures: [{
     error: { code: "MESSAGE_TOO_LARGE", detail: "graph:413", diagnosis: "The message is too large.", suggestion: "Copy it by hand.", helpUrl: null },
     count: 3,

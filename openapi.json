@@ -617,7 +617,7 @@
     },
     "/api/v1/migrations/{id}/audit": {
       "get": {
-        "summary": "The message log, oldest first. `q` looks into the subject, the message id and the names of both folders, written `A/B`.",
+        "summary": "The message log, oldest first. `q` looks into the subject, the message id and the names of both folders, written `A/B`.\nWhile a run goes on, a row can appear behind a page that was read already. After the run nothing is missing.",
         "operationId": "audit",
         "parameters": [
           {
@@ -3153,11 +3153,20 @@
           "counts",
           "folders",
           "matched",
+          "checkedAt",
           "failures",
           "durationSeconds",
           "logDeletesAt"
         ],
         "properties": {
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The oldest moment at which a folder was compared in this run. Mail that came later is not in the answer. `null` when no\nfolder was compared."
+          },
           "counts": {
             "$ref": "#/components/schemas/Counts"
           },

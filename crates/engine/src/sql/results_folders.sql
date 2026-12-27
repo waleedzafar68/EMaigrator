@@ -1,5 +1,5 @@
 -- prepare results_folders(uuid)
--- The counts as in `counts`, and as there only of mailboxes that this run has started. The numbers of the check only when they are of this run.
+-- The counts as in `counts`. Only the folders of mailboxes that this run has started: the numbers of the others are 0. The numbers of the check only when they are of this run.
 -- In the order of a tree: a folder comes before its subfolders.
 select f.mailbox_id, f.source_path, f.dest_path, f.error_code, count(l.id)::int as "total!",
        (count(l.id) filter (where l.status = 'Migrated' and l.run_no = j.run_no))::int as "migrated!",

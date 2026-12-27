@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use emaigrator_core::{Access, JobStatus, SmtpSettings, SmtpTls};
+use emaigrator_core::{Access, ErrorCode, JobStatus, SmtpSettings, SmtpTls, explain};
 use emaigrator_testkit::{FakeSmtp, Fault, columns_holding, database, message};
 use mail_parser::MessageParser;
 use reqwest::Client;
@@ -309,6 +309,37 @@ async fn api_new_2_counts_are_for_the_whole_job() {
     assert_eq!(desk.page(job).await, [8, 2, 3]);
 }
 
+/// "Complete" alone would let a person delete the old mailbox with the new mail in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_mail_at_the_source_has_its_line() {
+    let server = FakeSmtp::start(&[]).await;
+    let desk = Desk::start(server.port(), SmtpTls::None).await;
+    let job = desk.app.draft(&desk.client).await;
+    desk.hold_mails().await;
+    desk.over_again(job, "Completed", &[[5, 2, 0], [3, 0, 0], [1, 0, 0]])
+        .await;
+    desk.sql("update mailboxes set error_code = 'engine:source-changed' where position < 2")
+        .await;
+    desk.let_go().await;
+    desk.mail_is_over(job).await;
+    let (_, subject, text) = read(&server.mails()[0]);
+    assert_eq!(subject, "Your IMAP → Microsoft 365 migration is complete");
+    let rule = explain(&ErrorCode::new("engine:source-changed")).unwrap();
+    let line = format!("Failed: 0\n{} {}\n\n", rule.diagnosis, rule.suggestion);
+    let expected = desk.text(job, "IMAP", "Microsoft 365", "Completed", [9, 2, 0]);
+    assert_eq!(text, expected.replace("Failed: 0\n\n", &line));
+
+    // Another code of a mailbox has no line.
+    let other = desk.app.draft(&desk.client).await;
+    desk.over_again(other, "Partial", &[[1, 0, 0]]).await;
+    desk.sql("update mailboxes set error_code = 'engine:not-checked' where error_code is null")
+        .await;
+    desk.let_go().await;
+    desk.mail_is_over(other).await;
+    let expected = desk.text(other, "IMAP", "Microsoft 365", "Partly done", [1, 0, 0]);
+    assert_eq!(read(&server.mails()[1]).2, expected);
+}
+
 /// The run is good: the source holds nothing that the destination does not have.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_whose_only_message_vanished_ends_completed_with_0_of_0() {
@@ -335,6 +366,7 @@ async fn a_run_whose_only_message_vanished_ends_completed_with_0_of_0() {
     let log = desk.get(job, "/audit").await;
     let error = &log["items"][0]["error"];
     assert_eq!(error["code"], "SOURCE_MESSAGE_GONE");
+    assert_eq!(log["items"][0]["status"], "Skipped");
     desk.mail_is_over(job).await;
     let (_, subject, text) = read(&server.mails()[0]);
     assert_eq!(subject, "Your IMAP → Microsoft 365 migration is complete");

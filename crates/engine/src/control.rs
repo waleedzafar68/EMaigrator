@@ -351,7 +351,16 @@ pub(crate) async fn stop(conn: &mut PgConnection, found: &Job) -> R<()> {
         .fetch_optional(&mut *conn)
         .await?
         .ok_or(StoreError::InvalidState(found.status))?;
-    sqlx::query_file!("src/sql/cancel_idle.sql", job)
+    let closed = sqlx::query_file!("src/sql/cancel_idle.sql", job)
+        .fetch_all(&mut *conn)
+        .await?;
+    // Only these: a cancel must not read the whole ledger of a large batch.
+    let died: Vec<_> = closed
+        .iter()
+        .filter(|row| row.died)
+        .map(|row| row.id)
+        .collect();
+    sqlx::query_file!("src/sql/recount.sql", &died)
         .execute(&mut *conn)
         .await?;
     if word::<JobStatus>(row.status)? == JobStatus::Cancelled {

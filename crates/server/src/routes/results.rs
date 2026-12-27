@@ -71,6 +71,7 @@ pub(crate) async fn results(
         status: run.job.status,
         counts: run.results.counts.into(),
         matched: run.results.matched,
+        checked_at: run.results.checked_at,
         failures: failures.collect(),
         folders: run.results.folders.into_iter().map(Into::into).collect(),
         duration_seconds: run.duration.map(Duration::whole_seconds),
@@ -90,6 +91,7 @@ pub(crate) struct AuditQuery {
 }
 
 /// The message log, oldest first. `q` looks into the subject, the message id and the names of both folders, written `A/B`.
+/// While a run goes on, a row can appear behind a page that was read already. After the run nothing is missing.
 #[utoipa::path(get, path = "/api/v1/migrations/{id}/audit", params(
     ("id" = Uuid, Path), ("q" = Option<String>, Query), ("failuresOnly" = Option<bool>, Query),
     ("mailboxId" = Option<Uuid>, Query), ("after" = Option<String>, Query),
@@ -108,7 +110,11 @@ pub(crate) async fn audit(
     let mut wrong = |name: &str, text: &str| {
         fields.insert(name.to_owned(), vec![text.to_owned()]);
     };
-    let search = query.q.filter(|text| !text.is_empty());
+    let search = query.q.as_deref().map(str::trim);
+    // Mail programs copy a message id with its brackets, and the log holds it without.
+    let bare = |text| str::strip_prefix(text, '<').and_then(|text| text.strip_suffix('>'));
+    let search = search.map(|text| bare(text).unwrap_or(text));
+    let search = search.filter(|text| !text.is_empty()).map(str::to_owned);
     if search.as_deref().is_some_and(|text| text.contains('\0')) {
         wrong("q", "No message holds a NUL character.");
     }

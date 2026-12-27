@@ -118,6 +118,8 @@ export interface Results {
   status: JobStatus; counts: Counts; folders: FolderResult[];
   /** null until every folder is verified. Show a tick only for true. */
   matched: boolean | null;
+  /** The oldest moment at which a folder was compared in this run. Mail that came later is not in the answer. Null when no folder was compared. */
+  checkedAt: string | null;
   failures: { error: Explained; count: number }[];
   durationSeconds: number | null; logDeletesAt: string | null;
 }

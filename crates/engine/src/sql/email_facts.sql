@@ -2,7 +2,8 @@
 -- $1 job, $2 run. No row: nobody to write to, sent already, or a newer run has begun: the counts of this one are gone.
 select u.email, j.from_provider, j.to_provider, c.settings ->> 'kind' as source_kind, e.status,
        sum(m.migrated)::int as migrated, sum(m.skipped)::int as skipped, sum(m.failed)::int as failed,
-       count(*) filter (where m.status <> 'Completed')::int as unfinished, count(*)::int as mailboxes
+       count(*) filter (where m.status <> 'Completed')::int as unfinished, count(*)::int as mailboxes,
+       bool_or(m.error_code = 'engine:source-changed') as source_changed
 from job_emails e join jobs j on j.id = e.job_id and j.run_no = e.run_no
 join users u on u.id = j.created_by join mailboxes m on m.job_id = j.id
 left join connections c on c.job_id = j.id and c.side = 'from'

@@ -565,6 +565,22 @@ async fn a_vanished_message_is_skipped_and_in_no_count() {
     assert_eq!(first(&db, job).await.counts, counts(2, 2, 0, 0));
 }
 
+/// The numbers in the middle of the run, before the end of the mailbox counts again.
+#[tokio::test]
+async fn a_vanished_message_leaves_the_live_counts_at_once() {
+    let (db, fake, job) = one_job(1..=5).await;
+    let gone = error(ErrorClass::Gone, "imap:message-gone");
+    fake.fail("open Inbox 2", 1, gone);
+    let block = fake.block("write 4");
+    let run = start(engine(&db, &fake));
+    block.reached().await;
+    let shown = async || first(&db, job).await.counts == counts(4, 2, 0, 0);
+    until("the counts", shown).await;
+    drop(block);
+    assert_eq!(run.end(&db, job).await, JobStatus::Completed);
+    assert_eq!(first(&db, job).await.counts, counts(4, 4, 0, 0));
+}
+
 /// Nobody knows whether it is gone, so the user must hear of it.
 #[tokio::test]
 async fn a_message_that_cannot_be_read_for_now_is_not_gone() {
