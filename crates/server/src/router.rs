@@ -63,6 +63,7 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(control::reconcile))
         .routes(routes!(results::results))
         .routes(routes!(results::audit))
+        .routes(routes!(results::report))
         .routes(routes!(events::events))
         .merge(open)
         .layer(from_fn_with_state(ANSWER_TIME, in_time));

@@ -570,6 +570,8 @@ async fn another_tenants_id_is_404_on_every_route() {
         ("post", "/reconcile", json!(null), 200),
         ("get", "/results", json!(null), 200),
         ("get", "/audit", json!(null), 200),
+        // Its own job has had no run.
+        ("get", "/report", json!(null), 409),
     ];
     let document = send(app.client().get(format!("{}/openapi.json", app.url))).await;
     let mut routes = Vec::new();

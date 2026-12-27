@@ -8,5 +8,6 @@ mod draft;
 mod events;
 mod finish_mail;
 mod people;
+mod report;
 mod results;
 mod support;

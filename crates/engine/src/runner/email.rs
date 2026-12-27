@@ -84,12 +84,8 @@ impl Engine {
         let Some(facts) = facts else { return Ok(None) };
         let unfit = |what: &str| sqlx::Error::Decode(format!("no {what}").into());
         let label = |provider: Option<String>, kind: Option<&str>| -> R<&'static str> {
-            Ok(match word(provider.ok_or_else(|| unfit("provider"))?)? {
-                ProviderId::Imap if kind == Some("workMail") => "WorkMail",
-                ProviderId::Imap => "IMAP",
-                ProviderId::Graph => "Microsoft 365",
-                ProviderId::Gmail => "Google",
-            })
+            let provider: ProviderId = word(provider.ok_or_else(|| unfit("provider"))?)?;
+            Ok(provider.label(kind == Some("workMail")))
         };
         let from = label(facts.from_provider, facts.source_kind.as_deref())?;
         let to = label(facts.to_provider, None)?;

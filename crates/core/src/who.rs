@@ -75,6 +75,17 @@ pub enum ProviderId {
     Graph,
     Gmail,
 }
+impl ProviderId {
+    /// For people. `is_work_mail`: the connection is of that kind, which is IMAP too.
+    pub fn label(self, is_work_mail: bool) -> &'static str {
+        match self {
+            Self::Imap if is_work_mail => "WorkMail",
+            Self::Imap => "IMAP",
+            Self::Graph => "Microsoft 365",
+            Self::Gmail => "Google",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

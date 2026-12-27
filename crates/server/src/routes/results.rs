@@ -3,17 +3,21 @@
 use axum::{
     Json,
     extract::{Query, State},
+    http::header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+    response::IntoResponse,
 };
-use emaigrator_connectors::FieldErrors;
-use emaigrator_core::Access;
-use emaigrator_engine::{AuditFilter, Job, Mailbox, Page, StoreError};
+use emaigrator_connectors::{ConnectionSpec, FieldErrors};
+use emaigrator_core::{Access, FolderPath, JobStatus, MailboxStatus};
+use emaigrator_engine::{AuditFilter, FolderResult, Job, Mailbox, Page, StoreError};
 use serde::Deserialize;
-use time::{Duration, OffsetDateTime};
+use time::{Duration, OffsetDateTime, UtcOffset};
+use tokio::{sync::Semaphore, task::spawn_blocking};
 use uuid::Uuid;
 
 use crate::{
     AppState,
-    error::{ApiError, JobId},
+    error::{ApiError, Code, JobId},
+    report::{csv::verification_csv, pdf::verification_pdf},
     routes::draft::{access, page_limit, wrong_fields},
     session::SignedIn,
     wire::{ApiErrorBody, AuditEntry, Failures, PageOf, Results, explained},
@@ -21,13 +25,98 @@ use crate::{
 
 pub(crate) struct RunResult {
     pub job: Job,
-    #[expect(dead_code, reason = "for the report of 06.4")]
     pub mailboxes: Vec<Mailbox>,
     pub results: emaigrator_engine::Results,
     /// `None` until every mailbox has begun and ended.
     pub duration: Option<Duration>,
     /// When the retention deletes the records of this job.
     pub records_go_at: Option<OffsetDateTime>,
+}
+
+impl RunResult {
+    /// Whether both mailboxes match, in words that somebody can sign. `name` writes a folder.
+    pub fn verdict(&self, name: impl Fn(&FolderPath) -> String) -> String {
+        let Self {
+            job,
+            mailboxes,
+            results,
+            ..
+        } = self;
+        let refused = results.folders.iter().filter(|row| row.error.is_some());
+        let refused: Vec<_> = refused.map(|row| &row.source).collect();
+        let codes = mailboxes.iter().filter_map(|row| row.error_code.as_ref());
+        let mut said = vec![match results.matched {
+            Some(true) => {
+                "Every message that this migration covers is at the destination.".to_owned()
+            }
+            Some(false) => "The two mailboxes do not match yet.".to_owned(),
+            None if !refused.is_empty() => {
+                let named: Vec<_> = refused.iter().take(3).map(|path| name(path)).collect();
+                let more = match refused.len() - named.len() {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let named = named.join(", ");
+                format!("Not complete: the source refused to open {named}{more}.")
+            }
+            None if results.folders.is_empty() && job.status == JobStatus::Completed => {
+                "No folder was in the scope of this migration.".to_owned()
+            }
+            None => "Not checked: the run ended before every folder was compared.".to_owned(),
+        }];
+        if results.matched == Some(false) {
+            let mut changed = codes.map(explained);
+            let changed = changed.find(|error| error.code == "SOURCE_CHANGED");
+            said.extend(changed.map(|error| error.suggestion));
+        }
+        let ended = |row: &Mailbox| {
+            matches!(
+                row.status,
+                MailboxStatus::Completed | MailboxStatus::Partial
+            )
+        };
+        if !mailboxes.iter().all(ended) {
+            let open =
+                "This run did not finish. Messages that it had not reached are in no column.";
+            said.push(open.to_owned());
+        }
+        match mailboxes
+            .iter()
+            .filter(|row| row.started_at.is_none())
+            .count()
+        {
+            0 => {}
+            1 => said.push("1 mailbox was not started in this run.".to_owned()),
+            more => said.push(format!("{more} mailboxes were not started in this run.")),
+        }
+        if let Some(at) = results.checked_at.map(moment) {
+            said.push(match results.matched {
+                Some(_) => format!(
+                    "Checked on {at}. Mail that reached the old mailbox later is not in this result."
+                ),
+                None => format!("The folders with numbers were compared on {at} or later."),
+            });
+        }
+        said.join(" ")
+    }
+
+    /// The sum of one of the live counts. `None` when a folder has no such number, or when folders are not in the list.
+    pub fn total(&self, of: impl Fn(&FolderResult) -> Option<i32>) -> Option<i64> {
+        self.results.matched?;
+        let numbers = self.results.folders.iter();
+        numbers.map(|row| of(row).map(i64::from)).sum()
+    }
+}
+
+/// `27 December 2026 at 05:05 UTC`
+pub(crate) fn moment(at: OffsetDateTime) -> String {
+    let at = at.to_offset(UtcOffset::UTC);
+    let (day, month, year) = (at.day(), at.month(), at.year());
+    format!(
+        "{day} {month} {year} at {:02}:{:02} UTC",
+        at.hour(),
+        at.minute()
+    )
 }
 
 /// The only place that reads the results, so that no two views of them differ.
@@ -77,6 +166,83 @@ pub(crate) async fn results(
         duration_seconds: run.duration.map(Duration::whole_seconds),
         log_deletes_at: run.records_go_at,
     }))
+}
+
+/// The PDF of a job with 50,000 folders takes 150 MB while it is made: one at a time, the next one waits.
+static ONE_PDF: Semaphore = Semaphore::const_new(1);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportQuery {
+    format: Option<String>,
+}
+
+/// What the last run has done and counted, as a file to keep or to sign. Only when the run has ended.
+#[utoipa::path(get, path = "/api/v1/migrations/{id}/report", params(
+    ("id" = Uuid, Path),
+    ("format" = Option<String>, Query, description = "`csv` or `pdf`, in any letter case. `csv` when it is left out"),
+), responses(
+    (status = 200, description = "An attachment", content((String = "text/csv"), (String = "application/pdf"))),
+    (status = 400, body = ApiErrorBody), (status = 401, body = ApiErrorBody), (status = 404, body = ApiErrorBody),
+    (status = 409, body = ApiErrorBody),
+))]
+pub(crate) async fn report(
+    SignedIn { user, .. }: SignedIn,
+    State(app): State<AppState>,
+    JobId(id): JobId,
+    Query(query): Query<ReportQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let format = query.format.map(|format| format.to_lowercase());
+    let (is_pdf, kind) = match format.as_deref() {
+        None | Some("csv") => (false, "text/csv; charset=utf-8"),
+        Some("pdf") => (true, "application/pdf"),
+        Some(_) => return Err(ApiError::new(Code::InvalidFormat)),
+    };
+    let run = load(&app, access(&user), id).await?;
+    if run.job.data_deleted_at.is_some() {
+        return Err(ApiError::new(Code::DataDeleted));
+    }
+    // A sheet that somebody signs holds no number that still moves. A job without any run has none.
+    let has_ended = matches!(
+        run.job.status,
+        JobStatus::Completed | JobStatus::Partial | JobStatus::Failed | JobStatus::Cancelled
+    );
+    if !has_ended || run.job.run_no == 0 {
+        return Err(StoreError::InvalidState(run.job.status).into());
+    }
+    let connections = app.store.view(access(&user), id).await?.connections;
+    let is_work_mail = |spec: &ConnectionSpec| matches!(spec, ConnectionSpec::WorkMail { .. });
+    let is_work_mail = connections.iter().any(|info| is_work_mail(&info.spec));
+    let from = run.job.from.map_or("", |from| from.label(is_work_mail));
+    let way = [from, run.job.to.map_or("", |to| to.label(false))];
+    // Nobody closes the semaphore.
+    let turn = if is_pdf {
+        ONE_PDF.acquire().await.ok()
+    } else {
+        None
+    };
+    let made = spawn_blocking(move || {
+        // Goes with the work: a person who no longer waits does not end it.
+        let _turn = turn;
+        if is_pdf {
+            verification_pdf(&run, way)
+        } else {
+            Ok(verification_csv(&run, way).into_bytes())
+        }
+    });
+    let file = match made.await {
+        Ok(Ok(file)) => file,
+        Ok(Err(error)) => {
+            tracing::error!("a report cannot be made: {error}");
+            return Err(ApiError::new(Code::Internal));
+        }
+        // Without its text, which can hold the name of a folder. The hook of the program has logged the place.
+        Err(_) => return Err(ApiError::new(Code::Internal)),
+    };
+    let end = if is_pdf { "pdf" } else { "csv" };
+    let name = format!("attachment; filename=\"emaigrator-report-{id}.{end}\"");
+    let head = [(CONTENT_TYPE, kind.to_owned()), (CONTENT_DISPOSITION, name)];
+    Ok((head, file))
 }
 
 /// As text, so that a wrong one has a name.
