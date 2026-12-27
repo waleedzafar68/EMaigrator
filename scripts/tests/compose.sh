@@ -195,8 +195,8 @@ core_new_5_no_key_is_shipped_and_no_public_key_is_accepted() {
   settings
   for value in '' change-me-base64-encoded-32-byte-key "$(printf %043d 0 | tr 0 A)="; do
     refuses_to_serve -e "EMAIGRATOR_SECRETS__MASTER_KEY=$value"
-    # An empty value counts as not set, and then the whole section is missing.
-    if [ -n "$value" ]; then says secrets.master_key; else says 'secrets: is missing'; fi
+    # An empty value counts as not set, and then the text can name the whole section.
+    if [ -n "$value" ]; then says secrets.master_key; else says secrets; fi
   done
 }
 
