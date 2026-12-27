@@ -562,6 +562,8 @@ async fn another_tenants_id_is_404_on_every_route() {
         ("post", "/cancel", json!(null), 409),
         ("post", "/rerun", json!(null), 409),
         ("post", "/reconcile", json!(null), 200),
+        // Off without `[ai]`. `f20_explains_…` asks for the job of another tenant with it.
+        ("post", "/explain", json!({ "code": "graph:unknown" }), 404),
         ("get", "/results", json!(null), 200),
         ("get", "/audit", json!(null), 200),
         // Its own job is not finished.

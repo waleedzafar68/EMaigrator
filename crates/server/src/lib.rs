@@ -1,5 +1,6 @@
 //! The HTTP API, and the reports it shares with the command line.
 
+pub mod ai;
 pub mod error;
 mod headers;
 mod health;

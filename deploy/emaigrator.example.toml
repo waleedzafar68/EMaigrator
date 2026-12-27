@@ -53,3 +53,8 @@ ledger_days = 90
 json_logs = false
 # otlp_endpoint = "http://localhost:4318"   # traces only, OTLP over HTTP. The program adds /v1/traces
 # metrics_listen = "127.0.0.1:9464"
+
+# [ai]                                # explains an error code that has no rule of its own in the catalogue
+# url = "http://localhost:11434/v1"   # a server that answers POST /chat/completions
+# model = "granite4.2:3b"
+# api_key = ""                        # only with an https url, or on this machine

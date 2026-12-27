@@ -298,6 +298,26 @@ export interface paths {
         patch: operations["set_endpoints"];
         trace?: never;
     };
+    "/api/v1/migrations/{id}/explain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 200 also when the model gives no usable answer. 404 when `[ai]` is not set, when no failure of this job has the code, or
+         *     when the code has a rule of its own.
+         */
+        post: operations["explain"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/migrations/{id}/mailboxes": {
         parameters: {
             query?: never;
@@ -521,6 +541,13 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A guess of the model. `ok` false: no usable answer. */
+        AiExplanation: {
+            advice: string | null;
+            cause: string | null;
+            model: string;
+            ok: boolean;
+        };
         /** @description Every answer that is not 2xx. */
         ApiErrorBody: {
             code: components["schemas"]["ErrorCode"];
@@ -624,6 +651,13 @@ export interface components {
             messageCount: number;
             /** Format: int64 */
             totalBytes: number;
+        };
+        /**
+         * @description `detail` of an `Explained` whose code is `UNKNOWN_ERROR` or one of the three general refusals: `GRAPH_REQUEST_REFUSED`,
+         *     `GMAIL_REQUEST_REFUSED`, `IMAP_COMMAND_REFUSED`.
+         */
+        ExplainRequest: {
+            code: string;
         };
         /** @description What a mail server's refusal means. */
         Explained: {
@@ -914,6 +948,8 @@ export interface components {
             email: string;
         };
         Results: {
+            /** @description `true` when `[ai]` is set. */
+            aiHelp: boolean;
             /**
              * Format: date-time
              * @description The oldest moment at which a folder was compared in this run. Mail that came later is not in the answer. `null` when no
@@ -1825,6 +1861,55 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    explain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExplainRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiExplanation"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

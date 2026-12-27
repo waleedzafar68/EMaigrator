@@ -37,6 +37,17 @@ pub struct Settings {
     pub smtp: Option<SmtpSettings>,
     #[serde(default)]
     pub telemetry: TelemetrySettings,
+    /// Not set: the feature is off, and no button is shown.
+    #[serde(default)]
+    pub ai: Option<AiSettings>,
+}
+/// `url` and `model` belong together. `api_key` needs `https`, or a host that is `localhost` or a loopback address.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiSettings {
+    pub url: String,
+    pub model: String,
+    pub api_key: Option<SecretString>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

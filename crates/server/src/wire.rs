@@ -429,6 +429,27 @@ pub struct Results {
     #[serde(with = "rfc3339::option")]
     #[schema(required)]
     pub log_deletes_at: Option<OffsetDateTime>,
+    /// `true` when `[ai]` is set.
+    pub ai_help: bool,
+}
+
+/// `detail` of an `Explained` whose code is `UNKNOWN_ERROR` or one of the three general refusals: `GRAPH_REQUEST_REFUSED`,
+/// `GMAIL_REQUEST_REFUSED`, `IMAP_COMMAND_REFUSED`.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExplainRequest {
+    pub code: String,
+}
+
+/// A guess of the model. `ok` false: no usable answer.
+#[derive(Serialize, ToSchema)]
+pub struct AiExplanation {
+    pub ok: bool,
+    #[schema(required)]
+    pub cause: Option<String>,
+    #[schema(required)]
+    pub advice: Option<String>,
+    pub model: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -806,6 +827,7 @@ mod tests {
         );
         is_strict::<IssueAnswer>(answer.clone());
         is_strict::<ApproveRequest>(json!({ "scanNo": 1, "resolutions": [answer] }));
+        is_strict::<ExplainRequest>(json!({ "code": "c" }));
         // A new type needs a line above.
         let types = include_str!("wire.rs")
             .split("#[cfg(test)]")
@@ -813,7 +835,7 @@ mod tests {
             .unwrap();
         let derives = types.split("#[derive(").skip(1);
         let types = derives.filter(|rest| rest.split(")]").next().unwrap().contains("Deserialize"));
-        assert_eq!(types.count(), 13);
+        assert_eq!(types.count(), 14);
     }
 
     /// Follows one name of the document through `$ref` and `allOf`. The required names, and all names.
@@ -942,6 +964,13 @@ mod tests {
             failures: vec![],
             duration_seconds: None,
             log_deletes_at: None,
+            ai_help: false,
+        };
+        let explanation = AiExplanation {
+            ok: false,
+            cause: None,
+            advice: None,
+            model: String::new(),
         };
         let audit = AuditEntry {
             id: "1".to_owned(),
@@ -995,6 +1024,7 @@ mod tests {
             ("PageOf_Migration", to_value(page), 0),
             ("FolderResult", to_value(folder), 0),
             ("Results", to_value(results), 0),
+            ("AiExplanation", to_value(explanation), 0),
             ("AuditEntry", to_value(audit), 0),
             ("ConnectionTestResult", to_value(tested), 0),
             ("ProgressEvent", to_value(event), 0),

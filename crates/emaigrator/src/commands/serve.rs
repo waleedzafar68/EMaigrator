@@ -46,7 +46,7 @@ const HANG: Duration = Duration::from_secs(60);
 
 pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
     watchdog::start(HANG);
-    match start(context).await {
+    match Box::pin(start(context)).await {
         // A signal is the normal end, also during the start.
         Err(failure) if failure.exit == Exit::Cancelled => Ok(Exit::Success),
         ended => ended,

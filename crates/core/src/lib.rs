@@ -36,9 +36,9 @@ pub use preflight::{
     Estimate, Issue, IssueType, Plan, ScannedFolder, ScannedMailbox, analyze, messages_per_minute,
 };
 pub use settings::{
-    DatabaseSettings, EngineSettings, GraphImport, GraphSettings, ImapSettings, LimitSettings,
-    RetentionSettings, SecretMode, SecretSettings, Settings, SettingsError, SmtpSettings, SmtpTls,
-    TelemetrySettings,
+    AiSettings, DatabaseSettings, EngineSettings, GraphImport, GraphSettings, ImapSettings,
+    LimitSettings, RetentionSettings, SecretMode, SecretSettings, Settings, SettingsError,
+    SmtpSettings, SmtpTls, TelemetrySettings,
 };
 pub use state::{Action, JobStatus, MailboxStatus, Mode, allowed_from};
 pub use who::{Access, Account, AuthMethod, InvalidAccount, ProviderId, Side, TenantId};

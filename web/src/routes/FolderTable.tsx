@@ -4,6 +4,7 @@ import type { FolderPath, FolderResult } from "../api/types";
 import { ExplainedAlert } from "../components/ErrorAlert";
 import { Button } from "../components/ui/button";
 import { count } from "../wizard/format";
+import { AskLocalAi } from "./AskLocalAi";
 
 const PAGE = 100;
 /** Nobody has to look for something when all is well. */
@@ -28,9 +29,11 @@ interface Props {
   hasNewMail: boolean;
   /** Only mail of some dates is copied. */
   hasDates: boolean;
+  /** The job, when a local model can be asked about its errors. */
+  aiJob: string | null;
 }
 
-export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
+export function FolderTable({ folders, sources, hasNewMail, hasDates, aiJob }: Props) {
   const [more, setMore] = useState(0);
   const body = useRef<HTMLTableSectionElement>(null);
   if (!folders.length) return null;
@@ -82,7 +85,7 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
                     {sources ? <span className="block text-xs font-normal text-fg-muted">{sources.get(mailboxId)}</span> : null}
                     {toCompare ? <span className="block font-normal text-warning">{count(toCompare, "message")} to compare by hand</span> : null}
                     <div className="font-normal sm:hidden">
-                      {error ? <ExplainedAlert error={error} isQuiet />
+                      {error ? <ExplainedAlert error={error} isQuiet><AskLocalAi jobId={aiJob} error={error} /></ExplainedAlert>
                         : isChecked ? <>
                             <span className="block">{sourceCount.toLocaleString()} in source, {destFound.toLocaleString()} found at destination</span>
                             {destMissing ? <span className="block text-error">{destMissing.toLocaleString()} missing at destination</span> : null}
@@ -91,7 +94,7 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
                       {failed ? <span className="block text-error">{failed.toLocaleString()} failed</span> : null}
                     </div>
                   </th>
-                  {error ? <td colSpan={3} className="max-sm:hidden"><ExplainedAlert error={error} isQuiet /></td>
+                  {error ? <td colSpan={3} className="max-sm:hidden"><ExplainedAlert error={error} isQuiet><AskLocalAi jobId={aiJob} error={error} /></ExplainedAlert></td>
                     : isChecked ? <>
                         <td className={cell}>{sourceCount.toLocaleString()}</td>
                         <td className={cell}>{destFound.toLocaleString()}</td>

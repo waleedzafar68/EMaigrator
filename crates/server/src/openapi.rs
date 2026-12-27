@@ -19,8 +19,8 @@ use crate::{error::Code, router::api, wire};
     components(schemas(
         AuthMethod, Code, Estimate, FolderPath, Issue, IssueType, JobStatus, MailboxStatus, Mode, ProviderId,
         RemediationAction, Severity, Side,
-        wire::ApiErrorBody, wire::ApproveRequest, wire::AuditEntry, wire::ConnectionRequest,
-        wire::ConnectionTestResult, wire::ConnectionView, wire::Counts, wire::Explained, wire::FolderResult,
+        wire::AiExplanation, wire::ApiErrorBody, wire::ApproveRequest, wire::AuditEntry, wire::ConnectionRequest,
+        wire::ConnectionTestResult, wire::ConnectionView, wire::Counts, wire::ExplainRequest, wire::Explained, wire::FolderResult,
         wire::InviteRequest, wire::InviteResponse, wire::LedgerStatus, wire::LoginRequest, wire::MailboxPair,
         wire::MailboxProgress, wire::Me, wire::Migration, wire::PageOf<wire::AuditEntry>,
         wire::PageOf<wire::Migration>, wire::PreflightPlan, wire::Progress, wire::ProviderCapability,

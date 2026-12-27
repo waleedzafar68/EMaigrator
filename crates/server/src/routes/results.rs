@@ -22,12 +22,15 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    AppState,
-    error::{ApiError, Code, JobId},
+    AppState, ai,
+    error::{ApiError, ApiJson, Code, JobId},
     report::{csv::verification_csv, pdf::verification_pdf},
     routes::draft::{access, page_limit, wrong_fields},
     session::SignedIn,
-    wire::{ApiErrorBody, AuditEntry, Failures, PageOf, Results, explained},
+    wire::{
+        AiExplanation, ApiErrorBody, AuditEntry, ExplainRequest, Failures, PageOf, Results,
+        explained,
+    },
 };
 
 #[cfg_attr(test, derive(Clone))]
@@ -102,6 +105,41 @@ pub(crate) async fn results(
         folders: run.results.folders.into_iter().map(Into::into).collect(),
         duration_seconds: run.duration.map(Duration::whole_seconds),
         log_deletes_at: run.records_go_at,
+        ai_help: app.settings.ai.is_some(),
+    }))
+}
+
+/// 200 also when the model gives no usable answer. 404 when `[ai]` is not set, when no failure of this job has the code, or
+/// when the code has a rule of its own.
+#[utoipa::path(post, path = "/api/v1/migrations/{id}/explain", params(("id" = Uuid, Path)),
+    request_body = ExplainRequest, responses(
+    (status = 200, body = AiExplanation), (status = 400, body = ApiErrorBody), (status = 401, body = ApiErrorBody),
+    (status = 404, body = ApiErrorBody),
+))]
+pub(crate) async fn explain(
+    SignedIn { user, .. }: SignedIn,
+    State(app): State<AppState>,
+    JobId(id): JobId,
+    ApiJson(body): ApiJson<ExplainRequest>,
+) -> Result<Json<AiExplanation>, ApiError> {
+    let not_found = || ApiError::new(Code::NotFound);
+    let ai = app.settings.ai.as_ref().ok_or_else(not_found)?;
+    let (job, mailboxes, results) = app.store.results(access(&user), id).await?;
+    let failures = results.failures.into_iter().map(|(code, _)| code);
+    let folders = results.folders.into_iter().filter_map(|row| row.error);
+    let mailboxes = mailboxes.into_iter().filter_map(|row| row.error_code);
+    let mut codes = failures
+        .chain(folders)
+        .chain(mailboxes)
+        .chain(job.error_code);
+    let code = codes.find(|code| code.as_str() == body.code && ai::can_ask(code));
+    let answer = ai::ask(ai::LIMIT, ai, &code.ok_or_else(not_found)?).await;
+    let (cause, advice) = answer.map(|answer| (answer.cause, answer.advice)).unzip();
+    Ok(Json(AiExplanation {
+        ok: cause.is_some(),
+        cause,
+        advice,
+        model: ai.model.clone(),
     }))
 }
 

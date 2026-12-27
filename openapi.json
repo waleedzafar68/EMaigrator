@@ -1044,6 +1044,71 @@
         }
       }
     },
+    "/api/v1/migrations/{id}/explain": {
+      "post": {
+        "summary": "200 also when the model gives no usable answer. 404 when `[ai]` is not set, when no failure of this job has the code, or\nwhen the code has a rule of its own.",
+        "operationId": "explain",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExplainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiExplanation"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/migrations/{id}/mailboxes": {
       "get": {
         "operationId": "mailboxes",
@@ -1769,6 +1834,36 @@
   },
   "components": {
     "schemas": {
+      "AiExplanation": {
+        "type": "object",
+        "description": "A guess of the model. `ok` false: no usable answer.",
+        "required": [
+          "ok",
+          "cause",
+          "advice",
+          "model"
+        ],
+        "properties": {
+          "advice": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cause": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
       "ApiErrorBody": {
         "type": "object",
         "description": "Every answer that is not 2xx.",
@@ -2151,6 +2246,19 @@
             "minimum": 0
           }
         }
+      },
+      "ExplainRequest": {
+        "type": "object",
+        "description": "`detail` of an `Explained` whose code is `UNKNOWN_ERROR` or one of the three general refusals: `GRAPH_REQUEST_REFUSED`,\n`GMAIL_REQUEST_REFUSED`, `IMAP_COMMAND_REFUSED`.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "Explained": {
         "type": "object",
@@ -3303,9 +3411,14 @@
           "checkedAt",
           "failures",
           "durationSeconds",
-          "logDeletesAt"
+          "logDeletesAt",
+          "aiHelp"
         ],
         "properties": {
+          "aiHelp": {
+            "type": "boolean",
+            "description": "`true` when `[ai]` is set."
+          },
           "checkedAt": {
             "type": [
               "string",

@@ -7,7 +7,7 @@ use std::{
 };
 
 use config::{Config, ConfigError, File, FileFormat, Source, Value};
-use emaigrator_core::{Settings, SettingsError};
+use emaigrator_core::{AiSettings, Settings, SettingsError};
 use secrecy::ExposeSecret;
 
 const PREFIX: &str = "EMAIGRATOR_";
@@ -184,6 +184,7 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
         database,
         imap,
         smtp,
+        ai,
         ..
     } = settings;
     let mut errors: Vec<SettingsError> = [
@@ -237,6 +238,9 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
             )),
         }
     }
+    if let Some(ai) = ai {
+        errors.extend(model(ai));
+    }
     match origin(&settings.public_url, settings.allow_insecure_http) {
         Ok(origin) => settings.public_url = origin,
         Err(problem) => errors.push(error("public_url", problem)),
@@ -244,6 +248,42 @@ fn check(settings: &mut Settings) -> Vec<SettingsError> {
     if let Err(problem) = database_address(settings.database.url.expose_secret()) {
         errors.push(error("database.url", problem));
     }
+    errors
+}
+
+/// Only an address, because the path of the question is put behind it, and the key goes into a header.
+fn model(ai: &mut AiSettings) -> Vec<SettingsError> {
+    let mut errors = Vec::new();
+    ai.api_key = ai
+        .api_key
+        .take()
+        .filter(|key| !key.expose_secret().is_empty());
+    if ai.model.is_empty() {
+        errors.push(error("ai.model", "is missing"));
+    }
+    let url = url::Url::parse(&ai.url).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && !url.authority().contains('@')
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    let Some(url) = url else {
+        errors.push(error("ai.url", "must be only an address such as http://localhost:11434/v1; a key belongs in ai.api_key"));
+        return errors;
+    };
+    let is_here = match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    if ai.api_key.is_some() && url.scheme() == "http" && !is_here {
+        errors.push(error(
+            "ai.api_key",
+            "needs an address that begins with https://, or a model on this computer",
+        ));
+    }
+    ai.url = url.into();
     errors
 }
 

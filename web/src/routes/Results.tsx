@@ -20,6 +20,7 @@ import { isLive, isOpen } from "../wizard/ResumeStep";
 import { hasLimits, scopeLines } from "../wizard/ScopeLines";
 import { bare, headingOf } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
+import { AskLocalAi } from "./AskLocalAi";
 import { failedLabel, MessageLog } from "./AuditTable";
 import { FailureList, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
@@ -305,6 +306,9 @@ const isByHand = (outcome: Outcome) => {
 /** The last day of the mail to copy was over before the run listed any folder, so no other run finds new mail. */
 const isClosed = ({ before, startedAt }: Migration) => before !== null && startedAt !== null && Date.parse(before) <= Date.parse(startedAt);
 const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissing }) => sum + (destMissing ?? 0), 0);
+
+/** The job, when a local model can be asked about its errors. */
+const aiJobOf = ({ job, results }: Outcome) => (results.aiHelp ? job.id : null);
 
 /** "a, b and c" */
 const joined = (parts: string[]) => [parts.slice(0, -1).join(", "), ...parts.slice(-1)].filter(Boolean).join(" and ");
@@ -597,6 +601,7 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
   const repairs = repaired(job);
   const missing = missingOf(results);
   const toCompare = compareOf(results);
+  const aiJob = aiJobOf(outcome);
   // The deletion takes the folders, and with them how many of these a person has to compare.
   const isMixed = job.dataDeletedAt !== null && job.mode === "reconcile" && counts.failed > 0;
   const numbers: [string, number][] = [["Copied", counts.migrated], ["Already there", counts.skipped], [isMixed ? "Failed or to compare" : "Failed", uncopiedOf(results)],
@@ -620,8 +625,8 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
         {missing ? <p className="text-sm">Copied and Already there also count the {count(missing, "message")} that {missing === 1 ? "is" : "are"} missing at the destination now.</p> : null}
       </section>
       <MailboxErrors {...outcome} />
-      <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
-      {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
+      <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} aiJob={aiJob} />
+      {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} aiJob={aiJob} onShow={onShowFailed} />}
       {staysEmpty(outcome) ? null : (
         <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} lead={leadOf(outcome, now)} purpose={purposeOf(outcome, now)} onRefused={onRefused} onStarted={onStarted} />
       )}
@@ -741,7 +746,9 @@ function MailboxErrors(outcome: Outcome) {
         {reasons.map(({ error, sources }) => (
           <li key={error.detail} className="space-y-1">
             {outcome.mailboxes.length > 1 ? <p className="text-sm font-medium [overflow-wrap:anywhere]">{some(sources)}</p> : null}
-            <ExplainedAlert error={error} isQuiet advice={<SignInHelp error={error} job={outcome.job} />} />
+            <ExplainedAlert error={error} isQuiet advice={<SignInHelp error={error} job={outcome.job} />}>
+              <AskLocalAi jobId={aiJobOf(outcome)} error={error} />
+            </ExplainedAlert>
           </li>
         ))}
       </ul>

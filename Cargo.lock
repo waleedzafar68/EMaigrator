@@ -1078,6 +1078,7 @@ dependencies = [
  "harfrust",
  "ipnet",
  "krilla",
+ "reqwest",
  "rust-embed",
  "secrecy",
  "serde",

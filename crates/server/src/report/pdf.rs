@@ -468,9 +468,7 @@ fn clean(name: &str) -> String {
     let mut marks = 0;
     let clean = name.chars().filter_map(|letter| {
         marks = if is_mark(letter) { marks + 1 } else { 0 };
-        let turns_text = matches!(letter,
-            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-        let shown = if letter.is_control() || turns_text {
+        let shown = if letter.is_control() || turns_text(letter) {
             ' '
         } else {
             letter
@@ -482,6 +480,12 @@ fn clean(name: &str) -> String {
         clean.replace_range(end.., "…");
     }
     clean
+}
+
+/// Signs that change the direction of the text around them, or its line.
+pub(crate) fn turns_text(letter: char) -> bool {
+    matches!(letter,
+        '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 fn is_mark(letter: char) -> bool {

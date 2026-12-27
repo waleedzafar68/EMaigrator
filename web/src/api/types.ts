@@ -127,7 +127,12 @@ export interface Results {
   checkedAt: string | null;
   failures: { error: Explained; count: number }[];
   durationSeconds: number | null; logDeletesAt: string | null;
+  aiHelp: boolean; // true when [ai] is set
 }
+/** `detail` of an Explained whose code is "UNKNOWN_ERROR" or one of the three general refusals:
+ *  "GRAPH_REQUEST_REFUSED", "GMAIL_REQUEST_REFUSED", "IMAP_COMMAND_REFUSED". */
+export interface ExplainRequest { code: string }
+export interface AiExplanation { ok: boolean; cause: string | null; advice: string | null; model: string } // ok false: no usable answer
 export interface AuditEntry {
   id: string; mailboxId: string; subject: string | null; messageId: string | null; date: string | null;
   sourceFolder: FolderPath; destFolder: FolderPath; status: LedgerStatus; sizeBytes: number | null; error: Explained | null;

@@ -1,10 +1,12 @@
 import { apiFetch } from "./client";
 import type {
+  AiExplanation,
   ApproveRequest,
   AuditEntry,
   ConnectionRequest,
   ConnectionSide,
   ConnectionTestResult,
+  ExplainRequest,
   JobStatus,
   MailboxProgress,
   Migration,
@@ -66,6 +68,8 @@ export const reconcile = (id: string) => apiFetch<Migration>(`${at(id)}/reconcil
 
 export const getMailboxes = (id: string) => apiFetch<MailboxProgress[]>(`${at(id)}/mailboxes`);
 export const getResults = (id: string) => apiFetch<Results>(`${at(id)}/results`);
+export const explain = (id: string, body: ExplainRequest) =>
+  apiFetch<AiExplanation>(`${at(id)}/explain`, { method: "POST", body: JSON.stringify(body) });
 export const getAudit = (
   id: string,
   q?: { q?: string; failuresOnly?: boolean; mailboxId?: string; after?: string; limit?: number },

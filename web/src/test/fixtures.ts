@@ -68,6 +68,6 @@ export function aFolder(change?: Partial<FolderResult>): FolderResult {
 export function someResults(change?: Partial<Results>): Results {
   return {
     status: "Completed", counts: { total: 10, migrated: 10, skipped: 0, failed: 0 }, folders: [aFolder()], matched: true,
-    checkedAt: "2026-12-27T10:05:00Z", failures: [], durationSeconds: 754, logDeletesAt: "2027-03-27T10:06:00Z", ...change,
+    checkedAt: "2026-12-27T10:05:00Z", failures: [], durationSeconds: 754, logDeletesAt: "2027-03-27T10:06:00Z", aiHelp: false, ...change,
   };
 }

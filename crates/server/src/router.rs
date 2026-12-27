@@ -62,6 +62,7 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(control::rerun))
         .routes(routes!(control::reconcile))
         .routes(routes!(results::results))
+        .routes(routes!(results::explain))
         .routes(routes!(results::audit))
         .routes(routes!(results::report))
         .routes(routes!(results::delete_data))

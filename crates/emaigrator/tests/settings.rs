@@ -125,7 +125,7 @@ fn g46_every_setting_has_a_reader_or_a_task() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let source = fs::read_to_string(crates.join("core/src/settings.rs")).unwrap();
     let names = setting_names(&source);
-    assert_eq!(names.len(), 28, "{names:?}");
+    assert_eq!(names.len(), 32, "{names:?}");
     let code: String = ["connectors", "engine", "server", "emaigrator"]
         .iter()
         .map(|name| code(&crates.join(name).join("src")))
@@ -429,6 +429,74 @@ fn every_public_url_that_loads_can_be_trusted() {
         ),
         ["public_url: is not a valid address"]
     );
+}
+
+#[test]
+fn the_address_and_the_name_of_a_model_belong_together() {
+    let url = ("EMAIGRATOR_AI__URL", "http://localhost:11434/v1");
+    let model = ("EMAIGRATOR_AI__MODEL", "granite4.2:3b");
+    let ai = loads(BASE, &[url, model]).ai.unwrap();
+    assert_eq!((ai.url.as_str(), ai.model.as_str()), (url.1, model.1));
+    assert!(ai.api_key.is_none());
+    assert_eq!(refused(BASE, &[url]), ["ai.model: is missing"]);
+    assert_eq!(refused(BASE, &[model]), ["ai.url: is missing"]);
+    // As the lines of the example stand there, without the comment sign.
+    let file =
+        |url, model| format!("{BASE}[ai]\nurl = {url:?}\nmodel = {model:?}\napi_key = \"\"\n");
+    let ai = loads(&file(url.1, model.1), &[]).ai.unwrap();
+    assert!(ai.api_key.is_none());
+    assert_eq!(refused(&file(url.1, ""), &[]), ["ai.model: is missing"]);
+    assert!(loads(BASE, &[]).ai.is_none());
+}
+
+#[test]
+fn the_key_of_a_model_does_not_cross_the_network_in_plain_text() {
+    let load = |url, key| {
+        [
+            ("EMAIGRATOR_AI__URL", url),
+            ("EMAIGRATOR_AI__MODEL", "m"),
+            ("EMAIGRATOR_AI__API_KEY", key),
+        ]
+    };
+    for url in [
+        "http://ai.example.com/v1",
+        "http://192.168.1.10:11434/v1",
+        "http://localhost.example.com/v1",
+    ] {
+        assert_eq!(
+            refused(BASE, &load(url, SECRET)),
+            ["ai.api_key: needs an address that begins with https://, or a model on this computer"],
+            "{url}"
+        );
+        loads(BASE, &load(url, ""));
+    }
+    for url in [
+        "https://ai.example.com/v1",
+        "http://localhost:11434/v1",
+        "http://127.0.0.2:11434/v1",
+        "http://[::1]:11434/v1",
+    ] {
+        let ai = loads(BASE, &load(url, SECRET)).ai.unwrap();
+        assert!(!format!("{ai:?}").contains(SECRET));
+        assert_eq!(ai.api_key.unwrap().expose_secret(), SECRET, "{url}");
+    }
+    for url in [
+        "localhost:11434/v1",
+        "ftp://localhost/v1",
+        "nothing",
+        "http://user:hunter2@localhost/v1",
+        "http://hunter2@localhost/v1",
+        "http://localhost/v1?key=hunter2",
+        "http://localhost/v1#hunter2",
+    ] {
+        assert_eq!(
+            refused(BASE, &load(url, "")),
+            [
+                "ai.url: must be only an address such as http://localhost:11434/v1; a key belongs in ai.api_key"
+            ],
+            "{url}"
+        );
+    }
 }
 
 const MAIL: &str = "[smtp]\nport = 587\nfrom = \"a@example.com\"\n";
