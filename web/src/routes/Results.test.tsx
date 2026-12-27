@@ -19,9 +19,10 @@ type Answers = Parameters<typeof openStep>[2];
 async function openResults(
   { job = {}, results = {}, boxes = [done] }: { job?: Partial<Migration>; results?: Partial<Results>; boxes?: MailboxProgress[] } = {},
   answers: Answers = {},
+  step = "results",
 ) {
   const streams = fakeEventSource();
-  const page = await openStep("results", { ...ended, ...job }, {
+  const page = await openStep(step, { ...ended, ...job }, {
     "GET /mailboxes": () => json(200, boxes),
     "GET /results": () => json(200, someResults(results)),
     "GET /audit": () => json(200, { items: [], nextAfter: null }),
@@ -117,6 +118,22 @@ describe("Results", () => {
       if (!isThere) expect(page()).not.toContain("Checked on");
       unmount();
     }
+  });
+
+  it("says when the folders with numbers were compared, although others were not", async () => {
+    const checkedAt = new Date(2026, 11, 27, 10, 5).toISOString();
+    const compared = "The folders with numbers were compared on 27 December 2026 at 10:05 or later.";
+    const without = { sourceCount: null, destFound: null, destMissing: null };
+    const folders = [aFolder(), aFolder({ source: ["Sent"], dest: ["Sent"], ...without })];
+    const some = await openResults({ job: { status: "Failed" }, results: { matched: null, checkedAt, folders } });
+    expect(says(NULL)).toBe(true);
+    expect(says(compared)).toBe(true);
+    some.unmount();
+    const none = await openResults({ job: { status: "Failed" }, results: { matched: null, checkedAt, folders: [folders[1]] } });
+    expect(page()).not.toContain("were compared on");
+    none.unmount();
+    await openResults({ job: { dataDeletedAt: checkedAt }, results: { matched: null, checkedAt, folders } });
+    expect(page()).not.toContain("were compared on");
   });
 
   it("a_job_without_a_folder_says_so", async () => {
@@ -298,6 +315,7 @@ describe("Results", () => {
     const { asked } = await openResults({ job: { status: "Cancelled", startedAt: null, finishedAt: null } });
     expect(says("Nothing was copied. To copy this mail, start a new migration. Start a new migration")).toBe(true);
     expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Report/ })).not.toBeInTheDocument(); // the server has none
     expect(asked("GET /results") + asked("GET /audit")).toBe(0);
   });
 
@@ -317,6 +335,14 @@ describe("Results", () => {
     expect(document.title).toBe("Needs your decision: alice@example.com - EMaigrator");
     expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
     expect(screen.getAllByRole("status")[0]).toHaveTextContent(`Copy ended: some mail may be missing. ${FALSE}`);
+  });
+
+  it("takes the focus to its heading after the link of the run page", async () => {
+    const { step } = await openResults({}, {}, "run");
+    await userEvent.click(await screen.findByRole("link", { name: "See the results" }));
+    await waitFor(() => expect(says(TRUE)).toBe(true));
+    expect(step()).toBe("results");
+    expect(screen.getByRole("heading", { level: 2, name: "Copy complete" })).toHaveFocus();
   });
 
   it("says why it could not be read, and tries again", async () => {

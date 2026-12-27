@@ -170,7 +170,7 @@ function verdictOf({ job, mailboxes, results }: Outcome): string {
 
 function Verdict(outcome: Outcome) {
   const { job, mailboxes, results } = outcome;
-  const { matched, checkedAt, counts } = results;
+  const { matched, checkedAt, counts, folders } = results;
   const isDeleted = Boolean(job.dataDeletedAt);
   const missing = missingOf(results);
   const changed = mailboxes.find(({ error }) => isSource(error))?.error;
@@ -206,10 +206,12 @@ function Verdict(outcome: Outcome) {
             )}
           </p>
         )}
-        {checkedAt && matched !== null && !isDeleted ? (
+        {!checkedAt || isDeleted ? null : matched !== null ? (
           <p className="text-sm text-fg-muted">
             Checked on {dateOf(checkedAt)} at {clockOf(checkedAt)}. Mail that reached the old mailbox later is not in this result.
           </p>
+        ) : folders.some(({ sourceCount, error }) => sourceCount !== null && !error) ? (
+          <p className="text-sm text-fg-muted">The folders with numbers were compared on {dateOf(checkedAt)} at {clockOf(checkedAt)} or later.</p>
         ) : null}
       </div>
     </div>
