@@ -34,7 +34,7 @@ use emaigrator_testkit::{FakeGraph, Fault, StoredMessage, message};
 use futures_util::TryStreamExt as _;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::sleep};
 
 const USER: &str = "user@new.example.com";
 const MID: &str = "<m1@example.com>";
@@ -79,6 +79,17 @@ struct Setup {
 impl Setup {
     async fn new() -> Self {
         Self::with_timeout(Duration::from_secs(30)).await
+    }
+
+    /// For a test with a paused clock. The clock jumps to the next timer while a request is on the wire, so
+    /// one of 1 ms keeps it from jumping over `SHORT`.
+    async fn short() -> Self {
+        tokio::spawn(async {
+            loop {
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        Self::with_timeout(SHORT).await
     }
 
     async fn with_timeout(timeout: Duration) -> Self {
@@ -781,7 +792,7 @@ async fn a_row_never_takes_the_draft_of_another_row() {
     setup.assert_clean(2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_row_never_takes_a_draft_that_another_row_made_late() {
     let file = |name| {
         let raw = message(Some(MID), "s", name, &[(name, 100)]);
@@ -797,7 +808,7 @@ async fn a_row_never_takes_a_draft_that_another_row_made_late() {
         (&[&a, &b], &a, false),
         (&[&a, &b], &b, false),
     ] {
-        let setup = Setup::with_timeout(SHORT).await;
+        let setup = Setup::short().await;
         let notes = Notes::default();
         let (late, others) = before.split_last().unwrap();
         for other in others {
@@ -805,12 +816,12 @@ async fn a_row_never_takes_a_draft_that_another_row_made_late() {
             let done = setup.write(other, Attempt::First, &notes).await;
             assert_error(done, "graph:504:GatewayTimeout", TRANSIENT);
         }
-        let delay = Fault::Delay(Duration::from_secs(1));
+        let delay = Fault::Delay(Duration::from_secs(10));
         setup.fake.fault(IMPORT, 1, delay);
         let done = setup.write(late, Attempt::First, &notes).await;
         assert_error(done, "graph:timeout", TRANSIENT);
         while setup.drafts().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
         setup.fake.fault(IMPORT, 1, Fault::Status(504));
         let done = setup.write(next, notes.repeat(), &notes).await;
@@ -880,17 +891,17 @@ async fn the_letter_case_of_a_message_id_makes_no_other_row() {
     assert_error(done, "graph:connection-lost", TRANSIENT);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_draft_whose_removal_can_still_come_is_not_done() {
     const REMOVE: &str = "POST /permanentDelete";
-    let late = |millis| Fault::Delay(Duration::from_millis(millis));
+    let late = |secs| Fault::Delay(Duration::from_secs(secs));
     let mail = Mail::small();
     let key = Some(mail.key.to_hex());
 
     // A second removal is refused, and the first one can still come.
-    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
-    setup.fake.fault(PATCH, 1, late(1200));
-    setup.fake.fault(REMOVE, 1, late(2000));
+    let (setup, notes) = (Setup::short().await, Notes::default());
+    setup.fake.fault(PATCH, 1, late(12));
+    setup.fake.fault(REMOVE, 1, late(20));
     setup.fake.fault(REMOVE, 1, Fault::Status(403));
     let done = setup.write(&mail, Attempt::First, &notes).await;
     assert_error(done, "graph:timeout", TRANSIENT);
@@ -899,28 +910,28 @@ async fn a_draft_whose_removal_can_still_come_is_not_done() {
     let done = setup.write(&mail, notes.repeat(), &notes).await;
     assert_error(done, "graph:403:ErrorAccessDenied", ErrorClass::Fatal);
     while setup.drafts()[0].migration_key.is_none() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(20)).await;
     }
     created(setup.write(&mail, notes.repeat(), &notes).await);
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    sleep(Duration::from_secs(20)).await;
     setup.assert_clean(1);
 
     // The PATCH comes late, too, so that the draft gets our key while it waits for its removal.
     for in_drafts in [false, true] {
-        let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+        let (setup, notes) = (Setup::short().await, Notes::default());
         let drafts = drafts_of(&setup).await;
         let to = if in_drafts { &drafts } else { &setup.to };
-        setup.fake.fault(PATCH, 1, late(1200));
-        setup.fake.fault(REMOVE, 1, late(2000));
+        setup.fake.fault(PATCH, 1, late(12));
+        setup.fake.fault(REMOVE, 1, late(20));
         let done = write(&setup.mailbox, to, &mail, Attempt::First, &notes).await;
         assert_error(done, "graph:timeout", TRANSIENT);
         let done = write(&setup.mailbox, to, &mail, notes.repeat(), &notes).await;
         assert_error(done, "graph:timeout", TRANSIENT);
         while setup.drafts()[0].migration_key.is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
         created(write(&setup.mailbox, to, &mail, notes.repeat(), &notes).await);
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        sleep(Duration::from_secs(20)).await;
         let there = if in_drafts {
             setup.drafts()
         } else {
@@ -931,15 +942,15 @@ async fn a_draft_whose_removal_can_still_come_is_not_done() {
     }
 
     // A removal that was refused does not come later: the finished draft is only moved.
-    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
-    setup.fake.fault(PATCH, 1, late(1200));
+    let (setup, notes) = (Setup::short().await, Notes::default());
+    setup.fake.fault(PATCH, 1, late(12));
     setup.fake.fault(REMOVE, 1, Fault::Status(403));
     let done = setup.write(&mail, Attempt::First, &notes).await;
     assert_error(done, "graph:timeout", TRANSIENT);
     let done = setup.write(&mail, notes.repeat(), &notes).await;
     assert_error(done, "graph:403:ErrorAccessDenied", ErrorClass::Fatal);
     while setup.drafts()[0].migration_key.is_none() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(20)).await;
     }
     let id = notes.last().unwrap();
     let done = setup.write(&mail, notes.repeat(), &notes).await;
@@ -947,7 +958,7 @@ async fn a_draft_whose_removal_can_still_come_is_not_done() {
     setup.assert_clean(1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_removal_that_was_put_off_can_still_come() {
     const REMOVE: &str = "POST /permanentDelete";
     let mail = Mail::small();
@@ -957,10 +968,10 @@ async fn a_removal_that_was_put_off_can_still_come() {
         Fault::StatusWithRetryAfter(503, "0".into()),
     ] {
         let done_at_once = matches!(fault, Fault::ApplyThenStatus(..));
-        let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
+        let (setup, notes) = (Setup::short().await, Notes::default());
         // Here a late removal finds the message also after it is finished.
         let to = drafts_of(&setup).await;
-        let late = Fault::Delay(Duration::from_millis(1200));
+        let late = Fault::Delay(Duration::from_secs(12));
         setup.fake.fault(PATCH, 1, late);
         setup.fake.fault(REMOVE, 1, fault);
         let done = write(&setup.mailbox, &to, &mail, Attempt::First, &notes).await;
@@ -970,7 +981,7 @@ async fn a_removal_that_was_put_off_can_still_come() {
         let class = ErrorClass::Throttled { retry_after };
         assert_error(done, "graph:503:ServiceUnavailable", class);
         // The late PATCH gives the draft our key, when it is still there.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        sleep(Duration::from_secs(12)).await;
         let keyed = setup.drafts().iter().any(|m| m.migration_key.is_some());
         assert_eq!(keyed, !done_at_once);
 
@@ -987,19 +998,19 @@ async fn a_removal_that_was_put_off_can_still_come() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_removal_from_an_earlier_run_does_not_reach_a_moved_message() {
-    let late = |millis| Fault::Delay(Duration::from_millis(millis));
+    let late = |secs| Fault::Delay(Duration::from_secs(secs));
     let mail = Mail::small();
-    let (setup, notes) = (Setup::with_timeout(SHORT).await, Notes::default());
-    setup.fake.fault(PATCH, 1, late(1200));
-    setup.fake.fault("POST /permanentDelete", 1, late(2000));
+    let (setup, notes) = (Setup::short().await, Notes::default());
+    setup.fake.fault(PATCH, 1, late(12));
+    setup.fake.fault("POST /permanentDelete", 1, late(20));
     let done = setup.write(&mail, Attempt::First, &notes).await;
     assert_error(done, "graph:timeout", TRANSIENT);
     let done = setup.write(&mail, notes.repeat(), &notes).await;
     assert_error(done, "graph:timeout", TRANSIENT);
     while setup.drafts()[0].migration_key.is_none() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(20)).await;
     }
 
     // The next run knows nothing of the removal.
@@ -1007,7 +1018,7 @@ async fn a_removal_from_an_earlier_run_does_not_reach_a_moved_message() {
     let id = notes.last().unwrap();
     let done = write(&next, &setup.to, &mail, notes.repeat(), &notes).await;
     assert_eq!(done, Ok(Written::AlreadyThere(id)));
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    sleep(Duration::from_secs(20)).await;
     setup.assert_clean(1);
 }
 
@@ -1243,12 +1254,12 @@ async fn graph_new_1_the_original_date_is_set_before_the_move() {
     assert_eq!(ids(&bodies[1]), [KEY]);
 }
 
-const SHORT: Duration = Duration::from_millis(500);
-const SLOW: Fault = Fault::Delay(Duration::from_secs(2));
+const SHORT: Duration = Duration::from_secs(5);
+const SLOW: Fault = Fault::Delay(Duration::from_secs(20));
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn graph_new_2_a_slow_upload_fails_one_message_not_the_run() {
-    let setup = Setup::with_timeout(SHORT).await;
+    let setup = Setup::short().await;
     setup.fake.fault(PUT, 1, SLOW);
     let notes = Notes::default();
     let slow = Mail::with_file(Some(BIG));
@@ -1260,9 +1271,9 @@ async fn graph_new_2_a_slow_upload_fails_one_message_not_the_run() {
     setup.assert_clean(2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wrk_new_10_a_timeout_is_transient_not_a_cancel() {
-    let setup = Setup::with_timeout(SHORT).await;
+    let setup = Setup::short().await;
     setup.fake.fault(IMPORT, 1, SLOW);
     let done = setup.first(&Mail::small()).await;
     assert_error(done, "graph:timeout", TRANSIENT);
