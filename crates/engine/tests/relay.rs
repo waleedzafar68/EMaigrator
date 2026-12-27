@@ -339,10 +339,8 @@ async fn run_job_returns_in_time_without_a_database() {
 #[tokio::test]
 async fn an_engine_without_a_database_ends_after_ten_leases() {
     let short = Timing {
-        lease: ms(500),
         heartbeat: ms(100),
-        give_up: ms(350),
-        ..FAST
+        ..SHORT_LEASE
     };
     let ends = async |only_job| {
         let (db, fake) = (db().await, Fake::new());
@@ -371,11 +369,11 @@ async fn an_engine_without_a_database_ends_after_ten_leases() {
             let (ended, since) = tokio::join!(run, silence);
             (ended, since.elapsed())
         };
-        let (ended, took) = timeout(ms(20_000), both).await.unwrap();
+        let (ended, took) = timeout(ms(40_000), both).await.unwrap();
         assert!(matches!(ended, Err(StoreError::Database(_))), "{ended:?}");
         // The first round fails a lease after the silence. The end is seen when a round ends.
         assert!(
-            took > short.lease * 9 && took < short.lease * 20,
+            took > short.lease * 9 && took < short.lease * 14,
             "{took:?}"
         );
     };

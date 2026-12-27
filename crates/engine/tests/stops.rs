@@ -106,7 +106,7 @@ async fn ends_at_once(what: &str, call: &str, prepare: impl Fn(&Fake)) {
             "cancel" => _ = db.store.cancel(db.me, job).await.unwrap(),
             _ => stop.cancel(),
         }
-        until(&format!("{what}, {action}"), ms(10_000), async || {
+        until(&format!("{what}, {action}"), ms(4_000), async || {
             item(&db, job).await == state
         })
         .await;
@@ -164,7 +164,7 @@ async fn a_wait_ends_at_once() {
 
 #[tokio::test]
 async fn the_time_that_a_server_names_is_respected_and_shown() {
-    for why in [throttled(Some(ms(1_500))), transient(Some(ms(1_500)))] {
+    for why in [throttled(Some(ms(4_000))), transient(Some(ms(4_000)))] {
         let is_throttled = matches!(why.class, ErrorClass::Throttled { .. });
         let (db, fake) = (db().await, Fake::new());
         fake.put(A.0, INBOX, vec![msg(1)]);
@@ -185,15 +185,18 @@ async fn the_time_that_a_server_names_is_respected_and_shown() {
             query.fetch_one(&db.pool).await.unwrap()
         };
         if is_throttled {
-            until("the end of the wait", ms(1_000), async || {
+            until("the end of the wait", ms(3_500), async || {
                 until_when().await.is_some()
             })
             .await;
             let wait = until_when().await.unwrap() - asked;
-            assert!((500..=1_600).contains(&wait.whole_milliseconds()), "{wait}");
+            assert!(
+                (2_000..=6_000).contains(&wait.whole_milliseconds()),
+                "{wait}"
+            );
         }
         let second = writes(2).await;
-        assert!(second - first >= ms(1_000), "{:?}", second - first);
+        assert!(second - first >= ms(2_000), "{:?}", second - first);
         assert_eq!(finished(&db, job).await, JobStatus::Completed);
         assert_eq!(until_when().await, None);
         stop.cancel();
@@ -275,7 +278,7 @@ async fn run_job_waits_for_every_item_and_refuses_an_ended_job() {
     let job = approved(&db, &[A]).await;
     // Another worker still has an item of this job when its only mailbox is done.
     let other = "update work set state = 'leased', lease_token = gen_random_uuid(),
-                 lease_until = now() + interval '1500 ms' where job_id = $1 and kind = 'preflight'";
+                 lease_until = now() + interval '5 s' where job_id = $1 and kind = 'preflight'";
     let taken = sqlx::query(other).bind(job).execute(&db.pool).await;
     assert_eq!(taken.unwrap().rows_affected(), 1);
     let engine = engine(&db, &fake);

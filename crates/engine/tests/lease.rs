@@ -66,6 +66,24 @@ async fn good_renewals_keep_the_lease() {
     assert!((29..=31).contains(&calls.get()), "{}", calls.get());
 }
 
+/// The lease is lost after 45 s, and a second renewal comes in time only when the first one is given up.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_without_an_answer_is_given_up_and_sent_again() {
+    let calls = Calls::default();
+    let counted = calls.clone();
+    let guard = LeaseGuard::start(now(), Timing::default(), move || {
+        counted.add();
+        let is_first = counted.get() == 1;
+        async move {
+            if is_first {
+                pending::<()>().await;
+            }
+            Ok(Some(Wish::Run))
+        }
+    });
+    assert!(timeout(s(600), guard.lost()).await.is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_computer_that_slept_has_lost_its_lease() {
     let two_hours = s(2 * 60 * 60);

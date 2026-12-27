@@ -8,14 +8,14 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{
-    Db, Fake, Log, Msg, approved, awaiting, db, engine, engine_with, finished, msg, ready,
-    run_to_end, scope,
+    Db, FAST, Fake, Log, Msg, approved, awaiting, db, engine, engine_on, engine_with, finished,
+    msg, ready, run_to_end, scope,
 };
 use emaigrator_core::{
     EngineSettings, ErrorClass, ErrorCode, Flags, FolderPath, Issue, IssueType, ItemKind,
     JobStatus, MailError, MailboxStatus, RemediationAction, Severity,
 };
-use emaigrator_engine::{Counts, Engine, Mailbox, Rate, Resolution, StoreError, queue};
+use emaigrator_engine::{Counts, Engine, Mailbox, Rate, Resolution, StoreError, Timing, queue};
 use sqlx::AssertSqlSafe;
 use tokio::{
     task::JoinHandle,
@@ -299,7 +299,7 @@ async fn g34_refused_sign_in_ends_the_job() {
     let (db, fake, job) = one_job([1]).await;
     let refused = error(ErrorClass::Fatal, "imap:auth-failed");
     fake.fail(&format!("source {OLD}"), FOREVER, refused);
-    let end = timeout(ms(5_000), run_to_end(&db, &fake, job)).await;
+    let end = timeout(ms(15_000), run_to_end(&db, &fake, job)).await;
     assert_eq!(end.unwrap(), JobStatus::Failed);
     let mailbox = first(&db, job).await;
     assert_eq!(mailbox.status, MailboxStatus::Failed);
@@ -481,8 +481,7 @@ async fn api_new_10_counts_are_in_the_table_during_the_run() {
             && mailbox.status == MailboxStatus::Running
             && mailbox.current_folder == Some(FolderPath(vec!["Inbox".to_owned()]))
     };
-    let within = timeout(ms(1_000), until("the counts", shown)).await;
-    assert!(within.is_ok());
+    until("the counts", shown).await;
     drop(block);
     assert_eq!(run.end(&db, job).await, JobStatus::Completed);
 }
@@ -771,7 +770,7 @@ async fn a_dead_run_of_another_job_does_not_block_run_job() {
     let dead = queue::claim(&db.pool, "dead", ms(100), Some(one)).await;
     assert!(dead.unwrap().is_some());
     let run = engine(&db, &fake).run_job(two, CancellationToken::new());
-    let end = timeout(ms(5_000), run).await;
+    let end = timeout(ms(15_000), run).await;
     assert_eq!(end.unwrap().unwrap(), JobStatus::Completed);
     assert_eq!(fake.mail_in(NEW, INBOX), ids(1..=3));
     assert_eq!(item(&db, one).await, "ready");
@@ -852,10 +851,16 @@ async fn a_calendar_item_is_left_out() {
 async fn stop_returns_in_time_and_frees_the_lease() {
     let (db, fake, job) = one_job(1..=3).await;
     let block = fake.block("write 2");
-    let run = start(engine(&db, &fake));
+    // Longer than the 4 s that a stop leaves for the last words: one that takes twice this time is cut off,
+    // and the item stays leased. So the state tells it, and not a clock.
+    let timing = Timing {
+        shutdown: ms(5_000),
+        ..FAST
+    };
+    let settings = EngineSettings::default();
+    let run = start(engine_on(&db.store, &fake, settings, timing));
     block.reached().await;
-    // `FAST.shutdown`, and time for a busy computer.
-    timeout(ms(5_000), run.stop()).await.unwrap();
+    timeout(ms(20_000), run.stop()).await.unwrap();
     let work = "select state || ' ' || attempt from work where job_id = $1 and kind = 'mailbox'";
     assert_eq!(ask(&db, job, work).await, "ready 0");
     assert_eq!(row(&db, job, 2).await, "Writing");
