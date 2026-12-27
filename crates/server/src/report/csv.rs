@@ -10,7 +10,7 @@ use emaigrator_engine::{AuditFilter, AuditRow, Page, Store, StoreError};
 use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-use super::{dates, left_out, new_address, run_name, status};
+use super::{dates, left_out, missing_note, new_address, run_name, status, without_a_row};
 use crate::routes::results::RunResult;
 
 const HEADER: &str = "messageId,date,sourceFolder,destFolder,status,errorCode,size";
@@ -124,12 +124,21 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
             "Finished (UTC)",
             job.finished_at.map_or_else(String::new, sortable),
         ),
-        ("Result", cell(&run.verdict(folder))),
+        ("Result", cell(&run.verdict(folder).join(" "))),
         ("Dates", cell(&dates(job, |at| sortable(at) + " UTC"))),
         ("Folders left out", cell(&left_out(job, usize::MAX, folder))),
     ]
     .map(|(name, value)| format!("{name},{value}"))
     .into();
+    let without = without_a_row(run, usize::MAX, str::to_owned);
+    lines.extend(without.map(|text| format!("Mailboxes without a row below,{}", cell(&text))));
+    let refused = run.refused(folder).join("; ");
+    if !refused.is_empty() {
+        lines.push(format!(
+            "Could not be read at the source,{}",
+            cell(&refused)
+        ));
+    }
     lines.push(String::new());
     lines.push(
         "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source now,Found at destination,Missing at destination,Row"
@@ -165,7 +174,11 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
         or_empty(run.total(|row| row.dest_missing)),
     ));
     lines.push(String::new());
-    lines.join("\r\n")
+    if let Some(note) = missing_note(run) {
+        lines.extend([cell(&note), String::new()]);
+    }
+    // The mark tells Excel that the names are UTF-8.
+    format!("\u{feff}{}", lines.join("\r\n"))
 }
 
 /// `2026-12-27 05:05`. The seconds only when there are some: a job can be limited to them.
@@ -192,6 +205,7 @@ fn minutes(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use emaigrator_core::{FolderPath, JobStatus, MailboxStatus, Mode};
+    use emaigrator_engine::Job;
     use time::macros::datetime;
 
     use super::{
@@ -262,7 +276,10 @@ mod tests {
         assert!(all.iter().all(|field| !field.contains("subject")));
         let mut job = run(JobStatus::Completed, None, vec![refused(evil)]);
         job.job.exclude = vec![FolderPath(vec![evil.to_owned()])];
+        job.mailboxes
+            .push(mailbox(2, "=b@example.com", "b@example.com"));
         let text = verification_csv(&job, WAY);
+        let text = text.strip_prefix('\u{feff}').unwrap();
         let mut read = ::csv::ReaderBuilder::new();
         let mut read = read
             .has_headers(false)
@@ -286,6 +303,8 @@ mod tests {
     fn parts(run: &RunResult) -> (Vec<String>, Vec<String>) {
         let text = verification_csv(run, WAY);
         assert!(text.ends_with("\r\n") && !text.replace("\r\n", "").contains(['\r', '\n']));
+        // A spreadsheet needs the mark to read the names as UTF-8.
+        let text = text.strip_prefix('\u{feff}').unwrap();
         let (head, table) = text.split_once("\r\n\r\n").unwrap();
         let lines = |part: &str| part.lines().map(str::to_owned).collect();
         (lines(head), lines(table))
@@ -305,8 +324,8 @@ mod tests {
                 "Duration (min),12",
                 "Run,Copy (run 1)",
                 "Finished (UTC),2026-12-27 05:06",
-                "Result,The two mailboxes do not match yet. Checked on 27 December 2026 at 05:05 UTC. \
-                 Mail that reached the old mailbox later is not in this result.",
+                "Result,The two mailboxes do not match yet. 3 messages could not be copied. Keep the old mailbox for now. \
+                 Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.",
                 "Dates,all",
                 "Folders left out,none",
             ]
@@ -323,9 +342,11 @@ mod tests {
         let (head, table) = parts(&job);
         assert_eq!(
             head[7],
-            "Result,Not complete: the source refused to open Shared."
+            "Result,Not complete: the folder Shared could not be read at the source. 3 messages could not be copied. \
+             Keep the old mailbox for now."
         );
         assert_eq!(table[3], "Shared,0,0,0,a@example.com,Shared,,,,3");
+        assert_eq!(head[10..], ["Could not be read at the source,Shared"]);
         assert_eq!(table[4], "TOTAL,3180,18,3,,,,,,");
     }
 
@@ -370,12 +391,19 @@ mod tests {
 
         job.job.exclude = vec![path("Junk"), path("Projects/Old")];
         let left = |job: &RunResult| line(job, "Folders left out");
-        assert_eq!(left(&job), r#"Folders left out,"Junk; Projects/Old""#);
+        assert_eq!(
+            left(&job),
+            r#"Folders left out,"Junk; Projects/Old (and all folders below)""#
+        );
         job.job.include = vec![path("Inbox"), path("Projects")];
-        let all = r#"Folders left out,"all but Inbox; Projects; and also Junk; Projects/Old""#;
+        let all = "Folders left out,\"all but Inbox; Projects (and all folders below); \
+                   and also Junk; Projects/Old (and all folders below)\"";
         assert_eq!(left(&job), all);
         job.job.exclude.clear();
-        assert_eq!(left(&job), r#"Folders left out,"all but Inbox; Projects""#);
+        assert_eq!(
+            left(&job),
+            r#"Folders left out,"all but Inbox; Projects (and all folders below)""#
+        );
 
         // Both addresses only when they differ.
         assert_eq!(parts(&job).1[1].split(',').nth(4), Some("a@example.com"));
@@ -384,6 +412,46 @@ mod tests {
         assert_eq!(shown.split(',').nth(4), Some("a@old.com to a@new.com"));
         job.mailboxes = vec![mailbox(1, "A@old.com", "a@OLD.com")];
         assert_eq!(parts(&job).1[1].split(',').nth(4), Some("A@old.com"));
+    }
+
+    #[test]
+    fn a_mailbox_or_a_folder_without_numbers_is_named() {
+        let mut job = partial();
+        job.mailboxes = vec![mailbox(1, "a@old.com", "a@new.com")];
+        for id in 2..6 {
+            let address = format!("m{id}@old.com");
+            job.mailboxes.push(mailbox(id, &address, &address));
+        }
+        job.mailboxes[2].started_at = None;
+        job.mailboxes[2].status = MailboxStatus::Cancelled;
+        job.mailboxes[3].status = MailboxStatus::Failed;
+        job.mailboxes[4].status = MailboxStatus::Partial;
+        let line = "Mailboxes without a row below,m2@old.com (no folder that this migration covers); \
+                    m3@old.com (not started in this run); m4@old.com (did not finish); m5@old.com (did not finish)";
+        let (name, value) = line.split_once(',').unwrap();
+        assert_eq!(parts(&job).0[10..], [format!("{name},\"{value}\"")]);
+
+        // All of them, and whose they are.
+        job.results.folders = ["A", "B", "C", "D"].map(refused).into();
+        job.results.folders[3].mailbox = Uuid::from_u128(2);
+        let refused = r#"Could not be read at the source,"A (a@old.com); B (a@old.com); C (a@old.com); D (m2@old.com)""#;
+        assert_eq!(parts(&job).0[11], refused);
+    }
+
+    #[test]
+    fn the_totals_say_that_missing_messages_are_counted() {
+        let mut job = partial();
+        let note = |job: &RunResult| {
+            let text = verification_csv(job, WAY);
+            text.rsplit_once("\r\n\r\n").unwrap().1.to_owned()
+        };
+        assert!(note(&job).starts_with("Folder,"));
+        job.results.folders[1].dest_missing = Some(1);
+        let one = "Copied and Already there also count the message that was missing at the destination when it was checked.";
+        assert_eq!(note(&job), format!("{one}\r\n"));
+        job.results.folders[0].dest_missing = Some(1999);
+        let more = "\"Copied and Already there also count the 2,000 messages that were missing at the destination when it was checked.\"";
+        assert_eq!(note(&job), format!("{more}\r\n"));
     }
 
     #[test]
@@ -408,36 +476,79 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "each state with its sentences")]
     fn the_verdict_claims_only_what_was_counted() {
         const CHECKED: &str = "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.";
         const NUMBERS: &str =
             "The folders with numbers were compared on 27 December 2026 at 05:05 UTC or later.";
-        const OPEN: &str =
-            "This run did not finish. Messages that it had not reached are in no column.";
+        const OPEN: &str = "This run did not finish, so these numbers may not hold every message.";
+        const EARLIER: &str =
+            "They can also hold messages of an earlier run that this run did not look at.";
+        const PART: &str = "This migration was set to copy only a part of the mail. This report says nothing about the rest. \
+                            Check it before you delete the old mailbox.";
+        const KEEP: &str = "Keep the old mailbox for now.";
+        const KEEP_ALL: &str = "Keep the old mailboxes for now.";
+        const AGAIN: &str = "Run it again. Mail that is already there is not copied twice.";
         let said = |job: &RunResult| job.verdict(ToString::to_string);
         let full = || folder("Inbox", [1, 0, 0], Some([1, 1, 0]));
 
-        let yes = run(JobStatus::Completed, Some(true), vec![full()]);
         let sentence = "Every message that this migration covers is at the destination.";
-        assert_eq!(said(&yes), format!("{sentence} {CHECKED}"));
+        let yes = || run(JobStatus::Completed, Some(true), vec![full()]);
+        assert_eq!(said(&yes()), [sentence, CHECKED]);
+        for limit in [
+            |job: &mut Job| job.since = Some(datetime!(2026-01-01 00:00 UTC)),
+            |job: &mut Job| job.before = Some(datetime!(2026-01-01 00:00 UTC)),
+            |job: &mut Job| job.include = vec![path("Inbox")],
+            |job: &mut Job| job.exclude = vec![path("Junk")],
+        ] {
+            let mut part = yes();
+            limit(&mut part.job);
+            assert_eq!(said(&part), [sentence, PART, CHECKED]);
+        }
 
         let mut no = run(JobStatus::Partial, Some(false), vec![full()]);
         no.mailboxes[0].error_code = Some(ErrorCode::new("engine:missing-at-destination"));
         no.mailboxes[0].status = MailboxStatus::Partial;
         let sentence = "The two mailboxes do not match yet.";
-        assert_eq!(said(&no), format!("{sentence} {CHECKED}"));
-        no.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
-        let again = "Run it again. Mail that is already there is not copied twice.";
-        assert_eq!(said(&no), format!("{sentence} {again} {CHECKED}"));
+        assert_eq!(said(&no), [sentence, KEEP, CHECKED]);
+        no.results.counts.failed = 1;
+        no.results.folders[0].dest_missing = Some(1);
+        let failed = "1 message could not be copied.";
+        let missing = "1 message was copied and is not at the destination any more.";
+        assert_eq!(said(&no), [sentence, failed, missing, KEEP, CHECKED]);
+        no.results.counts.failed = 1200;
+        no.results.folders[0].dest_missing = Some(2);
+        let failed = "1,200 messages could not be copied.";
+        let missing = "2 messages were copied and are not at the destination any more.";
+        assert_eq!(said(&no), [sentence, failed, missing, KEEP, CHECKED]);
 
-        let sentence = "Not checked: the run ended before every folder was compared.";
+        let changed = format!(
+            "New mail arrived in the source mailbox, or mail was moved there, after this run had listed it. {AGAIN}"
+        );
+        let unread = format!(
+            "A folder of the new mailbox could not be read, so nobody knows whether every copy is there. {AGAIN}"
+        );
+        no.results.counts.failed = 0;
+        no.results.folders[0].dest_missing = Some(0);
+        no.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
+        assert_eq!(said(&no), [sentence, &changed, KEEP, CHECKED]);
+        no.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
+        no.mailboxes[1].error_code = Some(ErrorCode::new("engine:not-checked"));
+        let sentence = "Not every mailbox matches yet.";
+        assert_eq!(said(&no), [sentence, &changed, &unread, KEEP_ALL, CHECKED]);
+        no.results.matched = None;
+        let sentence = "Not checked: not every folder was compared.";
+        assert_eq!(said(&no), [sentence, &changed, &unread, KEEP_ALL, NUMBERS]);
+
         let unchecked = folder("Sent", [0; 3], None);
         let mut stopped = run(JobStatus::Cancelled, None, vec![full(), unchecked]);
-        assert_eq!(said(&stopped), format!("{sentence} {NUMBERS}"));
+        assert_eq!(said(&stopped), [sentence, KEEP, NUMBERS]);
         for status in [MailboxStatus::Failed, MailboxStatus::Cancelled] {
             stopped.mailboxes[0].status = status;
-            assert_eq!(said(&stopped), format!("{sentence} {OPEN} {NUMBERS}"));
+            assert_eq!(said(&stopped), [sentence, OPEN, KEEP, NUMBERS]);
         }
+        stopped.job.run_no = 2;
+        assert_eq!(said(&stopped), [sentence, OPEN, EARLIER, KEEP, NUMBERS]);
         for (id, more) in [
             (2, "1 mailbox was not started in this run."),
             (3, "2 mailboxes were not started in this run."),
@@ -448,26 +559,37 @@ mod tests {
             stopped.mailboxes.push(waiting);
             assert_eq!(
                 said(&stopped),
-                format!("{sentence} {OPEN} {more} {NUMBERS}")
+                [sentence, OPEN, EARLIER, more, KEEP_ALL, NUMBERS]
             );
         }
 
         let names = ["A", "B", "C", "D", "E"];
-        for (count, named) in [(1, "A"), (3, "A, B, C"), (4, "A, B, C and 1 more")] {
+        for (count, named) in [
+            (1, "the folder A"),
+            (3, "these folders"),
+            (4, "these folders"),
+            (5, "these folders"),
+        ] {
             let folders = names[..count].iter().map(|name| refused(name)).collect();
-            let job = run(JobStatus::Partial, None, folders);
-            let sentence = format!("Not complete: the source refused to open {named}.");
-            assert_eq!(said(&job), sentence);
+            let mut job = run(JobStatus::Partial, None, folders);
+            let list = [": A, B, C", ": A, B, C and 1 more", ": A, B, C and 2 more"];
+            let list = if count == 1 { "" } else { list[count - 3] };
+            let sentence = format!("Not complete: {named} could not be read at the source{list}.");
+            assert_eq!(said(&job), [&sentence, KEEP]);
+            job.mailboxes = vec![
+                mailbox(1, "a@old.com", "a@new.com"),
+                mailbox(2, "b@old.com", "b@new.com"),
+            ];
+            job.results.folders[0].mailbox = Uuid::from_u128(2);
+            let whose = said(&job)[0].clone();
+            assert!(whose.contains("A (b@old.com)"), "{whose}");
+            assert_eq!(whose.contains("B (a@old.com)"), count > 1, "{whose}");
         }
-        let folders = names.map(refused).into_iter().chain([full()]).collect();
-        let job = run(JobStatus::Partial, None, folders);
-        let sentence = "Not complete: the source refused to open A, B, C and 2 more.";
-        assert_eq!(said(&job), format!("{sentence} {NUMBERS}"));
 
         let empty = run(JobStatus::Completed, None, vec![]);
         let sentence = "No folder was in the scope of this migration.";
-        assert_eq!(said(&empty), sentence);
+        assert_eq!(said(&empty), [sentence, KEEP]);
         let empty = run(JobStatus::Failed, None, vec![]);
-        assert!(said(&empty).starts_with("Not checked:"));
+        assert!(said(&empty)[0].starts_with("Not checked:"));
     }
 }

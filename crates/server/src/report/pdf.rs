@@ -19,8 +19,8 @@ use krilla::{
 };
 use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo, bidi_class};
 
-use super::{dates, left_out, new_address, run_name, status};
-use crate::routes::results::{RunResult, moment};
+use super::{dates, grouped, left_out, missing_note, new_address, run_name, status, without_a_row};
+use crate::routes::results::{KEEP, RunResult, moment};
 
 /// A4, landscape, in points.
 const PAGE: (f32, f32) = (841.89, 595.28);
@@ -29,6 +29,7 @@ const RIGHT: f32 = PAGE.0 - MARGIN;
 const BOTTOM: f32 = PAGE.1 - MARGIN;
 const WIDTH: f32 = RIGHT - MARGIN;
 
+const BIG: f32 = 11.0;
 const BODY: f32 = 9.0;
 const SMALL: f32 = 8.0;
 /// From one line to the next, in font sizes.
@@ -40,14 +41,14 @@ const NAMES: [f32; 4] = [30.0, 144.0, 144.0, 143.89];
 const NUMBER: f32 = 50.0;
 /// Between two columns.
 const GAP: f32 = 4.0;
-/// From the totals to the line for the signature. They stay together: nobody signs a sheet without numbers.
-const CLOSING: f32 = 222.0;
 
 /// So many names of folders stand in the lines above the table, and each is cut there after so many letters.
 const MOST_NAMES: usize = 10;
 const MOST_LETTERS: usize = 60;
 /// A longer text is cut before anybody measures it.
 const MOST_MEASURED: usize = 400;
+/// So many letters of a name are read. No column and no line has room for more.
+const MOST_READ: usize = 150;
 /// More marks than this on one letter would grow into the lines above and below.
 const MOST_MARKS: usize = 3;
 
@@ -160,6 +161,10 @@ impl Paper {
     /// Over the whole page, in as many lines as it needs.
     fn paragraph(&mut self, size: f32, text: &str) {
         for line in wrap(text, WIDTH / size) {
+            if self.y + size * LINE > BOTTOM {
+                self.pages.push(vec![]);
+                self.y = MARGIN;
+            }
             self.put(MARGIN, WIDTH, size, false, line);
             self.y += size * LINE;
         }
@@ -167,12 +172,19 @@ impl Paper {
 
     /// Six numbers, or what stands in place of the last three.
     fn numbers(&mut self, counts: [i64; 3], live: Result<[i64; 3], &str>) {
-        let start = RIGHT - 6.0 * NUMBER;
-        let live = live.map(|live| live.map(|count| count.to_string()));
-        let counts = counts.map(|count| count.to_string());
-        let mut x = start;
-        for text in counts.into_iter().chain(live.clone().into_iter().flatten()) {
-            self.put(x + GAP, NUMBER - GAP, SMALL, true, text);
+        let mut x = RIGHT - 6.0 * NUMBER;
+        for count in counts.into_iter().chain(live.into_iter().flatten()) {
+            let text = grouped(count);
+            // A number is never cut: a long one is written smaller.
+            let needs: f32 = text.chars().map(widest).sum();
+            self.line(Line {
+                x: x + GAP,
+                y: self.y + SMALL * 1.1,
+                width: NUMBER - GAP,
+                size: SMALL.min((NUMBER - GAP) / needs),
+                is_right: true,
+                text,
+            });
             x += NUMBER;
         }
         if let Err(text) = live {
@@ -209,12 +221,20 @@ impl Paper {
         self.y += 1.0;
     }
 
-    /// Goes to a new page when so much has no place on this one.
-    fn room(&mut self, height: f32) {
-        if self.y + height > BOTTOM {
-            self.pages.push(vec![]);
-            self.y = MARGIN;
-            self.table_head();
+    fn new_page(&mut self) {
+        self.pages.push(vec![]);
+        self.y = MARGIN;
+        self.table_head();
+    }
+
+    /// The first sentence is the answer. Each of the others has a line of its own.
+    fn verdict(&mut self, before: &str, said: &[String]) {
+        for (at, text) in said.iter().enumerate() {
+            if at == 0 {
+                self.paragraph(BIG, &format!("{before}{text}"));
+            } else {
+                self.paragraph(BODY, text);
+            }
         }
     }
 }
@@ -270,7 +290,10 @@ fn isolated(name: &str) -> String {
         };
         (marks <= MOST_MARKS).then_some(shown)
     });
-    let clean: String = clean.collect();
+    let mut clean: String = clean.take(MOST_READ + 1).collect();
+    if let Some((end, _)) = clean.char_indices().nth(MOST_READ) {
+        clean.replace_range(end.., "…");
+    }
     format!("{ISOLATE}{clean}{END_ISOLATE}")
 }
 
@@ -281,17 +304,22 @@ fn folder(path: &FolderPath) -> String {
 
 /// For the lines above the table. The table and the CSV have more of it.
 fn short_folder(path: &FolderPath) -> String {
-    let whole = path.segments().join(" › ");
-    let Some((end, _)) = whole.char_indices().nth(MOST_LETTERS) else {
-        return folder(path);
-    };
-    isolated(&format!("{}…", &whole[..end]))
+    let names = path.segments();
+    let is_short = |names: &[String]| names.join(" › ").chars().count() <= MOST_LETTERS;
+    // The last levels tell two folders apart.
+    match (0..names.len()).find(|&from| is_short(&names[from..])) {
+        Some(0) => folder(path),
+        Some(from) => format!("… › {}", folder(&FolderPath(names[from..].to_vec()))),
+        None => {
+            let last = names.last().into_iter().flat_map(|name| name.chars());
+            isolated(&(last.take(MOST_LETTERS).collect::<String>() + "…"))
+        }
+    }
 }
 
-/// Pages of placed text. No font is needed to read them.
-fn layout(run: &RunResult, [from, to]: [&str; 2]) -> Vec<Vec<Line>> {
+/// Gives the verdict back, for the last page.
+fn above_the_table(paper: &mut Paper, run: &RunResult, [from, to]: [&str; 2]) -> Vec<String> {
     let job = &run.job;
-    let mut paper = Paper::new();
     paper.paragraph(16.0, "EMaigrator verification report");
     paper.y += 4.0;
     let when = |at: Option<_>| at.map_or_else(|| "unknown".to_owned(), moment);
@@ -308,14 +336,29 @@ fn layout(run: &RunResult, [from, to]: [&str; 2]) -> Vec<Vec<Line>> {
         paper.paragraph(BODY, &text);
     }
     paper.y += 5.0;
-    paper.paragraph(11.0, &run.verdict(short_folder));
+    let said = run.verdict(short_folder);
+    paper.verdict("", &said);
     paper.y += 5.0;
     paper.paragraph(BODY, &format!("Dates: {}", dates(job, moment)));
     let left_out = left_out(job, MOST_NAMES, short_folder);
     paper.paragraph(BODY, &format!("Folders left out: {left_out}"));
+    if let Some(text) = without_a_row(run, MOST_NAMES, isolated) {
+        paper.paragraph(BODY, &format!("Mailboxes without a row below: {text}"));
+    }
     paper.y += 8.0;
+    said
+}
 
-    paper.table_head();
+/// Pages of placed text. No font is needed to read them.
+fn layout(run: &RunResult, way: [&str; 2]) -> Vec<Vec<Line>> {
+    let mut paper = Paper::new();
+    let said = above_the_table(&mut paper, run, way);
+    // The head does not stand alone at the end of a page.
+    if paper.y + 60.0 > BOTTOM {
+        paper.new_page();
+    } else {
+        paper.table_head();
+    }
     let [row_width, mailbox_width, source_width, dest_width] = NAMES;
     let mailboxes: HashMap<_, _> = run.mailboxes.iter().map(|row| (row.id, row)).collect();
     for (number, row) in (1..).zip(&run.results.folders) {
@@ -326,7 +369,9 @@ fn layout(run: &RunResult, [from, to]: [&str; 2]) -> Vec<Vec<Line>> {
         } else {
             ROW
         };
-        paper.room(height);
+        if paper.y + height > BOTTOM {
+            paper.new_page();
+        }
         let top = paper.y;
         let mut x = MARGIN;
         let width = row_width - 2.0 * GAP;
@@ -344,41 +389,24 @@ fn layout(run: &RunResult, [from, to]: [&str; 2]) -> Vec<Vec<Line>> {
         paper.put(x, source_width - GAP, SMALL, false, folder(&row.source));
         x += source_width;
         paper.put(x, dest_width - GAP, SMALL, false, folder(&row.dest));
-        let live = match (row.source_count, row.dest_found, row.dest_missing) {
-            (Some(at_source), Some(found), Some(missing)) => Ok([at_source, found, missing]),
-            _ if row.error.is_some() => Err("refused by the source"),
-            _ => Err("not checked"),
+        let unknown = if row.error.is_some() {
+            "could not be read"
+        } else {
+            "not checked"
         };
+        let live = all_three(row.source_count, row.dest_found, row.dest_missing).ok_or(unknown);
         let counts = [row.counts.migrated, row.counts.skipped, row.counts.failed];
         paper.numbers(counts.map(i64::from), live.map(|live| live.map(i64::from)));
         paper.y = top + height;
         paper.rule(MARGIN, WIDTH);
     }
 
-    paper.room(CLOSING);
-    paper.y += 2.0;
-    paper.rule(MARGIN, WIDTH);
-    let text = "TOTAL".to_owned();
-    paper.put(MARGIN + row_width, mailbox_width, SMALL, false, text);
-    let live = (
-        run.total(|row| row.source_count),
-        run.total(|row| row.dest_found),
-        run.total(|row| row.dest_missing),
-    );
-    let live = match live {
-        (Some(at_source), Some(found), Some(missing)) => Ok([at_source, found, missing]),
-        _ => Err("no total"),
-    };
-    let counts = run.results.counts;
-    let counts = [counts.migrated, counts.skipped, counts.failed];
-    paper.numbers(counts.map(i64::from), live);
-    paper.y += ROW + 10.0;
-    closing(&mut paper);
+    below_the_table(&mut paper, run, said);
 
     let count = paper.pages.len();
     for number in 1..=count {
         let half = WIDTH / 2.0;
-        let id = format!("Migration {}", job.id);
+        let id = format!("Migration {}", run.job.id);
         let page = format!("Page {number} of {count}");
         for (x, is_right, text) in [(MARGIN, false, id), (MARGIN + half, true, page)] {
             paper.pages[number - 1].push(Line {
@@ -394,18 +422,80 @@ fn layout(run: &RunResult, [from, to]: [&str; 2]) -> Vec<Vec<Line>> {
     paper.pages
 }
 
+/// They stay together: nobody signs a sheet without numbers. A sheet that is not the first also says the result.
+fn below_the_table(paper: &mut Paper, run: &RunResult, mut said: Vec<String>) {
+    let end = |paper: &mut Paper, said: &[String]| {
+        totals(paper, run);
+        paper.verdict("Result: ", said);
+        if !said.is_empty() {
+            paper.y += 10.0;
+        }
+        closing(paper);
+    };
+    let fits = |y: f32, said: &[String]| {
+        let pages = vec![vec![]];
+        let mut trial = Paper { pages, y };
+        end(&mut trial, said);
+        trial.pages.len() == 1 && trial.y <= BOTTOM
+    };
+    if paper.pages.len() == 1 && fits(paper.y, &[]) {
+        end(paper, &[]);
+    } else {
+        let mut empty = Paper::new();
+        empty.table_head();
+        if !fits(empty.y, &said) {
+            let first = said.remove(0);
+            said.retain(|text| text.starts_with(KEEP));
+            said.insert(0, first);
+        }
+        if !fits(paper.y, &said) {
+            paper.new_page();
+        }
+        end(paper, &said);
+    }
+}
+
+fn all_three<T>(at_source: Option<T>, found: Option<T>, missing: Option<T>) -> Option<[T; 3]> {
+    Some([at_source?, found?, missing?])
+}
+
+fn totals(paper: &mut Paper, run: &RunResult) {
+    paper.y += 2.0;
+    paper.rule(MARGIN, WIDTH);
+    let [row_width, mailbox_width, ..] = NAMES;
+    let text = "TOTAL".to_owned();
+    paper.put(MARGIN + row_width, mailbox_width, SMALL, false, text);
+    let live = all_three(
+        run.total(|row| row.source_count),
+        run.total(|row| row.dest_found),
+        run.total(|row| row.dest_missing),
+    );
+    let counts = run.results.counts;
+    let counts = [counts.migrated, counts.skipped, counts.failed];
+    paper.numbers(counts.map(i64::from), live.ok_or("no total"));
+    paper.y += ROW;
+    if let Some(note) = missing_note(run) {
+        paper.paragraph(BODY, &note);
+    }
+    paper.y += 10.0;
+}
+
 /// What the reader has to know, and where to sign.
 fn closing(paper: &mut Paper) {
-    paper.paragraph(11.0, "How to check these numbers yourself");
+    paper.paragraph(BIG, "How to check these numbers yourself");
     paper.y += 2.0;
     for text in [
-        "In source now: count the folder in your old mail program, with the same dates.",
-        "Found at destination: how many messages of this migration are in the new mailbox now.",
-        "In Microsoft 365 an administrator can list the folder sizes with",
+        "In source now: the messages in the old folder when it was checked. Count the folder in your old mail program, \
+         with the same dates.",
+        "Found at destination: how many messages of this migration were in the new mailbox when it was checked. It can be \
+         more than In source now: mail that was deleted from the old mailbox after it was copied counts too.",
+        "In Microsoft 365 an administrator can list the folder sizes. Sign in with Connect-ExchangeOnline, then run",
         "Get-EXOMailboxFolderStatistics -Identity <address> | Format-Table FolderPath,ItemsInFolder",
-        "That number can be higher: it also counts mail that was there before, mail that came later, and hidden items.",
+        "That number can be higher: it also counts mail that was there before, mail that came later, and hidden items. \
+         It can be lower: somebody can have moved mail to another folder, or deleted it.",
         "Missing at destination: messages that were copied and are not there any more. Messages that could not be copied \
          are under Failed.",
+        "A name with … is cut. The CSV report has the whole name in the same row.",
     ] {
         paper.paragraph(BODY, text);
     }
@@ -510,6 +600,7 @@ impl Pen {
         // Only a plan for another script or direction is an error.
         let options = ShapeOptions::new().plan(Some(plan));
         if harfrust::shape(font, &mut self.buffer, options).is_err() {
+            tracing::error!("a text of a report cannot be drawn");
             return;
         }
         let infos = self.buffer.glyph_infos();
@@ -637,7 +728,7 @@ pub(crate) fn verification_pdf(run: &RunResult, way: [&str; 2]) -> Result<Vec<u8
 mod tests {
     use std::fs;
 
-    use emaigrator_core::{JobStatus, MailboxStatus};
+    use emaigrator_core::{ErrorCode, JobStatus, MailboxStatus};
     use time::macros::datetime;
 
     use super::{
@@ -779,6 +870,8 @@ mod tests {
         let nothing = "\u{200B}".repeat(100_000);
         assert_eq!(pen.fit(&nothing, 15.0).0.chars().last(), Some('…'));
         assert_eq!(pen.fit("W", 0.5).0, "…");
+        // Nobody waits for the end of a very long name.
+        assert!(isolated(&"x".repeat(1000)).chars().count() < 160);
     }
 
     #[test]
@@ -804,10 +897,15 @@ mod tests {
         assert_eq!(pages.len(), 1);
         let shown = texts(&pages[0]);
         for text in [
-            "2195",
-            "2192",
-            "3201",
-            "3198",
+            "2,195",
+            "2,192",
+            "3,201",
+            "3,198",
+            // Each sentence of the result has its own line.
+            "The two mailboxes do not match yet.",
+            "3 messages could not be copied.",
+            "Keep the old mailbox for now.",
+            "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.",
             "From IMAP to Microsoft 365",
             "Status: Needs your decision.  Run: Copy (run 1).  Started: 27 December 2026 at 04:53 UTC.  \
              Finished: 27 December 2026 at 05:06 UTC.",
@@ -820,17 +918,28 @@ mod tests {
         }
         let all = shown.join("");
         for text in [
-            "The two mailboxes do not match yet. Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old \
-             mailbox later is not in this result.",
-            "In source now: count the folder in your old mail program, with the same dates.",
-            "Found at destination: how many messages of this migration are in the new mailbox now.",
+            "In source now: the messages in the old folder when it was checked. Count the folder in your old mail program, with the same dates.",
+            "Found at destination: how many messages of this migration were in the new mailbox when it was checked. It can be more \
+             than In source now: mail that was deleted from the old mailbox after it was copied counts too.",
+            "In Microsoft 365 an administrator can list the folder sizes. Sign in with Connect-ExchangeOnline, then run",
+            "That number can be higher: it also counts mail that was there before, mail that came later, and hidden items. \
+             It can be lower: somebody can have moved mail to another folder, or deleted it.",
+            "A name with … is cut. The CSV report has the whole name in the same row.",
             "Get-EXOMailboxFolderStatistics -Identity <address> | Format-Table FolderPath,ItemsInFolder",
             "Missing at destination: messages that were copied and are not there any more. Messages that could not be copied are under Failed.",
             "This report covers mail only. Contacts, calendars and mail rules are not part of it.",
         ] {
             assert!(all.contains(text), "{text}: {all}");
         }
-        assert!(!all.contains("not checked") && !all.contains("no total"));
+        for text in [
+            "not checked",
+            "no total",
+            "Copied and Already there",
+            "without a row",
+            "Result:",
+        ] {
+            assert!(!all.contains(text), "{text}");
+        }
 
         let mut job = partial();
         job.results.matched = None;
@@ -838,17 +947,124 @@ mod tests {
         job.results.folders.push(row("Sent", [0; 3], None));
         let pages = layout(&job, WAY);
         let shown = texts(&pages[0]);
-        for text in ["refused by the source", "not checked", "no total"] {
+        for text in ["could not be read", "not checked", "no total"] {
             let found = shown.iter().filter(|shown| **shown == text);
             assert_eq!(found.count(), 1, "{text}");
         }
-        assert!(!shown.contains(&"3201"));
+        assert!(!shown.contains(&"3,201"));
         let verdict = shown.iter().find(|text| text.starts_with("Not complete"));
         let verdict = verdict.unwrap().replace([ISOLATE, END_ISOLATE], "");
-        assert!(
-            verdict.contains("refused to open Shared › Team."),
-            "{verdict}"
+        let sentence = "Not complete: the folder Shared › Team could not be read at the source.";
+        assert_eq!(verdict, sentence);
+    }
+
+    /// Each number stands under its head, in the row of its folder.
+    #[test]
+    fn every_number_stands_under_its_head() {
+        let mut one = row("A", [11, 22, 33], Some([44, 55, 66]));
+        one.dest = path("B");
+        let mut two = row("C", [101, 102, 1030], Some([104, 105, 106]));
+        two.dest = path("D");
+        two.mailbox = uuid::Uuid::from_u128(2);
+        let mut job = run(JobStatus::Partial, Some(false), vec![one, two]);
+        job.mailboxes = vec![
+            mailbox(1, "a@old.com", "a@new.com"),
+            mailbox(2, "b@old.com", "b@old.com"),
+        ];
+        let page = layout(&job, WAY).remove(0);
+        // Every line as it is read, with the edge that each of its texts stands at.
+        let read = |first: &str| {
+            let y = page.iter().find(|line| line.text == first).unwrap().y;
+            let line = page
+                .iter()
+                .filter(|line| (line.y - y).abs() < 0.1 && !line.text.is_empty());
+            let line = line.map(|line| {
+                let edge = if line.is_right { line.width } else { 0.0 };
+                let text = line.text.replace([ISOLATE, END_ISOLATE], "");
+                ((line.x + edge).round(), text)
+            });
+            line.unzip::<_, _, Vec<_>, Vec<_>>()
+        };
+        let (_, upper) = read("Already");
+        assert_eq!(upper, ["Already", "In source", "Found at", "Missing at"]);
+        let (heads, names) = read("Row");
+        assert_eq!(
+            names[..4],
+            ["Row", "Mailbox", "Folder", "Destination folder"]
         );
+        let below = [
+            "Copied",
+            "there",
+            "Failed",
+            "now",
+            "destination",
+            "destination",
+        ];
+        assert_eq!(names[4..], below);
+        let (edges, first) = read("1");
+        let numbers = ["11", "22", "33", "44", "55", "66"];
+        assert_eq!(first[..4], ["1", "a@old.com", "A", "B"]);
+        assert_eq!(first[4..], numbers);
+        assert_eq!(edges[1..], heads[1..]);
+        let (_, second) = read("2");
+        assert_eq!(second[..4], ["2", "b@old.com", "C", "D"]);
+        assert_eq!(second[4..], ["101", "102", "1,030", "104", "105", "106"]);
+        let (edges, totals) = read("TOTAL");
+        let numbers = ["TOTAL", "112", "124", "1,063", "148", "160", "172"];
+        assert_eq!(totals, numbers);
+        assert_eq!(edges[1..], heads[4..]);
+        let shown = texts(&page);
+        let to = format!("to {}", isolated("a@new.com"));
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|text| text.starts_with("to "))
+                .collect::<Vec<_>>(),
+            [&to]
+        );
+        let note = "Copied and Already there also count the 172 messages that were missing at the destination when it was checked.";
+        assert!(shown.contains(&note), "{shown:?}");
+
+        let file = verification_pdf(&job, WAY).unwrap();
+        let file = String::from_utf8_lossy(&file);
+        for text in [
+            "/BaseFont/",
+            "/MediaBox[0 0 841.89 595.28]",
+            "/Lang(en)",
+            "/Title(EMaigrator verification report)",
+        ] {
+            assert!(file.contains(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_folder_above_the_table_keeps_its_last_levels() {
+        let short = |text: &str| short_folder(&path(text)).replace([ISOLATE, END_ISOLATE], "");
+        assert_eq!(short("Projects/2026"), "Projects › 2026");
+        let deep =
+            "Projects/Customers/Germany/Berlin/Year 2024/Quarter 3/Invoices and other papers";
+        let end = "… › Berlin › Year 2024 › Quarter 3 › Invoices and other papers";
+        assert_eq!(short(deep), end);
+        let long = format!("A/{}", "b".repeat(61));
+        assert_eq!(short(&long), format!("{}…", "b".repeat(60)));
+        assert_eq!(
+            short(&format!("A/{}", "b".repeat(60))),
+            format!("… › {}", "b".repeat(60))
+        );
+    }
+
+    #[test]
+    fn a_number_is_never_cut() {
+        let mut pen = Pen::new().unwrap();
+        for number in [0, 9_999_999, i64::from(i32::MAX), i64::MAX] {
+            let mut paper = Paper::new();
+            paper.numbers([number; 3], Ok([number; 3]));
+            for line in &paper.pages[0] {
+                let (text, _) = pen.fit(&line.text, line.width / line.size);
+                assert_eq!(text.replace(',', ""), number.to_string());
+                assert_eq!(line.size == SMALL, number < 10_000_000, "{text}");
+            }
+        }
     }
 
     #[test]
@@ -879,6 +1095,10 @@ mod tests {
                 let name = format!("Page {number} of {}", pages.len());
                 assert!(shown.contains(&name.as_str()), "{count}: {name}");
                 let is_last = number == pages.len();
+                // The sheet that somebody signs says what is signed.
+                let result =
+                    "Result: Every message that this migration covers is at the destination.";
+                assert_eq!(shown.contains(&result), is_last && number > 1, "{count}");
                 for text in ["TOTAL", "Name", "Date", "Signature"] {
                     assert_eq!(shown.contains(&text), is_last, "{count}: {text}");
                 }
@@ -911,8 +1131,12 @@ mod tests {
         let address = |domain: &str| format!("{}@{domain}", "a.long.name".repeat(9));
         job.mailboxes = vec![mailbox(1, &address("old.com"), &address("new.com"))];
         job.mailboxes[0].status = MailboxStatus::Failed;
+        job.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
+        job.job.run_no = 2;
+        job.results.counts.failed = 3;
         for id in 2..5 {
-            let mut waiting = mailbox(id, "b@example.com", "b@example.com");
+            let address = format!("{}{id}@old.com", "漢".repeat(60));
+            let mut waiting = mailbox(id, &address, "b@example.com");
             waiting.started_at = None;
             job.mailboxes.push(waiting);
         }
@@ -924,9 +1148,24 @@ mod tests {
         let job = crowded();
         assert!(check_places(&job) > 1);
         let pages = layout(&job, WAY);
-        let all = texts(&pages[0]).concat();
-        assert!(all.contains("and 990 more, see the CSV report"), "{all}");
+        // What stands above the table needs more than one page.
+        let above = pages.iter().take(2).flat_map(|page| texts(page));
+        let all = above.collect::<String>();
+        assert!(
+            all.contains("and 990 more (and all folders below), see the CSV report"),
+            "{all}"
+        );
         assert!(all.contains("3 mailboxes were not started in this run."));
+        assert!(all.contains("Mailboxes without a row below: "));
+        // The signature stands below the whole result.
+        let last = texts(pages.last().unwrap());
+        assert!(
+            last.iter()
+                .any(|text| text.starts_with("Result: Not complete: these"))
+        );
+        assert!(last.contains(&"3 mailboxes were not started in this run."));
+        assert!(last.contains(&"Keep the old mailboxes for now."));
+        assert!(last.contains(&"Signature"));
         assert_eq!(verification_pdf(&job, WAY).unwrap()[..5], *b"%PDF-");
         // Names that nobody would choose.
         let odd = [
@@ -945,5 +1184,19 @@ mod tests {
         let odd = run(JobStatus::Completed, Some(true), odd.into());
         check_places(&odd);
         assert_eq!(verification_pdf(&odd, WAY).unwrap()[..5], *b"%PDF-");
+    }
+
+    #[test]
+    fn a_result_that_is_too_long_for_the_last_page_is_shortened() {
+        let mut said = vec!["Reason.".to_owned(); 60];
+        said.push("Keep the old mailbox for now.".to_owned());
+        let mut paper = Paper::new();
+        paper.new_page();
+        below_the_table(&mut paper, &crowded(), said);
+        let last = texts(paper.pages.last().unwrap());
+        assert!(last.contains(&"Result: Reason."));
+        assert!(!last.contains(&"Reason."));
+        assert!(last.contains(&"Keep the old mailbox for now."));
+        assert!(last.contains(&"Signature"));
     }
 }

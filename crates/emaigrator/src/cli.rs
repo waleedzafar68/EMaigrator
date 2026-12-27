@@ -125,7 +125,8 @@ pub enum Command {
         #[arg(long)]
         id: Uuid,
     },
-    /// Write one line for each message as CSV.
+    /// Write one line for each message as CSV. A value that begins with =, +, - or @ gets a ' in front, so that a
+    /// spreadsheet does not run it.
     Report {
         #[arg(long)]
         id: Uuid,

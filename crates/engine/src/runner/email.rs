@@ -90,8 +90,8 @@ impl Engine {
         let from = label(facts.from_provider, facts.source_kind.as_deref())?;
         let to = label(facts.to_provider, None)?;
         let (status, end) = match word(facts.status)? {
-            JobStatus::Completed => ("Completed", "is complete"),
-            JobStatus::Partial => ("Partly done", "needs your decision"),
+            JobStatus::Completed => ("Complete", "is complete"),
+            JobStatus::Partial => ("Needs your decision", "needs your decision"),
             JobStatus::Failed => ("Failed", "failed"),
             JobStatus::Cancelled => ("Cancelled", "was cancelled"),
             _ => return Err(unfit("end of a run").into()),

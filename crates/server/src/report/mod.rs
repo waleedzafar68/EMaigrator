@@ -1,8 +1,12 @@
 //! What a job has done, as a file.
 
-use emaigrator_core::{FolderPath, JobStatus, Mode};
+use std::collections::HashSet;
+
+use emaigrator_core::{FolderPath, JobStatus, MailboxStatus, Mode};
 use emaigrator_engine::{Job, Mailbox};
 use time::OffsetDateTime;
+
+use crate::routes::results::RunResult;
 
 pub mod csv;
 pub(crate) mod pdf;
@@ -36,15 +40,18 @@ fn dates(job: &Job, at: impl Fn(OffsetDateTime) -> String) -> String {
     }
 }
 
-/// `name` writes a folder. After `most` folders of a list comes only how many more there are.
+/// `name` writes a folder. After `most` folders of a list comes only how many more there are. An entry of a list takes
+/// its folder and all below it.
 fn left_out(job: &Job, most: usize, name: impl Fn(&FolderPath) -> String) -> String {
     let list = |folders: &[FolderPath]| {
         let named: Vec<_> = folders.iter().take(most).map(&name).collect();
-        let more = match folders.len() - named.len() {
-            0 => String::new(),
-            more => format!(" and {more} more, see the CSV report"),
-        };
-        named.join("; ") + &more
+        let named_all = named.join("; ");
+        match folders.len() - named.len() {
+            0 => format!("{named_all} (and all folders below)"),
+            more => {
+                format!("{named_all} and {more} more (and all folders below), see the CSV report")
+            }
+        }
     };
     match (job.include.as_slice(), job.exclude.as_slice()) {
         ([], []) => "none".to_owned(),
@@ -52,6 +59,53 @@ fn left_out(job: &Job, most: usize, name: impl Fn(&FolderPath) -> String) -> Str
         (include, []) => format!("all but {}", list(include)),
         (include, exclude) => format!("all but {}; and also {}", list(include), list(exclude)),
     }
+}
+
+/// The mailboxes that no row of the table names, and why. `None` when each has a row.
+fn without_a_row(run: &RunResult, most: usize, name: impl Fn(&str) -> String) -> Option<String> {
+    let seen: HashSet<_> = run.results.folders.iter().map(|row| row.mailbox).collect();
+    let rest = run.mailboxes.iter().filter(|row| !seen.contains(&row.id));
+    let mut rest: Vec<_> = rest.collect();
+    let more = match rest.len().saturating_sub(most) {
+        0 => String::new(),
+        more => format!(" and {more} more, see the CSV report"),
+    };
+    rest.truncate(most);
+    let named = rest.iter().map(|row| {
+        let why = match (row.started_at, row.status) {
+            (None, _) => "not started in this run",
+            (_, MailboxStatus::Completed) => "no folder that this migration covers",
+            _ => "did not finish",
+        };
+        format!("{} ({why})", name(row.source.as_str()))
+    });
+    let named = named.collect::<Vec<_>>().join("; ");
+    (!named.is_empty()).then(|| named + &more)
+}
+
+/// For the reader who compares the table with the live numbers.
+fn missing_note(run: &RunResult) -> Option<String> {
+    let which = match run.missing() {
+        0 => return None,
+        1 => "message that was".to_owned(),
+        more => format!("{} messages that were", grouped(more)),
+    };
+    Some(format!(
+        "Copied and Already there also count the {which} missing at the destination when it was checked."
+    ))
+}
+
+/// `1,234,567`
+pub(crate) fn grouped(number: i64) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 /// The new address of a mailbox, when it is another one.
@@ -62,13 +116,12 @@ fn new_address(mailbox: &Mailbox) -> Option<&str> {
 
 #[cfg(test)]
 pub(crate) mod sample {
-    use emaigrator_core::{Account, ErrorCode, MailboxStatus, ProviderId, TenantId};
+    use emaigrator_core::{Account, ErrorCode, ProviderId, TenantId};
     use emaigrator_engine::{Counts, FolderResult, Results};
     use time::macros::datetime;
     use uuid::Uuid;
 
     use super::*;
-    use crate::routes::results::RunResult;
 
     /// What people call the two providers.
     pub const WAY: [&str; 2] = ["IMAP", "Microsoft 365"];
@@ -176,5 +229,37 @@ pub(crate) mod sample {
         let inbox = folder("Inbox", [2180, 12, 3], Some([2195, 2192, 0]));
         let projects = folder("Projects/2026", [1000, 6, 0], Some([1006, 1006, 0]));
         run(JobStatus::Partial, Some(false), vec![inbox, projects])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sample::partial, *};
+
+    #[test]
+    fn each_end_has_the_words_of_the_page() {
+        for (end, word) in [
+            (JobStatus::Completed, "Complete"),
+            (JobStatus::Partial, "Needs your decision"),
+            (JobStatus::Failed, "Failed"),
+            (JobStatus::Cancelled, "Cancelled"),
+        ] {
+            let mut job = partial().job;
+            job.status = end;
+            assert_eq!(status(&job), word);
+        }
+    }
+
+    #[test]
+    fn large_numbers_are_in_groups_of_three() {
+        for (number, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (123_456, "123,456"),
+            (2_147_483_647, "2,147,483,647"),
+        ] {
+            assert_eq!(grouped(number), text);
+        }
     }
 }

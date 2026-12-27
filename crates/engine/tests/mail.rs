@@ -907,7 +907,7 @@ async fn started_by_person(db: &Db, job: Uuid) {
 async fn a_mail_says_how_many_mailboxes_are_not_finished() {
     let (one, two, refused) = (&[B][..], &[A, B][..], "source b@old.example.com");
     let cases = [
-        (two, false, "Partly done", "1 of 2", 1),
+        (two, false, "Needs your decision", "1 of 2", 1),
         (one, false, "Failed", "1 of 1", 0),
         (two, true, "Cancelled", "2 of 2", 0),
     ];

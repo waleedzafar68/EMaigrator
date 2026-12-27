@@ -263,7 +263,7 @@ async fn f9_mail_holds_counts_and_a_link_and_nothing_private() {
     let expected = (
         ADMIN.to_owned(),
         "Your WorkMail → Microsoft 365 migration is complete".to_owned(),
-        desk.text(job, "WorkMail", "Microsoft 365", "Completed", [5, 2, 0]),
+        desk.text(job, "WorkMail", "Microsoft 365", "Complete", [5, 2, 0]),
     );
     assert_eq!(desk.page(job).await, [5, 2, 0]);
     assert_eq!(read(&mails[1]), expected);
@@ -289,7 +289,7 @@ async fn wrk_new_18_a_second_run_sends_a_second_mail() {
     assert_eq!(desk.ended(job).await, JobStatus::Completed);
     desk.until(job, SENT, "1,2").await;
     let mails: Vec<_> = server.mails().iter().map(|mail| read(mail).2).collect();
-    let text = |counts| desk.text(job, "IMAP", "Microsoft 365", "Completed", counts);
+    let text = |counts| desk.text(job, "IMAP", "Microsoft 365", "Complete", counts);
     assert_eq!(mails, [text([2, 0, 0]), text([1, 2, 0])]);
 }
 
@@ -304,7 +304,13 @@ async fn api_new_2_counts_are_for_the_whole_job() {
         subject,
         "Your IMAP → Microsoft 365 migration needs your decision"
     );
-    let expected = desk.text(job, "IMAP", "Microsoft 365", "Partly done", [8, 2, 3]);
+    let expected = desk.text(
+        job,
+        "IMAP",
+        "Microsoft 365",
+        "Needs your decision",
+        [8, 2, 3],
+    );
     assert_eq!(text, expected);
     assert_eq!(desk.page(job).await, [8, 2, 3]);
 }
@@ -326,7 +332,7 @@ async fn new_mail_at_the_source_has_its_line() {
     assert_eq!(subject, "Your IMAP → Microsoft 365 migration is complete");
     let rule = explain(&ErrorCode::new("engine:source-changed")).unwrap();
     let line = format!("Failed: 0\n{} {}\n\n", rule.diagnosis, rule.suggestion);
-    let expected = desk.text(job, "IMAP", "Microsoft 365", "Completed", [9, 2, 0]);
+    let expected = desk.text(job, "IMAP", "Microsoft 365", "Complete", [9, 2, 0]);
     assert_eq!(text, expected.replace("Failed: 0\n\n", &line));
 
     // It comes for each end of a run, and another code of a mailbox has no line.
@@ -343,7 +349,13 @@ async fn new_mail_at_the_source_has_its_line() {
         .await;
         desk.let_go().await;
         desk.mail_is_over(other).await;
-        let expected = desk.text(other, "IMAP", "Microsoft 365", "Partly done", [1, 0, 0]);
+        let expected = desk.text(
+            other,
+            "IMAP",
+            "Microsoft 365",
+            "Needs your decision",
+            [1, 0, 0],
+        );
         assert_eq!(
             read(&server.mails()[nr]).2,
             expected.replace("Failed: 0\n\n", line)
@@ -381,7 +393,7 @@ async fn a_run_whose_only_message_vanished_ends_completed_with_0_of_0() {
     desk.mail_is_over(job).await;
     let (_, subject, text) = read(&server.mails()[0]);
     assert_eq!(subject, "Your IMAP → Microsoft 365 migration is complete");
-    let expected = desk.text(job, "IMAP", "Microsoft 365", "Completed", [0; 3]);
+    let expected = desk.text(job, "IMAP", "Microsoft 365", "Complete", [0; 3]);
     assert_eq!(text, expected);
 }
 
@@ -392,7 +404,7 @@ async fn each_end_and_each_provider_has_its_words() {
     for (status, word, end) in [
         ("Failed", "Failed", "failed"),
         ("Cancelled", "Cancelled", "was cancelled"),
-        ("Completed", "Completed", "is complete"),
+        ("Completed", "Complete", "is complete"),
     ] {
         let job = desk.app.draft(&desk.client).await;
         // The mail of a reconcile is the same one.
@@ -469,7 +481,7 @@ async fn only_a_mail_that_has_a_reader_and_is_not_sent_yet_goes_out() {
     }
     assert_eq!(desk.value(nobodys, SENT).await, "");
     assert_eq!(server.attempts(), 1);
-    let expected = desk.text(deleted, "IMAP", "Microsoft 365", "Completed", [3, 1, 0]);
+    let expected = desk.text(deleted, "IMAP", "Microsoft 365", "Complete", [3, 1, 0]);
     assert_eq!(read(&server.mails()[0]).2, expected);
 }
 

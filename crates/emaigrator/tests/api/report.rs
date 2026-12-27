@@ -4,8 +4,12 @@
     reason = "test helpers, not reached by allow-unwrap-in-tests"
 )]
 
+use std::time::Duration;
+
 use emaigrator_core::Access;
+use futures_util::future::join_all;
 use serde_json::json;
+use tokio::time::sleep;
 
 use crate::{
     control::{Desk, ready},
@@ -21,7 +25,8 @@ struct File {
 
 impl File {
     fn text(&self) -> &str {
-        str::from_utf8(&self.bytes).unwrap()
+        let text = str::from_utf8(&self.bytes).unwrap();
+        text.strip_prefix('\u{feff}').unwrap()
     }
 }
 
@@ -102,11 +107,11 @@ async fn api_new_18_report_and_results_agree() {
     ] {
         assert!(lines.contains(&line), "{line}: {text}");
     }
-    assert!(
-        text.contains(
-            "The two mailboxes do not match yet. Checked on 31 January 2027 at 08:01 UTC."
-        )
-    );
+    assert!(text.contains(
+        "Result,Not every mailbox matches yet. 1 message could not be copied. \
+         1 message was copied and is not at the destination any more. Keep the old mailboxes for now. \
+         Checked on 31 January 2027 at 08:01 UTC."
+    ));
     let live = |key: &str| {
         let rows = shown["folders"].as_array().unwrap().iter();
         rows.map(|row| row[key].as_i64().unwrap()).sum::<i64>()
@@ -197,4 +202,37 @@ async fn only_a_run_that_has_ended_has_a_report() {
     for path in paths {
         desk.get(path).await.refused(401, "UNAUTHENTICATED");
     }
+}
+
+/// Who waits for a turn must not hold the numbers of a large job.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_report_is_read_and_made_at_a_time() {
+    let app = TestApp::start().await;
+    let desk = ended(&app).await;
+    let mut holder = app.pool.begin().await.unwrap();
+    let lock = "lock table folders in access exclusive mode";
+    sqlx::query(lock).execute(&mut *holder).await.unwrap();
+    let asked = ["", "?format=pdf", "", "?format=pdf", ""].map(|query| desk.report(query));
+    let release = async {
+        app.waiting(1).await;
+        sleep(Duration::from_millis(500)).await;
+        let waiting = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+        assert_eq!(desk.value(waiting).await, "1");
+        // These need no turn.
+        desk.get("/report?format=xml").await.is(400);
+        let client = app.second_tenant().await;
+        let stranger = Desk {
+            client,
+            ..desk.clone()
+        };
+        stranger.get("/report").await.refused(404, "NOT_FOUND");
+        // A new run begins while four of them wait.
+        desk.sql("update jobs set status = 'Running' where id = $job")
+            .await;
+        holder.rollback().await.unwrap();
+    };
+    let (answers, ()) = tokio::join!(join_all(asked), release);
+    let mut answers: Vec<_> = answers.iter().map(|answer| answer.status).collect();
+    answers.sort_unstable();
+    assert_eq!(answers, [200, 409, 409, 409, 409]);
 }
