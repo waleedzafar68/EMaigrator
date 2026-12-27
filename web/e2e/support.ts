@@ -132,8 +132,7 @@ export async function openResults(page: Page, follow: () => Promise<void>) {
   const answer = page.waitForResponse(/\/api\/.*\/results$/);
   await follow();
   expect((await answer).status()).toBe(200);
-  await expect(heading(page, "Copy complete")).toBeHidden();
-  await expect(page.locator("main").getByRole("heading", { level: 2 }).first()).toBeVisible();
+  await expect(heading(page, "Messages")).toBeVisible(); // only the results have it
 }
 
 /** What `held` tells of a new mailbox. */

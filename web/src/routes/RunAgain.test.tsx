@@ -213,6 +213,9 @@ describe("RunAgain", () => {
     expect(button("Run again")).toHaveClass("bg-primary");
     await press("Run again");
     expect(field(SOURCE)).toHaveValue("");
+    // What was written before does not count.
+    await userEvent.type(field(DEST)!, "cs-1");
+    expect(button("Start")).toHaveAttribute("aria-disabled", "true");
     expect(sent()).toEqual([]);
   });
 
@@ -319,7 +322,7 @@ describe("RunAgain", () => {
     "has no button when each mailbox needs its own password: %s", async (_, job) => {
       await openEnded({ ...deleted, ...job });
       const text = screen.getByRole("heading", { name: "Start a new migration" }).closest("section")!;
-      expect(text).toHaveTextContent("This one needs a password for each mailbox, and they were deleted when the run ended.");
+      expect(text).toHaveTextContent("it needs a password for each mailbox, and the passwords were deleted when the run ended.");
       expect(within(text).getByRole("link")).toHaveAttribute("href", "/migrations/new");
       expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
     },

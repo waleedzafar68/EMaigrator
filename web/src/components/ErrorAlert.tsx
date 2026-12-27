@@ -70,12 +70,13 @@ export const HelpLink = ({ href, children }: { href: string; children: ReactNode
   <a href={href} target="_blank" rel="noreferrer" className="inline-block py-0.5 text-sm text-accent-hover underline">{children} (new tab)</a>
 );
 
-/** What a mail server refused, and what to do about it. `guide` when the server names no page for it. */
-export function ExplainedAlert({ error, guide, children, isQuiet }: { error: Explained; guide?: string } & Pick<ErrorAlertProps, "children" | "isQuiet">) {
+/** What a mail server refused, and what to do about it. `guide` when the server names no page for it. `advice`: what the page itself adds to the advice. */
+export function ExplainedAlert({ error, guide, advice, children, isQuiet }: { error: Explained; guide?: string; advice?: ReactNode } & Pick<ErrorAlertProps, "children" | "isQuiet">) {
   const href = error.helpUrl ?? guide;
   return (
     <ErrorAlert message={error.diagnosis} technicalDetail={`${error.code} ${error.detail}`} isQuiet={isQuiet}>
       {error.suggestion ? <p>{error.suggestion}</p> : null}
+      {advice}
       {href ? <HelpLink href={href}>Read the guide</HelpLink> : null}
       {children}
     </ErrorAlert>

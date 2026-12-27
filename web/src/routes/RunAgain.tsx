@@ -21,7 +21,7 @@ export const missing = ({ connections }: Migration) => SIDES.filter((side) => co
 export const needsNewJob = (job: Migration) =>
   (job.isBatch || job.mailboxCount > 1) && job.connections.from?.auth === "ImapBasic" && !job.connections.from.hasSecret;
 
-const SECRETS: Partial<Record<ProviderId, string>> = { graph: "client secret", gmail: "service account key" };
+export const SECRETS: Partial<Record<ProviderId, string>> = { graph: "client secret", gmail: "service account key" };
 
 /** "The password and the client secret were" */
 function secretsOf(connections: ConnectionView[]): string {
@@ -146,8 +146,7 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
             done={opens}
             wayOut={out}
             onCancel={() => {
-              setIsAsking(false);
-              setFilled({});
+              setIsAsking(false); // the next press forgets which fields were filled
               document.getElementById(button)?.focus();
             }}
           >

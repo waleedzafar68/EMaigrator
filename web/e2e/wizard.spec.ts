@@ -18,6 +18,8 @@ test("g100_the_shipped_build_scans_and_copies_in_a_browser", async ({ page }, { 
   expect(job.status).toBe("Completed");
   await openResults(page, () => page.getByRole("link", { name: "See the results" }).click());
   await expect(page).toHaveURL(`/migrations/${id}/results`);
+  await expect(page.getByText("Every message that this migration covers is at the destination.", { exact: true })).toBeVisible();
+  for (const [name, value] of [["Copied", "12"], ["Failed", "0"]]) await expect(page.locator(`dt:text-is("${name}") + dd`)).toHaveText(value);
 });
 
 test("a_reload_on_every_step_keeps_the_values", async ({ page }, { repeatEachIndex }) => {

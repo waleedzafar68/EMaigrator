@@ -177,7 +177,8 @@ export function MessageLog({ job, sources, missing, isProven = false, asked = 0 
           <p className="text-sm text-fg-muted">Copied: by this run or an earlier one. It does not say that the message is still there.</p>
         )}
       </div>
-      <div className="flex flex-wrap items-end gap-x-4 gap-y-2 print:hidden">
+      {/* On paper they say that the log below is not whole. */}
+      <div className={`flex flex-wrap items-end gap-x-4 gap-y-2 ${q || failuresOnly ? "" : "print:hidden"}`}>
         <div className="w-full space-y-1.5 sm:w-80">
           <label htmlFor="log-search" className="text-sm font-medium">Search by {storeSubjects ? "subject, " : ""}folder or message ID</label>
           <Input ref={search} id="log-search" type="search" autoComplete="off" spellCheck={false} maxLength={500} value={text} onChange={(event) => setText(event.target.value)} />

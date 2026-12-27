@@ -25,9 +25,11 @@ export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderR
   const [more, setMore] = useState(0);
   const body = useRef<HTMLTableSectionElement>(null);
   if (!folders.length) return null;
-  const isMixed = folders.some(hasProblem) && !folders.every(hasProblem);
-  const shown = (folders.some(hasProblem) ? PAGE : FEW) + more;
-  const rows = [...folders.filter(hasProblem), ...folders.filter((folder) => !hasProblem(folder))];
+  const isWell = !folders.some(hasProblem);
+  const isMixed = !isWell && !folders.every(hasProblem);
+  const shown = (isWell && !hasNewMail ? FEW : PAGE) + more;
+  const isFirst = isWell ? ({ sourceCount }: FolderResult) => Boolean(sourceCount) : hasProblem;
+  const rows = [...folders.filter(isFirst), ...folders.filter((folder) => !isFirst(folder))];
 
   function showMore() {
     flushSync(() => setMore(more + PAGE));
@@ -41,6 +43,7 @@ export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderR
         <p className="text-sm text-fg-muted">
           {rows.length > shown ? `The first ${shown.toLocaleString()} of ${count(rows.length, "folder")}.` : `${count(rows.length, "folder")}.`}
           {isMixed ? " Folders with a problem come first." : ""}
+          {isWell && !hasNewMail && rows.length > shown ? " No folder has a missing or a failed message." : ""}
         </p>
       </div>
       <div role="region" aria-labelledby="folders" tabIndex={0} className="overflow-x-auto rounded-[var(--radius)] border border-border bg-surface-raised">

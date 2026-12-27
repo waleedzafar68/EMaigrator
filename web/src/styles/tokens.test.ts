@@ -23,6 +23,13 @@ describe("design tokens", () => {
     expect(tokens).toMatch(/\[data-theme="dark"\][\s\S]*--accent: #2dd4bf/);
     expect(tokens).toMatch(/\[data-theme="dark"\][\s\S]*--bg: #0b1120/);
   });
+  it("prints in the light colours, whatever the theme is", () => {
+    const dark = tokens.indexOf('[data-theme="dark"] {');
+    const around = tokens.indexOf("@media not print {");
+    expect(around).toBeGreaterThan(-1);
+    expect(around).toBeLessThan(dark);
+    expect(tokens.slice(around, dark).replace(/\/\*.*?\*\//gs, "").trim()).toBe("@media not print {");
+  });
   const light = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
     .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
     .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0.05);

@@ -55,7 +55,18 @@ const phone = (folder: string) => row(folder).querySelector("th > div")!.textCon
 const cells = (folder: string) => within(row(folder)).getAllByRole("cell").map((cell) => cell.textContent);
 /** The text of a list or a paragraph in the box with the verdict. */
 const box = () => document.querySelector("svg[data-verdict]")!.parentElement!;
-const points = () => [...box().querySelectorAll("li")].map((item) => item.textContent);
+const points = () => [...box().querySelectorAll("ul li")].map((item) => item.textContent);
+/** What to do before the old mailbox goes. `null` when it has to stay. */
+const steps = () => {
+  const list = box().querySelector("ol");
+  return list && [...list.querySelectorAll("li")].map((item) => item.textContent);
+};
+const AGAIN = "If new mail has arrived there since, choose Run again.";
+const ANEW = "If new mail has arrived there since, start a new migration for it.";
+const REST = "Check the rest of its mail. This page says nothing about it.";
+const SAVE = "Save its contacts, calendars and mail rules. Only mail was copied.";
+const PROOF = "Download the report as your proof.";
+const LARGE = "Save the messages that were too large to copy. See which ones";
 const section = (heading: string) => screen.getByRole("heading", { name: heading }).closest("section")!;
 const isFilled = (element: HTMLElement) => element.classList.contains("bg-primary");
 const newJob = (within_: HTMLElement) => within(within_).getByRole("link", { name: "Start a new migration" });
@@ -70,6 +81,7 @@ const denied = anExplained({ code: "IMAP_AUTH_FAILED", detail: "imap:auth-failed
 const tooLarge = (count: number, code = "GRAPH_MESSAGE_TOO_LARGE") => ({ error: anExplained({ code, detail: code }), count });
 const noSecret = { ...ready.connections!, from: { ...ready.connections!.from!, hasSecret: false } };
 
+const helpUrl = "https://emaigrator.com/docs/errors/";
 const refused = anExplained({ code: "FOLDER_REFUSED", detail: "imap:command-no", diagnosis: "The server refused the folder.", suggestion: "Ask for access." });
 const closed = (name: string[]): FolderResult => aFolder({ source: name, dest: name, total: 0, migrated: 0, sourceCount: null, destFound: null, destMissing: null, error: refused });
 
@@ -110,7 +122,7 @@ describe("Results", () => {
     // Only this one brings them back.
     const [first, second] = within(section("Run it again")).getAllByRole("button").filter(({ textContent }) => /^(Run again|Check and repair)$/.test(textContent));
     expect([first.textContent, isFilled(first), second.textContent, isFilled(second)]).toEqual(["Check and repair", true, "Run again", false]);
-    expect(first).toHaveAccessibleDescription("Recommended now. Use this when mail is missing in the new mailbox. It compares both mailboxes and copies what is missing.");
+    expect(first).toHaveAccessibleDescription("Recommended now. Use this when copied mail is not in the new mailbox any more. It compares both mailboxes and copies what is missing.");
     expect(second).toHaveAccessibleDescription(/^Use this for new mail/);
   });
 
@@ -144,12 +156,18 @@ describe("Results", () => {
   it("the_answer_says_when_it_was_checked", async () => {
     const at = new Date(2026, 11, 27, 10, 5).toISOString(); // the time of the browser
     const text = "Checked on 27 December 2026 at 10:05. Mail that reached the old mailbox later is not in this result.";
+    const later = () => screen.getByText(/Mail that reached the old mailbox later/);
     for (const [matched, checkedAt, isThere] of [[true, at, true], [false, at, true], [null, at, false], [true, null, false]] as const) {
       const { unmount } = await openResults({ results: { matched, checkedAt } });
       expect(says(text), `${matched} ${checkedAt}`).toBe(isThere);
       if (!isThere) expect(page()).not.toContain("Checked on");
+      // The list says it already, but not on paper.
+      else expect(later().matches(".hidden.print\\:inline")).toBe(matched);
       unmount();
     }
+    await openResults({ job: { before: "2026-07-01T00:00:00Z" }, results: { checkedAt: at } });
+    expect(steps()).not.toContain(AGAIN);
+    expect(later()).not.toHaveClass("hidden");
   });
 
   it("says when the folders with numbers were compared, although others were not", async () => {
@@ -290,7 +308,6 @@ describe("Results", () => {
   });
 
   it("f12_failure_links_to_its_help_page", async () => {
-    const helpUrl = "https://emaigrator.com/docs/errors/";
     await openResults({
       job: { status: "Partial" },
       results: { matched: false, failures: [{ error: anExplained({ helpUrl }), count: 2 }, { error: anExplained({ detail: "graph:400" }), count: 1 }] },
@@ -311,12 +328,31 @@ describe("Results", () => {
     await openResults({ results: { folders } });
     const names = () => within(screen.getByRole("region", { name: "Folders" })).getAllByRole("rowheader");
     expect(names()).toHaveLength(10);
-    expect(says("The first 10 of 115 folders.")).toBe(true);
+    expect(says("The first 10 of 115 folders. No folder has a missing or a failed message.")).toBe(true);
     await userEvent.click(screen.getByRole("button", { name: "Show more folders" }));
     expect(names()).toHaveLength(110);
     expect(row("F10")).toHaveFocus();
     await userEvent.click(screen.getByRole("button", { name: "Show more folders" }));
     expect(names()).toHaveLength(115);
+  });
+
+  it("shows the folders with messages before the empty ones, also after more are shown", async () => {
+    const folders = Array.from({ length: 30 }, (_, i) => aFolder({ source: [`F${i}`], dest: [`F${i}`], ...(i % 2 ? {} : { sourceCount: 0, destFound: 0 }) }));
+    const odd = Array.from({ length: 15 }, (_, i) => `F${2 * i + 1}`);
+    const even = Array.from({ length: 15 }, (_, i) => `F${2 * i}`);
+    await openResults({ results: { folders } });
+    const names = () => within(screen.getByRole("region", { name: "Folders" })).getAllByRole("rowheader").map((cell) => cell.firstElementChild!.textContent);
+    expect(names()).toEqual(odd.slice(0, 10));
+    await userEvent.click(screen.getByRole("button", { name: "Show more folders" }));
+    expect(names()).toEqual([...odd, ...even]);
+    expect(row("F21")).toHaveFocus();
+  });
+
+  it("shows 100 folders at first when new mail arrived in one of them", async () => {
+    const folders = Array.from({ length: 115 }, (_, i) => aFolder({ source: [`F${i}`], dest: [`F${i}`] }));
+    await openResults({ job: { status: "Partial" }, boxes: [{ ...done, status: "Partial", error: changed }], results: { matched: false, folders } });
+    expect(within(screen.getByRole("region", { name: "Folders" })).getAllByRole("rowheader")).toHaveLength(100);
+    expect(says("The first 100 of 115 folders.")).toBe(true);
   });
 
   it("shows 100 folders at first, those with a problem before the others, and goes on from the first new one", async () => {
@@ -359,7 +395,14 @@ describe("Results", () => {
     expect(says(KEEP)).toBe(false);
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Copy complete");
     expect(isFilled(newJob(section("Copy more mail")))).toBe(false); // nothing is open
-    expect(page()).not.toContain("Before you delete"); // there is no report any more
+    expect(says("The data of this migration was deleted, so it cannot run again. To copy new mail, start a new migration.")).toBe(true);
+    // There is no report any more, and the server has forgotten the folder lists.
+    const FORGOTTEN = "If this migration was set to copy only some folders, check the rest of its mail. This page no longer knows it.";
+    expect(steps()).toEqual([FORGOTTEN, ANEW, SAVE]);
+    cleanup();
+    await openResults({ job: { ...failed, status: "Completed", since: "2024-01-01T00:00:00Z" }, results: { matched: null, folders: [] } });
+    expect(steps()).toEqual([REST, ANEW, SAVE]);
+    expect(points()).toEqual(["Only mail since 1 January 2024"]);
     expect(page()).not.toContain("No folder was in the scope");
   });
 
@@ -371,6 +414,8 @@ describe("Results", () => {
       expect(says(KEEP)).toBe(true);
       expect(screen.getByRole("heading", { name: "What went wrong" }).parentElement).toHaveTextContent(error.diagnosis);
       expect(page()).not.toMatch(/Run it again|Use Check and repair/);
+      await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
+      expect(screen.getByRole("heading", { name: "Check again" })).toHaveFocus();
       cleanup();
     }
   });
@@ -380,9 +425,9 @@ describe("Results", () => {
     const folders = [aFolder({ destMissing: 2 }), aFolder({ mailboxId: "b2" }), closed(["Team"])];
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes, results: { matched: false, folders, failures: [{ error: lost, count: 1 }] } });
     expect(says("a@old.com: New mail arrived.")).toBe(true);
-    expect(says("2 messages were copied and are not at the destination any more.")).toBe(true);
+    expect(says("a@old.com: 2 messages were copied and are not at the destination any more.")).toBe(true);
     expect(page()).not.toMatch(/New mail arrived\. Run|Ask for access|Use Check and repair|Check and repair copies/);
-    expect(screen.getAllByText(/This one needs a password for each mailbox/)).toHaveLength(1);
+    expect(screen.getAllByText(/This migration cannot run again: it needs a password for each mailbox/)).toHaveLength(1);
   });
 
   it("shows no result of an older run after its line was cut during a whole run", async () => {
@@ -485,6 +530,83 @@ describe("Results", () => {
     expect(asked("GET /results")).toBe(before); // nothing new, so nothing is read again
   });
 
+  it.each(["the first one", "one after the line was cut", "one after 31 seconds in another tab"])("keeps what a person writes over a snapshot: %s", async (way) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    let answer: (() => void) | null = null;
+    let isSlow = false;
+    let job: Partial<Migration> = { ...ended, status: "Partial", connections: noSecret };
+    const { cut, snapshot, status, save } = await openResults({ job, results: { matched: false } }, {
+      "GET ": () => (isSlow ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(job))); }) : json(200, aMigration(job))),
+    });
+    if (way !== "the first one") snapshot("Partial");
+    await user.click(await screen.findByRole("button", { name: "Run again" }));
+    const field = document.querySelector<HTMLInputElement>("main input[type=password]")!;
+    await user.type(field, "pw-1");
+    isSlow = true;
+    if (way.includes("cut")) cut();
+    if (way.includes("tab")) {
+      const tab = (isHidden: boolean) => act(() => {
+        vi.spyOn(document, "hidden", "get").mockReturnValue(isHidden);
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      tab(true);
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      tab(false);
+    }
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    snapshot("Partial");
+    await waitFor(() => expect(answer).not.toBeNull());
+    // The result can be old, so nobody sees it now, and the focus is not on something that is hidden.
+    expect(field).not.toBeVisible();
+    expect(screen.queryByRole("term")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    isSlow = false;
+    act(() => answer!());
+    await waitFor(() => expect(field).toBeVisible());
+    expect(field).toHaveValue("pw-1");
+    expect(field).toHaveFocus();
+    // A newer run ends it.
+    save(job = { ...job, finishedAt: "2026-12-27T12:00:00Z" });
+    status("Partial");
+    await waitFor(() => expect(field).not.toBeInTheDocument());
+  });
+
+  it("leaves the focus where the person took it while the result was hidden", async () => {
+    let answer: (() => void) | null = null;
+    let isSlow = false;
+    const job: Partial<Migration> = { ...ended, status: "Partial", connections: noSecret };
+    const { snapshot } = await openResults({ job, results: { matched: false } }, {
+      "GET ": () => (isSlow ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(job))); }) : json(200, aMigration(job))),
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Run again" }));
+    const field = document.querySelector<HTMLInputElement>("main input[type=password]")!;
+    isSlow = true;
+    snapshot("Partial");
+    await waitFor(() => expect(answer).not.toBeNull());
+    act(() => screen.getByRole("searchbox").focus());
+    act(() => answer!());
+    await waitFor(() => expect(field).toBeVisible());
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+  });
+
+  it("doubts the result also after the first snapshot, and says why the job could not be read", async () => {
+    let isBroken = false;
+    const { snapshot } = await openResults({}, {
+      "GET ": () => (isBroken ? refusal(500, "INTERNAL", "Something went wrong on the server.") : json(200, aMigration(ended))),
+    });
+    await waitFor(() => expect(tick()).not.toBeNull());
+    isBroken = true;
+    snapshot("Completed");
+    expect(tick()).toBeNull(); // a whole run could have ended between the reading and the stream
+    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
+    expect(screen.queryByText("Loading the results")).not.toBeInTheDocument();
+    isBroken = false;
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(tick()).not.toBeNull());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("still says that nothing was copied after the records were deleted", async () => {
     await openResults({ job: { dataDeletedAt: "2027-03-27T12:00:00Z" }, results: { matched: null, folders: [], checkedAt: null, counts: { total: 0, migrated: 0, skipped: 0, failed: 0 } } });
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied");
@@ -505,7 +627,7 @@ describe("Results", () => {
     await openResults();
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Copy complete");
     expect(chip("Complete")).toBeInTheDocument();
-    expect(page()).toContain("because only mail was copied.");
+    expect(page()).toContain("Only mail was copied.");
     expect(says(KEEP)).toBe(false);
   });
 
@@ -513,18 +635,21 @@ describe("Results", () => {
     const heading = () => screen.getByRole("heading", { level: 2 }).textContent;
     for (const [mode, what] of [["migrate", "Copy"], ["reconcile", "Check and repair"]] as const) {
       let answer: (result: Response) => void = () => {};
-      await openResults({ job: { mode } }, { "GET /results": () => new Promise((resolve) => { answer = resolve; }) });
+      const { asked } = await openResults({ job: { mode } }, { "GET /results": () => new Promise((resolve) => { answer = resolve; }) });
       const isUnknown = () => {
         expect(heading()).toBe(`${what} ended`);
         expect(chip("Complete")).not.toBeInTheDocument();
+        expect(page()).not.toContain("Ended on"); // the job can be older than the last run
         expect(document.title).toBe(`${what} ended: alice@example.com - EMaigrator`);
       };
       isUnknown();
+      await waitFor(() => expect(asked("GET /results")).toBe(1));
       answer(refusal(500, "INTERNAL", "Something went wrong on the server."));
       const again = await screen.findByRole("button", { name: "Try again" });
       isUnknown();
       await userEvent.click(again);
       isUnknown();
+      await waitFor(() => expect(asked("GET /results")).toBe(2)); // before it, the answer would go to the first question
       answer(json(200, someResults()));
       await waitFor(() => expect(heading()).toBe(`${what} complete`));
       expect(chip("Complete")).toBeInTheDocument();
@@ -551,15 +676,18 @@ describe("Results", () => {
   });
 
   it("says that only a part of the mail was to be copied, after each end", async () => {
-    const PART = "This migration was set to copy only a part of the mail. This page says nothing about the rest. Check it before you delete the old mailbox.";
+    const PART = "This migration was set to copy only a part of the mail:";
+    const ALONE = "This page says nothing about the rest.";
     for (const matched of [true, false, null]) {
       await openResults({
         job: { since: "2024-01-01T00:00:00Z", before: "2026-07-01T00:00:00Z", includeFolders: [["INBOX"], ["Projects", "2024"]], excludeFolders: [["Archive"]] },
         results: { matched },
       });
-      for (const text of [PART, "Only mail since 1 January 2024", "Only mail before 1 July 2026", "Only these folders: INBOX, Projects/2024", "Not these folders: Archive"]) {
-        expect(says(text), text).toBe(true);
-      }
+      expect(says(PART)).toBe(true);
+      expect(points().slice(-4)).toEqual(["Only mail since 1 January 2024", "Only mail before 1 July 2026", "Only these folders: INBOX, Projects/2024", "Not these folders: Archive"]);
+      expect(screen.getByText("Not these folders: Archive").closest(".text-sm")).toBeNull();
+      expect(says(ALONE)).toBe(!matched); // else the list says it
+      expect(steps()).toEqual(matched ? [REST, SAVE, PROOF] : null);
       cleanup();
     }
     await openResults({ job: { before: "2026-07-01T00:00:00Z" } });
@@ -611,25 +739,52 @@ describe("Results", () => {
 
   it("names the mailboxes from which nothing was copied, also below a tick", async () => {
     const more = ["b", "c", "d", "e", "f"].map((name) => ({ ...done, id: name, source: `${name}@old.com` }));
-    const text = (names: string, one = false) => (one ? `Nothing was copied from ${names}. This migration covers none of its folders. Do not delete this mailbox before you have checked it.`
-      : `Nothing was copied from 5 mailboxes: ${names}. This migration covers none of their folders. Do not delete these mailboxes before you have checked them.`);
+    const all = "b@old.com, c@old.com, d@old.com and 2 more";
+    const ONE = "Nothing was copied from b@old.com. This migration covers none of its folders.";
+    const OTHER = "To copy its mail, choose other folders in a new migration.";
+    const STAY = "Keep the old mailboxes for now.";
     await openResults({ job: batch, boxes: [done, more[0]] });
     expect(tick()).not.toBeNull();
-    expect(says(text("b@old.com", true))).toBe(true);
+    expect(says(`${ONE} Keep this mailbox for now. ${OTHER}`)).toBe(true);
     const bold = screen.getByText("Nothing was copied from b@old.com.");
     expect(bold.tagName).toBe("STRONG");
     expect(bold.closest("div")!.querySelector("svg.lucide-triangle-alert")).not.toBeNull();
     cleanup();
     await openResults({ job: { ...batch, mailboxCount: 6 }, boxes: [done, ...more] });
-    expect(says(text("b@old.com, c@old.com, d@old.com and 2 more"))).toBe(true);
+    expect(says(`Nothing was copied from 5 mailboxes: ${all}. This migration covers none of their folders. Keep these mailboxes for now. To copy their mail, choose other folders in a new migration.`)).toBe(true);
     cleanup();
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, { ...other, status: "Failed" }], results: { matched: null } });
     expect(page()).not.toContain("Nothing was copied from");
     cleanup();
     // The box says already that they have to stay.
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, more[0]], results: { matched: false } });
-    expect(says("Nothing was copied from b@old.com. This migration covers none of its folders.")).toBe(true);
-    expect(page()).not.toContain("Do not delete this mailbox");
+    expect(page()).toContain(STAY);
+    expect(says(`${ONE} ${OTHER}`)).toBe(true);
+    cleanup();
+    // Here it says that the others may go.
+    await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, more[0]], results: { matched: false, counts: { total: 10, migrated: 9, skipped: 0, failed: 1 }, failures: [tooLarge(1)] } });
+    expect(page()).not.toContain(STAY);
+    expect(says(`${ONE} Keep this mailbox for now. ${OTHER}`)).toBe(true);
+    cleanup();
+    // After the deletion only the numbers are left.
+    const deleted: Partial<Migration> = { ...batch, dataDeletedAt: "2027-03-27T12:00:00Z" };
+    const gone = more.map((row) => ({ ...row, total: 0, migrated: 0 }));
+    const results = { matched: null, folders: [], checkedAt: null };
+    await openResults({ job: deleted, boxes: [done, gone[0]], results });
+    expect(says("Nothing was copied from b@old.com. This page can no longer tell why. Keep this mailbox for now.")).toBe(true);
+    cleanup();
+    await openResults({ job: { ...deleted, mailboxCount: 6 }, boxes: [done, ...gone], results });
+    expect(says(`Nothing was copied from 5 mailboxes: ${all}. This page can no longer tell why. Keep these mailboxes for now.`)).toBe(true);
+    cleanup();
+    await openResults({ job: { ...deleted, status: "Partial" }, boxes: [{ ...done, status: "Partial", error: lost }, gone[0]], results });
+    expect(page()).toContain(STAY);
+    expect(says("Nothing was copied from b@old.com. This page can no longer tell why.")).toBe(true);
+    cleanup();
+    await openResults({ job: deleted, boxes: [done, other], results });
+    expect(page()).not.toContain("Nothing was copied from");
+    cleanup();
+    await openResults({ job: deleted, boxes: gone.slice(0, 2), results: { ...results, counts: { total: 0, migrated: 0, skipped: 0, failed: 0 } } });
+    expect(page()).not.toContain("Nothing was copied from"); // the heading says it
   });
 
   it("shows how the job is now after a refused start", async () => {
@@ -673,7 +828,7 @@ describe("Results", () => {
     const { save, status } = await openResults({ job: { ...batch, status: "Running", finishedAt: null }, boxes: [done, other] });
     save({ status: "Partial", finishedAt: "2026-12-27T12:00:00Z", connections: noSecret });
     status("Partial");
-    expect(await screen.findByText(/This one needs a password for each mailbox/)).toBeInTheDocument();
+    expect(await screen.findByText(/This one cannot run again: it needs a password for each mailbox/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
   });
 
@@ -700,10 +855,34 @@ describe("Results", () => {
 
   it.each<[Partial<Migration>, boolean]>([
     [{ mode: "migrate", status: "Partial" }, false], [{ mode: "reconcile", status: "Partial" }, true], [{ mode: "reconcile", status: "Completed" }, false],
+    [{ mode: "migrate", status: "Partial", before: "2027-01-01T00:00:00Z" }, false], // the last day is still to come
   ])("says what Run again will do, by the rule of the server: %j", async (job, goesOn) => {
     await openResults({ job, results: { matched: false } });
     const text = "Recommended now. Use this for new mail and for messages that failed. It copies mail that is new and tries failed messages once more.";
     expect(says(goesOn ? `${text} It goes on with the check and repair.` : text)).toBe(true);
+  });
+
+  it("says what Run again is for in each state", async () => {
+    const day = { before: "2026-07-01T00:00:00Z" };
+    const OUTSIDE = "Mail from 1 July 2026 on is outside this migration.";
+    const partial = { status: "Partial" as const };
+    const large: Partial<Results> = { matched: false, counts: { total: 10, migrated: 9, skipped: 0, failed: 1 }, failures: [tooLarge(1)] };
+    const BOTH = "Use this for new mail and for messages that failed. It copies mail that is new and tries failed messages once more.";
+    const ways: [string, Parameters<typeof openResults>[0]][] = [
+      [BOTH, {}],
+      ["Recommended now. It copies the mail that was not copied yet and tries failed messages once more.", { job: partial, results: { matched: null } }],
+      ["Recommended now. It copies the mail that was not copied yet and tries failed messages once more.", { job: { ...partial, ...day }, results: { matched: null } }],
+      ["Use this for new mail.", { job: partial, results: large }],
+      [`There is nothing more to copy now. ${OUTSIDE}`, { job: { ...partial, ...day }, results: large }],
+      [`There is nothing more to copy now. ${OUTSIDE}`, { job: day }],
+      [`Recommended now. Use this for messages that failed. It tries them once more. ${OUTSIDE}`, { job: { ...partial, ...day }, results: { matched: false } }],
+      [`Recommended now. ${BOTH}`, { job: { ...partial, ...day }, boxes: [{ ...done, status: "Partial", error: changed }], results: { matched: false } }],
+    ];
+    for (const [text, state] of ways) {
+      await openResults(state);
+      expect(screen.getByRole("button", { name: "Run again" }), JSON.stringify(state)).toHaveAccessibleDescription(text);
+      cleanup();
+    }
   });
 
   it("api_new_15_a_failed_rerun_says_why", async () => {
@@ -828,68 +1007,89 @@ describe("Results", () => {
     expect(says("The message log and the folder numbers are deleted on 27 March 2027.")).toBe(true);
   });
 
-  it("says what to do before the old mailbox goes, with the button that is there", async () => {
-    const text = (old: string, its: string, mail: string) =>
-      `Before you delete the ${old}: save ${its} contacts, calendars and mail rules, because only mail was copied.${mail} Then download the report as your proof.`;
-    const AGAIN = " If new mail has arrived there since, choose Run again first.";
+  it("says what to do before the old mailbox goes, one step for each line", async () => {
+    const THEIRS = "Save their contacts, calendars and mail rules. Only mail was copied.";
     await openResults();
-    expect(says(text("old mailbox", "its", AGAIN))).toBe(true);
-    await userEvent.click(within(box()).getByRole("link", { name: "download the report" }));
+    expect(says("Before you delete the old mailbox:")).toBe(true);
+    expect(steps()).toEqual([AGAIN, SAVE, PROOF]);
+    // On paper nobody can press.
+    const onPaper = [...box().querySelectorAll("ol > li")].filter((item) => !item.matches(".print\\:hidden")).map((item) => item.textContent);
+    expect(onPaper).toEqual([SAVE]);
+    await userEvent.click(within(box()).getByRole("link", { name: "Download the report" }));
     expect(screen.getByRole("heading", { name: "Download the report" })).toHaveFocus();
     cleanup();
     await openResults({ job: batch, boxes: [done, other] });
-    expect(says(text("old mailboxes", "their", AGAIN))).toBe(true);
+    expect(says("Before you delete the old mailboxes:")).toBe(true);
+    expect(steps()).toEqual([AGAIN, THEIRS, PROOF]);
     cleanup();
     await openResults({ job: { ...batch, connections: noSecret }, boxes: [done, other] });
-    expect(says(text("old mailboxes", "their", " If new mail has arrived there since, start a new migration for it first."))).toBe(true);
+    expect(steps()).toEqual([ANEW, THEIRS, PROOF]);
     expect(screen.queryByRole("button", { name: "Run again" })).not.toBeInTheDocument();
+    cleanup();
+    await openResults({ job: { ...batch, since: "2024-01-01T00:00:00Z" }, boxes: [done, other] });
+    expect(steps()).toEqual([REST.replace("its", "their"), AGAIN, THEIRS, PROOF]);
     cleanup();
     // New mail is not older than the limit, so no run copies it.
     await openResults({ job: { before: "2026-07-01T00:00:00Z" } });
-    expect(says(text("old mailbox", "its", ""))).toBe(true);
-    const all = box().textContent;
-    expect(all.indexOf("This page says nothing about the rest.")).toBeLessThan(all.indexOf("Before you delete"));
+    expect(steps()).toEqual([REST, SAVE, PROOF]);
+    expect(box().textContent.indexOf("Only mail before")).toBeLessThan(box().textContent.indexOf("Before you delete"));
     cleanup();
+    for (const job of [{ since: "2024-01-01T00:00:00Z" }, { before: "2027-01-01T00:00:00Z" }]) { // a first day, or a last one that is still to come
+      await openResults({ job });
+      expect(steps()).toEqual([REST, AGAIN, SAVE, PROOF]);
+      cleanup();
+    }
     for (const matched of [false, null]) {
       await openResults({ results: { matched } });
+      expect(steps()).toBeNull();
       expect(page()).not.toContain("Before you delete");
       cleanup();
     }
   });
 
   it("tells when the only open points are messages that are too large", async () => {
-    const UNTIL = "Keep the old mailbox until you have saved the messages that you need from it. See what to do next";
-    const NO_HELP = "Run again does not help here, unless the limit was raised.";
+    const NEVER = "Run again does not help here.";
+    const RAISED = "Run again does not help here, unless the size limit of the new mailbox was raised.";
     const failed = (n: number, change: Partial<Results> = {}): Partial<Results> => ({ matched: false, counts: { total: 10, migrated: 10 - n, skipped: 0, failed: n }, ...change });
-    const large = [tooLarge(1), tooLarge(1, "IMAP_MESSAGE_TOO_LARGE"), tooLarge(1, "GRAPH_SIGNED_MESSAGE_TOO_LARGE")];
+    const large = [
+      tooLarge(1), tooLarge(1, "IMAP_MESSAGE_TOO_LARGE"), tooLarge(1, "GRAPH_SIGNED_MESSAGE_TOO_LARGE"),
+      { error: anExplained({ code: "GRAPH_MESSAGE_TOO_LARGE", detail: "graph:too-large" }), count: 1 }, // over the limit that nobody can raise
+    ];
     const filled = () => screen.queryAllByRole("button").filter(isFilled).map(({ textContent }) => textContent);
-    await openResults({ job: { status: "Partial" }, results: failed(3, { failures: large }) });
-    expect(says(UNTIL)).toBe(true);
-    expect(page()).not.toContain("Keep the old mailbox for now.");
-    expect(page()).not.toContain("Recommended now.");
+    await openResults({ job: { status: "Partial" }, results: failed(4, { failures: large }) });
+    expect(steps()).toEqual([LARGE, AGAIN, SAVE, PROOF]);
+    expect(points()).toEqual(["4 messages could not be copied, because they are too large."]);
+    expect(page()).not.toMatch(/Keep the old mailbox|See what to do next|Recommended now/);
     expect(filled()).toEqual([]);
-    expect(page().split(NO_HELP)).toHaveLength(4);
-    await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
+    expect(screen.getAllByText(/^Run again does not help here/).map((text) => text.textContent)).toEqual([RAISED, NEVER, NEVER, NEVER]);
+    await userEvent.click(screen.getByRole("link", { name: "See which ones" }));
     expect(screen.getByRole("heading", { name: "Why messages failed" })).toHaveFocus();
+    cleanup();
+    await openResults({ job: { status: "Partial", before: "2026-07-01T00:00:00Z" }, results: failed(1, { failures: [tooLarge(1)] }) });
+    expect(steps()).toEqual([LARGE, REST, SAVE, PROOF]);
+    expect(points()[0]).toBe("1 message could not be copied, because it is too large.");
     cleanup();
     // Something else is open too, or the reasons do not cover every failure.
     const more: [Partial<Results>, MailboxProgress][] = [
-      [failed(4, { failures: large }), done],
-      [failed(4, { failures: [...large, { error: refused, count: 1 }] }), done],
-      [failed(3, { failures: large, folders: [aFolder({ destMissing: 1 })] }), done],
-      [failed(3, { failures: large, matched: null }), done],
-      [failed(3, { failures: large }), { ...done, error: changed }],
+      [failed(5, { failures: large }), done],
+      [failed(5, { failures: [...large, { error: refused, count: 1 }] }), done],
+      [failed(4, { failures: large, folders: [aFolder({ destMissing: 1 })] }), done],
+      [failed(4, { failures: large, matched: null }), done],
+      [failed(4, { failures: large }), { ...done, error: changed }],
     ];
     for (const [results, box] of more) {
       await openResults({ job: { status: "Partial" }, boxes: [box], results });
       expect(says(KEEP), JSON.stringify(results)).toBe(true);
       expect(filled()).toHaveLength(1);
-      expect(page()).toContain(NO_HELP);
+      expect(page()).toContain(NEVER);
+      expect(steps()).toBeNull();
+      expect(page().includes("because they are too large")).toBe(results.counts!.failed === 4);
       cleanup();
     }
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes: [done, other], results: failed(1, { failures: [tooLarge(1)] }) });
-    expect(says("Keep the old mailboxes until you have saved the messages that you need from them. See what to do next")).toBe(true);
-    expect(page()).not.toContain(NO_HELP); // there is no such button
+    expect(steps()).toEqual([LARGE, ANEW, "Save their contacts, calendars and mail rules. Only mail was copied.", PROOF]);
+    expect(page()).not.toContain(NEVER); // there is no such button
+    expect(section("Why messages failed")).toHaveTextContent(tooLarge(1).error.suggestion); // it needs no new run
     expect(isFilled(newJob(section("Start a new migration")))).toBe(false);
   });
 
@@ -905,6 +1105,7 @@ describe("Results", () => {
     cleanup();
     const ways: [Partial<Migration>, MailboxProgress[]][] = [
       [{ ...failed, connections: ready.connections }, boxes], // it has the password
+      [{ ...failed, connections: { from: noSecret.from, to: ready.connections!.from! } }, boxes], // nobody knows which of the two
       [failed, [{ ...boxes[0], error: refused }]],
       [{ ...failed, connections: { ...noSecret, from: { ...noSecret.from, auth: "WorkMailImpersonation" } } }, boxes], // it has none
       [{ ...failed, dataDeletedAt: "2027-03-27T12:00:00Z" }, boxes],
@@ -916,13 +1117,57 @@ describe("Results", () => {
     }
   });
 
+  it("says how to change a sign-in that was refused, for each kind of mail server", async () => {
+    const STORED = "Run again uses the stored sign-in details. To change them, start a new migration.";
+    const { from, to } = ready.connections!;
+    const gmail = { ...to!, provider: "gmail" as const, auth: "GmailServiceAccountDwd" as const };
+    const error = (code: string) => anExplained({ code, detail: code, diagnosis: "Refused.", suggestion: "Check it.", helpUrl });
+    const ways: [string, string | null, NonNullable<Migration["connections"]["to"]>][] = [
+      ["IMAP_AUTH_FAILED", null, to!],
+      ["GRAPH_SIGN_IN_REFUSED", "client secret", to!],
+      ["GMAIL_ADDRESS_OR_KEY_REFUSED", "service account key", gmail],
+    ];
+    for (const [code, secret, dest] of ways) {
+      const failed = { status: "Failed" as const, connections: { from, to: dest } };
+      const boxes = [{ ...done, status: "Failed" as const, error: error(code) }];
+      await openResults({ job: failed, boxes, results: { matched: null, folders: [] } });
+      expect(says(STORED), code).toBe(true);
+      const card = section("What went wrong");
+      expect(within(card).getByRole("link", { name: "start a new migration" })).toHaveAttribute("href", "/migrations/new");
+      expect(card.textContent.indexOf("Run again uses")).toBeLessThan(card.textContent.indexOf("Read the guide"));
+      expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(false);
+      expect(page()).not.toContain("Recommended now.");
+      cleanup();
+      if (!secret) continue;
+      await openResults({ job: { ...failed, connections: { from, to: { ...dest, hasSecret: false } } }, boxes, results: { matched: null, folders: [] } });
+      expect(says(`You can enter the ${secret} again with Run again. To change anything else of the connection, start a new migration.`), code).toBe(true);
+      expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
+      cleanup();
+    }
+    // The run helps the other mailbox.
+    const mixed = [{ ...done, status: "Failed" as const, error: error("IMAP_AUTH_FAILED") }, { ...other, status: "Partial" as const, error: refused }];
+    await openResults({ job: { ...batch, status: "Partial" }, boxes: mixed, results: { matched: null } });
+    expect(says(STORED)).toBe(true);
+    expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
+    cleanup();
+    // The secret of the other side was refused, and this one is asked for.
+    await openResults({ job: { status: "Failed", connections: noSecret }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }], results: { matched: null, folders: [] } });
+    expect(says(STORED)).toBe(true);
+    cleanup();
+    for (const job of [{ dataDeletedAt: "2027-03-27T12:00:00Z" }, { ...batch, connections: noSecret }]) {
+      await openResults({ job: { status: "Failed", ...job }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }, other], results: { matched: null, folders: [] } });
+      expect(page()).not.toMatch(/Run again|Check the user/);
+      cleanup();
+    }
+  });
+
   it("leads to a new migration when each mailbox needs its password again", async () => {
     const boxes = [{ ...done, status: "Failed" as const, error: denied }, other];
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes, results: { matched: null } });
     await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
     expect(screen.getByRole("heading", { name: "Start a new migration" })).toHaveFocus();
     const next = section("Start a new migration");
-    expect(next).toHaveTextContent("Start a new migration for the same mailboxes. This one needs a password for each mailbox, and they were deleted when the run ended.Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.");
+    expect(next).toHaveTextContent("This migration cannot run again: it needs a password for each mailbox, and the passwords were deleted when the run ended. Start a new migration for the same mailboxes.Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.");
     expect(newJob(next)).toHaveAttribute("href", "/migrations/new");
     expect(isFilled(newJob(next))).toBe(true);
     expect(section("What went wrong")).toHaveTextContent("Check the username and the password of this mailbox when you set up the new migration.");
@@ -932,8 +1177,14 @@ describe("Results", () => {
     expect(section("What went wrong")).toHaveTextContent("Check the usernames and the passwords of these mailboxes when you set up the new migration.");
     cleanup();
     await openResults({ job: { ...batch, connections: noSecret }, boxes: [done, other] });
-    expect(section("Start a new migration")).toHaveTextContent("To copy new mail, start a new migration for the same mailboxes.");
+    expect(section("Start a new migration")).toHaveTextContent("To copy new mail, start a new migration for the same mailboxes. This one cannot run again: it needs a password for each mailbox, and the passwords were deleted when the run ended.");
     expect(isFilled(newJob(section("Start a new migration")))).toBe(false); // nothing is open
+  });
+
+  it("names the mailboxes whose copies are missing", async () => {
+    const folders = [aFolder({ destMissing: 2 }), aFolder({ source: ["Sent"], dest: ["Sent"], destMissing: 1 }), aFolder({ mailboxId: "b2" })];
+    await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, other], results: { matched: false, folders } });
+    expect(points()).toEqual(["a@old.com: 3 messages were copied and are not at the destination any more. Check and repair copies them again."]);
   });
 
   it("names the first reasons in the box, and says that there are more", async () => {
@@ -1016,6 +1267,12 @@ describe("Results", () => {
     for (const element of [section("Run it again"), section("Download the report"), screen.getByRole("searchbox"), screen.getByRole("checkbox"), screen.getByRole("button", { name: "Show more folders" })]) {
       expect(element.closest(".print\\:hidden"), element.outerHTML.slice(0, 80)).not.toBeNull();
     }
+    cleanup();
+    await openResults({ job: { status: "Partial" }, results: { matched: false, failures: [tooLarge(1)], counts: { total: 10, migrated: 9, skipped: 0, failed: 1 } } });
+    expect(screen.getByRole("link", { name: "See which ones" }).closest(".print\\:hidden")).not.toBeNull();
+    cleanup();
+    await openResults({ job: { status: "Partial" }, results: { matched: null } });
+    expect(screen.getByRole("link", { name: "See what to do next" }).closest(".print\\:hidden")).not.toBeNull();
     for (const element of [box(), section("Messages"), section("Folders"), screen.getByRole("heading", { name: "Message log" })]) expect(element.closest(".print\\:hidden")).toBeNull();
   });
 });

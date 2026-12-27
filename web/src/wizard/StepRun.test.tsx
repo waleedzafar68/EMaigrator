@@ -809,6 +809,17 @@ describe("StepRun", () => {
     expect(row("a@old.com")).toHaveTextContent("9 of 10");
   });
 
+  it("reads the mailboxes when the run ends, which only the status tells", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let boxes = [a];
+    const page = await openRun(running, { "GET /mailboxes": () => json(200, boxes) });
+    boxes = [{ ...a, status: "Failed", error: authFailed }];
+    page.save({ status: "Failed" });
+    await page.status("Failed");
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getAllByText(authFailed.diagnosis).length).toBeGreaterThan(0);
+  });
+
   it("asks for nothing more when the page is left", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const page = await openRun();

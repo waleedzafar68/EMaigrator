@@ -30,14 +30,15 @@ export function useRun(first: Migration): {
   look: () => void;
   /** A run can have ended that this page has not seen, and the job is not read yet. */
   isDoubted: boolean;
+  /** Why the job could not be read. */
+  unread: ApiError | null;
 } {
   const { id } = first;
   const { page: jobs, error: jobUnread, isDoubted, read: readJob, renew: renewJob, readSoon: readJobSoon, tell: tellJob, watch, take } =
     useRows<Migration>(useCallback(async () => all([await getMigration(id, AbortSignal.timeout(LIMIT))]), [id]), all([first]));
-  const { page: mailboxes, error: unread, read: readMailboxes, readSoon: readMailboxesSoon, tell: tellMailbox } =
+  const { page: mailboxes, error: mailboxesUnread, read: readMailboxes, readSoon: readMailboxesSoon, tell: tellMailbox } =
     useRows<MailboxProgress>(useCallback(async () => all(await getMailboxes(id)), [id]));
   const [link, setLink] = useState<Link>("connecting");
-  const wasAway = useRef(false);
   const { run, busy, error, reached, forget } = useAction();
 
   const lookSoon = useCallback(() => {
@@ -63,22 +64,16 @@ export function useRun(first: Migration): {
   }, [isRunning, readJob, readMailboxes]);
 
   useEffect(() => { void readMailboxes(); }, [readMailboxes]);
-  useEffect(() => { if (unread) readMailboxesSoon(); }, [unread, readMailboxesSoon]);
+  useEffect(() => { if (mailboxesUnread) readMailboxesSoon(); }, [mailboxesUnread, readMailboxesSoon]);
   useEffect(() => { if (jobUnread) readJobSoon(); }, [jobUnread, readJobSoon]);
   useEffect(
     () => openEvents([id], {
-      link: (state) => {
-        setLink(state);
-        if (state === "reconnecting") wasAway.current = true;
-      },
+      link: setLink,
       poll: lookSoon,
       snapshot: ({ migrations }) => {
         tellJob(migrations.map((job) => [job.id, job]));
-        // A snapshot has no mailboxes, and does not tell that a whole run was missed.
-        if (wasAway.current) renewJob();
-        else void readJob();
-        readMailboxesSoon();
-        wasAway.current = true; // each stream has one snapshot, so before the next one the line is away
+        renewJob(); // a snapshot does not tell that a whole run was missed, also not the first one
+        readMailboxesSoon(); // it has none
         reached();
       },
       progress: (news) => {
@@ -93,7 +88,7 @@ export function useRun(first: Migration): {
         readMailboxesSoon();
       },
     }),
-    [id, lookSoon, tellJob, tellMailbox, readJob, renewJob, readMailboxesSoon, reached],
+    [id, lookSoon, tellJob, tellMailbox, renewJob, readMailboxesSoon, reached],
   );
 
   const act = useCallback(
@@ -108,5 +103,5 @@ export function useRun(first: Migration): {
     [run, watch, id, readJob, take],
   );
 
-  return { job, mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget, look, isDoubted };
+  return { job, mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget, look, isDoubted, unread: jobUnread };
 }

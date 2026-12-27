@@ -9,11 +9,11 @@ export const hasLimits = ({ since, before, includeFolders, excludeFolders }: Sco
 const folders = (paths: FolderPath[]) => some(paths.map((path) => path.join("/")));
 
 /** Which part of the mail is copied. Nothing when it is all of it. */
-export const ScopeLines = ({ since, before, includeFolders, excludeFolders }: Scope) => (
-  <>
-    {since ? <p>Only mail since {day(since)}</p> : null}
-    {before ? <p>Only mail before {day(before)}</p> : null}
-    {includeFolders.length ? <p>Only these folders: {folders(includeFolders)}</p> : null}
-    {excludeFolders.length ? <p>Not these folders: {folders(excludeFolders)}</p> : null}
-  </>
-);
+export const scopeLines = ({ since, before, includeFolders, excludeFolders }: Scope): string[] => [
+  ...(since ? [`Only mail since ${day(since)}`] : []),
+  ...(before ? [`Only mail before ${day(before)}`] : []),
+  ...(includeFolders.length ? [`Only these folders: ${folders(includeFolders)}`] : []),
+  ...(excludeFolders.length ? [`Not these folders: ${folders(excludeFolders)}`] : []),
+];
+
+export const ScopeLines = (scope: Scope) => scopeLines(scope).map((line) => <p key={line}>{line}</p>);

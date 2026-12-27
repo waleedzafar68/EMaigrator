@@ -207,6 +207,18 @@ describe("MessageLog", () => {
     expect(said()).toBe("No failed message fits this search.");
   });
 
+  it("has the search and the filter on paper only when one of them is set", async () => {
+    await open();
+    const onPaper = () => screen.getByRole("searchbox").closest(".print\\:hidden") === null;
+    expect(onPaper()).toBe(false);
+    type("x");
+    expect(onPaper()).toBe(true);
+    type(" ");
+    expect(onPaper()).toBe(false);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Only failed messages" }));
+    expect(onPaper()).toBe(true);
+  });
+
   it("says that a search or a log has nothing", async () => {
     getAudit.mockResolvedValue(page([]));
     await open();

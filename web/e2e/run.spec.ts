@@ -108,4 +108,5 @@ test("the_keyboard_alone_can_run_a_job", async ({ page }, { repeatEachIndex }) =
   // The buttons went away under the focus.
   expect(await hasFocus()).toBe(true);
   await openResults(page, () => press("link", "See the results"));
+  await expect(heading(page, "Copy complete")).toBeFocused();
 });
