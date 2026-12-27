@@ -123,7 +123,8 @@ fn word_rules() -> Vec<(&'static ErrorRule, Vec<&'static str>)> {
 #[test]
 fn f20_a_known_word_counts_with_any_status_and_only_as_a_whole() {
     let rules = word_rules();
-    assert!(rules.len() > 5);
+    // A rule that begins otherwise is not in the list, and nothing below would check it.
+    assert_eq!(rules.len(), 12);
     for (wanted, words) in rules {
         for word in words {
             let end = format!(":{word}");
@@ -165,6 +166,8 @@ fn f20_a_known_word_never_costs_mail() {
         for costs in ["delete ", "remove ", "empty ", "move "] {
             assert!(!text.contains(costs), "{code}: {text}");
         }
+        let renames_at_the_source = text.contains("rename") && text.contains("old mailbox");
+        assert!(!renames_at_the_source, "{code}: {text}");
     }
     // Another run ends the same way.
     for code in [
