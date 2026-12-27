@@ -4,7 +4,7 @@
     reason = "test helpers, not reached by allow-unwrap-in-tests"
 )]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use emaigrator_core::Access;
 use futures_util::future::join_all;
@@ -243,15 +243,33 @@ async fn only_a_run_that_has_ended_has_a_report() {
 async fn one_report_is_read_and_made_at_a_time() {
     let app = TestApp::start().await;
     let desk = ended(&app).await;
+    // Each sign-in counts. The new date is thrown away, so the next one counts too.
+    desk.sql(
+        "update sessions set last_seen_at = now() - interval '2 minutes';
+         create sequence came;
+         create function came() returns trigger language plpgsql as
+             $f$ begin perform nextval('came'); return null; end $f$;
+         create trigger came before update on sessions for each row execute function came()",
+    )
+    .await;
     let mut holder = app.pool.begin().await.unwrap();
     let lock = "lock table folders in access exclusive mode";
     sqlx::query(lock).execute(&mut *holder).await.unwrap();
     let asked = ["", "?format=pdf", "", "?format=pdf", ""].map(|query| desk.report(query));
     let release = async {
-        app.waiting(1).await;
-        sleep(Duration::from_millis(500)).await;
-        let waiting = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
-        assert_eq!(desk.value(waiting).await, "1");
+        // All five are signed in, no statement runs, and one report waits for its numbers.
+        let state = "select (select last_value from came) || ' ' || count(*) filter (where wait_event_type is distinct from 'Lock')
+                         || ' ' || count(*) filter (where query like '-- prepare results%')
+                     from pg_stat_activity where datname = current_database() and state = 'active' and query like '-- prepare%'";
+        let since = Instant::now();
+        loop {
+            let now = desk.value(state).await;
+            if now == "5 0 1" {
+                break;
+            }
+            assert!(since.elapsed() < Duration::from_secs(20), "{now}");
+            sleep(Duration::from_millis(10)).await;
+        }
         // These need no turn.
         desk.get("/report?format=xml").await.is(400);
         let client = app.second_tenant().await;
