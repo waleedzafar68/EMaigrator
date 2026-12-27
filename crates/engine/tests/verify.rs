@@ -1164,19 +1164,35 @@ async fn a_worker_that_lost_its_lease_in_the_check_stores_nothing() {
 /// The wait is longer than the lease.
 #[tokio::test]
 async fn a_throttle_in_the_check_costs_neither_the_lease_nor_an_attempt() {
-    let wait = Some(ms(2_500));
+    let timing = Timing {
+        lease: ms(5_000),
+        give_up: ms(4_000),
+        ..FAST
+    };
+    let wait = Some(ms(6_000));
     let class = ErrorClass::Throttled { retry_after: wait };
-    for call in ["list_messages Inbox", "list_entries Inbox", "list_folders"] {
+    let throttled = async |call| {
         let (db, fake, job) = ten().await;
         fake.after_writes(10, move |fake| {
             fake.fail(call, 1, error(class, "graph:429"));
         });
-        ends(&db, &fake, job, JobStatus::Completed, None).await;
+        let stop = CancellationToken::new();
+        let worker = engine_on(&db.store, &fake, EngineSettings::default(), timing);
+        let worker = tokio::spawn(worker.run(stop.clone()));
+        assert_eq!(finished(&db, job).await, JobStatus::Completed, "{call}");
+        stop.cancel();
+        worker.await.unwrap().unwrap();
+        assert_eq!(code(&mailbox(&db, job).await), None, "{call}");
         assert_eq!(row(&db, job, INBOX).await, "10 10 0", "{call}");
         let attempt = "select attempt::text from work where job_id = $1 and kind = 'mailbox'";
         assert_eq!(ask(&db, job, attempt).await, "0", "{call}");
         assert_eq!(fake.sign_ins().len(), 1, "{call}");
-    }
+    };
+    tokio::join!(
+        throttled("list_messages Inbox"),
+        throttled("list_entries Inbox"),
+        throttled("list_folders"),
+    );
 }
 
 /// The first claim noticed it in `A`, and the second one does not read `A` again.
