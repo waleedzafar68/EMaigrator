@@ -17,17 +17,29 @@ IMAP_FOLDER_LIST_UNREADABLE: imap:folder-list-unreadable
 IMAP_FOLDER_LIST_TOO_BIG: imap:folder-list-too-big
 IMAP_FOLDER_RENUMBERED: imap:uidvalidity-changed
 IMAP_UNAVAILABLE: imap:unavailable imap:connection-lost imap:connect-failed imap:not-connected imap:timeout imap:protocol-error imap:short-listing
-IMAP_COMMAND_REFUSED: imap:command-no imap:command-bad imap:command-ok
+IMAP_COMMAND_NOT_UNDERSTOOD: imap:command-bad
+IMAP_COMMAND_REFUSED: imap:command-no imap:command-ok
 GRAPH_THROTTLED: graph:429:throttled graph:509
 GRAPH_MAILBOX_FULL: graph:over-quota graph:507
 GRAPH_TEMPORARY_FAULT: graph:408 graph:500 graph:502 graph:503:serviceUnavailable graph:504 graph:520:unknown graph:timeout graph:connect-failed graph:connection-lost graph:token:unavailable graph:upload-expired
 GRAPH_SIGN_IN_REFUSED: graph:401:InvalidAuthenticationToken graph:token:invalid_client
-GRAPH_ACCESS_DENIED: graph:403:ErrorAccessDenied
+GRAPH_ACCESS_DENIED: graph:403:ErrorAccessDenied graph:403:Authorization_RequestDenied
 GRAPH_ATTACHMENT_FAILED: graph:attachment-upload-failed graph:attachment-not-found-in-source
 GRAPH_SIGNED_MESSAGE_TOO_LARGE: graph:too_large_signed graph:413:too_large_signed graph:too-large-signed
-GRAPH_MESSAGE_TOO_LARGE: graph:413 graph:too-large
+GRAPH_MESSAGE_TOO_LARGE: graph:413 graph:too-large graph:400:ErrorMessageSizeExceeded
 GRAPH_NOT_FOUND: graph:404:ErrorItemNotFound
-GRAPH_REQUEST_REFUSED: graph:409:ErrorFolderExists graph:400
+GRAPH_REQUEST_REFUSED: graph:400 graph:400:unknown graph:400:Request_BadRequest graph:400:ErrorItemSave graph:409:nameAlreadyExists
+GRAPH_MESSAGE_UNREADABLE: graph:400:ErrorMimeContentInvalid graph:400:ErrorMimeContentInvalidBase64String graph:500:ErrorMimeContentConversionFailed graph:500:ErrorContentConversionFailed graph:500:ErrorCorruptData graph:500:ErrorItemCorrupt
+GRAPH_VIRUS_FOUND: graph:400:ErrorVirusDetected graph:404:ErrorVirusMessageDeleted
+GRAPH_RECIPIENT_INVALID: graph:400:ErrorInvalidRecipients
+GRAPH_CHANGED_MEANWHILE: graph:409:ErrorIrresolvableConflict graph:412:ErrorIrresolvableConflict
+GRAPH_FOLDER_NAME_TAKEN: graph:409:ErrorFolderExists graph:400:ErrorFolderExists
+GRAPH_FOLDER_NOT_CREATED: graph:400:ErrorFolderSave graph:400:ErrorFolderSaveFailed graph:400:ErrorFolderSavePropertyError
+GRAPH_FOLDER_GONE: graph:404:ErrorFolderNotFound graph:404:ErrorParentFolderNotFound graph:404:ErrorToFolderNotFound
+GRAPH_DETAIL_REFUSED: graph:400:ErrorItemSavePropertyError graph:400:ErrorPropertyUpdate
+GRAPH_REQUEST_NOT_UNDERSTOOD: graph:400:ErrorInvalidIdMalformed graph:400:ErrorInvalidPropertyRequest graph:400:ErrorInvalidExtendedProperty graph:400:ErrorInvalidExtendedPropertyValue graph:400:InefficientFilter
+GRAPH_MAILBOX_NOT_OPEN: graph:404:MailboxNotEnabledForRESTAPI graph:403:MailboxNotSupportedForRESTAPI graph:403:ErrorInvalidLicense
+GRAPH_MAILBOX_MOVING: graph:503:ErrorMailboxMoveInProgress
 GRAPH_WRITE_CHECK_FAILED: graph:write-check-failed
 GRAPH_SETTINGS_INVALID: graph:config
 GRAPH_ADDRESS_REFUSED: graph:host-refused
@@ -95,6 +107,86 @@ fn g22_every_known_code_has_a_rule() {
             .flat_map(|(_, codes)| codes.split(' '))
             .any(|code| rule(code).is_some_and(|found| std::ptr::eq(found, wanted)));
         assert!(wins, "{}", wanted.pattern);
+    }
+}
+
+/// The rules for the words of Microsoft 365, and the words of each one.
+fn word_rules() -> Vec<(&'static ErrorRule, Vec<&'static str>)> {
+    let words = |rule: &'static ErrorRule| {
+        let list = rule.pattern.strip_prefix(r"^graph:[45]\d\d:(")?;
+        // A pattern that ends otherwise keeps its end, and that is no word of the table.
+        Some((rule, list.trim_end_matches(")$").split('|').collect()))
+    };
+    ERROR_RULES.iter().filter_map(words).collect()
+}
+
+#[test]
+fn f20_a_known_word_counts_with_any_status_and_only_as_a_whole() {
+    let rules = word_rules();
+    assert!(rules.len() > 5);
+    for (wanted, words) in rules {
+        for word in words {
+            let end = format!(":{word}");
+            let listed = KNOWN.split_whitespace().any(|code| code.ends_with(&end));
+            assert!(listed, "{word} is not in the table");
+            for status in [400, 403, 404, 409, 412, 500, 503] {
+                let code = format!("graph:{status}:{word}");
+                assert_eq!(public(&code), Some(wanted.public_code), "{code}");
+            }
+            // A throttle and a full mailbox stay what they are.
+            assert_eq!(
+                public(&format!("graph:429:{word}")),
+                Some("GRAPH_THROTTLED")
+            );
+            assert_eq!(
+                public(&format!("graph:507:{word}")),
+                Some("GRAPH_MAILBOX_FULL")
+            );
+            for other in [format!("{word}X"), format!("X{word}"), format!("{word}:x")] {
+                assert_eq!(
+                    public(&format!("graph:400:{other}")),
+                    Some("GRAPH_REQUEST_REFUSED"),
+                    "{other}"
+                );
+                assert_eq!(
+                    public(&format!("graph:500:{other}")),
+                    Some("GRAPH_TEMPORARY_FAULT"),
+                    "{other}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn f20_a_known_word_never_costs_mail() {
+    for (wanted, _) in word_rules() {
+        let (code, text) = (wanted.public_code, wanted.suggestion.to_lowercase());
+        for costs in ["delete ", "remove ", "empty ", "move "] {
+            assert!(!text.contains(costs), "{code}: {text}");
+        }
+    }
+    // Another run ends the same way.
+    for code in [
+        "graph:400:ErrorInvalidIdMalformed",
+        "graph:400:ErrorItemSavePropertyError",
+        "graph:400:ErrorMimeContentInvalid",
+        "graph:400:ErrorInvalidRecipients",
+        "graph:400:ErrorVirusDetected",
+    ] {
+        let rule = rule(code).unwrap();
+        assert!(!rule.suggestion.contains("un again"), "{code}");
+        assert_eq!(rule.action, RemediationAction::SkipMessage, "{code}");
+    }
+    // An error of the program: the person can only report it.
+    for code in ["graph:400:ErrorInvalidIdMalformed", "imap:command-bad"] {
+        assert!(
+            rule(code)
+                .unwrap()
+                .suggestion
+                .contains("report the problem"),
+            "{code}"
+        );
     }
 }
 
