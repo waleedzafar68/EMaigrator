@@ -74,8 +74,10 @@ pub fn load_from(
     let mut builder = Config::builder();
     if let Some(path) = file {
         // Read here, so that the library never looks for other names like the one given.
-        let text = std::fs::read_to_string(path)
-            .map_err(|_| vec![error("settings file", "cannot be read")])?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            let problem = format!("{} cannot be read: {}", path.display(), e.kind());
+            vec![error("settings file", problem)]
+        })?;
         let source = File::from_str(&text, FileFormat::Toml);
         // `config` reads such a key at the top of the file as a path: a second place for a setting.
         let paths: Vec<SettingsError> = source

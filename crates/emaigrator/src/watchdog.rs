@@ -20,8 +20,10 @@ const LOOKS: u32 = 12;
 ///
 /// It counts looks and reads no clock. When the whole process stands still (a laptop that sleeps, a debugger, a
 /// computer under heavy load), the thread that looks stands still too: that costs one look, however long it takes.
-/// shortcut: one task that blocks while other workers are free is not seen. When that happens to somebody, let the loop
-/// of the engine beat too.
+/// One blocked task stops all others when its worker is the one that looks after the timers. So no calculation of a
+/// minute on a worker.
+/// shortcut: a blocked task on another worker is not seen. When that happens to somebody, let the loop of the engine
+/// beat too.
 #[expect(
     clippy::expect_used,
     clippy::missing_panics_doc,
@@ -50,8 +52,9 @@ pub fn start(limit: Duration) {
             last = now;
         }
         // From a thread of its own: a full pipe behind standard error may be the reason of the hang.
-        thread::spawn(move || {
-            let text = "The program hangs: no task had a turn for";
+        // Without that thread, when the system has none left, the process ends all the same.
+        let _ = thread::Builder::new().spawn(move || {
+            let text = "The program hangs: no timer fired for";
             let _ = writeln!(
                 io::stderr(),
                 "{text} {limit:?}. It ends, so that it can be started again."

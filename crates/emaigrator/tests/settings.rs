@@ -621,8 +621,15 @@ fn an_error_names_the_key_and_hides_the_value() {
     );
     let unquoted = refused(&format!("master_key = {SECRET}\n"), &[]);
     assert!(unquoted[0].starts_with("settings file: TOML parse error at line 1, column "));
-    let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-such-settings");
-    let errors = load_from(Some(&missing), []).unwrap_err();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].to_string(), "settings file: cannot be read");
+    // Which file, and why: a path with a typing error and a file without rights need different work.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (file, reason) in [
+        (folder.join("no-such-settings"), "entity not found"),
+        (folder.to_owned(), "is a directory"),
+    ] {
+        let errors = load_from(Some(&file), []).unwrap_err();
+        let expected = format!("settings file: {} cannot be read: {reason}", file.display());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].to_string(), expected);
+    }
 }

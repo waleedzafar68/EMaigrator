@@ -15,5 +15,7 @@ run_tests() {
     if [ $? -eq 0 ]; then echo "ok   $t"; ok=$((ok + 1)); else echo "FAIL $t"; bad=$((bad + 1)); fi
   done
   echo "$ok ok, $bad failed"
+  # On again for the caller: else a line after this call would hide a failed test.
+  set -e
   [ "$ok" -gt 0 ] && [ "$bad" -eq 0 ]
 }

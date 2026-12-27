@@ -7,26 +7,39 @@ cd "$(dirname "$0")/../.."
 
 if [ -z "${IMAGE:-}" ]; then
   IMAGE=emaigrator:dev
-  docker build -f deploy/Dockerfile -t "$IMAGE" .
+  docker build --load -f deploy/Dockerfile -t "$IMAGE" .
 fi
+
+# A name with a typing error ends here, and no registry is asked for it.
+docker image inspect "$IMAGE" >/dev/null
 
 app=emaigrator-image-$$
 db=$app-db
 clean() {
-  # -v: the image of PostgreSQL makes a volume without a name.
-  docker rm -fv "$app" "$db" >/dev/null 2>&1 || true
-  docker network rm "$app" >/dev/null 2>&1 || true
+  # A second Ctrl+C ends the docker command too, so it gets three tries.
+  trap '' HUP INT TERM
+  for _ in 1 2 3; do
+    # -v: the image of PostgreSQL makes a volume without a name.
+    docker rm -fv "$app" "$db" "$app-look" "$app-shell" >/dev/null 2>&1
+    docker network rm "$app" >/dev/null 2>&1 && return
+  done
 }
-trap clean EXIT
+trap 'clean || true' EXIT
 trap 'exit 130' HUP INT TERM
 
 # wait_for <seconds> <command...>
 wait_for() {
-  left=$1
+  end=$(($(date +%s) + $1))
   shift
   until "$@"; do
-    left=$((left - 1))
-    [ "$left" -gt 0 ] || { echo "not within the time: $*"; docker logs --tail 20 "$app"; return 1; }
+    if [ "$(date +%s)" -ge "$end" ]; then
+      echo "not within the time: $*"
+      for name in "$db" "$app"; do
+        echo "the last lines of $name:"
+        docker logs --tail 20 "$name" 2>&1 || true
+      done
+      return 1
+    fi
     sleep 1
   done
 }
@@ -41,8 +54,8 @@ exits() {
   want=$1
   shift
   code=0
-  "$@" || code=$?
-  [ "$code" -eq "$want" ] || { echo "exit code $code and not $want: $*"; return 1; }
+  said=$("$@" 2>&1) || code=$?
+  [ "$code" -eq "$want" ] || { echo "exit code $code and not $want: $*"; echo "$said"; return 1; }
 }
 
 g02_image_builds_from_source_and_answers_health() {
@@ -62,26 +75,34 @@ g90_container_runs_as_non_root() {
 }
 
 g90_health_command_needs_no_shell() {
-  [ "$(config '{{json .Config.Healthcheck.Test}}')" = '["CMD","/emaigrator","health"]' ]
+  health=$(config '{{json .Config.Healthcheck}}')
+  want='{"Test":["CMD","/emaigrator","health"],"Interval":10000000000,"Timeout":5000000000,"StartPeriod":60000000000,"Retries":3}'
+  [ "$health" = "$want" ] || { echo "not the health check that is wanted: $health"; return 1; }
   wait_for 60 is_healthy
   # The other half of G-90: a program that hangs ends by itself. The image has no shell to look with.
-  threads=$(docker run --rm --pid "container:$app" "$postgres" sh -c 'cat /proc/1/task/*/comm')
+  threads=$(docker run --rm --name "$app-look" --pid "container:$app" "$postgres" sh -c 'cat /proc/1/task/*/comm')
   echo "$threads" | grep -qx watchdog || { echo "no thread is named watchdog"; return 1; }
   docker stop "$db" >/dev/null
   # The server asks the database at most once a second, and its last good answer counts until then.
   sleep 2
   exits 1 docker exec "$app" /emaigrator health
+  # "docker exec" gives 1 for a container that has ended, too.
+  [ "$(docker inspect -f '{{.State.Running}}' "$app")" = true ] || { echo "the program has ended"; return 1; }
 }
 
 o26_minimal_image_has_all_the_program_needs() {
-  exits 127 docker run --rm --entrypoint /bin/sh "$IMAGE" -c true
+  exits 127 docker run --rm --name "$app-shell" --entrypoint /bin/sh "$IMAGE" -c true
   files=$(docker export "$app" | tar -tf -)
   if echo "$files" | grep -E '(^|/)(sh|ash|bash|dash|busybox)$'; then return 1; fi
   for file in etc/ssl/certs/ca-certificates.crt licenses/LICENSE licenses/NOTICE; do
     echo "$files" | grep -qxF "$file" || { echo "$file is missing"; return 1; }
   done
   docker cp "$app:/licenses/THIRD-PARTY-LICENSES" - | tar -xOf - | grep -F aws-lc-rs >/dev/null
+  # The list of crates inside the program, for a scan of the image. Only "cargo auditable" writes it.
+  docker cp "$app:/emaigrator" - | tar -xOf - | grep -aF .dep-v0 >/dev/null || { echo "no list of crates"; return 1; }
   # It runs on a read-only disk and without any privilege.
+  limits=$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' "$app")
+  [ "$limits" = 'true [ALL] [no-new-privileges]' ] || { echo "the container has more rights than it needs: $limits"; return 1; }
   wait_for 60 is_healthy
   exits 0 docker exec "$app" /emaigrator health
 }
@@ -99,7 +120,7 @@ docker run -d --name "$db" --network "$app" -e POSTGRES_PASSWORD "$postgres" >/d
 wait_for 60 docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres
 docker run -d --name "$app" --network "$app" -p 127.0.0.1::8080 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -e EMAIGRATOR_LISTEN=0.0.0.0:8080 -e "EMAIGRATOR_DATABASE__URL=postgres://postgres@$db:5432/postgres" \
+  -e "EMAIGRATOR_DATABASE__URL=postgres://postgres@$db:5432/postgres" \
   -e EMAIGRATOR_DATABASE__PASSWORD -e EMAIGRATOR_SECRETS__MASTER_KEY "$IMAGE" >/dev/null
 # Without a port the program has ended already: then the tests fail and show its last lines.
 url=http://$(docker port "$app" 8080 || true)

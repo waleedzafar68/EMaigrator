@@ -10,7 +10,6 @@
 !LICENSE
 !NOTICE
 !THIRD-PARTY-LICENSES
-web/node_modules
 web/dist
 web/coverage
 web/test-results
@@ -18,4 +17,10 @@ web/playwright-report
 # The signed-in state of the browser test.
 web/e2e/.state
 **/.env*
+**/*.local
+**/*.pem
+**/*.key
+**/*.log
+**/.DS_Store
+**/node_modules
 **/target

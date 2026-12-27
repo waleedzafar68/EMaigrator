@@ -1516,7 +1516,11 @@ async fn the_setup_link_is_one_line_on_standard_error() {
         assert_eq!(lines.len(), 1, "{lines:?}");
         let code = lines[0].strip_prefix("Setup link: http://localhost:8080/register#setup=");
         assert!(code.is_some_and(is_a_code), "{lines:?}");
-        assert_eq!(server.text().matches("setup=").count(), 1);
+        let text = server.text();
+        assert_eq!(text.matches("setup=").count(), 1);
+        // A long migration must not look like a server that does nothing.
+        let (before, _) = text.split_once("The server listens on").unwrap();
+        assert!(before.contains("brought up to date"), "{text}");
         codes.push(code.unwrap().to_owned());
     }
     assert_ne!(codes[0], codes[1]);

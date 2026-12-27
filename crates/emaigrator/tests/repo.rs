@@ -1,6 +1,6 @@
-//! Checks the workflows, which no compiler reads.
+//! Checks the workflows and other files that no compiler reads.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, process::Command};
 
 const SECRET_SCAN: &str = r#"docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --config /repo/.gitleaks.toml --redact --no-banner"#;
 
@@ -25,13 +25,18 @@ const CI_JOBS: [(&str, &str); 10] = [
     ),
 ];
 
+const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
 #[expect(
     clippy::unwrap_used,
     reason = "a test helper, not reached by allow-unwrap-in-tests"
 )]
+fn read(file: &str) -> String {
+    fs::read_to_string(Path::new(TOP).join(file)).unwrap()
+}
+
 fn workflow(file: &str) -> String {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
-    let text = fs::read_to_string(folder.join(file)).unwrap();
+    let text = read(&format!(".github/workflows/{file}"));
     // Without the comment lines: a command that is commented out must not count.
     text.lines()
         .filter(|line| !line.trim_start().starts_with('#'))
@@ -84,6 +89,13 @@ fn every_job_of_the_contract_exists() {
         runs(&job("ci.yml", "openapi-drift"), check),
         "job openapi-drift does not run {check}"
     );
+    let check = "shellcheck scripts/*.sh scripts/tests/*.sh";
+    assert!(
+        runs(&job("ci.yml", "image"), check),
+        "job image does not run {check}"
+    );
+    // The variable that leaves out all tests of a script but one.
+    assert!(!workflow("ci.yml").contains("ONLY"), "ci.yml sets ONLY");
     // This step ends well also when a test fails, so that the traces are kept. The last step of the job fails then.
     let web = job("ci.yml", "web");
     let browser = r#"if npm run e2e; then echo "E2E=passed" >> "$GITHUB_ENV"; fi"#;
@@ -154,4 +166,46 @@ fn ops_new_13_the_secret_scan_reads_the_full_history() {
         "job secrets-scan does not run the scan"
     );
     assert!(runs_on_pull_request("ci.yml"));
+}
+
+/// A function whose last command works is still a failed test when one before it did not.
+#[test]
+fn a_shell_test_can_fail() {
+    let script = "set -eu; . scripts/tests/lib.sh; good() { true; }; bad() { false; true; }
+        run_tests good bad; echo hidden";
+    for (only, ends_well, lines) in [
+        ("good", true, "ok   good\n1 ok, 0 failed\nhidden\n"),
+        ("bad", false, "FAIL bad\n0 ok, 1 failed\n"),
+        ("", false, "ok   good\nFAIL bad\n1 ok, 1 failed\n"),
+        ("typo", false, "0 ok, 0 failed\n"),
+    ] {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", script]).current_dir(TOP);
+        let ended = shell.env("ONLY", only).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), lines, "{only}");
+        assert_eq!(ended.status.success(), ends_well, "{only}");
+    }
+}
+
+/// A minute without a turn, seen from the first line on: a migration can hang too. No test waits that long.
+#[test]
+fn g90_serve_starts_the_watchdog_first() {
+    let serve = read("crates/emaigrator/src/commands/serve.rs");
+    for line in [
+        "const HANG: Duration = Duration::from_secs(60);\n",
+        "pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {\n    watchdog::start(HANG);\n",
+    ] {
+        assert!(serve.contains(line), "serve.rs lacks {line}");
+    }
+}
+
+#[test]
+fn the_licences_name_the_holders() {
+    let licences = read("THIRD-PARTY-LICENSES");
+    for template in ["<year>", "<owner>", "<copyright holders>"] {
+        assert!(!licences.contains(template), "{template} is not filled in");
+    }
+    for holder in ["OpenSSL Project", "Eric Young"] {
+        assert!(licences.contains(holder), "{holder} is not named");
+    }
 }

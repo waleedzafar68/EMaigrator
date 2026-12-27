@@ -36,9 +36,12 @@ ARG TARGETARCH
 COPY LICENSE NOTICE THIRD-PARTY-LICENSES /licenses/
 COPY --from=out /${TARGETARCH}/emaigrator /emaigrator
 USER 65532:65532
+# The default of the program is 127.0.0.1, which nobody outside the container reaches.
+ENV EMAIGRATOR_LISTEN=0.0.0.0:8080
 EXPOSE 8080
 # The command gives up after 3 s, so 5 s are enough for it. A first start with migrations has a minute. After that,
 # 30 s without a good answer are more than a short break of the database.
+# "health" does not see the option of "serve --config <file>": name a settings file with EMAIGRATOR_CONFIG.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=3 CMD ["/emaigrator", "health"]
 ENTRYPOINT ["/emaigrator"]
 CMD ["serve"]

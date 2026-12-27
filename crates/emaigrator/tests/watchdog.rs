@@ -24,10 +24,16 @@ fn child(case: &str) {
     let blocked = case.starts_with("blocked");
     // What a full pipe behind standard error does to every task that logs.
     let silent = case == "blocked_in_a_log_line";
+    let in_parts = case == "in_parts";
     runtime.block_on(async {
         watchdog::start(LIMIT);
         // On the one worker, where the watchdog's own task runs too.
         let work = tokio::spawn(async move {
+            // Stops that add up to more than the limit, with a turn for the others after each.
+            for _ in 0..if in_parts { 5 } else { 0 } {
+                thread::sleep(LIMIT / 2);
+                tokio::time::sleep(LIMIT / 4).await;
+            }
             let _held = silent.then(|| io::stderr().lock());
             if blocked {
                 thread::sleep(LIMIT * 30);
@@ -58,6 +64,7 @@ fn g90_a_blocked_runtime_ends_the_process() {
         return child(&case);
     }
     let healthy = start("healthy");
+    let in_parts = start("in_parts");
     // The whole process stands still for longer than the limit, again and again: a laptop that sleeps, a debugger,
     // a computer under heavy load.
     let halted = start("halted");
@@ -78,13 +85,18 @@ fn g90_a_blocked_runtime_ends_the_process() {
         let ended = start(case).wait_with_output().unwrap();
         let took = since.elapsed();
         assert_eq!(ended.status.code(), Some(5), "{case}: {}", text(&ended));
-        assert!(took < LIMIT * 5, "{case}: {took:?}");
+        assert!(took < LIMIT * 5 / 2, "{case}: {took:?}");
         // The one that holds standard error cannot print.
         if case == "blocked" {
             assert_eq!(text(&ended).lines().count(), 1, "{}", text(&ended));
+            assert!(text(&ended).contains("hangs"), "{}", text(&ended));
         }
     }
-    for (case, child) in [("healthy", healthy), ("halted", halted)] {
+    for (case, child) in [
+        ("healthy", healthy),
+        ("in_parts", in_parts),
+        ("halted", halted),
+    ] {
         let ended = child.wait_with_output().unwrap();
         assert_eq!(ended.status.code(), Some(0), "{case}: {}", text(&ended));
     }

@@ -67,6 +67,10 @@ async fn start(context: Context<'_, '_>) -> Result<Exit, Failure> {
     let listener = TcpListener::bind(address).await.map_err(taken)?;
     let address = listener.local_addr().map_err(taken)?;
     let state = context.build(settings).await?;
+    // Many tables, or another process that migrates: `health` finds no server until then.
+    context
+        .console
+        .note("The database is being brought up to date. This can take some minutes.");
     let prepared = async { prepare(&state).await.map_err(migrate::refused) };
     let setup_link = unless(&context.stop, prepared).await?;
     context
