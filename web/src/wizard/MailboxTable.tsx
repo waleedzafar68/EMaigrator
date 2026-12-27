@@ -118,7 +118,7 @@ function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: Mailbox
             const uncounted = total > 0 ? null : isOpen ? "Not counted yet" : status === "Failed" || status === "Cancelled" ? "Not counted" : null;
             return (
               <tr key={id} id={rowOf(id)} tabIndex={-1} className="border-b border-border align-top last:border-0 max-sm:block max-sm:py-2 [&>*]:px-3 max-sm:[&>*]:py-0.5 sm:[&>*]:py-2">
-                <th scope="row" className="font-normal max-sm:block sm:min-w-52 [overflow-wrap:anywhere]">
+                <th scope="row" className="font-normal max-sm:block sm:min-w-64 [overflow-wrap:anywhere]">
                   <p className="font-medium"><Address>{source}</Address></p>
                   <p className="text-fg-muted">to <Address>{dest}</Address></p>
                 </th>
