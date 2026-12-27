@@ -90,12 +90,16 @@ impl Engine {
         let from = label(facts.from_provider, facts.source_kind.as_deref())?;
         let to = label(facts.to_provider, None)?;
         let changed = facts.source_changed.unwrap_or_default();
+        let shared = facts.shared.unwrap_or_default();
         // The words of the page. The run went well, and something is open all the same.
-        let (status, end) = match word(facts.status)? {
+        let end: JobStatus = word(facts.status)?;
+        let has_copied = facts.no_folder != Some(true)
+            && matches!(end, JobStatus::Completed | JobStatus::Partial);
+        let (status, end) = match end {
             JobStatus::Completed if facts.no_folder == Some(true) => {
                 ("Nothing was copied", "copied nothing")
             }
-            JobStatus::Completed if !changed => ("Complete", "is complete"),
+            JobStatus::Completed if !changed && !shared => ("Complete", "is complete"),
             JobStatus::Completed | JobStatus::Partial => {
                 ("Needs your attention", "needs your attention")
             }
@@ -125,13 +129,18 @@ impl Engine {
                 text
             }
         });
+        let shared = if shared && has_copied {
+            "More than one old mailbox went into the same new one. Compare by hand the mail that more than one of them had. The results page says how.\n"
+        } else {
+            ""
+        };
         Ok(Some(Mail {
             id: format!("{job}.{run}"),
             to: word(facts.email)?,
             subject: format!("Your {from} → {to} migration {end}"),
             text: format!(
                 "Your migration from {from} to {to} {end}.\n\n\
-                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n{compare}{changed}\n\
+                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n{compare}{changed}{shared}\n\
                  Results and report: {url}/migrations/{job}/results\n"
             ),
         }))

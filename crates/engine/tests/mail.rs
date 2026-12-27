@@ -947,6 +947,46 @@ async fn a_mail_says_how_many_mailboxes_are_not_finished() {
     }
 }
 
+/// The check cannot always tell apart mail that both had, so the mail does not call it complete.
+#[tokio::test]
+async fn a_mail_says_when_two_old_mailboxes_went_into_one() {
+    // Only A to Z are the same letter in both sizes: the rule of the page and of the scan.
+    let cases = [
+        (["team@new.example.com", "TEAM@new.example.com"], true),
+        (["\u{e4}@new.example.com", "\u{c4}@new.example.com"], false),
+    ];
+    for (dests, is_shared) in cases {
+        let (db, fake) = (db().await, Fake::new());
+        ended(&db, 1).await;
+        let second = "insert into mailboxes (id, job_id, position, source_account, dest_account, status)
+             select gen_random_uuid(), job_id, 1, 'second@old.example.com', $1, 'Completed' from mailboxes";
+        let second = sqlx::query(second).bind(dests[1]);
+        second.execute(&db.pool).await.unwrap();
+        let first = "update mailboxes set total = 1, dest_account = case position when 0 then $1 else dest_account end";
+        let first = sqlx::query(first).bind(dests[0]);
+        first.execute(&db.pool).await.unwrap();
+        // Else the mail says that nothing was copied.
+        sqlx::query("insert into folders (mailbox_id, source_path, native, dest_path) select id, '[\"Inbox\"]', 'Inbox', '[\"Inbox\"]' from mailboxes")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let post = Post::new(Some(Ok(())));
+        let engine = engine(&db, &fake, Some(post.clone()), 1, QUICK);
+        let run = tokio::spawn(engine.run(CancellationToken::new()));
+        until("the mail", async || post.count() == 1).await;
+        run.abort();
+        let text = post.mails.lock().unwrap()[0].text.clone();
+        let line = "More than one old mailbox went into the same new one. Compare by hand the mail that more than one of them had. The results page says how.\n";
+        assert_eq!(text.contains(line), is_shared, "{text}");
+        let status = if is_shared {
+            "Needs your attention"
+        } else {
+            "Complete"
+        };
+        assert!(text.contains(&format!("Status: {status}\n")), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn a_scan_does_not_wait_behind_the_mails() {
     let db = db().await;

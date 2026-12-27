@@ -1,7 +1,7 @@
 //! The sentences of the report. Somebody reads them years later, so each one is true in every state in which it stands.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
 };
 
@@ -9,7 +9,7 @@ use emaigrator_core::{ErrorCode, FolderPath, JobStatus, MailboxStatus};
 use emaigrator_engine::{FolderResult, Job, Mailbox};
 use time::UtcOffset;
 
-use super::{grouped, has_dates, new_address, size};
+use super::{few, grouped, has_dates, new_address, size};
 use crate::{
     routes::results::{RunResult, moment},
     wire::explained,
@@ -233,10 +233,28 @@ impl RunResult {
         named.collect()
     }
 
-    /// Nothing is open but messages that a person has to save or to compare: a new run ends the same way. The rule of the
-    /// page.
+    /// New mailboxes that got the mail of more than one old mailbox, with these. The check cannot always tell apart mail
+    /// that two of them had.
+    fn shared(&self) -> Vec<Vec<&Mailbox>> {
+        let mut into: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        for mailbox in self.mailboxes.iter().filter(|row| row.counts.total > 0) {
+            let dest = mailbox.dest.as_str().to_ascii_lowercase();
+            into.entry(dest).or_default().push(mailbox);
+        }
+        into.into_values().filter(|all| all.len() > 1).collect()
+    }
+
+    /// Every copy is there, and nothing makes the check doubtful.
+    pub fn is_safe(&self) -> bool {
+        self.results.matched == Some(true) && self.shared().is_empty()
+    }
+
+    /// Nothing is open but what a person has to save or to compare: a new run ends the same way. The rule of the page.
     fn is_by_hand(&self) -> bool {
         let results = &self.results;
+        if results.matched == Some(true) {
+            return !self.is_safe();
+        }
         let is_large = |code: &ErrorCode| explained(code).code.ends_with("MESSAGE_TOO_LARGE");
         let large = results.failures.iter().filter(|(code, _)| is_large(code));
         results.matched == Some(false)
@@ -265,6 +283,9 @@ impl RunResult {
         const PART: &str = "not every folder was compared";
         let (matched, missing) = (self.results.matched, self.missing());
         let failed = self.not_copied();
+        if matched == Some(true) && !self.is_safe() {
+            return "The check found a copy of every message, but it cannot always tell apart mail that more than one of the old mailboxes had.".to_owned();
+        }
         if matched == Some(true) {
             return "Every message that this migration covers is at the destination.".to_owned();
         }
@@ -345,7 +366,7 @@ impl RunResult {
         folder: impl Fn(&FolderPath) -> String,
     ) -> Verdict {
         let refused = self.refused(&name, &folder);
-        let is_safe = self.results.matched == Some(true);
+        let is_safe = self.is_safe();
         let is_by_hand = self.is_by_hand();
         let may_go = is_safe || is_by_hand;
         let (old, them) = if self.is_batch() {
@@ -396,7 +417,11 @@ impl RunResult {
                         grouped(more)
                     )),
                 };
-                let work: Vec<_> = save.into_iter().chain(compare).collect();
+                let shared = (!self.shared().is_empty()).then(|| {
+                    "compared by hand the mail that more than one of them had and nothing is missing"
+                        .to_owned()
+                });
+                let work: Vec<_> = save.into_iter().chain(compare).chain(shared).collect();
                 Some(format!(
                     "Keep the {old} until you have {}.",
                     work.join(", and until you have ")
@@ -413,7 +438,7 @@ impl RunResult {
             } else {
                 None
             },
-            reasons: self.reasons(refused.len(), &folder),
+            reasons: self.reasons(refused.len(), &name, &folder),
             untouched: self
                 .untouched(&name, &count)
                 .filter(|_| may_go)
@@ -452,8 +477,28 @@ impl RunResult {
         })
     }
 
-    fn reasons(&self, refused: usize, folder: impl Fn(&FolderPath) -> String) -> Vec<String> {
+    /// What the check cannot tell of two old mailboxes in one new one, and what a person does about it.
+    fn shared_text(&self, name: impl Fn(&str) -> String) -> Option<String> {
+        let into = self.shared().into_iter().map(|all| {
+            let from: Vec<_> = all.iter().map(|row| name(row.source.as_str())).collect();
+            let from = few(&from, 3, "").join(", ");
+            format!("{} (from {from})", name(all[0].dest.as_str()))
+        });
+        let into: Vec<_> = into.collect();
+        (!into.is_empty()).then(|| {
+            let into = few(&into, 3, "").join(", ");
+            format!("More than one old mailbox went into {into}. A message that was in more than one of them can be missing there, or be without its attachments, and this report cannot always see it. In the old mailboxes, look for mail that was sent to more than one of these addresses, or from one of them to another. Find each message in the new mailbox and compare the attachments. Copy by hand what is missing.")
+        })
+    }
+
+    fn reasons(
+        &self,
+        refused: usize,
+        name: impl Fn(&str) -> String,
+        folder: impl Fn(&FolderPath) -> String,
+    ) -> Vec<String> {
         let mut said = Vec::new();
+        let shared = self.shared_text(name);
         let failed = self.not_copied();
         if self.results.matched == Some(true) {
             let live = [
@@ -474,6 +519,7 @@ impl RunResult {
                     grouped(self.missing())
                 ));
             }
+            said.extend(shared);
             return said;
         }
         let compare = self.to_compare();
@@ -507,6 +553,7 @@ impl RunResult {
         }
         let missing = self.missing();
         said.extend(self.where_are(["missing ", ""], missing, |row| row.dest_missing > Some(0)));
+        said.extend(shared);
         // In a batch the list of the mailboxes says it.
         if let [one] = self.mailboxes.as_slice() {
             if let Some(path) = refused_at(one) {
@@ -563,6 +610,12 @@ impl RunResult {
             open.missing += i64::from(row.dest_missing.unwrap_or_default());
         }
         let is_large = self.is_by_hand();
+        let shared: HashSet<_> = self
+            .shared()
+            .into_iter()
+            .flatten()
+            .map(|row| row.id)
+            .collect();
         let mut found = Vec::new();
         for mailbox in &self.mailboxes {
             let of = open.remove(&mailbox.id).unwrap_or_default();
@@ -610,6 +663,9 @@ impl RunResult {
                 (started && ended && of.rows == 0 && !has_new_mail(mailbox)).then(|| {
                     "no folder that this migration covers, so nothing was copied".to_owned()
                 }),
+                shared
+                    .contains(&mailbox.id)
+                    .then(|| "went into the same new mailbox as another one".to_owned()),
             ];
             if let Some(worst) = why.iter().position(Option::is_some) {
                 let why: Vec<_> = why.into_iter().flatten().collect();
@@ -996,6 +1052,71 @@ mod tests {
         both.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
         let line = "a@example.com: 1 message could not be copied, 1 message is missing at the destination, 2 messages to compare by hand";
         assert!(said(&both).contains(&line.to_owned()), "{:?}", said(&both));
+    }
+
+    /// The check cannot tell which of the two gave a message, so no answer of it is a proof.
+    #[test]
+    fn two_old_mailboxes_in_one_new_one_are_not_proven() {
+        let mut batch = run(JobStatus::Completed, Some(true), vec![full()]);
+        batch.mailboxes = vec![
+            mailbox(1, "a@old.com", "team@new.com"),
+            mailbox(2, "b@old.com", "Team@new.com"),
+            mailbox(3, "c@old.com", "c@new.com"),
+        ];
+        // Nothing of the second one was copied yet.
+        batch.mailboxes[0].counts.total = 1;
+        assert_eq!(said(&batch)[0], GOOD);
+        for mailbox in &mut batch.mailboxes {
+            mailbox.counts.total = 1;
+        }
+        batch.results.folders = [1, 2, 3]
+            .map(|id| FolderResult {
+                mailbox: Uuid::from_u128(id),
+                ..full()
+            })
+            .to_vec();
+        let answer = "The check found a copy of every message, but it cannot always tell apart mail that more than one of the old mailboxes had.";
+        let keep = "Keep the old mailboxes until you have compared by hand the mail that more than one of them had and nothing is missing.";
+        let numbers =
+            "In source: 3. Found at destination: 3. Failed: 0. Missing at destination: 0.";
+        let step = "More than one old mailbox went into team@new.com (from a@old.com, b@old.com). A message that was in more than one of them can be missing there, or be without its attachments, and this report cannot always see it. In the old mailboxes, look for mail that was sent to more than one of these addresses, or from one of them to another. Find each message in the new mailbox and compare the attachments. Copy by hand what is missing.";
+        let line = "went into the same new mailbox as another one";
+        let look = format!(
+            "{} Look for new mail there before you delete them.",
+            checked("old mailboxes")
+        );
+        assert_eq!(
+            said(&batch),
+            [
+                answer,
+                keep,
+                numbers,
+                step,
+                "2 of 3 mailboxes need a look:",
+                &format!("a@old.com: {line}"),
+                &format!("b@old.com: {line}"),
+                &look
+            ]
+        );
+        assert_eq!(again(&batch), format!("Result: {answer}"));
+        assert_eq!(super::super::status(&batch), "Needs your attention");
+
+        // Beside another fact the headline names that one, and the step stays.
+        batch.results.matched = Some(false);
+        batch.results.folders[0].dest_missing = Some(1);
+        let said_now = said(&batch);
+        let missing = "Not complete: 1 message is missing at the destination.";
+        assert_eq!(said_now[..3], [missing, KEEP_ALL, NEXT]);
+        assert!(said_now.contains(&step.to_owned()), "{said_now:?}");
+
+        // Beside messages that are too large, a person has two things to do.
+        batch.results.folders[0] = folder("Inbox", [1, 0, 1], Some([2, 1, 0]));
+        batch.results.counts.failed = 1;
+        batch.results.failures = vec![(ErrorCode::new("graph:413"), 1)];
+        let keep = "Keep the old mailboxes until you have saved the message that was too large to copy, and until you have compared by hand the mail that more than one of them had and nothing is missing.";
+        let said_now = said(&batch);
+        assert_eq!(said_now[1], keep);
+        assert!(said_now.contains(&step.to_owned()), "{said_now:?}");
     }
 
     #[test]

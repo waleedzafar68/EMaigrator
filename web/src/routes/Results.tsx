@@ -12,6 +12,7 @@ import { ReconnectingIndicator } from "../components/states/ReconnectingIndicato
 import { Skeleton } from "../components/states/Skeleton";
 import { StatusChip, statusText } from "../components/StatusChip";
 import { Button, buttonVariants } from "../components/ui/button";
+import { folded } from "../lib/passwords";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import { useTitle } from "../lib/useTitle";
 import { count, formatElapsed, localDay, nameOf, repaired, some } from "../wizard/format";
@@ -216,7 +217,7 @@ function Page({ first }: { first: Migration }) {
       ) : null}
       {outcome && !isDeleted && !isEmpty(outcome) ? <Downloads {...outcome} onAsk={look} /> : null}
       {hasRun && !isDeleted && !(outcome && isEmpty(outcome)) ? (
-        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
+        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome)} asked={asked} />
       ) : null}
     </div>
   );
@@ -233,11 +234,18 @@ const staysEmpty = (outcome: Outcome) => isEmpty(outcome) && !outcome.mailboxes.
 /** The first after the deletion, which leaves no folder to tell it from an empty mailbox. */
 const hasNothing = (outcome: Outcome) =>
   isEmpty(outcome) || (outcome.job.dataDeletedAt !== null && outcome.job.status === "Completed" && !outcome.results.counts.total);
-const isSafe = ({ job, mailboxes, results }: Outcome) =>
+const isMatched = ({ job, mailboxes, results }: Outcome) =>
   results.matched === true || (job.dataDeletedAt !== null && job.status === "Completed" && results.counts.total > 0 && mailboxes.every(({ error }) => !error));
+/** New mailboxes that got the mail of more than one old mailbox, with these. The check cannot always tell apart mail that two of them had. */
+function sharedOf(mailboxes: MailboxProgress[]) {
+  const into = new Map<string, MailboxProgress[]>();
+  for (const box of mailboxes.filter(({ total }) => total)) into.set(folded(box.dest), [...(into.get(folded(box.dest)) ?? []), box]);
+  return [...into.values()].filter((boxes) => boxes.length > 1);
+}
+const isSafe = (outcome: Outcome) => isMatched(outcome) && !sharedOf(outcome.mailboxes).length;
 /** The check has found every copy that the log names. */
-const isProven = ({ matched, folders, counts }: ResultsData) =>
-  matched !== null && folders.reduce((sum, { destFound }) => sum + (destFound ?? 0), 0) === counts.migrated + counts.skipped;
+const isProven = ({ mailboxes, results: { matched, folders, counts } }: Outcome) =>
+  matched !== null && !sharedOf(mailboxes).length && folders.reduce((sum, { destFound }) => sum + (destFound ?? 0), 0) === counts.migrated + counts.skipped;
 /** A job that cannot run again shows what went wrong without the advice, which is mostly to run it again. */
 function withAdvice(outcome: Outcome): Outcome {
   const { job, mailboxes, results } = outcome;
@@ -252,9 +260,12 @@ const compareOf = ({ folders }: Pick<ResultsData, "folders">) => folders.reduce(
 /** The other failed ones. */
 const uncopiedOf = (results: ResultsData) => results.counts.failed - compareOf(results);
 const tooLargeOf = ({ failures }: ResultsData) => failures.filter(isTooLarge).reduce((sum, { count: messages }) => sum + messages, 0);
-/** Nothing is open but messages that a person has to save or to compare: a new run ends the same way. */
-const isByHand = ({ mailboxes, results }: Outcome) =>
-  results.matched === false && !missingOf(results) && results.counts.failed > 0 && tooLargeOf(results) === uncopiedOf(results) && mailboxes.every(({ error }) => !error);
+/** Nothing is open but what a person has to save or to compare: a new run ends the same way. */
+const isByHand = (outcome: Outcome) => {
+  const { mailboxes, results } = outcome;
+  if (isMatched(outcome)) return !isSafe(outcome);
+  return results.matched === false && !missingOf(results) && results.counts.failed > 0 && tooLargeOf(results) === uncopiedOf(results) && mailboxes.every(({ error }) => !error);
+};
 /** The last day of the mail to copy was over before the run listed any folder, so no other run finds new mail. */
 const isClosed = ({ before, startedAt }: Migration) => before !== null && startedAt !== null && Date.parse(before) <= Date.parse(startedAt);
 const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissing }) => sum + (destMissing ?? 0), 0);
@@ -278,7 +289,10 @@ function factsOf(outcome: Outcome): string {
   const { matched, folders } = results;
   const failed = uncopiedOf(results);
   if (job.dataDeletedAt) return `The records of this migration were deleted on ${localDay(job.dataDeletedAt)}.`;
-  if (matched) return "Every message that this migration covers is at the destination.";
+  if (matched) {
+    return isSafe(outcome) ? "Every message that this migration covers is at the destination."
+      : "The check found a copy of every message, but it cannot always tell apart mail that more than one of the old mailboxes had.";
+  }
   if (isEmpty(outcome)) {
     return staysEmpty(outcome) && hasFolderLists(job) ? `No folder in the old ${mailboxes.length > 1 ? "mailboxes" : "mailbox"} fits the folders that you chose.` : "This migration covered no folder.";
   }
@@ -329,11 +343,12 @@ function reasonsOf({ job, mailboxes, results }: Outcome) {
   }));
 }
 
-/** New mailboxes that got the mail of more than one old mailbox. */
-function sharedOf(mailboxes: MailboxProgress[]) {
-  const seen = new Map<string, number>();
-  for (const { dest } of mailboxes) seen.set(dest.toLowerCase(), (seen.get(dest.toLowerCase()) ?? 0) + 1);
-  return [...seen].filter(([, times]) => times > 1).map(([dest]) => dest);
+/** What the check cannot tell of such mailboxes, and what a person does about it. */
+function sharedText(shared: MailboxProgress[][]) {
+  const into = shared.map((boxes) => `${boxes[0]!.dest} (from ${some(boxes.map(({ source }) => source))})`);
+  return `More than one old mailbox went into ${some(into)}. A message that was in more than one of them can be missing there, or be without its attachments, and this page cannot always see it. `
+    + "In the old mailboxes, look for mail that was sent to more than one of these addresses, or from one of them to another. "
+    + "Find each message in the new mailbox and compare the attachments. Copy by hand what is missing.";
 }
 
 /** Whose copies are missing, and what brings them back. */
@@ -403,9 +418,9 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   const of = (names: string[]) => (sources ? `${some(names)}: ` : "");
   const why = reasonsOf(outcome).filter((reason) => !isUnread(reason));
   const refused = folders.filter(({ error }) => error).map(({ mailboxId, source }) => pathText(source) + (sources ? ` (${sources.get(mailboxId)})` : ""));
-  const [Icon, cls] = isDeleted ? [HelpCircle, "text-fg-muted"] as const : matched ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
+  const [Icon, cls] = isDeleted ? [HelpCircle, "text-fg-muted"] as const : isSafe(outcome) ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
   // The headline has the numbers.
-  const reasons: ReactNode[] = isDeleted || matched ? [] : [
+  const reasons: ReactNode[] = [...(isDeleted || matched ? [] : [
     refused.length ? `${refused.length === 1 ? "Folder" : "Folders"} that could not be read: ${some(refused)}. The table Folders says what to do.` : null,
     uncopied && !isHand ? failedText(results, failing) : null,
     missing ? lostText(missing, sources && some(lossy.map(({ source }) => source))) : null,
@@ -420,10 +435,10 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
         {count(waiting.length, "mailbox")} {waiting.length === 1 ? "was" : "were"} not started in this run{sources ? <>: {some(waiting)}. <EachMailbox id={job.id} /></> : "."}
       </>
     ) : null,
-  ].filter(Boolean);
+  ]), mayGo || !shared.length ? null : sharedText(shared)].filter(Boolean);
   return (
     <div className="flex items-start gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)]">
-      <Icon size={20} aria-hidden data-verdict={isDeleted ? "deleted" : String(matched)} className={`mt-0.5 shrink-0 ${cls}`} />
+      <Icon size={20} aria-hidden data-verdict={isDeleted ? "deleted" : matched && isHand ? "by-hand" : String(matched)} className={`mt-0.5 shrink-0 ${cls}`} />
       <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
         <p className="text-[length:var(--fs-h2)] leading-snug font-semibold">{verdictOf(outcome)}</p>
         {mayGo ? null : (
@@ -476,18 +491,13 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
                   <span className="print:hidden"><JumpLink to={["to-compare"]}>See how</JumpLink>.{" "}</span>When you have compared {toCompare === 1 ? "it" : "them"} and nothing is missing, this point is done.
                 </li>
               ) : null}
-              {shared.length ? (
-                <li>
-                  More than one old mailbox went into {some(shared)}. Compare by hand the messages that more than one of them had, for example mail to both addresses. This check cannot
-                  always tell apart messages with the same Message-ID.
-                </li>
-              ) : null}
+              {shared.length ? <li>{sharedText(shared)} Then this point is done. The page cannot see this, so its warning stays.</li> : null}
               {hasLimits(job) ? <li>Look at the rest of {its} mail in your mail program, and save what you need. This page says nothing about that mail.</li> : null}
               {/* The deletion takes the folder lists, and leaves the dates. */}
               {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
               {hasNewMailStep ? <li className={isDeleted ? undefined : "print:hidden"}>If new mail has arrived there since, {isDeleted ? `start a new migration for it.` : `choose ${againLabel(job)}. ${outsideText(job, now)}`.trim()}</li> : null}
               <li>Save {its} contacts, calendars and mail rules. Only mail was copied.</li>
-              {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink> as your proof{due ? `, ${due}` : ""}.</li>}
+              {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink>{shared.length ? "" : " as your proof"}{due ? `, ${due}` : ""}.</li>}
             </ol>
           </div>
         ) : null}
@@ -652,14 +662,15 @@ function Downloads({ onAsk, ...outcome }: Outcome & { onAsk: () => void }) {
   const { job, results: { matched, logDeletesAt } } = outcome;
   const [now] = useState(Date.now);
   const due = dueOf(logDeletesAt, now);
-  const isProof = isSafe(outcome) || isByHand(outcome);
+  const isDone = isSafe(outcome) || isByHand(outcome);
+  const isProof = isDone && !sharedOf(outcome.mailboxes).length;
   return (
     <section className="space-y-2 print:hidden">
       <h3 id="download" tabIndex={-1} className="font-semibold outline-none!">Download the report</h3>
       <p>
         {isProof ? "Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages."
-          : `The report has the result of this run and the numbers of each folder ${matched === null ? "that was compared" : "on both sides"}. It does not list single messages.`}
-        {isProof ? "" : " After the next run, download a new report."}
+          : `The report has ${isDone ? "" : "the result of this run and "}the numbers of each folder ${matched === null ? "that was compared" : "on both sides"}. It does not list single messages.`}
+        {isDone ? "" : " After the next run, download a new report."}
       </p>
       {/* The server can come to it some time after that day. */}
       {due ? <p>Download it {due}. {due === "today" ? "The message log and the folder numbers are deleted here today." : "On that day the message log and the folder numbers are deleted here."}</p> : null}

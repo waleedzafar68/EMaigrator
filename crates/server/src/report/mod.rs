@@ -15,7 +15,7 @@ mod verdict;
 fn status(run: &RunResult) -> &'static str {
     match run.job.status {
         JobStatus::Completed if run.is_empty() => "Nothing was copied",
-        JobStatus::Completed if run.results.matched == Some(true) => "Complete",
+        JobStatus::Completed if run.is_safe() => "Complete",
         JobStatus::Completed | JobStatus::Partial => "Needs your attention",
         JobStatus::Cancelled => "Cancelled",
         // No other status has a report.

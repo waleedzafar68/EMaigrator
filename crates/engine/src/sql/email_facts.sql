@@ -5,6 +5,8 @@ select u.email, j.from_provider, j.to_provider, c.settings ->> 'kind' as source_
        count(*) filter (where m.status <> 'Completed')::int as unfinished, count(*)::int as mailboxes,
        bool_or(m.error_code = 'engine:source-changed') as source_changed,
        bool_and(j.data_deleted_at is null and not exists (select from folders f where f.mailbox_id = m.id)) as no_folder,
+       -- Mail of two old mailboxes in one new one. Only A to Z are folded, as in core.
+       count(*) filter (where m.total > 0) > count(distinct lower(m.dest_account collate "C")) filter (where m.total > 0) as shared,
        (select count(*)::int from ledger l join mailboxes b on b.id = l.mailbox_id where b.job_id = $1 and b.started_at is not null and l.status = 'Failed'
           and l.error_code in ('engine:same-message-id', 'engine:attachments-differ', 'engine:attachment-unreadable')) as to_compare
 from job_emails e join jobs j on j.id = e.job_id and j.run_no = e.run_no
