@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["key-vault"]
+key-vault = ["emaigrator-engine/key-vault"]
+
 [dependencies]
 axum.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }

@@ -6,6 +6,8 @@ mod draft;
 mod events;
 mod finish;
 mod jobs;
+#[cfg(feature = "key-vault")]
+mod keyvault;
 #[doc(hidden)]
 pub mod ledger;
 mod mail;

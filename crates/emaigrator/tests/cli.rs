@@ -576,6 +576,50 @@ fn ops_new_18_a_mistyped_key_file_is_refused() {
     assert_eq!(key_file(json.to_owned()).unwrap(), json);
 }
 
+/// The program as it is shipped has the key service in it, and says which setting stops its start.
+#[test]
+fn a_wrong_key_address_stops_the_start_and_is_named() {
+    let folder = std::env::temp_dir().join(format!("emaigrator-vault-{}", Uuid::now_v7()));
+    fs::create_dir(&folder).unwrap();
+    let settings = "listen = \"127.0.0.1:0\"\n[database]\nurl = \"postgres://127.0.0.1:1/none\"\n\
+                    [secrets]\nmode = \"AzureKeyVault\"\n";
+    let all = [
+        "AZURE_CLIENT_ID",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "AZURE_TENANT_ID",
+    ];
+    // As a compose file passes a variable that nobody set.
+    let mut env = all.map(|name| (name, "")).to_vec();
+    env.push(("EMAIGRATOR_CONFIG", "settings.toml"));
+    let file = |more: &str| fs::write(folder.join("settings.toml"), format!("{settings}{more}"));
+
+    file("key_url = \"not-an-address\"\n").unwrap();
+    for command in ["serve", "migrate"] {
+        let refused = program(&folder, &[command], &env).exits(7);
+        assert!(refused.err.contains("secrets.key_url"), "{refused:?}");
+        assert!(!refused.err.contains("secrets.master_key"), "{refused:?}");
+        assert!(!refused.err.contains("not-an-address"), "{refused:?}");
+    }
+    let started = program(&folder, &["serve"], &env).exits(7);
+    let lines = started.err + &started.out;
+    assert!(lines.contains("managed identity"), "{lines}");
+
+    file("").unwrap();
+    let missing = program(&folder, &["serve"], &env).exits(7);
+    assert!(
+        missing.err.contains("secrets.key_url: is missing"),
+        "{missing:?}"
+    );
+
+    file("key_url = \"https://test.vault.azure.net/keys/master\"\n").unwrap();
+    env[1].1 = "canary-secret";
+    let half = program(&folder, &["serve"], &env).exits(7);
+    assert!(half.err.contains("AZURE_TENANT_ID"), "{half:?}");
+    assert!(!format!("{half:?}").contains("canary-secret"));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 #[test]
 fn ops_new_24_the_starter_profile_is_the_lead_path() {
     let folder = std::env::temp_dir().join(format!("emaigrator-new-{}", Uuid::now_v7()));

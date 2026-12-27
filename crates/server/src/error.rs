@@ -187,6 +187,12 @@ impl From<StoreError> for ApiError {
             // The cause. `answer` logs the answer.
             tracing::error!(code = sql_state(&error), "a request failed: {error}");
         }
+        if matches!(error, StoreError::Secret(_)) {
+            return Self {
+                message: "The key service did not work, so nothing was saved. Try again in a few minutes. If it happens again, the reason is in the log of the program.".to_owned(),
+                ..Self::new(code)
+            };
+        }
         Self::new(code)
     }
 }
@@ -609,5 +615,8 @@ mod tests {
         let secret = ApiError::from(StoreError::Secret(SecretError::Config("hunter2".into())));
         assert_eq!(secret.code, Code::Internal);
         assert!(!secret.message.contains("hunter2"));
+        assert!(secret.message.contains("key service"));
+        let secret = ApiError::from(StoreError::Secret(SecretError::Unavailable));
+        assert!(secret.message.contains("key service"));
     }
 }

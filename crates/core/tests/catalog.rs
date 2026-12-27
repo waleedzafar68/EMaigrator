@@ -50,6 +50,7 @@ MAILBOX_GAVE_UP: engine:worker-gave-up
 SERVER_UNREACHABLE: engine:unreachable
 FOLDER_PLAN_FAILED: engine:folder-plan-failed
 SECRET_UNREADABLE: engine:secret-unreadable
+KEY_SERVICE_FAILED: engine:key-service
 MESSAGE_CRASHED: engine:message-crashed
 MAIL_NOT_SENT: smtp:451 smtp:550 smtp:unreachable
 ";

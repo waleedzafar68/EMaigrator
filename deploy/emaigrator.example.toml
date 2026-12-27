@@ -11,7 +11,8 @@ url = "postgres://emaigrator@localhost/emaigrator"
 max_connections = 10
 
 [secrets]
-mode = "LocalKey"            # the only mode of this version
+mode = "LocalKey"            # or AzureKeyVault with key_url
+# key_url = "https://<vault>.vault.azure.net/keys/<name>"
 master_key = ""              # base64 of 32 random bytes; empty stops the start
 previous_keys = []
 

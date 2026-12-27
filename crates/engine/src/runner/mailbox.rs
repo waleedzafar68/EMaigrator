@@ -40,7 +40,7 @@ use crate::{
     jobs::word,
     ledger::{self, FolderRow, NewRow, Numbers, OpenRow, Outcome},
     queue::{self, Leased, Wish},
-    secrets::credential_for,
+    secrets::{KEY_SERVICE, credential_for},
     store::decode,
 };
 
@@ -558,8 +558,14 @@ pub(super) async fn endpoint(
         })
     };
     read.await.map_err(|error| match error {
-        StoreError::Secret(SecretError::Broken | SecretError::Config(_)) => {
+        StoreError::Secret(SecretError::Broken) => {
             failure(ErrorClass::Fatal, "engine:secret-unreadable")
+        }
+        // Also a refusal is no end: a failed job loses its passwords, and an admin can enable the
+        // key again.
+        StoreError::Secret(error) => {
+            tracing::warn!("the work on a mailbox waits for the key: {error}");
+            failure(ErrorClass::Unavailable, KEY_SERVICE)
         }
         other => database(other),
     })

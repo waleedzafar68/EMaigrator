@@ -16,7 +16,7 @@ use emaigrator_core::{
 };
 use emaigrator_engine::{
     MissingSecret, SecretError, StoreError, key_wrapper, open, seal,
-    secrets::{credential_for, keeps_secret, put_credential},
+    secrets::{credential_for, keeps_secret, put_credential, seal_new},
 };
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{AssertSqlSafe, PgPool};
@@ -72,8 +72,12 @@ async fn g49_bad_master_key_stops_the_start() {
     let mut vault = secret_settings(Some(TEST_KEY), &[]);
     vault.mode = SecretMode::AzureKeyVault;
     let text = refused(vault).await;
-    assert!(text.contains("secrets.mode"), "{text}");
-    assert!(text.contains("not available in this version"), "{text}");
+    if cfg!(feature = "key-vault") {
+        assert!(text.contains("secrets.key_url"), "{text}");
+    } else {
+        assert!(text.contains("secrets.mode"), "{text}");
+        assert!(text.contains("built without AzureKeyVault"), "{text}");
+    }
 }
 
 #[test]
@@ -239,18 +243,10 @@ impl Pairs {
     async fn put(&self, side: Side, mailbox: Option<Uuid>, secret: &str) {
         let keys = keys(TEST_KEY, &[]).await;
         let mut conn = self.db.pool.acquire().await.unwrap();
-        let secret = SecretString::from(secret);
-        put_credential(
-            &mut conn,
-            &*keys,
-            self.db.tenant,
-            self.job,
-            side,
-            mailbox,
-            &secret,
-        )
-        .await
-        .unwrap();
+        let sealed = seal_new(&*keys, self.db.tenant, &secret.into()).await;
+        put_credential(&mut conn, self.job, side, mailbox, sealed.unwrap())
+            .await
+            .unwrap();
     }
 
     /// The secret that opens a mailbox, or `None` when the engine has none for it.
@@ -693,17 +689,10 @@ async fn a_secret_is_dated_when_it_is_written() {
     let mut tx = pairs.db.pool.begin().await.unwrap();
     // The second write replaces the row of the first.
     for secret in ["first", "second"] {
-        put_credential(
-            &mut tx,
-            &*keys,
-            pairs.db.tenant,
-            pairs.job,
-            Side::From,
-            None,
-            &SecretString::from(secret),
-        )
-        .await
-        .unwrap();
+        let sealed = seal_new(&*keys, pairs.db.tenant, &secret.into()).await;
+        put_credential(&mut tx, pairs.job, Side::From, None, sealed.unwrap())
+            .await
+            .unwrap();
         // `now()` is the start of the transaction, which may lie before the end of the job.
         let later: bool = sqlx::query_scalar("select created_at > now() from credentials")
             .fetch_one(&mut *tx)

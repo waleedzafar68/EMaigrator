@@ -29,7 +29,7 @@ use crate::{
     draft::stored,
     queue::{self, Kind, Leased},
     retention,
-    secrets::credential_for,
+    secrets::{KEY_SERVICE, credential_for},
 };
 
 type R<T> = Result<T, StoreError>;
@@ -358,6 +358,10 @@ impl Engine {
                     }
                     connection = now;
                     continue;
+                }
+                Err(StoreError::Secret(error)) => {
+                    tracing::warn!("a connection is not tested: {error}");
+                    return Ok(Err(ErrorCode::new(KEY_SERVICE)));
                 }
                 found => found?,
             };

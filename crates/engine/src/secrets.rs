@@ -28,6 +28,8 @@ use crate::{
 const VERSION: u8 = 1;
 const MASTER: &str = "secrets.master_key";
 const PREVIOUS: &str = "secrets.previous_keys";
+/// The code of a mailbox or a connection test when the key service is away or refuses.
+pub(crate) const KEY_SERVICE: &str = "engine:key-service";
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum SecretError {
@@ -43,6 +45,10 @@ pub enum SecretError {
 pub trait KeyWrapper: Send + Sync {
     /// 1 to 64 ASCII characters. Local key: first 16 hex characters of sha256(key).
     fn key_id(&self) -> &str;
+    /// A service on the network. `Store::ready` does not ask it.
+    fn is_remote(&self) -> bool {
+        false
+    }
     async fn wrap(&self, data_key: &[u8; 32]) -> Result<Vec<u8>, SecretError>;
     async fn unwrap(
         &self,
@@ -142,8 +148,11 @@ impl KeyWrapper for LocalKey {
 /// Builds the wrapper and proves it with one wrap and unwrap (G-49, G-135).
 pub async fn key_wrapper(settings: &SecretSettings) -> Result<Arc<dyn KeyWrapper>, SecretError> {
     if settings.mode == SecretMode::AzureKeyVault {
+        #[cfg(feature = "key-vault")]
+        return vault(settings).await;
+        #[cfg(not(feature = "key-vault"))]
         return Err(SecretError::Config(
-            "secrets.mode: AzureKeyVault is not available in this version".into(),
+            "secrets.mode: this program was built without AzureKeyVault".into(),
         ));
     }
     let master = settings.master_key.as_ref();
@@ -159,6 +168,19 @@ pub async fn key_wrapper(settings: &SecretSettings) -> Result<Arc<dyn KeyWrapper
         return Err(SecretError::Broken);
     }
     Ok(Arc::new(keys))
+}
+
+#[cfg(feature = "key-vault")]
+async fn vault(settings: &SecretSettings) -> Result<Arc<dyn KeyWrapper>, SecretError> {
+    use crate::keyvault::{KeyVault, credential};
+    let key_url = settings.key_url.as_deref();
+    let key_url =
+        key_url.ok_or_else(|| SecretError::Config("secrets.key_url: is missing".into()))?;
+    let (name, credential) = credential(|name| std::env::var(name).ok())?;
+    tracing::info!("the sign-in at Azure Key Vault: {name}");
+    // In a box: the futures of the client are large, and every command would carry them.
+    let vault = Box::pin(KeyVault::connect(key_url, credential, None)).await?;
+    Ok(Arc::new(vault))
 }
 
 /// The associated data of the payload: the envelope opens only in its own row.
@@ -264,19 +286,27 @@ fn same_account(one: &str, other: &str) -> bool {
     one.eq_ignore_ascii_case(other)
 }
 
-/// Makes a new credential id for every call, because the id is part of the sealed data.
+/// A new credential id and the secret sealed for it: the id is part of the sealed data. Call it
+/// before the transaction, so that no lock waits for a key service on the network.
+#[doc(hidden)]
+pub async fn seal_new(
+    keys: &dyn KeyWrapper,
+    tenant: TenantId,
+    secret: &SecretString,
+) -> Result<(Uuid, Vec<u8>), SecretError> {
+    let id = Uuid::now_v7();
+    Ok((id, seal(keys, tenant, id, secret).await?))
+}
+
+/// `sealed`: from `seal_new`.
 #[doc(hidden)]
 pub async fn put_credential(
     conn: &mut PgConnection,
-    keys: &dyn KeyWrapper,
-    tenant: TenantId,
     job: Uuid,
     side: Side,
     mailbox: Option<Uuid>,
-    secret: &SecretString,
+    (id, sealed): (Uuid, Vec<u8>),
 ) -> Result<(), StoreError> {
-    let id = Uuid::now_v7();
-    let sealed = seal(keys, tenant, id, secret).await?;
     sqlx::query_file!(
         "src/sql/put_credential.sql",
         id,
@@ -433,14 +463,15 @@ impl Store {
         secret: SecretString,
     ) -> Result<(), StoreError> {
         // Before the lock: another tenant neither waits for the job nor holds it.
-        self.job(access, job).await?;
+        let found = self.job(access, job).await?;
+        takes_new_secret(&found)?;
+        let sealed = seal_new(&*self.keys, found.tenant, &secret).await?;
         let mut tx = self.pool().begin().await?;
         sqlx::query_file!("src/sql/lock_job.sql", job)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let found = read_job(&mut *tx, access, job).await?;
-        takes_new_secret(&found)?;
+        takes_new_secret(&read_job(&mut *tx, access, job).await?)?;
         let mailbox = match mailbox {
             None => None,
             // Only the source side has a secret for each pair.
@@ -455,16 +486,7 @@ impl Store {
             }
             Some(_) => return Err(StoreError::NotFound),
         };
-        put_credential(
-            &mut tx,
-            &*self.keys,
-            found.tenant,
-            job,
-            side,
-            mailbox,
-            &secret,
-        )
-        .await?;
+        put_credential(&mut tx, job, side, mailbox, sealed).await?;
         tx.commit().await?;
         Ok(())
     }

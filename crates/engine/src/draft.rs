@@ -4,6 +4,7 @@ use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
     Access, Account, Action, AuthMethod, ErrorCode, FolderPath, JobStatus, Mode, ProviderId, Side,
 };
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use secrecy::SecretString;
 use sqlx::{PgConnection, PgTransaction, types::Json};
 use time::OffsetDateTime;
@@ -11,15 +12,18 @@ use uuid::Uuid;
 
 use crate::{
     Job, Store, StoreError,
-    control::{begin, commit, lowercase, ring, stop},
+    control::{allowed, begin, commit, lowercase, ring, stop},
     jobs::word,
-    secrets::{column, keeps_secret, missing, put_credential, same_default_account},
+    secrets::{column, keeps_secret, missing, put_credential, same_default_account, seal_new},
     store::decode,
 };
 
 type R<T> = Result<T, StoreError>;
 
 const REFUSED: StoreError = StoreError::NotReady("VALIDATION_FAILED");
+
+/// Passwords of one scope that are sealed at the same time. A key service has a limit for each second.
+const SEALED_AT_ONCE: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct NewConnection {
@@ -136,6 +140,15 @@ impl Store {
             spec,
             secret,
         } = connection;
+        // Sealed before the lock. `begin` looks at the state once more.
+        let sealed = match &secret {
+            Some(secret) => {
+                let found = self.job(access, job).await?;
+                allowed(&found, Action::Edit)?;
+                Some(seal_new(&*self.keys, found.tenant, secret).await?)
+            }
+            None => None,
+        };
         let (mut tx, found) = begin(self, access, job, Action::Edit).await?;
         let provider = match side {
             Side::From => found.from,
@@ -178,8 +191,8 @@ impl Store {
             .await
             .map_err(checked)?;
         }
-        if let Some(secret) = secret {
-            put_credential(&mut tx, &*self.keys, found.tenant, job, side, None, &secret).await?;
+        if let Some(sealed) = sealed {
+            put_credential(&mut tx, job, side, None, sealed).await?;
         }
         if !found.is_batch && !same_account {
             // Else the job would copy from or to the account of before.
@@ -227,7 +240,20 @@ impl Store {
 
     /// Replaces the mailboxes, and with them the passwords of the pairs.
     pub async fn set_scope(&self, access: Access, job: Uuid, mut scope: Scope) -> R<Job> {
-        let (mut tx, found) = begin(self, access, job, Action::Edit).await?;
+        // Sealed before the lock. `begin` looks at the state once more.
+        let found = self.job(access, job).await?;
+        allowed(&found, Action::Edit)?;
+        let sealed = scope.pairs.iter().map(|pair| async {
+            match &pair.source_secret {
+                Some(secret) => seal_new(&*self.keys, found.tenant, secret).await.map(Some),
+                None => Ok(None),
+            }
+        });
+        // Collected first: the compiler cannot prove `Send` for the closure inside a stream.
+        let sealed: Vec<_> = sealed.collect();
+        let sealed = stream::iter(sealed).buffered(SEALED_AT_ONCE);
+        let sealed: Vec<_> = sealed.try_collect().await?;
+        let (mut tx, _) = begin(self, access, job, Action::Edit).await?;
         if scope.pairs.is_empty() && !scope.is_batch {
             scope.pairs.push(Pair {
                 source: account_of(&mut tx, job, Side::From).await?,
@@ -264,6 +290,8 @@ impl Store {
         sqlx::query_file!("src/sql/clear_mailboxes.sql", job)
             .execute(&mut *tx)
             .await?;
+        // Shorter only by the one pair that was added above, which has no password.
+        let mut sealed = sealed.into_iter();
         for (position, pair) in (1..).zip(&scope.pairs) {
             let id = Uuid::now_v7();
             let (source, dest) = (pair.source.as_str(), pair.dest.as_str());
@@ -271,9 +299,8 @@ impl Store {
                 .execute(&mut *tx)
                 .await
                 .map_err(checked)?;
-            if let Some(secret) = &pair.source_secret {
-                let (keys, own) = (&*self.keys, Some(id));
-                put_credential(&mut tx, keys, found.tenant, job, Side::From, own, secret).await?;
+            if let Some(sealed) = sealed.next().flatten() {
+                put_credential(&mut tx, job, Side::From, Some(id), sealed).await?;
             }
         }
         edited(tx, access, job, 3).await

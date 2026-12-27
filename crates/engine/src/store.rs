@@ -143,7 +143,8 @@ impl Store {
             })
     }
 
-    /// Database answers, schema is current, a wrap and unwrap works.
+    /// Database answers, schema is current, a wrap and unwrap works. A key service on the network is
+    /// not asked: `key_wrapper` proved it, and while it is away the work waits.
     pub async fn ready(&self) -> Result<(), StoreError> {
         // No row when any migration failed, or none ran.
         let applied: Result<Option<Option<i64>>, _> = sqlx::query_scalar(
@@ -160,6 +161,9 @@ impl Store {
             return Err(StoreError::NotReady("SCHEMA_OUT_OF_DATE"));
         }
 
+        if self.keys.is_remote() {
+            return Ok(());
+        }
         let mut key = [0; 32];
         getrandom::fill(&mut key).map_err(|_| SecretError::Unavailable)?;
         let wrapped = self.keys.wrap(&key).await?;

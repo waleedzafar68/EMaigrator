@@ -26,7 +26,7 @@ use crate::{
     jobs::{read_job, word},
     ledger,
     queue::{self, Dead, Given, Kind, Leased, Wish},
-    secrets::missing,
+    secrets::{KEY_SERVICE, missing},
 };
 
 type R<T> = Result<T, StoreError>;
@@ -277,10 +277,15 @@ pub(crate) async fn begin(
     let mut tx = store.pool().begin().await?;
     lock(&mut tx, job).await?.ok_or(StoreError::NotFound)?;
     let found = read_job(&mut *tx, access, job).await?;
-    if !allowed_from(action).contains(&found.status) {
-        return Err(StoreError::InvalidState(found.status));
-    }
+    allowed(&found, action)?;
     Ok((tx, found))
+}
+
+pub(crate) fn allowed(job: &Job, action: Action) -> R<()> {
+    if !allowed_from(action).contains(&job.status) {
+        return Err(StoreError::InvalidState(job.status));
+    }
+    Ok(())
 }
 
 pub(crate) async fn ring(conn: &mut PgConnection, channel: &str, payload: &str) -> R<()> {
@@ -578,8 +583,12 @@ pub async fn end_mailbox(store: &Store, lease: &Leased, end: End<'_>) -> R<Ended
         }
         (Wish::Run, End::Retry { code, wait }) => {
             let given = queue::retry_later(&mut tx, lease, code, wait).await?;
-            let unreachable = ErrorCode::new("engine:unreachable");
-            (given, Some((M::Failed, Some(unreachable))))
+            let unreachable = if code.as_str() == KEY_SERVICE {
+                KEY_SERVICE
+            } else {
+                "engine:unreachable"
+            };
+            (given, Some((M::Failed, Some(ErrorCode::new(unreachable)))))
         }
         (Wish::Run, End::Done) if open => {
             tracing::error!(%mailbox, "work ended with open messages, it is tried again");

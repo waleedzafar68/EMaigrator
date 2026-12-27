@@ -355,9 +355,10 @@ async fn no_message_takes_the_row_of_an_unreadable_one() {
     assert_eq!(fake.mail_in(A.1, INBOX).len(), 2);
 }
 
-/// A key service that does not answer the first few times.
+/// A key service that does not answer the first few times, or refuses.
 struct Away {
     key: Arc<dyn KeyWrapper>,
+    fault: SecretError,
     times: AtomicUsize,
 }
 
@@ -375,7 +376,7 @@ impl KeyWrapper for Away {
             .times
             .try_update(Ordering::SeqCst, Ordering::SeqCst, left);
         if counted.is_ok() {
-            return Err(SecretError::Unavailable);
+            return Err(self.fault.clone());
         }
         self.key.unwrap(id, wrapped).await
     }
@@ -383,11 +384,18 @@ impl KeyWrapper for Away {
 
 #[tokio::test]
 async fn a_key_service_that_is_away_fails_no_mailbox() {
+    goes_on_after(SecretError::Unavailable).await;
+    // A disabled key version, or a role that was taken away.
+    goes_on_after(SecretError::Config("secrets.key_url: refused".into())).await;
+}
+
+async fn goes_on_after(fault: SecretError) {
     let (db, fake) = (db().await, Fake::new());
     fake.put(A.0, INBOX, vec![msg(1)]);
     let job = approved(&db, &[A]).await;
     let away = Arc::new(Away {
         key: keys(TEST_KEY, &[]).await,
+        fault,
         times: AtomicUsize::new(2),
     });
     let store = Store::connect(&settings(&db.pool), away.clone()).await;

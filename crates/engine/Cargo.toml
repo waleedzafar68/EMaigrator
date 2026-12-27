@@ -9,12 +9,20 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `secrets.mode = "AzureKeyVault"`.
+key-vault = ["dep:azure_core", "dep:azure_identity", "dep:azure_security_keyvault_keys"]
+
 [dependencies]
 emaigrator-connectors.workspace = true
 emaigrator-core.workspace = true
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 argon2 = "0.6.0"
 async-trait = "0.1.92"
+# No default features: they turn on gzip and deflate for the HTTP client of the connectors too.
+azure_core = { version = "1.1.0", optional = true, default-features = false, features = ["reqwest", "tokio"] }
+azure_identity = { version = "1.0.0", optional = true, default-features = false }
+azure_security_keyvault_keys = { version = "1.0.1", optional = true, default-features = false }
 base64 = "0.23.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
