@@ -94,6 +94,20 @@ fn decrypt(
         .map_err(|_| SecretError::Broken)
 }
 
+/// The form of the id of a local key.
+pub(crate) fn is_local_id(key_id: &str) -> bool {
+    key_id.len() == 16
+        && key_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The form of a version of a key in Azure Key Vault, which is the id of that key. Such an id also goes
+/// into a path, so nothing else may pass.
+pub(crate) fn is_version(key_id: &str) -> bool {
+    key_id.len() == 32 && key_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 struct Key {
     id: String,
     bytes: Zeroizing<[u8; 32]>,
@@ -147,17 +161,20 @@ impl LocalKey {
     fn find(&self, key_id: &str) -> Result<&Key, SecretError> {
         let key = self.0.iter().find(|key| key.id == key_id);
         key.ok_or_else(|| {
-            // The length of a version in Azure Key Vault.
-            SecretError::Config(if key_id.len() == 32 {
-                "secrets.mode: the stored passwords were locked by a key in Azure Key Vault, set it back \
-                 to AzureKeyVault"
-                    .to_owned()
-            } else {
-                format!(
+            if is_version(key_id) {
+                SecretError::Config(
+                    "secrets.mode: the stored passwords were locked by a key in Azure Key Vault, set it \
+                     back to AzureKeyVault"
+                        .into(),
+                )
+            } else if is_local_id(key_id) {
+                SecretError::Config(format!(
                     "{MASTER}: the stored passwords were locked with another key, put the old key back or \
                      add it to {PREVIOUS}"
-                )
-            })
+                ))
+            } else {
+                SecretError::Broken
+            }
         })
     }
 }

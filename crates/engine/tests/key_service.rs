@@ -230,7 +230,9 @@ async fn a_server_that_changed_during_the_wait_gets_no_password_of_the_one_befor
     let job = ready(&db, &[A, B]).await;
     let service = Service::new(0, Duration::ZERO).await;
     let (slow, me) = (store_with(&db, &service).await, db.me);
-    let late = tokio::spawn(async move { slow.set_scope(me, job, scope(&[A, B])).await.map(drop) });
+    let store = slow.clone();
+    let late =
+        tokio::spawn(async move { store.set_scope(me, job, scope(&[A, B])).await.map(drop) });
     until_called(&service, 1).await;
     let mut other = imap(A.0);
     if let ConnectionSpec::Imap { host, .. } = &mut other.spec {
@@ -238,12 +240,19 @@ async fn a_server_that_changed_during_the_wait_gets_no_password_of_the_one_befor
     }
     db.store.set_connection(me, job, other).await.unwrap();
     let before = snapshot(&db).await;
-    service.gate.add_permits(1);
+    service.gate.add_permits(2);
     let late = late.await.unwrap();
     assert!(
         matches!(late, Err(StoreError::NotReady("VALIDATION_FAILED"))),
         "{late:?}"
     );
+    // The same form once more: nobody asks for a key first.
+    let again = slow.set_scope(me, job, scope(&[A, B])).await.map(drop);
+    assert!(
+        matches!(again, Err(StoreError::NotReady("VALIDATION_FAILED"))),
+        "{again:?}"
+    );
+    assert_eq!(service.calls(), 1);
     assert_eq!(snapshot(&db).await, before);
 }
 

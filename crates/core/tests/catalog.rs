@@ -131,6 +131,9 @@ fn a_missing_key_names_the_settings_and_the_vault() {
         assert!(rule.suggestion.contains(text), "{text}");
     }
     assert_eq!(rule.help, Some("/docs/security/credentials/"));
+    // A damaged password does not come back with a key.
+    let damaged = self::rule("engine:secret-unreadable").unwrap();
+    assert!(!damaged.suggestion.contains("key"));
 }
 
 #[test]

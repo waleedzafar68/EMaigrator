@@ -22,7 +22,7 @@ use azure_security_keyvault_keys::{
 };
 use zeroize::Zeroizing;
 
-use crate::secrets::{KeyWrapper, SecretError, random};
+use crate::secrets::{KeyWrapper, SecretError, is_local_id, is_version, random};
 
 /// For one wrap or unwrap with its sign-in and its retries. A start needs two.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -47,11 +47,6 @@ pub(crate) struct KeyVault {
 
 fn refused(problem: &str) -> SecretError {
     SecretError::Config(format!("secrets.key_url: {problem}"))
-}
-
-/// Azure: 32 characters. Such an id also goes into a path, so nothing else may pass.
-fn is_version(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// `https`, the collection `keys`, a name, perhaps a version, and nothing else. The host is not
@@ -247,14 +242,15 @@ impl KeyWrapper for KeyVault {
     }
 
     fn knows(&self, key_id: &str) -> Result<(), SecretError> {
-        match key_id.len() {
-            _ if is_version(key_id) => Ok(()),
-            // The length of the id of a local key.
-            16 => Err(SecretError::Config(
+        if is_version(key_id) {
+            Ok(())
+        } else if is_local_id(key_id) {
+            Err(SecretError::Config(
                 "secrets.mode: the stored passwords were locked by the local key, set it back to LocalKey"
                     .into(),
-            )),
-            _ => Err(SecretError::Broken),
+            ))
+        } else {
+            Err(SecretError::Broken)
         }
     }
 
@@ -627,7 +623,13 @@ mod tests {
         };
         assert!(text.starts_with("secrets.mode: "), "{text}");
         // No key id at all.
-        for id in ["", "../../secrets/x", &"g".repeat(32), &FIRST[1..]] {
+        for id in [
+            "",
+            "../../secrets/x",
+            "g0112233aabbccdd",
+            &"g".repeat(32),
+            &FIRST[1..],
+        ] {
             let damaged = after.unwrap(id, &[0; 60]).await;
             assert_eq!(damaged.unwrap_err(), SecretError::Broken, "{id}");
         }

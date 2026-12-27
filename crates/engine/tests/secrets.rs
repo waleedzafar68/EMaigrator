@@ -126,20 +126,28 @@ async fn core_new_13_envelope_is_bound_to_tenant_and_credential() {
     let mut changed = vector.clone();
     changed[0] = 2;
     assert!(broken(tenant, CREDENTIAL, &changed).await);
-    // The name of a key that this program does not have: it cannot know that the byte was changed.
     let other_key = async |sealed: &[u8]| {
         let opened = open(&*keys_a, tenant, CREDENTIAL, sealed).await;
         matches!(opened, Err(SecretError::Config(text)) if text.starts_with("secrets.master_key: "))
     };
-    for at in 0..vector.len() {
+    let is_name = |id: &[u8]| id.iter().all(|byte| b"0123456789abcdef".contains(byte));
+    let mut names = 0;
+    // The first bit makes another digit of a digit, the second one none.
+    for (at, bit) in (0..vector.len()).flat_map(|at| [(at, 1), (at, 0x20)]) {
         let mut changed = vector.clone();
-        changed[at] ^= 1;
-        if (2..18).contains(&at) {
-            assert!(other_key(&changed).await, "byte {at}");
+        changed[at] ^= bit;
+        // The name of a key that this program does not have: it cannot know that the byte was changed.
+        if (2..18).contains(&at) && is_name(&changed[2..18]) {
+            names += 1;
+            assert!(other_key(&changed).await, "byte {at}, {bit}");
         } else {
-            assert!(broken(tenant, CREDENTIAL, &changed).await, "byte {at}");
+            assert!(
+                broken(tenant, CREDENTIAL, &changed).await,
+                "byte {at}, {bit}"
+            );
         }
     }
+    assert!((1..32).contains(&names), "{names}");
 
     // A fresh data key and fresh nonces for every seal.
     let secret = SecretString::from("hunter2");
