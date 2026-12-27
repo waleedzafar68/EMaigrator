@@ -196,8 +196,11 @@ pub(crate) async fn listen() -> (TcpListener, u16) {
 }
 
 impl FakeImap {
+    /// # Panics
+    /// When it cannot write the certificate, for example on a full disk.
+    #[expect(clippy::expect_used, reason = "a test helper")]
     pub async fn start(separator: char) -> Self {
-        let (ca_file, config) = sure(certificate().ok(), "no certificate");
+        let (ca_file, config) = certificate().expect("FakeImap: no certificate");
         let shared = Arc::new(Shared {
             separator,
             state: Mutex::default(),
