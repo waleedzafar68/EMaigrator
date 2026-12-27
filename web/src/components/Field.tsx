@@ -19,7 +19,7 @@ interface Labels {
 }
 
 /** What each control says about itself and about its error. A hint can say the opposite of an error, but a rule stays. */
-function useLabels(name: string, text?: string, isRule?: boolean) {
+function useLabels(name: string, text?: string, isRule?: boolean, isWrong?: boolean) {
   const id = useId();
   const errors = useContext(Wrong)[name];
   const hint = errors && !isRule ? undefined : text;
@@ -29,16 +29,17 @@ function useLabels(name: string, text?: string, isRule?: boolean) {
     aria: { "aria-invalid": errors ? true : undefined, "aria-describedby": described || undefined },
     notes: (
       <>
-        {hint ? <p id={`${id}-hint`} className="text-xs text-fg-muted">{hint}</p> : null}
+        {hint ? <p id={`${id}-hint`} className={isWrong ? "text-sm text-error" : "text-xs text-fg-muted"}>{hint}</p> : null}
         {errors ? <p id={`${id}-error`} role="alert" className="text-sm text-error">{errors.join(" ")}</p> : null}
       </>
     ),
   };
 }
 
-export function Field({ label, hint, isRule, type, ...input }: ComponentProps<"input"> & Labels & { isRule?: boolean }) {
+/** `isWrong`: the hint says what was wrong before. It takes no focus, which goes to what is refused now. */
+export function Field({ label, hint, isRule, isWrong, type, ...input }: ComponentProps<"input"> & Labels & { isRule?: boolean; isWrong?: boolean }) {
   const [visible, setVisible] = useState(false);
-  const { id, aria, notes } = useLabels(input.name, hint, isRule);
+  const { id, aria, notes } = useLabels(input.name, hint, isRule, isWrong);
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-sm font-medium">{label}</label>

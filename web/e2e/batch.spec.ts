@@ -28,7 +28,7 @@ test("f1_batch_from_a_csv_file_in_the_browser", async ({ page }, { repeatEachInd
   const file = page.getByLabel("CSV file", { exact: true });
   await file.setInputFiles({ name: "pairs.csv", mimeType: "text/csv", buffer: Buffer.from(rows.join("\r\n")) });
   await expect(file).toHaveJSProperty("validationMessage", ""); // it has been read
-  await goOn(page);
+  await page.getByRole("button", { name: "Read the file" }).click();
   await expect(page.getByText("The file has 2 pairs. Check them below, then go on.")).toBeVisible();
   await expect(page.getByLabel(`Password for ${second}`, { exact: true })).toHaveAccessibleDescription(/^Password saved\./);
   await goOn(page);

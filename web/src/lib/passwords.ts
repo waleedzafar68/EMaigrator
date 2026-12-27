@@ -9,8 +9,9 @@ export const hasOwnPasswords = (source: ConnectionView | null) => source?.auth =
 /** The connection that passwords were typed for. The server takes them for no other one. */
 export const typedFor = ({ auth, settings }: ConnectionView): ScopeRequest["sourceConnection"] => ({ auth, settings });
 
-/** The server compares addresses so. */
-export const isSameAddress = (one: string | undefined, other: string) => one?.toLowerCase() === other.toLowerCase();
+/** The server compares addresses so: only A to Z have a small letter. */
+export const folded = (address: string) => address.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+export const isSameAddress = (one: string | undefined, other: string) => one !== undefined && folded(one) === folded(other);
 
 export function csvForm(file: File, scope: ScopeRequest) {
   const form = new FormData();

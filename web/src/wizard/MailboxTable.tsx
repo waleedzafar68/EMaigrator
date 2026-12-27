@@ -43,7 +43,7 @@ export const RowLink = ({ id, children }: { id: string; children: ReactNode }) =
 );
 
 /** A long one breaks before its "@" first. */
-const Address = ({ children }: { children: string }) =>
+export const Address = ({ children }: { children: string }) =>
   children.split(/(?=@)/).map((part, i) => <Fragment key={i}>{i ? <wbr /> : null}{part}</Fragment>);
 
 export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: MailboxProgress[] }) {

@@ -2,25 +2,36 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
-import { getMailboxes, putScope, reconcile } from "../api/migrations";
-import type { FolderPath, MailboxPair, Migration, ScopeRequest } from "../api/types";
+import { getMailboxes, getMigration, putScope, reconcile } from "../api/migrations";
+import type { Explained, FolderPath, MailboxPair, MailboxProgress, Migration, ScopeRequest } from "../api/types";
 import { CsvField } from "../components/CsvField";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { AreaField, Choices, Field, Form } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { Skeleton } from "../components/states/Skeleton";
 import { Button } from "../components/ui/button";
-import { csvForm, hasOwnPasswords, isSameAddress, MOST_FIELDS, typedFor } from "../lib/passwords";
+import { csvForm, folded, hasOwnPasswords, isSameAddress, MOST_FIELDS, typedFor } from "../lib/passwords";
 import { useAction } from "../lib/useAction";
 import { count } from "./format";
+import { Address } from "./MailboxTable";
 import { isOpen } from "./ResumeStep";
 import { useWizard } from "./useWizard";
 import { wayOut } from "./wayOut";
 
 /** Its key goes with it: a password must never move to the pair that takes its place in the list. */
-interface Row { key: number; sourceMailbox: string; destMailbox: string }
+interface Row {
+  key: number; sourceMailbox: string; destMailbox: string;
+  /** Why the scan could not open it. */
+  error?: Explained | null;
+}
 
 const passwordOf = ({ key }: Row) => `password-${key}`;
+
+/** The start of what the server says when the passwords were typed for another server than the one that it has now. */
+const OTHER_SOURCE = "The source connection has changed.";
+
+/** The source mailboxes whose own password the server has. */
+const withPassword = (all: MailboxProgress[]) => all.filter((box) => box.hasSecret).map((box) => folded(box.source));
 
 /** The server names a pair without a password by its place. Here it has a field of its own. */
 function atItsField(refused: unknown, rows: Row[]) {
@@ -33,6 +44,8 @@ function atItsField(refused: unknown, rows: Row[]) {
   });
   return new ApiError(refused.status, refused.message, { ...refused, fields: others.length ? { ...fields, pairs: others } : fields });
 }
+
+const isRefused = ({ code }: Explained) => code === "IMAP_AUTH_FAILED";
 
 const lines = (folders: FolderPath[]) => folders.map((path) => path.join("/")).join("\n");
 
@@ -61,16 +74,18 @@ export function StepScope() {
   const isRepair = migration.mode === "reconcile";
   const unchecked = isRepair ? " A wrong name is not reported before the start." : "";
   // As the page got it, not from a later answer: what is typed here is for this server.
-  const [source] = useState(connections.from);
+  const [source, setSource] = useState(connections.from);
   const needsPasswords = hasOwnPasswords(source);
   const [isBatch, setIsBatch] = useState(migration.isBatch);
   /** null: the saved ones are not read yet. */
   const [pairs, setPairs] = useState<Row[] | null>(migration.isBatch ? null : []);
-  /** The source mailboxes that the server has. It saves none without a password. */
   const [saved, setSaved] = useState<string[]>([]);
   const lastKey = useRef(0);
   const [file, setFile] = useState<File | null>(null);
   const [notice, setNotice] = useState<string>();
+  /** The pair that was removed last, and how many fields are marked. */
+  const [removed, setRemoved] = useState("");
+  const [marked, setMarked] = useState(0);
   const [typed, setTyped] = useState({ sourceMailbox: "", destMailbox: "" });
   const [isPart] = useState(Boolean(
     migration.since || migration.before || migration.includeFolders.length || migration.excludeFolders.length || migration.storeSubjects,
@@ -82,8 +97,10 @@ export function StepScope() {
 
   const readPairs = useCallback(
     () => run(() => getMailboxes(id), (all) => {
-      setPairs(all.map(({ source, dest }) => ({ key: ++lastKey.current, sourceMailbox: source, destMailbox: dest })));
-      setSaved(all.map((box) => box.source.toLowerCase()));
+      // First what has to be corrected, or it could have no field.
+      const sorted = [...all.filter((box) => box.error), ...all.filter((box) => !box.error)];
+      setPairs(sorted.map(({ source, dest, error }) => ({ key: ++lastKey.current, sourceMailbox: source, destMailbox: dest, error })));
+      setSaved(withPassword(all));
     }),
     [run, id],
   );
@@ -102,11 +119,29 @@ export function StepScope() {
     const pair = { key: ++lastKey.current, sourceMailbox: typed.sourceMailbox.trim(), destMailbox: typed.destMailbox.trim() };
     if (!pair.sourceMailbox || !pair.destMailbox) return;
     setPairs([...pairs, pair]);
+    setRemoved("");
     setTyped({ sourceMailbox: "", destMailbox: "" });
     firstInput.current?.focus();
   }
 
+  /** Takes the connection that the server has now. What was typed or chosen for the old one goes. */
+  async function takeSource() {
+    const [job, all] = await Promise.all([getMigration(id), getMailboxes(id)]);
+    setMigration(job);
+    setSource(job.connections.from);
+    setSaved(withPassword(all));
+    setPairs((pairs ?? []).map((row) => ({ ...row, key: ++lastKey.current }))); // a new key is a new, empty field
+    forgetFile();
+  }
+
+  function forgetFile() {
+    setFile(null);
+    if (fileInput.current) fileInput.current.value = "";
+  }
+
   async function save(values: Record<string, string>) {
+    setMarked(0);
+    setRemoved("");
     const rows = isBatch && !upload ? (pairs ?? []) : [];
     const sent: MailboxPair[] = rows.map((row) => {
       const { sourceMailbox, destMailbox } = row;
@@ -126,8 +161,13 @@ export function StepScope() {
       keepSecretsUntil: keepSecretsUntil && Date.parse(keepSecretsUntil) > Date.now() ? keepSecretsUntil : null,
       ...(source && hasPasswords ? { sourceConnection: typedFor(source) } : {}),
     };
-    if (upload) return putScope(id, csvForm(upload, scope));
-    const job = await putScope(id, scope).catch((refused: unknown) => { throw atItsField(refused, rows); });
+    const job = await putScope(id, upload ? csvForm(upload, scope) : scope).catch(async (refused: unknown) => {
+      if (refused instanceof ApiError && refused.fields.pairs?.some((text) => text.startsWith(OTHER_SOURCE))) await takeSource();
+      const shown = atItsField(refused, rows);
+      if (shown instanceof ApiError) setMarked(rows.filter((row) => shown.fields[passwordOf(row)]).length);
+      throw shown;
+    });
+    if (upload) return job;
     if (!isRepair) return job;
     if (job.mode !== migration.mode || accounts(job) !== accounts(migration)) {
       setMigration(job);
@@ -138,11 +178,12 @@ export function StepScope() {
     return started;
   }
 
-  /** What stands below an empty field. */
-  function stateOf({ sourceMailbox }: Row) {
-    if (!connections.from?.hasSecret) return undefined; // the passwords went with it
-    if (saved.includes(sourceMailbox.toLowerCase())) return "Password saved. Leave it empty to keep it.";
-    return isSameAddress(source?.settings.accountEmail, sourceMailbox) ? "Leave it empty to use the password of the source connection." : undefined;
+  /** What an empty field says about itself. */
+  function stateOf({ sourceMailbox, error }: Row): { hint?: string; placeholder?: string; isWrong?: boolean } {
+    if (error && isRefused(error)) return { hint: `${error.diagnosis} Type the right password.`, isWrong: true };
+    if (saved.includes(folded(sourceMailbox))) return { hint: "Password saved. Type only to change it.", placeholder: "Saved" };
+    const isOfStep3 = connections.from?.hasSecret && isSameAddress(source?.settings.accountEmail, sourceMailbox);
+    return isOfStep3 ? { hint: "Leave it empty to use the password that you typed in step 3, Source." } : {};
   }
 
   const pairInput = (side: keyof typeof typed, label: string) => (
@@ -165,8 +206,8 @@ export function StepScope() {
         {isRepair ? "What do you want to check and repair?" : "What do you want to copy?"}
       </h2>
       <Form
-        submit={isRepair && !upload ? "Start check and repair" : "Continue"}
-        waiting={isRepair && !upload ? "Starting…" : "Saving…"}
+        submit={upload ? "Read the file" : isRepair ? "Start check and repair" : "Continue"}
+        waiting={upload ? "Reading…" : isRepair ? "Starting…" : "Saving…"}
         isStart={isRepair}
         button={{ className: "w-auto", disabled: missing !== null }}
         notice={notice}
@@ -178,8 +219,7 @@ export function StepScope() {
           if (!upload) return navigate(`/migrations/${id}/review`);
           setNotice(`The file has ${count(job.mailboxCount, "pair")}. Check them below, then go on.`);
           setPairs(null); // the server is the only reader of the file
-          setFile(null);
-          fileInput.current!.value = "";
+          forgetFile();
         }}
         wayOut={(refused) => wayOut(refused, migration)}
       >
@@ -195,12 +235,15 @@ export function StepScope() {
             Copies {connections.from.settings.accountEmail} to {connections.to.settings.accountEmail}.
           </p>
         ) : null}
+        {migration.isBatch && !isBatch ? (
+          <p className="text-sm">{needsPasswords ? "The list with its passwords is removed when you continue." : "The list is removed when you continue."}</p>
+        ) : null}
 
         {isBatch ? (
           <div className="space-y-4 rounded-[var(--radius)] border border-border p-3">
             <CsvField
               ref={fileInput} hasPasswords={needsPasswords}
-              hint="Up to 5 MiB and 10,000 pairs. Continue reads the file. Its pairs replace the list below."
+              hint={`Up to 5 MiB and 10,000 pairs. The file replaces the whole list below${needsPasswords ? ", with the passwords typed there" : ""}.`}
               onFile={(chosen) => {
                 setFile(chosen);
                 if (chosen) setNotice(undefined);
@@ -219,37 +262,60 @@ export function StepScope() {
                 <Button type="button" variant="outline" size="sm" onClick={() => void readPairs()}>Try again</Button>
               </ErrorAlert>
             ) : !pairs ? <Skeleton label="Loading the pairs" /> : null}
+            {pairs ? (
+              <div className="space-y-1 text-sm text-fg-muted">
+                <div role="status">
+                  {removed ? <p>{removed} removed.</p> : null}
+                  {pairs.length > MOST_FIELDS ? <p>The first {MOST_FIELDS} of {count(pairs.length, "pair")}. All are part of the migration.</p>
+                    : pairs.length ? <p>{count(pairs.length, "pair")}</p> : null}
+                  {marked ? (
+                    <p className="text-error">
+                      {/* The server names no more than 100. */}
+                      {marked >= 100 ? "At least " : ""}{marked === 1 ? "1 mailbox has no password. Its field is" : `${count(marked, "mailbox")} have no password. Their fields are`} marked below.
+                    </p>
+                  ) : null}
+                </div>
+                {needsPasswords && pairs.length > MOST_FIELDS ? <p>The passwords of the others can only come from a CSV file.</p> : null}
+              </div>
+            ) : null}
             {pairs?.length ? (
-              <div className="overflow-x-auto">
+              // The room at both sides is for the focus ring of a field.
+              <div className="-mx-1 overflow-x-auto px-1">
                 <table className="w-full text-sm">
                   <thead className={needsPasswords ? "max-sm:sr-only" : undefined}>
                     <tr className="border-b border-border text-left text-xs text-fg-muted">
                       <th className="py-2 pr-3">Source mailbox</th><th className="py-2 pr-3">Destination mailbox</th>
-                      {needsPasswords ? <th className="py-2 pr-3">Password</th> : null}
+                      {needsPasswords ? <th className="py-2 pr-3">Password of the source mailbox</th> : null}
                       <th><span className="sr-only">Remove</span></th>
                     </tr>
                   </thead>
                   <tbody>
                     {pairs.slice(0, MOST_FIELDS).map((pair) => (
                       <tr key={pair.key} className={`border-b border-border last:border-0 ${needsPasswords ? "align-top max-sm:relative max-sm:block max-sm:py-2 max-sm:pr-10 max-sm:*:block" : ""}`}>
-                        <td className={`mono py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>{pair.sourceMailbox}</td>
-                        <td className={`mono py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>
-                          {needsPasswords ? <span className="font-sans text-xs text-fg-muted sm:hidden">to </span> : null}{pair.destMailbox}
+                        <td className={`py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>
+                          <Address>{pair.sourceMailbox}</Address>
+                          {pair.error && !(needsPasswords && isRefused(pair.error)) ? <p className="text-error">{pair.error.diagnosis}</p> : null}
+                        </td>
+                        <td className={`py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>
+                          {needsPasswords ? <span className="text-xs text-fg-muted sm:hidden">to </span> : null}<Address>{pair.destMailbox}</Address>
                         </td>
                         {needsPasswords ? (
                           <td className="py-1 pr-3 sm:w-64 sm:[&_label]:sr-only">
                             <Field
-                              name={passwordOf(pair)} label="Password" aria-label={`Password for ${pair.sourceMailbox}`} type="password"
-                              autoComplete="new-password" required={false} hint={stateOf(pair)}
+                              name={passwordOf(pair)} label="Password of the source mailbox" aria-label={`Password for ${pair.sourceMailbox}`} type="password"
+                              autoComplete="new-password" required={false} {...stateOf(pair)}
                             />
                           </td>
                         ) : null}
                         <td className={`text-right ${needsPasswords ? "py-1 max-sm:absolute max-sm:top-1 max-sm:right-0" : ""}`}>
                           <Button
                             type="button" variant="ghost" size="icon-sm" aria-label={`Remove ${pair.sourceMailbox}`}
-                            onClick={() => {
+                            onClick={(event) => {
+                              const row = event.currentTarget.closest("tr")!;
+                              const beside = (row.nextElementSibling ?? row.previousElementSibling)?.querySelector<HTMLElement>("td:last-child button");
+                              (beside ?? firstInput.current)?.focus();
                               setPairs(pairs.filter(({ key }) => key !== pair.key));
-                              firstInput.current?.focus();
+                              setRemoved(pair.sourceMailbox);
                             }}
                           >
                             <Trash2 aria-hidden />
@@ -259,12 +325,6 @@ export function StepScope() {
                     ))}
                   </tbody>
                 </table>
-                {pairs.length > MOST_FIELDS ? (
-                  <div className="mt-2 text-sm text-fg-muted">
-                    <p>The first {MOST_FIELDS} of {count(pairs.length, "pair")}. All are part of the migration.</p>
-                    {needsPasswords ? <p>The passwords of the others can only come from a CSV file.</p> : null}
-                  </div>
-                ) : null}
               </div>
             ) : null}
           </div>
