@@ -20,6 +20,8 @@ pub struct Settings {
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
     pub database: DatabaseSettings,
+    /// Without it `key_wrapper` names what is missing, as for an empty one.
+    #[serde(default)]
     pub secrets: SecretSettings,
     #[serde(default)]
     pub engine: EngineSettings,
@@ -46,17 +48,18 @@ pub struct DatabaseSettings {
     #[serde(default = "d::ten")]
     pub max_connections: u32,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
 pub enum SecretMode {
+    #[default]
     #[serde(alias = "localkey")]
     LocalKey,
     #[serde(alias = "azurekeyvault")]
     AzureKeyVault,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretSettings {
-    #[serde(default = "d::local")]
+    #[serde(default)]
     pub mode: SecretMode,
     /// `LocalKey`: base64 of exactly 32 bytes. `AzureKeyVault`: not used.
     pub master_key: Option<SecretString>,
@@ -171,9 +174,6 @@ mod d {
     }
     pub fn ten() -> u32 {
         10
-    }
-    pub fn local() -> super::SecretMode {
-        super::SecretMode::LocalKey
     }
 }
 

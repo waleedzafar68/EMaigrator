@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use emaigrator_connectors::{BaseUrls, Connectors};
 use emaigrator_core::Settings;
-use emaigrator_engine::{Engine, Store, StoreError, key_wrapper, smtp_mailer};
+use emaigrator_engine::{Engine, SecretError, Store, StoreError, key_wrapper, smtp_mailer};
 use emaigrator_server::AppState;
 
 #[derive(thiserror::Error, Debug)]
@@ -24,7 +24,10 @@ pub async fn build(settings: Settings, urls: BaseUrls) -> Result<AppState, Build
     let mailer = mailer.map_err(|error| BuildError::Settings(error.to_string()))?;
     let keys = key_wrapper(&settings.secrets)
         .await
-        .map_err(|error| BuildError::Secrets(error.to_string()))?;
+        .map_err(|error| match error {
+            SecretError::Config(text) => BuildError::Settings(text),
+            other => BuildError::Secrets(other.to_string()),
+        })?;
     let store = Store::connect(&settings.database, keys)
         .await
         .map_err(|error| match error {

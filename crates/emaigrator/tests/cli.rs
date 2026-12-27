@@ -576,6 +576,32 @@ fn ops_new_18_a_mistyped_key_file_is_refused() {
     assert_eq!(key_file(json.to_owned()).unwrap(), json);
 }
 
+/// The first start with `docker run` ends here, so the text says what to write down.
+#[test]
+fn a_missing_master_key_is_named_with_both_ways_to_set_a_key() {
+    let folder = std::env::temp_dir().join(format!("emaigrator-key-{}", Uuid::now_v7()));
+    fs::create_dir(&folder).unwrap();
+    let start = "listen = \"127.0.0.1:0\"\n[database]\nurl = \"postgres://127.0.0.1:1/none\"\n";
+    let empty = [("EMAIGRATOR_SECRETS__MASTER_KEY", "")];
+    for (case, secrets, variable) in [
+        ("no section", "", &[][..]),
+        ("an empty section", "[secrets]\n", &[]),
+        ("an empty variable", "", &empty),
+        ("the example file", "[secrets]\nmaster_key = \"\"\n", &[]),
+    ] {
+        fs::write(folder.join("settings.toml"), format!("{start}{secrets}")).unwrap();
+        let env = [&[("EMAIGRATOR_CONFIG", "settings.toml")], variable].concat();
+        let refused = program(&folder, &["serve"], &env).exits(7);
+        assert_eq!(
+            refused.err,
+            "ERROR: secrets.master_key: is missing; set it to the base64 of 32 random bytes, or \
+             set secrets.mode to AzureKeyVault and secrets.key_url to the address of a key\n",
+            "{case}"
+        );
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The program as it is shipped has the key service in it, and says which setting stops its start.
 #[test]
 fn a_wrong_key_address_stops_the_start_and_is_named() {

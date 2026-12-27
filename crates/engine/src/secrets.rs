@@ -156,7 +156,13 @@ pub async fn key_wrapper(settings: &SecretSettings) -> Result<Arc<dyn KeyWrapper
         ));
     }
     let master = settings.master_key.as_ref();
-    let master = master.ok_or_else(|| SecretError::Config(format!("{MASTER}: is missing")))?;
+    let master = master.filter(|key| !key.expose_secret().is_empty());
+    let master = master.ok_or_else(|| {
+        SecretError::Config(format!(
+            "{MASTER}: is missing; set it to the base64 of 32 random bytes, or set secrets.mode to \
+             AzureKeyVault and secrets.key_url to the address of a key"
+        ))
+    })?;
     let mut keys = vec![Key::parse(MASTER, master)?];
     for previous in &settings.previous_keys {
         keys.push(Key::parse(PREVIOUS, previous)?);
