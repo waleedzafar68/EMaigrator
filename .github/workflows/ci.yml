@@ -212,9 +212,9 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: shellcheck scripts/*.sh scripts/tests/*.sh
-      - run: IMAGE=emaigrator:dev sh scripts/tests/image.sh
       # In somebody's clone this file holds the only copy of the master key. No test may touch it.
       - run: echo untouched > deploy/.env
+      - run: IMAGE=emaigrator:dev sh scripts/tests/image.sh
       - run: sh scripts/tests/setup.sh
       - run: IMAGE=emaigrator:dev sh scripts/tests/compose.sh
       - run: test "$(cat deploy/.env)" = untouched

@@ -10,13 +10,20 @@ function Stop-Setup([int]$Code, [string]$Text) {
     exit $Code
 }
 
-$wrongDomain = $PSBoundParameters.ContainsKey('Domain') -and $Domain -notmatch '\A[A-Za-z0-9][A-Za-z0-9.-]*\z'
+# As in setup.sh: letters, digits, "-" and dots, and no address such as 192.0.2.7: Caddy gets no public certificate for it here.
+$label = '[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+$wrongDomain = $PSBoundParameters.ContainsKey('Domain') -and $Domain -cne 'localhost' -and
+    $Domain -cnotmatch "\A($label\.)+(?=[A-Za-z])$label\z"
 if ($args.Count -gt 0 -or $wrongDomain) {
     Stop-Setup 2 'Usage: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 [-Domain mail.example.com]'
 }
 
 $root = Split-Path $PSScriptRoot -Parent
 $path = Join-Path $root 'deploy/.env'
+$https = @()
+if ($Domain) {
+    $https = 'COMPOSE_PROFILES=https', "DOMAIN=$Domain", "WEB_ORIGIN=https://$Domain", 'TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16'
+}
 
 $random = [Security.Cryptography.RandomNumberGenerator]::Create()
 $key = New-Object byte[] 32
@@ -29,10 +36,7 @@ $lines = @(
     "POSTGRES_PASSWORD=$(-join ($password | ForEach-Object { $_.ToString('x2') }))"
     "SECRET_MASTER_KEY=$([Convert]::ToBase64String($key))"
     "EMAIGRATOR_VERSION=$version"
-)
-if ($Domain) {
-    $lines += 'COMPOSE_PROFILES=https', "DOMAIN=$Domain", "WEB_ORIGIN=https://$Domain", 'TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16'
-}
+) + $https
 # Without a byte order mark, or Compose misreads the first name.
 $bytes = (New-Object Text.UTF8Encoding $false).GetBytes(($lines -join "`n") + "`n")
 
@@ -48,8 +52,33 @@ try {
     }
 } catch {
     if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path -Force).Length -gt 0) {
-        Stop-Setup 1 'deploy/.env already exists and was not changed. Move it away first to make a new one.'
+        # A file that this user cannot read is not called old.
+        $old = $false
+        try { $old = -not (Select-String -LiteralPath $path -Pattern '^EMAIGRATOR_VERSION=' -CaseSensitive -Quiet) } catch { }
+        if ($old) {
+            Stop-Setup 1 'deploy/.env is from an older version. Move it away, keep it, and run this again.'
+        }
+        $text = @('deploy/.env already exists and was not changed. It holds the key and the password of this installation: with a new file the program cannot open its database.')
+        if ($Domain) {
+            $text += 'For an update, change EMAIGRATOR_VERSION in it. For https, add these lines to it:'
+            $text += $https
+        } else {
+            $text += 'For an update, change EMAIGRATOR_VERSION in it.'
+        }
+        $text += 'Move it away only for a new, empty installation, and keep it.'
+        Stop-Setup 1 ($text -join "`n")
     }
     Stop-Setup 1 "deploy/.env could not be written. Delete the file if it is empty. $($_.Exception.Message)"
 }
+
 'deploy/.env is written. Keep a copy of it somewhere else, because without the key stored passwords cannot be read.'
+if ($env:OS -eq 'Windows_NT') {
+    'Other accounts of this computer may be able to read deploy/.env: it has the rights of its folder.'
+}
+'Start:  docker compose -f deploy/docker-compose.yml up -d --wait'
+'Then:   docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or the reason why it does not start)'
+if ($Domain -ceq 'localhost') {
+    'The browser warns about https://localhost, because Caddy makes that certificate itself.'
+} elseif ($Domain) {
+    "https needs a DNS record of $Domain for this server and its ports 80 and 443 open. What Caddy says: docker compose -f deploy/docker-compose.yml logs caddy"
+}

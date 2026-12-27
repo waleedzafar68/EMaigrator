@@ -22,7 +22,13 @@ key=$(openssl rand -base64 32)
 account_password=$(openssl rand -hex 16)
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 # Ports 80 and 443 can be in use on this computer, and nobody else shall reach a test.
-echo 'services: { caddy: { ports: !override ["127.0.0.1::80", "127.0.0.1::443"] } }' >../ports.yml
+# "no": what is left of a run that was killed must not come back with Docker.
+cat >../ports.yml <<'YML'
+services:
+  postgres: { restart: "no" }
+  emaigrator: { restart: "no" }
+  caddy: { restart: "no", ports: !override ["127.0.0.1::80", "127.0.0.1::443"] }
+YML
 
 compose() { docker compose -f deploy/docker-compose.yml "$@"; }
 # For all that runs.
@@ -143,6 +149,31 @@ o20_images_are_pinned_and_match_ci() {
   if grep -nE 'postgres:[a-z0-9]' scripts/tests/image.sh; then echo "image.sh names a version of its own"; return 1; fi
 }
 
+the_stack_keeps_its_data_and_its_limits() {
+  settings WEB_BIND=127.0.0.2 TRUSTED_PROXIES=10.0.0.0/8
+  compose --profile https config --format json >../config.json
+  wrong=$(jq -r --arg project "$COMPOSE_PROJECT_NAME" '
+    def volumes: [.volumes[]? | [.type, .source, .target]];
+    .volumes as $volumes | .services | {
+      "volume of postgres": (.postgres | volumes == [["volume", "db", "/var/lib/postgresql/data"]]),
+      "volume of caddy": (.caddy | volumes == [["volume", "caddy", "/data"]]),
+      "names of the volumes": ($volumes | map_values(.name) == {db: "\($project)_db", caddy: "\($project)_caddy"}),
+      "read_only": (.emaigrator.read_only == true),
+      "cap_drop": (.emaigrator.cap_drop == ["ALL"]),
+      "security_opt": (.emaigrator.security_opt == ["no-new-privileges:true"]),
+      "stop_grace_period": (.emaigrator.stop_grace_period == "40s"),
+      "restart": ([.[].restart] == ["unless-stopped", "unless-stopped", "unless-stopped"]),
+      "logging": ([.[].logging | [.driver, .options["max-size"], .options["max-file"]]] | unique == [["json-file", "10m", "3"]]),
+      "caddy waits for emaigrator": (.caddy.depends_on.emaigrator.condition == "service_healthy"),
+      "emaigrator waits for postgres": (.emaigrator.depends_on.postgres.condition == "service_healthy"),
+      "TRUSTED_PROXIES": (.emaigrator.environment.EMAIGRATOR_TRUSTED_PROXIES == "10.0.0.0/8"),
+      "WEB_BIND": ([.emaigrator.ports[].host_ip] == ["127.0.0.2"]),
+      "health check of postgres, over TCP": (.postgres.healthcheck.test[0:4] == ["CMD", "pg_isready", "-h", "127.0.0.1"]),
+      "health check of emaigrator": (.emaigrator.healthcheck.test == ["CMD", "/emaigrator", "health"])
+    } | to_entries[] | select(.value | not).key' ../config.json)
+  [ -z "$wrong" ] || { echo "not as it must be: $wrong"; return 1; }
+}
+
 ops_new_19_any_character_works_in_the_password() {
   up
   answer=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "http://localhost:$port/health")
@@ -221,6 +252,7 @@ run_tests \
   ops_new_11_app_port_stays_local_beside_the_proxy \
   ops_new_20_any_setting_reaches_the_container \
   o20_images_are_pinned_and_match_ci \
+  the_stack_keeps_its_data_and_its_limits \
   ops_new_19_any_character_works_in_the_password \
   g83_sign_in_lasts_on_http_localhost_and_on_https \
   f11_https_profile_serves_the_app_and_live_events \

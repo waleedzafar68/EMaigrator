@@ -4,19 +4,54 @@
 # Usage: sh scripts/setup.sh [--domain mail.example.com]
 set -eu
 umask 077
+# In every language only the letters of a host name count as letters.
+export LC_ALL=C
 
 usage() {
   echo "Usage: sh scripts/setup.sh [--domain mail.example.com]" >&2
   exit 2
 }
 
+# For a file that is there. It never changes and never moves it.
+refuse() {
+  version_line=0
+  grep -q '^EMAIGRATOR_VERSION=' deploy/.env 2>/dev/null || version_line=$?
+  # 1: no such line. 2: this user cannot read the file, so nobody knows.
+  if [ "$version_line" -eq 1 ]; then
+    echo "deploy/.env is from an older version. Move it away, keep it, and run this again." >&2
+    exit 1
+  fi
+  echo "deploy/.env already exists and was not changed. It holds the key and the password of this installation: with a new file the program cannot open its database." >&2
+  if [ -z "$https" ]; then
+    echo "For an update, change EMAIGRATOR_VERSION in it." >&2
+  else
+    printf '%s\n' "For an update, change EMAIGRATOR_VERSION in it. For https, add these lines to it:" "$https" >&2
+  fi
+  echo "Move it away only for a new, empty installation, and keep it." >&2
+  exit 1
+}
+
 domain=
 if [ $# -gt 0 ]; then
   { [ $# -eq 2 ] && [ "$1" = --domain ]; } || usage
   domain=$2
-  case $domain in '' | [!A-Za-z0-9]* | *[!A-Za-z0-9.-]*) usage ;; esac
+  case $domain in
+    localhost) ;;
+    *[!A-Za-z0-9.-]* | [.-]* | *[.-] | *..* | *.-* | *-.*) usage ;;
+    # No address such as 192.0.2.7: Caddy gets no public certificate for it here.
+    *.*) case ${domain##*.} in [!A-Za-z]*) usage ;; esac ;;
+    *) usage ;;
+  esac
 fi
+# With it, "cd" can go into another project.
+unset CDPATH
 cd "$(dirname "$0")/.."
+
+https=
+[ -z "$domain" ] || https="COMPOSE_PROFILES=https
+DOMAIN=$domain
+WEB_ORIGIN=https://$domain
+TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16"
 
 key=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
 password=$(od -An -v -N32 -tx1 /dev/urandom | tr -d ' \n')
@@ -27,19 +62,24 @@ if [ ${#key} -ne 44 ] || [ ${#password} -ne 64 ] || [ -z "$version" ]; then
   exit 1
 fi
 
-write() {
-  printf '%s\n' "POSTGRES_PASSWORD=$password" "SECRET_MASTER_KEY=$key" "EMAIGRATOR_VERSION=$version"
-  [ -z "$domain" ] || printf '%s\n' COMPOSE_PROFILES=https "DOMAIN=$domain" "WEB_ORIGIN=https://$domain" \
-    TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16
-}
-
-# "set -C": a file that is there stays as it is. In a shell of its own, where it ends again.
-if ! (set -C; write > deploy/.env) 2>/dev/null; then
-  if [ -s deploy/.env ]; then
-    echo "deploy/.env already exists and was not changed. Move it away first to make a new one." >&2
-  else
-    echo "deploy/.env could not be written. Is the disk full, or the folder not yours? Delete the file if it is empty." >&2
-  fi
+# "set -C": a file that is there stays as it is. "exec": else the shell of macOS prints the secrets when the disk is full.
+if ! (
+  set -C
+  exec > deploy/.env &&
+    printf '%s\n' "POSTGRES_PASSWORD=$password" "SECRET_MASTER_KEY=$key" "EMAIGRATOR_VERSION=$version" ${https:+"$https"}
+) 2>/dev/null; then
+  if [ -s deploy/.env ]; then refuse; fi
+  echo "deploy/.env could not be written. Is the disk full, or the folder not yours? Delete the file if it is empty." >&2
   exit 1
 fi
-echo "deploy/.env is written. Keep a copy of it somewhere else, because without the key stored passwords cannot be read."
+
+cat <<'TEXT'
+deploy/.env is written. Keep a copy of it somewhere else, because without the key stored passwords cannot be read.
+Start:  docker compose -f deploy/docker-compose.yml up -d --wait
+Then:   docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or the reason why it does not start)
+TEXT
+case $domain in
+  '') ;;
+  localhost) echo "The browser warns about https://localhost, because Caddy makes that certificate itself." ;;
+  *) echo "https needs a DNS record of $domain for this server and its ports 80 and 443 open. What Caddy says: docker compose -f deploy/docker-compose.yml logs caddy" ;;
+esac

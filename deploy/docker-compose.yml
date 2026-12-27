@@ -1,9 +1,14 @@
 # EMaigrator and its database, and Caddy for https. Run scripts/setup first: it writes deploy/.env.
 name: ${COMPOSE_PROJECT_NAME:-emaigrator}
+x-logging: &logging   # without a limit, the log can fill the disk
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+
 services:
   postgres:
     image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: emaigrator
       POSTGRES_DB: emaigrator
@@ -18,6 +23,7 @@ services:
   emaigrator:
     image: ${EMAIGRATOR_IMAGE:-waleedzafar68/emaigrator}:${EMAIGRATOR_VERSION:?set by scripts/setup}
     restart: unless-stopped
+    logging: *logging
     command: ["serve"]                 # runs migrations under a lock, then starts
     depends_on:
       postgres: { condition: service_healthy }
@@ -40,10 +46,11 @@ services:
       timeout: 5s
       retries: 12
 
-  caddy:                               # docker compose --profile https up -d
+  caddy:                               # scripts/setup --domain switches it on
     profiles: [https]
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    logging: *logging
     command: ["caddy", "reverse-proxy", "--from", "${DOMAIN:-localhost}", "--to", "emaigrator:8080"]
     ports: ["80:80", "443:443"]
     volumes: [caddy:/data]
