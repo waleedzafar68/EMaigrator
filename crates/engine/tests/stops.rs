@@ -191,12 +191,12 @@ async fn the_time_that_a_server_names_is_respected_and_shown() {
             .await;
             let wait = until_when().await.unwrap() - asked;
             assert!(
-                (2_000..=6_000).contains(&wait.whole_milliseconds()),
+                (2_000..=4_100).contains(&wait.whole_milliseconds()),
                 "{wait}"
             );
         }
         let second = writes(2).await;
-        assert!(second - first >= ms(2_000), "{:?}", second - first);
+        assert!(second - first >= ms(3_000), "{:?}", second - first);
         assert_eq!(finished(&db, job).await, JobStatus::Completed);
         assert_eq!(until_when().await, None);
         stop.cancel();
