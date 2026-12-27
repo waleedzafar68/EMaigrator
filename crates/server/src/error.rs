@@ -407,6 +407,10 @@ mod tests {
         assert!(!text.windows(7).any(|part| part == b"hunter2"));
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("hunter2"), "{log}");
+        assert_eq!(
+            log.contains("a request failed: secret store"),
+            path == "/store"
+        );
         // The caller is asked to report the trace id, so there is something to find.
         let trace = parts.headers["x-trace-id"].to_str().unwrap();
         let errors = log.lines().filter(|line| line.contains("ERROR"));
@@ -618,5 +622,6 @@ mod tests {
         assert!(secret.message.contains("key service"));
         let secret = ApiError::from(StoreError::Secret(SecretError::Unavailable));
         assert!(secret.message.contains("key service"));
+        assert!(secret.message.contains("nothing was saved"));
     }
 }

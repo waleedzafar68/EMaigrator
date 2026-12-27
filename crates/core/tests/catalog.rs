@@ -117,6 +117,22 @@ fn f3_every_rule_says_what_happened_and_what_to_do() {
     }
 }
 
+/// The same code for a vault that is away and for a setting that was changed.
+#[test]
+fn a_missing_key_names_the_settings_and_the_vault() {
+    let rule = rule("engine:key-service").unwrap();
+    for text in [
+        "master key",
+        "secrets.mode",
+        "secrets.previous_keys",
+        "Azure Key Vault",
+        "log",
+    ] {
+        assert!(rule.suggestion.contains(text), "{text}");
+    }
+    assert_eq!(rule.help, Some("/docs/security/credentials/"));
+}
+
 #[test]
 fn o16_published_imap_and_gmail_codes_reach_a_rule() {
     // (the word the server sends, our code, the public code). 04.2 and 09.1 make the first step.

@@ -94,6 +94,7 @@ fn engine_ended(error: io::Error) -> Failure {
 /// Migrates under the lock. Returns the setup link when no user exists.
 pub async fn prepare(state: &AppState) -> Result<Option<String>, StoreError> {
     state.store.migrate().await?;
+    state.store.look_for_other_keys().await?;
     let code = state.store.setup_code().await?;
     let page = format!("{}/register#setup=", state.settings.public_url);
     Ok(code.map(|code| page + code.expose_secret()))

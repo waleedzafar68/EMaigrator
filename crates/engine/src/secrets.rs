@@ -1,7 +1,7 @@
 //! Secrets at rest: envelope version 1 (CONTRACTS section 7) and the rows of `credentials`.
 //! No text here carries a key or a secret, and no key type has `Debug`.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -35,6 +35,8 @@ pub(crate) const KEY_SERVICE: &str = "engine:key-service";
 pub enum SecretError {
     #[error("{0}")]
     Config(String),
+    /// The envelope is damaged. A job that meets it ends, and an ended job loses its passwords: never
+    /// for a state that a person can put right.
     #[error("cannot open the envelope")]
     Broken,
     #[error("key service unavailable")]
@@ -48,6 +50,11 @@ pub trait KeyWrapper: Send + Sync {
     /// A service on the network. `Store::ready` does not ask it.
     fn is_remote(&self) -> bool {
         false
+    }
+    /// Without a question to a service. `Config`: a changed setting is the reason, and an envelope
+    /// with this key id opens again when the setting is back.
+    fn knows(&self, _key_id: &str) -> Result<(), SecretError> {
+        Ok(())
     }
     async fn wrap(&self, data_key: &[u8; 32]) -> Result<Vec<u8>, SecretError>;
     async fn unwrap(
@@ -113,13 +120,56 @@ impl Key {
     }
 }
 
+/// For a program that only reads: it asks for no key, and nothing is sealed or opened with it.
+pub struct NoKey;
+
+#[async_trait]
+impl KeyWrapper for NoKey {
+    fn key_id(&self) -> &'static str {
+        "none"
+    }
+    /// So `Store::ready` does not try it.
+    fn is_remote(&self) -> bool {
+        true
+    }
+    async fn wrap(&self, _: &[u8; 32]) -> Result<Vec<u8>, SecretError> {
+        Err(SecretError::Unavailable)
+    }
+    async fn unwrap(&self, _: &str, _: &[u8]) -> Result<Zeroizing<[u8; 32]>, SecretError> {
+        Err(SecretError::Unavailable)
+    }
+}
+
 /// The master key, then the older keys that may still open envelopes.
 struct LocalKey(Vec<Key>);
+
+impl LocalKey {
+    fn find(&self, key_id: &str) -> Result<&Key, SecretError> {
+        let key = self.0.iter().find(|key| key.id == key_id);
+        key.ok_or_else(|| {
+            // The length of a version in Azure Key Vault.
+            SecretError::Config(if key_id.len() == 32 {
+                "secrets.mode: the stored passwords were locked by a key in Azure Key Vault, set it back \
+                 to AzureKeyVault"
+                    .to_owned()
+            } else {
+                format!(
+                    "{MASTER}: the stored passwords were locked with another key, put the old key back or \
+                     add it to {PREVIOUS}"
+                )
+            })
+        })
+    }
+}
 
 #[async_trait]
 impl KeyWrapper for LocalKey {
     fn key_id(&self) -> &str {
         &self.0[0].id
+    }
+
+    fn knows(&self, key_id: &str) -> Result<(), SecretError> {
+        self.find(key_id).map(drop)
     }
 
     /// Nonce, then the sealed data key. The key id is the associated data.
@@ -135,8 +185,7 @@ impl KeyWrapper for LocalKey {
         key_id: &str,
         wrapped: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, SecretError> {
-        let key = self.0.iter().find(|key| key.id == key_id);
-        let key = key.ok_or(SecretError::Broken)?;
+        let key = self.find(key_id)?;
         let (nonce, sealed) = wrapped.split_first_chunk().ok_or(SecretError::Broken)?;
         let data_key = decrypt(&key.bytes, *nonce, sealed, key_id.as_bytes())?;
         <[u8; 32]>::try_from(data_key.as_slice())
@@ -182,10 +231,10 @@ async fn vault(settings: &SecretSettings) -> Result<Arc<dyn KeyWrapper>, SecretE
     let key_url = settings.key_url.as_deref();
     let key_url =
         key_url.ok_or_else(|| SecretError::Config("secrets.key_url: is missing".into()))?;
-    let (name, credential) = credential(|name| std::env::var(name).ok())?;
-    tracing::info!("the sign-in at Azure Key Vault: {name}");
+    let sign_in = credential(|name| std::env::var(name).ok(), None)?;
+    tracing::info!("the sign-in at Azure Key Vault: {}", sign_in.name);
     // In a box: the futures of the client are large, and every command would carry them.
-    let vault = Box::pin(KeyVault::connect(key_url, credential, None)).await?;
+    let vault = Box::pin(KeyVault::connect(key_url, sign_in, None)).await?;
     Ok(Arc::new(vault))
 }
 
@@ -447,6 +496,23 @@ pub fn takes_new_secret(job: &Job) -> Result<(), StoreError> {
 }
 
 impl Store {
+    /// One line in the log when stored passwords were locked with a key that these settings do not have.
+    /// Their jobs only wait, so nobody would look for the reason.
+    pub async fn look_for_other_keys(&self) -> Result<(), StoreError> {
+        let rows = sqlx::query_file!("src/sql/key_ids.sql");
+        let mut locked = BTreeMap::new();
+        for row in rows.fetch_all(self.pool()).await? {
+            let known = self.keys.knows(&String::from_utf8_lossy(&row.id));
+            if let Err(SecretError::Config(setting)) = known {
+                *locked.entry(setting).or_insert(0) += row.passwords;
+            }
+        }
+        for (setting, passwords) in locked {
+            tracing::warn!("{passwords} stored passwords do not open: {setting}");
+        }
+        Ok(())
+    }
+
     /// Empty: a run may start. `start_preflight`, `approve`, `rerun` and `reconcile` answer
     /// `CONNECTION_NOT_TESTED` when it is not (R-36).
     pub async fn missing_secrets(

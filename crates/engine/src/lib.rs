@@ -37,7 +37,7 @@ pub use retention::sweep;
 pub use runner::{Engine, sql_state};
 #[doc(hidden)]
 pub use runner::{LeaseGuard, Rate, Timing, elapsed};
-pub use secrets::{KeyWrapper, MissingSecret, SecretError, key_wrapper, open, seal};
+pub use secrets::{KeyWrapper, MissingSecret, NoKey, SecretError, key_wrapper, open, seal};
 pub use store::{Page, Store, StoreError};
 pub use view::{ConnectionInfo, JobView};
 

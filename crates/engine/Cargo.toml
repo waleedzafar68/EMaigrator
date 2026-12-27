@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 # `secrets.mode = "AzureKeyVault"`.
-key-vault = ["dep:azure_core", "dep:azure_identity", "dep:azure_security_keyvault_keys"]
+key-vault = ["dep:azure_core", "dep:azure_identity", "dep:azure_security_keyvault_keys", "dep:reqwest"]
 
 [dependencies]
 emaigrator-connectors.workspace = true
@@ -28,6 +28,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 getrandom = "0.4.4"
 lettre = { version = "0.11.26", default-features = false, features = ["aws-lc-rs", "builder", "hostname", "rustls-platform-verifier", "smtp-transport", "tokio1", "tokio1-rustls"] }
 metrics = "0.25.1"
+reqwest = { workspace = true, optional = true }
 secrecy = "0.10.3"
 serde = "1"
 sha2 = "0.11.3"

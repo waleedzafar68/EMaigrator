@@ -6,11 +6,11 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use common::{
-    Db, Log, account, approved, awaiting, credential, db, graph, imap, ready, scope, snapshot,
-    tested,
+    Db, Log, account, approved, awaiting, credential, db, graph, imap, ready, scope, settings,
+    snapshot, tested,
 };
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
@@ -23,7 +23,7 @@ use emaigrator_core::{
     resolve_destinations,
 };
 use emaigrator_engine::{
-    Job, LEASE, NewConnection, Resolution, StoreError, check_answers,
+    Job, LEASE, NewConnection, NoKey, Resolution, Store, StoreError, check_answers,
     control::{self, End, Ended},
     ledger::{self, NewRow, Outcome},
     queue::{self, Leased, Wish},
@@ -1724,6 +1724,10 @@ async fn a_password_of_a_pair_stays_with_its_server() {
     let mut form = scope(&[A, B]);
     let before = snapshot(&db).await;
     let refused = store.set_scope(me, job, form.clone()).await;
+    not_ready(refused, "VALIDATION_FAILED");
+    // Before a key service is asked for each of the passwords.
+    let nobody = Store::connect(&settings(&db.pool), Arc::new(NoKey)).await;
+    let refused = nobody.unwrap().set_scope(me, job, form.clone()).await;
     not_ready(refused, "VALIDATION_FAILED");
     form.typed_for = None;
     let refused = store.set_scope(me, job, form.clone()).await;

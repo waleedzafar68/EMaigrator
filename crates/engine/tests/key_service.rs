@@ -17,9 +17,10 @@ use std::{
 
 use async_trait::async_trait;
 use common::{
-    Db, FAST, Fake, TEST_KEY, account, approved, db, engine_on, finished, imap, keys, msg, ready,
-    scope, settings, snapshot,
+    Db, FAST, Fake, Log, PlainKey, TEST_KEY, account, approved, db, engine_on, finished, imap,
+    keys, msg, ready, run_to_end, scope, settings, snapshot,
 };
+use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{EngineSettings, ErrorCode, JobStatus, Mode, Side};
 use emaigrator_engine::{KeyWrapper, SecretError, Store, StoreError, secrets::credential_for};
 use secrecy::ExposeSecret;
@@ -35,6 +36,8 @@ use zeroize::Zeroizing;
 const A: (&str, &str) = ("a@old.example.com", "x@new.example.com");
 const B: (&str, &str) = ("b@old.example.com", "y@new.example.com");
 const INBOX: &[&str] = &["Inbox"];
+/// The base64 of 32 bytes `42`.
+const OTHER_KEY: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
 
 /// The local key behind a network.
 struct Service {
@@ -99,10 +102,29 @@ impl KeyWrapper for Service {
     }
 }
 
+/// The key ids of Azure Key Vault have 32 characters.
+struct Vault;
+
+#[async_trait]
+impl KeyWrapper for Vault {
+    fn key_id(&self) -> &'static str {
+        "0123456789abcdef0123456789abcdef"
+    }
+    async fn wrap(&self, data_key: &[u8; 32]) -> Result<Vec<u8>, SecretError> {
+        PlainKey.wrap(data_key).await
+    }
+    async fn unwrap(&self, id: &str, wrapped: &[u8]) -> Result<Zeroizing<[u8; 32]>, SecretError> {
+        PlainKey.unwrap(id, wrapped).await
+    }
+}
+
 /// Another process on the same database, with this key service.
 async fn store_with(db: &Db, service: &Arc<Service>) -> Store {
-    let store = Store::connect(&settings(&db.pool), service.clone()).await;
-    store.unwrap()
+    store_on(db, service.clone()).await
+}
+
+async fn store_on(db: &Db, keys: Arc<dyn KeyWrapper>) -> Store {
+    Store::connect(&settings(&db.pool), keys).await.unwrap()
 }
 
 async fn set(db: &Db, job: Uuid, columns: &str) {
@@ -203,6 +225,29 @@ async fn a_job_that_started_during_the_wait_takes_no_password() {
 }
 
 #[tokio::test]
+async fn a_server_that_changed_during_the_wait_gets_no_password_of_the_one_before() {
+    let db = db().await;
+    let job = ready(&db, &[A, B]).await;
+    let service = Service::new(0, Duration::ZERO).await;
+    let (slow, me) = (store_with(&db, &service).await, db.me);
+    let late = tokio::spawn(async move { slow.set_scope(me, job, scope(&[A, B])).await.map(drop) });
+    until_called(&service, 1).await;
+    let mut other = imap(A.0);
+    if let ConnectionSpec::Imap { host, .. } = &mut other.spec {
+        *host = "imap.other.example.com".into();
+    }
+    db.store.set_connection(me, job, other).await.unwrap();
+    let before = snapshot(&db).await;
+    service.gate.add_permits(1);
+    let late = late.await.unwrap();
+    assert!(
+        matches!(late, Err(StoreError::NotReady("VALIDATION_FAILED"))),
+        "{late:?}"
+    );
+    assert_eq!(snapshot(&db).await, before);
+}
+
+#[tokio::test]
 async fn a_refused_request_does_not_ask_the_key_service() {
     let db = db().await;
     let job = ready(&db, &[A, B]).await;
@@ -256,7 +301,7 @@ async fn a_thousand_passwords_are_sealed_a_few_at_once_and_stay_with_their_mailb
     println!("{PAIRS} pairs, 20 ms for a call: {:?}", since.elapsed());
     assert_eq!(service.calls(), PAIRS - 1);
     let peak = service.peak.load(Ordering::SeqCst);
-    assert!((2..=8).contains(&peak), "{peak}");
+    assert_eq!(peak, 8);
 
     let source = imap(A.0);
     let connection = (&source.spec, source.auth);
@@ -282,9 +327,14 @@ async fn a_test_of_a_connection_says_that_the_key_service_failed() {
         let (db, fake) = (db().await, Fake::new());
         let job = ready(&db, &[A]).await;
         let before = snapshot(&db).await;
-        let store = store_with(&db, &Service::failing(fault).await).await;
+        let store = store_with(&db, &Service::failing(fault.clone()).await).await;
         let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+        let log = Log::default();
+        let guard = log.catch();
         let probe = engine.test_connection(db.me, job, Side::From).await;
+        drop(guard);
+        let line = format!("WARN emaigrator_engine::runner: a connection is not tested: {fault}");
+        assert!(log.text().contains(&line), "{}", log.text());
         let code = ErrorCode::new("engine:key-service");
         assert_eq!(probe.unwrap().unwrap_err(), code);
         // The last test of this connection still counts.
@@ -319,6 +369,128 @@ async fn a_day_without_the_key_service_ends_with_its_own_code() {
     }
 }
 
+async fn count(db: &Db, query: &str) -> i64 {
+    let count = sqlx::query_scalar(AssertSqlSafe(query.to_owned()));
+    count.fetch_one(&db.pool).await.unwrap()
+}
+
+/// Works on the job with these keys until the mailbox has waited twice. Returns the log.
+async fn waits_twice(db: &Db, fake: &Arc<Fake>, job: Uuid, keys: Arc<dyn KeyWrapper>) -> String {
+    let (log, stop) = (Log::default(), CancellationToken::new());
+    let guard = log.catch();
+    let store = store_on(db, keys).await;
+    let engine = engine_on(&store, fake, EngineSettings::default(), FAST);
+    let run = tokio::spawn(engine.run(stop.clone()));
+    let waited = async {
+        while count(
+            db,
+            "select max(attempt)::bigint from work where kind = 'mailbox'",
+        )
+        .await
+            < 3
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = timeout(Duration::from_secs(10), waited).await;
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    drop(guard);
+    let status = db.store.job(db.me, job).await.unwrap().status;
+    assert!(waited.is_ok(), "the job is {status:?}");
+    assert_eq!(status, JobStatus::Running);
+    assert_eq!(count(db, "select count(*) from credentials").await, 2);
+    log.text()
+}
+
+/// The master key or the mode was changed, or its line got lost. Both can be put back, and a password
+/// that was deleted cannot.
+#[tokio::test]
+async fn a_start_with_another_key_ends_no_job() {
+    let local = || keys(TEST_KEY, &[]);
+    // What the mode AzureKeyVault says about the envelope of a local key.
+    let vault = Service::failing(SecretError::Config("secrets.mode: locked".into()));
+    let vault_before: Arc<dyn KeyWrapper> = Arc::new(Vault);
+    let vault_now: Arc<dyn KeyWrapper> = vault.await;
+    let cases = [
+        (
+            local().await,
+            keys(OTHER_KEY, &[]).await,
+            "secrets.master_key: ",
+        ),
+        (vault_before, local().await, "secrets.mode: "),
+        (local().await, vault_now, "secrets.mode: "),
+    ];
+    for (old, new, setting) in cases {
+        let (mut db, fake) = (db().await, Fake::new());
+        db.store = store_on(&db, old).await;
+        fake.put(A.0, INBOX, vec![msg(1)]);
+        let job = approved(&db, &[A]).await;
+        // As usual: the passwords go when the job ends.
+        set(&db, job, "keep_secrets_until = null").await;
+        let log = waits_twice(&db, &fake, job, new).await;
+        let waits = log.lines().filter(|line| line.contains(" WARN "));
+        let named = waits.filter(|line| line.contains(setting)).count();
+        assert!(named >= 2, "{setting}: {log}");
+        assert_eq!(fake.sign_ins(), []);
+
+        assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+    }
+}
+
+#[tokio::test]
+async fn stored_passwords_that_no_key_fits_are_named_at_once() {
+    let log_of = async |db: &Db, keys| {
+        let store = store_on(db, keys).await;
+        let log = Log::default();
+        let guard = log.catch();
+        store.look_for_other_keys().await.unwrap();
+        drop(guard);
+        let text = log.text();
+        let warnings = text.lines().filter(|line| line.contains(" WARN "));
+        warnings.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let db = db().await;
+    ready(&db, &[A, B]).await;
+    let nothing: [&str; 0] = [];
+    assert_eq!(log_of(&db, keys(TEST_KEY, &[]).await).await, nothing);
+    let rotated = keys(OTHER_KEY, &[TEST_KEY]).await;
+    assert_eq!(log_of(&db, rotated).await, nothing);
+    let [line] = &log_of(&db, keys(OTHER_KEY, &[]).await).await[..] else {
+        unreachable!("not one line");
+    };
+    let text = "3 stored passwords do not open: secrets.master_key: ";
+    assert!(line.contains(text), "{line}");
+
+    // A damaged row stops no start.
+    let damaged = "update credentials set sealed = case side when 'from' then '\\x' else '\\x01ff'::bytea end";
+    sqlx::query(damaged).execute(&db.pool).await.unwrap();
+    log_of(&db, keys(TEST_KEY, &[]).await).await;
+}
+
+#[tokio::test]
+async fn who_has_lost_the_key_cancels_and_types_the_passwords_again() {
+    let (mut db, fake) = (db().await, Fake::new());
+    fake.put(A.0, INBOX, vec![msg(1)]);
+    let job = approved(&db, &[A]).await;
+    set(&db, job, "keep_secrets_until = null").await;
+    let new = keys(OTHER_KEY, &[]).await;
+    waits_twice(&db, &fake, job, new.clone()).await;
+    db.store = store_on(&db, new).await;
+    db.store.cancel(db.me, job).await.unwrap();
+    assert_eq!(finished(&db, job).await, JobStatus::Cancelled);
+    let missing = db.store.missing_secrets(db.me, job).await.unwrap();
+    assert_eq!(missing.len(), 2);
+    for missing in missing {
+        let renewed = db
+            .store
+            .renew_secret(db.me, job, missing.side, None, "new".into());
+        renewed.await.unwrap();
+    }
+    db.store.rerun(db.me, job).await.unwrap();
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+}
+
 #[tokio::test]
 async fn a_health_check_does_not_ask_the_key_service() {
     let db = db().await;
@@ -326,4 +498,12 @@ async fn a_health_check_does_not_ask_the_key_service() {
     let store = store_with(&db, &service).await;
     store.ready().await.unwrap();
     assert_eq!(service.calls(), 0);
+    // The rest of the check stays.
+    let failed = "update _sqlx_migrations set success = false";
+    sqlx::query(failed).execute(&db.pool).await.unwrap();
+    let ready = store.ready().await;
+    assert!(
+        matches!(ready, Err(StoreError::NotReady("SCHEMA_OUT_OF_DATE"))),
+        "{ready:?}"
+    );
 }

@@ -13,8 +13,8 @@ pub mod status;
 use std::path::PathBuf;
 
 use emaigrator_connectors::BaseUrls;
-use emaigrator_core::{Access, Settings};
-use emaigrator_engine::{Job, Store, StoreError};
+use emaigrator_core::{Access, ErrorCode, Settings};
+use emaigrator_engine::{Job, SecretError, Store, StoreError};
 use emaigrator_server::AppState;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::{
     build::{self, BuildError, build},
     cli::{Command, ConnectCommand, Exit, Failure, MigrationCommand, Options},
-    output::{Console, Numbers},
+    output::{Console, Numbers, explained},
     settings,
     telemetry::{self, Telemetry},
 };
@@ -113,11 +113,15 @@ impl Context<'_, '_> {
     }
 
     /// For the commands that only read.
-    async fn current(&self, settings: Settings) -> Result<(AppState, Access), Failure> {
-        let app = self.build(settings).await?;
-        unless(&self.stop, async { Ok(app.store.ready().await?) }).await?;
-        let access = self.tenant(&app.store).await?;
-        Ok((app, access))
+    async fn current(&self, settings: &Settings) -> Result<(Store, Access), Failure> {
+        let opened = async {
+            let store = build::reader(settings).await?;
+            store.ready().await?;
+            Ok(store)
+        };
+        let store = unless(&self.stop, opened).await?;
+        let access = self.tenant(&store).await?;
+        Ok((store, access))
     }
 
     async fn tenant(&self, store: &Store) -> Result<Access, Failure> {
@@ -176,6 +180,13 @@ impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Database(error) => Self::new(Exit::Connection, build::database(&error)),
+            // As the test of a connection says it.
+            StoreError::Secret(SecretError::Unavailable) => {
+                let code = ErrorCode::new("engine:key-service");
+                Self::new(Exit::Connection, explained(&code))
+            }
+            // Names its setting itself.
+            StoreError::Secret(SecretError::Config(text)) => Self::config(text),
             StoreError::Secret(error) => Self::config(format!("secrets: {error}")),
             StoreError::InvalidState(status) => {
                 Self::config(format!("Not possible: the migration is {status:?}."))
@@ -201,6 +212,17 @@ mod tests {
     use sqlx::ConnectOptions;
 
     use super::{preflight::create, *};
+
+    #[test]
+    fn a_key_service_that_is_away_is_no_wrong_setting() {
+        let away = Failure::from(StoreError::Secret(SecretError::Unavailable));
+        assert_eq!(away.exit, Exit::Connection);
+        assert!(away.text.contains("Azure Key Vault"), "{}", away.text);
+        let named = SecretError::Config("secrets.key_url: refused".into());
+        let named = Failure::from(StoreError::Secret(named));
+        assert_eq!(named.exit, Exit::Config);
+        assert_eq!(named.text, "secrets.key_url: refused");
+    }
 
     /// The parts on a database of their own, and a new job.
     pub async fn app() -> (AppState, Access, Uuid) {

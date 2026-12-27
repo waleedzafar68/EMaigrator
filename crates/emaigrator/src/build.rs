@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use emaigrator_connectors::{BaseUrls, Connectors};
 use emaigrator_core::Settings;
-use emaigrator_engine::{Engine, SecretError, Store, StoreError, key_wrapper, smtp_mailer};
+use emaigrator_engine::{
+    Engine, KeyWrapper, NoKey, SecretError, Store, StoreError, key_wrapper, smtp_mailer,
+};
 use emaigrator_server::AppState;
 
 #[derive(thiserror::Error, Debug)]
@@ -28,17 +30,7 @@ pub async fn build(settings: Settings, urls: BaseUrls) -> Result<AppState, Build
             SecretError::Config(text) => BuildError::Settings(text),
             other => BuildError::Secrets(other.to_string()),
         })?;
-    let store = Store::connect(&settings.database, keys)
-        .await
-        .map_err(|error| match error {
-            // The text of `sqlx` repeats the value.
-            StoreError::Database(sqlx::Error::Configuration(_)) => BuildError::Settings(
-                "database.url: has a value that is not allowed, such as a wrong sslmode or port"
-                    .to_owned(),
-            ),
-            StoreError::Database(error) => BuildError::Database(database(&error)),
-            other => BuildError::Database(other.to_string()),
-        })?;
+    let store = connect(&settings, keys).await?;
     let connectors = connectors(&settings, urls)?;
     let engine = Engine::new(
         store.clone(),
@@ -53,6 +45,24 @@ pub async fn build(settings: Settings, urls: BaseUrls) -> Result<AppState, Build
         engine,
         mailer,
         settings: Arc::new(settings),
+    })
+}
+
+/// Only the database, for the commands that read: they need no key, and work while a key service is away.
+pub async fn reader(settings: &Settings) -> Result<Store, BuildError> {
+    connect(settings, Arc::new(NoKey)).await
+}
+
+async fn connect(settings: &Settings, keys: Arc<dyn KeyWrapper>) -> Result<Store, BuildError> {
+    let store = Store::connect(&settings.database, keys).await;
+    store.map_err(|error| match error {
+        // The text of `sqlx` repeats the value.
+        StoreError::Database(sqlx::Error::Configuration(_)) => BuildError::Settings(
+            "database.url: has a value that is not allowed, such as a wrong sslmode or port"
+                .to_owned(),
+        ),
+        StoreError::Database(error) => BuildError::Database(database(&error)),
+        other => BuildError::Database(other.to_string()),
     })
 }
 

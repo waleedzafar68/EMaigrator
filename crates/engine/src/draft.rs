@@ -90,6 +90,20 @@ async fn account_of(conn: &mut PgConnection, job: Uuid, side: Side) -> R<Account
     account.ok_or(REFUSED)
 }
 
+/// A form in an old tab holds passwords that were typed for the server before.
+async fn typed_here(conn: &mut PgConnection, job: Uuid, scope: &Scope) -> R<()> {
+    if scope.pairs.iter().all(|pair| pair.source_secret.is_none()) {
+        return Ok(());
+    }
+    let source = stored(conn, job, Side::From).await?;
+    let is_same = source.zip(scope.typed_for.as_ref()).is_some_and(
+        |((stored, method), (typed, typed_method))| {
+            keeps_secret((&stored, method), (typed, *typed_method))
+        },
+    );
+    is_same.then_some(()).ok_or(REFUSED)
+}
+
 /// The connection of one side, its secret, and the passwords of its pairs.
 async fn drop_side(conn: &mut PgConnection, job: Uuid, side: Side) -> R<()> {
     sqlx::query_file!("src/sql/drop_side.sql", job, column(side))
@@ -243,6 +257,7 @@ impl Store {
         // Sealed before the lock. `begin` looks at the state once more.
         let found = self.job(access, job).await?;
         allowed(&found, Action::Edit)?;
+        typed_here(&mut *self.pool().acquire().await?, job, &scope).await?;
         let sealed = scope.pairs.iter().map(|pair| async {
             match &pair.source_secret {
                 Some(secret) => seal_new(&*self.keys, found.tenant, secret).await.map(Some),
@@ -261,18 +276,7 @@ impl Store {
                 source_secret: None,
             });
         }
-        if scope.pairs.iter().any(|pair| pair.source_secret.is_some()) {
-            // A form in an old tab holds passwords that were typed for the server before.
-            let source = stored(&mut tx, job, Side::From).await?;
-            let same = source.zip(scope.typed_for).is_some_and(
-                |((stored, method), (typed, typed_method))| {
-                    keeps_secret((&stored, method), (&typed, typed_method))
-                },
-            );
-            if !same {
-                return Err(REFUSED);
-            }
-        }
+        typed_here(&mut tx, job, &scope).await?;
         sqlx::query_file!(
             "src/sql/set_scope.sql",
             job,

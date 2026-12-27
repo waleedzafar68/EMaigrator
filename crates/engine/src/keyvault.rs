@@ -10,8 +10,9 @@ use azure_core::{
     http::{ClientOptions, ExponentialRetryOptions, Response, RetryOptions, Transport, Url},
 };
 use azure_identity::{
-    ClientSecretCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
-    UserAssignedId, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
+    ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions,
+    ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId,
+    WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
 use azure_security_keyvault_keys::{
     KeyClient, KeyClientOptions, ResourceExt as _, ResourceId,
@@ -27,8 +28,18 @@ use crate::secrets::{KeyWrapper, SecretError, random};
 const LIMIT: Duration = Duration::from_secs(10);
 const RETRIES: u32 = 3;
 
+/// Who signs in.
+pub(crate) struct SignIn {
+    pub name: &'static str,
+    /// For a person whose sign-in fails. Names a variable only when it is set or has to be.
+    check: &'static str,
+    credential: Arc<dyn TokenCredential>,
+}
+
 pub(crate) struct KeyVault {
     client: KeyClient,
+    /// Of the sign-in.
+    check: &'static str,
     name: String,
     /// The key id. Pinned: a rotation at the vault counts from the next start.
     version: String,
@@ -58,9 +69,15 @@ fn parse(key_url: &str) -> Option<ResourceId> {
     is_plain.then_some(id)
 }
 
-/// `Broken` only when the vault itself says that it cannot use these bytes: the runner gives up a
-/// mailbox for it. The texts of the crates name the vault and the client, so none is passed on.
-fn failed(error: &azure_core::Error) -> SecretError {
+/// A code is a word of the service. Anything else can be a text of any length from anywhere.
+fn is_code(code: &str) -> bool {
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+    (1..=60).contains(&code.len()) && code.bytes().all(is_plain)
+}
+
+/// Never `Broken`: a proxy or a gateway can answer with any status, and the runner gives up a mailbox
+/// for `Broken`. The texts of the crates name the vault and the client, so none is passed on.
+fn failed(error: &azure_core::Error, check: &str) -> SecretError {
     let mut cause = error;
     let signs_in = matches!(error.kind(), ErrorKind::Credential);
     while matches!(cause.kind(), ErrorKind::Credential)
@@ -70,35 +87,70 @@ fn failed(error: &azure_core::Error) -> SecretError {
     }
     let status = cause.http_status().map(u16::from);
     let what = if signs_in { "sign-in" } else { "key vault" };
-    tracing::warn!(status, "the {what} of Azure failed: {}", cause.kind());
-    match (cause.kind(), status) {
-        (ErrorKind::Connection | ErrorKind::Io, _) | (_, Some(408 | 429 | 500..)) => {
-            SecretError::Unavailable
+    let reason = match cause.kind() {
+        ErrorKind::HttpResponse { error_code, .. } => {
+            let code = error_code.as_deref().filter(|code| is_code(code));
+            code.unwrap_or("an answer without a code").to_owned()
         }
-        _ if signs_in => refused(
-            "Azure refused the sign-in of this program, check the AZURE_ variables or the managed identity",
+        kind => kind.to_string(),
+    };
+    tracing::warn!(status, "the {what} of Azure failed: {reason}");
+    match (cause.kind(), status) {
+        // The last one: an answer of something else, such as a proxy.
+        (ErrorKind::Connection | ErrorKind::Io | ErrorKind::DataConversion, _)
+        | (_, Some(408 | 429 | 500..)) => SecretError::Unavailable,
+        _ if signs_in => refused(&format!(
+            "Azure refused the sign-in of this program, check {check}"
+        )),
+        // The client itself: the answer names a service of another domain, so it gets no token.
+        (ErrorKind::Other, _) => refused(
+            "this host is no key vault, use the address that Azure shows for the key, without a \
+             private name or an IP address",
         ),
-        // An answer of something else, such as a proxy.
-        (ErrorKind::DataConversion, _) => SecretError::Unavailable,
-        (_, Some(400)) => SecretError::Broken,
+        (_, Some(400)) => refused(
+            "the key vault cannot use this key or these bytes, use an RSA key of 2048 bits or more",
+        ),
+        (_, Some(401)) => refused(&format!(
+            "the key vault does not know the identity of this program. It must be of the tenant of the \
+             vault, check {check}"
+        )),
         (_, Some(404)) => refused("this key, or this version of it, is not there"),
         _ => refused(
             "the key vault refused the request. The sign-in needs the role Key Vault Crypto Service \
-             Encryption User, the network rules of the vault must let this program in, and the \
-             version of the key must be enabled and not expired",
+             Encryption User or the right to wrap and unwrap, the network rules of the vault must let \
+             this program in, and the version of the key must be enabled and not expired",
         ),
     }
 }
 
-async fn answer(
-    call: impl Future<Output = azure_core::Result<Response<KeyOperationResult>>>,
-) -> Result<KeyOperationResult, SecretError> {
-    let read = async { call.await?.into_model() };
-    let Ok(result) = tokio::time::timeout(LIMIT, read).await else {
-        tracing::warn!("Azure gave no answer within {LIMIT:?}");
-        return Err(SecretError::Unavailable);
-    };
-    result.map_err(|error| failed(&error))
+/// A client of our own, because the crates panic when theirs cannot be built, for example without the
+/// certificates of the system. `is_local`: the metadata address of a machine, which no proxy may see.
+fn http(is_local: bool) -> Result<reqwest::Client, SecretError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(LIMIT);
+    let client = if is_local { client.no_proxy() } else { client };
+    client.build().map_err(|_| {
+        SecretError::Config("secrets.mode: the HTTP client for Azure could not be set up".into())
+    })
+}
+
+/// Of the vault and of each sign-in. The one of a virtual machine keeps its own number of retries.
+/// `transport`: only tests set it.
+fn client_options(
+    is_local: bool,
+    transport: Option<Transport>,
+) -> Result<ClientOptions, SecretError> {
+    let own = || http(is_local).map(|client| Transport::new(Arc::new(client)));
+    let retry = RetryOptions::exponential(ExponentialRetryOptions {
+        max_retries: RETRIES,
+        ..Default::default()
+    });
+    Ok(ClientOptions {
+        retry,
+        transport: Some(transport.map_or_else(own, Ok)?),
+        ..Default::default()
+    })
 }
 
 fn parameters(value: &[u8]) -> KeyOperationParameters {
@@ -114,27 +166,21 @@ impl KeyVault {
     /// `transport`: only tests set it.
     pub(crate) async fn connect(
         key_url: &str,
-        credential: Arc<dyn TokenCredential>,
+        sign_in: SignIn,
         transport: Option<Transport>,
     ) -> Result<Self, SecretError> {
         let id = parse(key_url).ok_or_else(|| {
             refused("must be the address of a key, https://<vault>.vault.azure.net/keys/<name>")
         })?;
-        let retry = RetryOptions::exponential(ExponentialRetryOptions {
-            max_retries: RETRIES,
-            ..Default::default()
-        });
         let options = KeyClientOptions {
-            client_options: ClientOptions {
-                retry,
-                transport,
-                ..Default::default()
-            },
+            client_options: client_options(false, transport)?,
             ..Default::default()
         };
-        let client = KeyClient::new(&id.vault_url, credential, Some(options));
+        let check = sign_in.check;
+        let client = KeyClient::new(&id.vault_url, sign_in.credential, Some(options));
         let mut vault = Self {
-            client: client.map_err(|error| failed(&error))?,
+            client: client.map_err(|error| failed(&error, check))?,
+            check,
             name: id.name,
             version: String::new(),
         };
@@ -146,15 +192,28 @@ impl KeyVault {
             same.then_some(()).ok_or(SecretError::Broken)
         };
         proved.await.map_err(|error| match error {
-            SecretError::Unavailable => refused(
-                "the key vault or the sign-in at Azure gave no usable answer, check the network",
-            ),
+            SecretError::Unavailable => refused(&format!(
+                "the key vault or the sign-in at Azure gave no usable answer, check the address, the \
+                 network and {check}"
+            )),
             SecretError::Broken => refused(
-                "this key cannot wrap with RSA-OAEP-256, use an RSA key of 2048 bits or more",
+                "this host does not give a key back as a key vault does, check the address",
             ),
             named @ SecretError::Config(_) => named,
         })?;
         Ok(vault)
+    }
+
+    async fn answer(
+        &self,
+        call: impl Future<Output = azure_core::Result<Response<KeyOperationResult>>>,
+    ) -> Result<KeyOperationResult, SecretError> {
+        let read = async { call.await?.into_model() };
+        let Ok(result) = tokio::time::timeout(LIMIT, read).await else {
+            tracing::warn!("Azure gave no usable answer within {LIMIT:?}");
+            return Err(SecretError::Unavailable);
+        };
+        result.map_err(|error| failed(&error, self.check))
     }
 
     /// `None`: the newest version. The answer names the version that was used.
@@ -169,8 +228,10 @@ impl KeyVault {
             key_version,
             ..Default::default()
         };
-        let wrapped = answer(self.client.wrap_key(&self.name, content, Some(options))).await?;
+        let call = self.client.wrap_key(&self.name, content, Some(options));
+        let wrapped = self.answer(call).await?;
         let version = wrapped.resource_id().ok().and_then(|id| id.version);
+        let version = version.filter(|version| is_version(version));
         version.zip(wrapped.result).ok_or(SecretError::Unavailable)
     }
 }
@@ -183,6 +244,18 @@ impl KeyWrapper for KeyVault {
 
     fn is_remote(&self) -> bool {
         true
+    }
+
+    fn knows(&self, key_id: &str) -> Result<(), SecretError> {
+        match key_id.len() {
+            _ if is_version(key_id) => Ok(()),
+            // The length of the id of a local key.
+            16 => Err(SecretError::Config(
+                "secrets.mode: the stored passwords were locked by the local key, set it back to LocalKey"
+                    .into(),
+            )),
+            _ => Err(SecretError::Broken),
+        }
     }
 
     async fn wrap(&self, data_key: &[u8; 32]) -> Result<Vec<u8>, SecretError> {
@@ -199,55 +272,86 @@ impl KeyWrapper for KeyVault {
         key_id: &str,
         wrapped: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, SecretError> {
-        // The envelope of a local key. The vault is not asked.
-        if !is_version(key_id) {
-            return Err(SecretError::Broken);
-        }
+        self.knows(key_id)?;
         let content = parameters(wrapped).try_into();
         let content = content.map_err(|_| SecretError::Unavailable)?;
         let call = self.client.unwrap_key(&self.name, key_id, content, None);
-        let data_key = answer(call).await?.result.ok_or(SecretError::Unavailable)?;
-        let data_key = Zeroizing::new(data_key);
+        let answer = self.answer(call).await?;
+        let data_key = Zeroizing::new(answer.result.ok_or(SecretError::Unavailable)?);
         <[u8; 32]>::try_from(data_key.as_slice())
             .map(Zeroizing::new)
-            .map_err(|_| SecretError::Broken)
+            .map_err(|_| SecretError::Unavailable)
     }
 }
 
 /// Which way to sign in, from the environment. An empty value counts as not set.
+/// `transport`: only tests set it.
 pub(crate) fn credential(
     env: impl Fn(&str) -> Option<String>,
-) -> Result<(&'static str, Arc<dyn TokenCredential>), SecretError> {
+    transport: Option<Transport>,
+) -> Result<SignIn, SecretError> {
     const FILE: &str = "AZURE_FEDERATED_TOKEN_FILE";
     const SECRET: &str = "AZURE_CLIENT_SECRET";
     const TENANT: &str = "AZURE_TENANT_ID";
     const CLIENT: &str = "AZURE_CLIENT_ID";
     let get = |name| env(name).filter(|value| !value.is_empty());
     let need = |name| get(name).ok_or_else(|| SecretError::Config(format!("{name}: is missing")));
+    // The crate reads this one itself, and takes an empty one for an address.
+    let host = || match env("AZURE_AUTHORITY_HOST") {
+        Some(host) if !host.starts_with("https://") => Err(SecretError::Config(
+            "AZURE_AUTHORITY_HOST: must begin with https://, or not be set at all".into(),
+        )),
+        _ => Ok(()),
+    };
     // The error of the crate may hold the value.
-    let wrong = |names| move |_| SecretError::Config(format!("{names}: cannot be used"));
+    let wrong = |text: &'static str| move |_| SecretError::Config(text.into());
     if let Some(file) = get(FILE) {
+        host()?;
         let options = WorkloadIdentityCredentialOptions {
+            credential_options: ClientAssertionCredentialOptions {
+                client_options: client_options(false, transport)?,
+            },
             client_id: Some(need(CLIENT)?),
             tenant_id: Some(need(TENANT)?),
             token_file_path: Some(file.into()),
-            ..Default::default()
         };
         let made = WorkloadIdentityCredential::new(Some(options));
-        let made = made.map_err(wrong("AZURE_FEDERATED_TOKEN_FILE or AZURE_TENANT_ID"))?;
-        return Ok(("workload identity", made));
+        return Ok(SignIn {
+            name: "workload identity",
+            check: "AZURE_TENANT_ID, AZURE_CLIENT_ID and the file in AZURE_FEDERATED_TOKEN_FILE",
+            credential: made.map_err(wrong(
+                "AZURE_FEDERATED_TOKEN_FILE or AZURE_TENANT_ID: cannot be used",
+            ))?,
+        });
     }
     if let Some(secret) = get(SECRET) {
+        host()?;
         let (tenant, client) = (need(TENANT)?, need(CLIENT)?);
-        let made = ClientSecretCredential::new(&tenant, client, secret.into(), None);
-        return Ok(("client secret", made.map_err(wrong(TENANT))?));
+        let options = ClientSecretCredentialOptions {
+            client_options: client_options(false, transport)?,
+        };
+        let made = ClientSecretCredential::new(&tenant, client, secret.into(), Some(options));
+        return Ok(SignIn {
+            name: "client secret",
+            check: "AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET",
+            credential: made.map_err(wrong("AZURE_TENANT_ID: cannot be used"))?,
+        });
     }
     let options = ManagedIdentityCredentialOptions {
         user_assigned_id: get(CLIENT).map(UserAssignedId::ClientId),
-        ..Default::default()
+        client_options: client_options(true, transport)?,
     };
-    let made = ManagedIdentityCredential::new(Some(options)).map_err(wrong(CLIENT))?;
-    Ok(("managed identity", made))
+    let made = ManagedIdentityCredential::new(Some(options));
+    Ok(SignIn {
+        name: "managed identity",
+        check: "the managed identity of this machine. Outside Azure set AZURE_TENANT_ID, \
+                AZURE_CLIENT_ID and AZURE_CLIENT_SECRET",
+        // For example Azure Arc.
+        credential: made.map_err(wrong(
+            "secrets.mode: the managed identity of this kind of machine is not supported. Set \
+             AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET",
+        ))?,
+    })
 }
 
 #[cfg(test)]
@@ -281,6 +385,9 @@ mod tests {
     const SECOND: &str = "fedcba9876543210fedcba9876543210";
     const TOKEN: &str = "canary-token";
     const ROW: Uuid = Uuid::from_u128(7);
+    /// Its code has 61 characters.
+    const LONG: &str =
+        r#"{"error":{"code":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#;
 
     /// What the vault does with a request that is signed in.
     #[derive(Clone, Debug, Default)]
@@ -288,10 +395,10 @@ mod tests {
         #[default]
         Well,
         Answers(u16),
-        /// Another text in place of the answer.
-        Says(&'static str),
+        /// A status with a text of its own. 200: another text in place of the answer.
+        Says(u16, &'static str),
         Silent,
-        Unreachable,
+        Unreachable(ErrorKind),
     }
 
     #[derive(Debug, Default)]
@@ -329,7 +436,7 @@ mod tests {
         }
         async fn connect(self: &Arc<Self>, key_url: &str) -> Result<KeyVault, SecretError> {
             let transport = Transport::new(self.clone());
-            KeyVault::connect(key_url, Arc::new(SignIn(None)), Some(transport)).await
+            KeyVault::connect(key_url, sign_in(None), Some(transport)).await
         }
     }
 
@@ -370,14 +477,20 @@ mod tests {
                 Mood::Answers(status) => {
                     // The service names the vault and the caller in its texts.
                     let text = "Caller canary-client at test.vault.azure.net/keys/master";
-                    let body = format!(r#"{{"error":{{"code":"Refused","message":"{text}"}}}}"#);
+                    // The first one is the example of the documentation.
+                    let code = match status {
+                        400 => "BadArgument",
+                        403 => "Forbidden",
+                        _ => "KeyNotFound",
+                    };
+                    let body = format!(r#"{{"error":{{"code":"{code}","message":"{text}"}}}}"#);
                     return Ok(answer(status, body));
                 }
-                Mood::Says(text) => return Ok(answer(200, text.into())),
+                Mood::Says(status, text) => return Ok(answer(status, text.into())),
                 Mood::Silent => sleep(Duration::from_hours(1)).await,
-                Mood::Unreachable => {
+                Mood::Unreachable(kind) => {
                     let text = "no route to test.vault.azure.net";
-                    return Err(azure_core::Error::with_message(ErrorKind::Connection, text));
+                    return Err(azure_core::Error::with_message(kind, text));
                 }
             }
             let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
@@ -399,10 +512,18 @@ mod tests {
 
     /// Asks nobody. `Some`: the sign-in fails like this.
     #[derive(Debug)]
-    struct SignIn(Option<ErrorKind>);
+    struct Token(Option<ErrorKind>);
+
+    fn sign_in(fault: Option<ErrorKind>) -> SignIn {
+        SignIn {
+            name: "test",
+            check: "the AZURE_ variables",
+            credential: Arc::new(Token(fault)),
+        }
+    }
 
     #[async_trait]
-    impl TokenCredential for SignIn {
+    impl TokenCredential for Token {
         async fn get_token(
             &self,
             _: &[&str],
@@ -498,10 +619,18 @@ mod tests {
         let pinned = vault.connect(&format!("{KEY}/{FIRST}")).await.unwrap();
         assert_eq!(pinned.key_id(), FIRST);
 
-        // The envelope of a local key.
+        // The envelope of a local key: the mode was changed, and can be changed back.
         let calls = vault.calls();
         let local = after.unwrap("00112233aabbccdd", &[0; 60]).await;
-        assert_eq!(local.unwrap_err(), SecretError::Broken);
+        let Err(SecretError::Config(text)) = local else {
+            panic!("no Config error");
+        };
+        assert!(text.starts_with("secrets.mode: "), "{text}");
+        // No key id at all.
+        for id in ["", "../../secrets/x", &"g".repeat(32), &FIRST[1..]] {
+            let damaged = after.unwrap(id, &[0; 60]).await;
+            assert_eq!(damaged.unwrap_err(), SecretError::Broken, "{id}");
+        }
         assert_eq!(vault.calls(), calls);
     }
 
@@ -511,6 +640,8 @@ mod tests {
         vault.mood(Mood::Answers(403));
         let text = refused(vault.connect(KEY).await);
         assert!(text.contains("Key Vault Crypto Service Encryption User"));
+        // A managed HSM has no such role.
+        assert!(text.contains("the right to wrap and unwrap"), "{text}");
         assert!(text.contains("network"), "{text}");
         vault.mood(Mood::Answers(404));
         let text = refused(vault.connect(KEY).await);
@@ -521,8 +652,13 @@ mod tests {
         assert!(text.contains("RSA"), "{text}");
         // 32 bytes come back, but not the ones that went in.
         let other = r#"{"kid":"https://test.vault.azure.net/keys/master/0123456789abcdef0123456789abcdef","value":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"}"#;
-        vault.mood(Mood::Says(other));
-        refused(vault.connect(KEY).await);
+        // Something else that answers 200.
+        for says in [other, "{}", "<html>welcome</html>"] {
+            vault.mood(Mood::Says(200, says));
+            let text = refused(vault.connect(KEY).await);
+            assert!(text.contains("check the address"), "{text}");
+            assert!(!text.contains("RSA"), "{text}");
+        }
 
         let vault = Arc::new(Vault::default());
         for wrong in [
@@ -547,7 +683,8 @@ mod tests {
             "https://test.vault.azure.net./keys/master",
             "https://testvault.azure.net/keys/master",
         ] {
-            refused(vault.connect(wrong).await);
+            let text = refused(vault.connect(wrong).await);
+            assert!(text.contains("this host is no key vault"), "{text}");
         }
         assert_eq!(vault.calls(), 0);
         let port = "https://test.vault.azure.net:8443/keys/master/";
@@ -561,20 +698,31 @@ mod tests {
         let envelope = sealed(&keys, "a").await;
         for mood in [
             Mood::Answers(503),
+            Mood::Answers(504),
             Mood::Answers(500),
             Mood::Answers(429),
             Mood::Answers(408),
-            Mood::Says("<html>a proxy</html>"),
-            Mood::Says("{}"),
+            Mood::Says(200, "<html>a proxy</html>"),
+            Mood::Says(200, "{}"),
             Mood::Silent,
-            Mood::Unreachable,
+            Mood::Unreachable(ErrorKind::Connection),
+            Mood::Unreachable(ErrorKind::Io),
         ] {
             vault.mood(mood.clone());
+            let is_silent = matches!(mood, Mood::Silent);
             let (since, calls) = (Instant::now(), vault.calls());
             let result = opened(&keys, &envelope).await;
             assert_eq!(result, Err(SecretError::Unavailable), "{mood:?}");
             assert!(since.elapsed().as_secs() <= 10, "{mood:?}");
-            assert!(vault.calls() - calls <= 4, "{mood:?}");
+            // The whole limit is used, and three times it is tried again. An answer that cannot be read
+            // is one.
+            assert_eq!(since.elapsed().as_secs() == 10, is_silent, "{mood:?}");
+            let times = if is_silent || matches!(mood, Mood::Says(..)) {
+                1
+            } else {
+                4
+            };
+            assert_eq!(vault.calls() - calls, times, "{mood:?}");
             let since = Instant::now();
             let sealed = seal(&keys, tenant(), ROW, &"b".into()).await;
             assert_eq!(sealed, Err(SecretError::Unavailable), "{mood:?}");
@@ -593,24 +741,32 @@ mod tests {
         let vault = Arc::new(Vault::default());
         let keys = vault.connect(KEY).await.unwrap();
         let envelope = sealed(&keys, "a").await;
-        // The version was disabled or deleted, or the role was taken away.
-        for status in [401, 403, 404] {
-            vault.mood(Mood::Answers(status));
+        // The version was disabled or deleted, or the role was taken away. A 400 can come from a proxy
+        // or a gateway too, so also that one is no end.
+        for (mood, word) in [
+            (Mood::Answers(401), "tenant"),
+            (Mood::Answers(403), "version"),
+            (Mood::Answers(404), "version"),
+            (Mood::Answers(400), "RSA"),
+            (Mood::Says(400, "<html>a proxy</html>"), "RSA"),
+            (Mood::Says(400, ""), "RSA"),
+            (Mood::Says(400, "{}"), "RSA"),
+        ] {
+            vault.mood(mood.clone());
             let error = opened(&keys, &envelope).await.unwrap_err();
             let SecretError::Config(text) = &error else {
-                panic!("{status}: {error:?}");
+                panic!("{mood:?}: {error:?}");
             };
-            assert!(text.contains("version"), "{text}");
+            assert!(text.contains(word), "{text}");
             assert!(is_clean(&format!("{error} {error:?}")), "{text}");
         }
-        // The vault itself says that these bytes are none of its own.
-        vault.mood(Mood::Answers(400));
-        assert_eq!(opened(&keys, &envelope).await, Err(SecretError::Broken));
-        // 3 bytes in place of a data key.
-        vault.mood(Mood::Says(r#"{"value":"AAEC"}"#));
-        assert_eq!(opened(&keys, &envelope).await, Err(SecretError::Broken));
+        // 3 bytes in place of a data key: no answer of a vault.
+        vault.mood(Mood::Says(200, r#"{"value":"AAEC"}"#));
+        let error = opened(&keys, &envelope).await;
+        assert_eq!(error, Err(SecretError::Unavailable));
         // Sealed under another version than the envelope would name.
         vault.mood(Mood::Says(
+            200,
             r#"{"kid":"https://test.vault.azure.net/keys/master/fedcba9876543210fedcba9876543210","value":"AAEC"}"#,
         ));
         let sealed = seal(&keys, tenant(), ROW, &"b".into()).await;
@@ -619,21 +775,23 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_sign_in_stops_the_start_and_names_no_client() {
-        let refusal = ErrorKind::HttpResponse {
-            status: StatusCode::Unauthorized,
-            error_code: Some("invalid_client".into()),
+        let refusal = |status| ErrorKind::HttpResponse {
+            status,
+            error_code: Some("7000215".into()),
             raw_response: None,
         };
         for (kind, word) in [
-            (refusal, "AZURE_"),
-            (ErrorKind::Other, "AZURE_"),
+            (refusal(StatusCode::Unauthorized), "refused the sign-in"),
+            // As Microsoft Entra answers to a tenant that is not there.
+            (refusal(StatusCode::BadRequest), "refused the sign-in"),
+            (ErrorKind::Other, "refused the sign-in"),
             (ErrorKind::Connection, "network"),
         ] {
             let vault = Arc::new(Vault::default());
             let transport = Some(Transport::new(vault.clone()));
-            let sign_in = Arc::new(SignIn(Some(kind)));
-            let text = refused(KeyVault::connect(KEY, sign_in, transport).await);
+            let text = refused(KeyVault::connect(KEY, sign_in(Some(kind)), transport).await);
             assert!(text.contains(word), "{text}");
+            assert!(text.contains("the AZURE_ variables"), "{text}");
             assert_eq!(vault.calls(), 0);
         }
     }
@@ -641,22 +799,34 @@ mod tests {
     #[test]
     fn ops_new_20_credential_follows_the_variables() {
         let sign_in = |set: &[(&str, &str)]| {
-            let found = credential(|name| {
-                let value = set.iter().find(|(key, _)| *key == name);
-                value.map(|(_, value)| (*value).to_owned())
-            });
-            found.map(|(name, _)| name)
+            let found = credential(
+                |name| {
+                    let value = set.iter().find(|(key, _)| *key == name);
+                    value.map(|(_, value)| (*value).to_owned())
+                },
+                None,
+            );
+            // Every variable that a text names is set, or has to be.
+            found.map(|found| {
+                let outside = found.check.contains("Outside Azure set AZURE_TENANT_ID");
+                assert_eq!(outside, found.name == "managed identity");
+                found.name
+            })
         };
         let tenant = ("AZURE_TENANT_ID", "11111111-1111-4111-8111-111111111111");
         let client = ("AZURE_CLIENT_ID", "22222222-2222-4222-8222-222222222222");
         let secret = ("AZURE_CLIENT_SECRET", "canary-secret");
         let file = ("AZURE_FEDERATED_TOKEN_FILE", "Cargo.toml");
         let no_file = ("AZURE_FEDERATED_TOKEN_FILE", "");
+        let no_host = ("AZURE_AUTHORITY_HOST", "");
         for (set, name) in [
             (&[file, tenant, client, secret][..], "workload identity"),
             (&[no_file, tenant, client, secret], "client secret"),
             (&[tenant, client, secret], "client secret"),
             (&[client], "managed identity"),
+            (&[tenant, client], "managed identity"),
+            // Only the other two ask that host.
+            (&[no_host], "managed identity"),
             (&[], "managed identity"),
         ] {
             assert_eq!(sign_in(set), Ok(name));
@@ -668,6 +838,8 @@ mod tests {
                 &[tenant, secret, ("AZURE_CLIENT_ID", "")],
                 "AZURE_CLIENT_ID",
             ),
+            (&[no_host, tenant, client, secret], "AZURE_AUTHORITY_HOST"),
+            (&[no_host, file, tenant, client], "AZURE_AUTHORITY_HOST"),
             (&[file, client], "AZURE_TENANT_ID"),
             (&[file, tenant], "AZURE_CLIENT_ID"),
             (
@@ -686,6 +858,71 @@ mod tests {
             for (_, value) in set {
                 assert!(value.is_empty() || !text.contains(value), "{text}");
             }
+        }
+    }
+
+    /// Microsoft Entra or the metadata address. Answers with this status, and with a token for 200.
+    #[derive(Debug)]
+    struct Entra(u16, Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl HttpClient for Entra {
+        async fn execute_request(&self, request: &Request) -> azure_core::Result<AsyncRawResponse> {
+            self.1.lock().unwrap().push(request.url().to_string());
+            let body = if self.0 == 200 {
+                r#"{"token_type":"Bearer","access_token":"canary-token","expires_in":3599,"expires_on":"4102444800","resource":"x"}"#
+            } else {
+                r#"{"error":"invalid_client","error_description":"canary","error_codes":[7000215]}"#
+            };
+            Ok(answer(self.0, body.into()))
+        }
+    }
+
+    /// The real sign-ins, up to the network.
+    #[tokio::test(start_paused = true)]
+    async fn each_sign_in_gets_a_token_and_is_tried_four_times() {
+        let client = [("AZURE_TENANT_ID", "t"), ("AZURE_CLIENT_ID", "c")];
+        let secret = [&client[..], &[("AZURE_CLIENT_SECRET", "s")]].concat();
+        let file = [&client[..], &[("AZURE_FEDERATED_TOKEN_FILE", "Cargo.toml")]].concat();
+        let entra = "https://login.microsoftonline.com/t/oauth2/v2.0/token";
+        let metadata = "http://169.254.169.254/metadata/identity/oauth2/token?";
+        // The crate has its own number for the metadata address, and nobody can change it.
+        for (set, address, times) in [
+            (&secret[..], entra, 4),
+            (&file, entra, 4),
+            (&[], metadata, 7),
+        ] {
+            for (status, asked) in [(200, 1), (400, 1), (503, times)] {
+                let service = Arc::new(Entra(status, Mutex::default()));
+                let env = |name: &str| {
+                    let value = set.iter().find(|(key, _)| *key == name);
+                    value.map(|(_, value)| (*value).to_owned())
+                };
+                let sign_in = credential(env, Some(Transport::new(service.clone()))).unwrap();
+                let scope = ["https://vault.azure.net/.default"];
+                let token = sign_in.credential.get_token(&scope, None).await;
+                assert_eq!(token.is_ok(), status == 200, "{address} {status}");
+                let requests = service.1.lock().unwrap();
+                assert_eq!(requests.len(), asked, "{address} {status}");
+                assert!(requests[0].starts_with(address), "{requests:?}");
+                if let Err(error) = token {
+                    let found = failed(&error, sign_in.check);
+                    let is_away = found == SecretError::Unavailable;
+                    assert_eq!(is_away, status == 503, "{found:?}");
+                }
+            }
+        }
+    }
+
+    /// The machine answers there itself. A proxy could only be wrong.
+    #[test]
+    fn the_metadata_address_is_asked_without_a_proxy() {
+        let settings = |is_local| format!("{:?}", http(is_local).unwrap());
+        assert!(settings(false).contains("proxies"));
+        assert!(!settings(true).contains("proxies"));
+        for is_local in [false, true] {
+            let client = settings(is_local);
+            assert!(client.contains("Policy(None)"), "{client}");
         }
     }
 
@@ -722,7 +959,7 @@ mod tests {
         tracing::callsite::rebuild_interest_cache();
         let client = "22222222-2222-4222-8222-222222222222";
         let env = |name: &str| (name == "AZURE_CLIENT_ID").then(|| client.to_owned());
-        credential(env).unwrap();
+        credential(env, None).unwrap();
         let vault = Arc::new(Vault::default());
         let keys = vault.connect(KEY).await.unwrap();
         let envelope = sealed(&keys, "canary-password").await;
@@ -730,8 +967,11 @@ mod tests {
         for mood in [
             Mood::Answers(403),
             Mood::Answers(503),
-            Mood::Says("canary"),
-            Mood::Unreachable,
+            Mood::Says(200, "canary"),
+            // A code that is a text.
+            Mood::Says(403, r#"{"error":{"code":"canary at test.vault"}}"#),
+            Mood::Says(403, LONG),
+            Mood::Unreachable(ErrorKind::Connection),
             Mood::Silent,
         ] {
             vault.mood(mood);
@@ -748,7 +988,13 @@ mod tests {
             matches!(level, "WARN" | "ERROR") || line.contains(" emaigrator")
         };
         let written: Vec<_> = text.lines().filter(written).collect();
-        assert!(written.len() >= 5, "{written:?}");
+        assert!(written.len() >= 7, "{written:?}");
+        let has = |text: &str| written.iter().any(|line| line.contains(text));
+        assert!(has("failed: Forbidden"), "{written:?}");
+        assert!(has("failed: an answer without a code"), "{written:?}");
+        // It can have answered, only not with a key.
+        assert!(has("no usable answer within 10s"), "{written:?}");
+        assert!(!has("canary") && !has("aaaaaaaa"), "{written:?}");
         for line in written {
             assert!(is_clean(line) && !line.contains(client), "{line}");
         }

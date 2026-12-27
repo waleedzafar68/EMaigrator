@@ -381,7 +381,8 @@ async fn ops_new_5_a_database_that_is_down_gives_one_line_and_exit_3() {
     assert_eq!(down.out, "");
 
     let env = [("EMAIGRATOR_SECRETS__MASTER_KEY", "c2hvcnQ=")];
-    let broken = cli(&fakes, &["status", "--id", &id], &env).exits(7);
+    let broken = cli(&fakes, &["resume", "--id", &id], &env).exits(7);
+    assert!(broken.err.contains("secrets.master_key"), "{broken:?}");
     assert!(!broken.err.contains("c2hvcnQ="), "{broken:?}");
 }
 
@@ -1336,6 +1337,70 @@ async fn ctrl_c_exits_130_and_gives_the_lease_back() {
     cli(&fakes, &["resume", "--id", &id], &env).exits(0);
     assert_eq!(fakes.arrived(INBOX), 20);
     assert_eq!(fakes.sql(SECRETS).await, "0");
+}
+
+/// The passwords are locked with the old key. Whoever puts it back loses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_master_key_makes_a_run_wait_and_says_why() {
+    let fakes = fakes().await;
+    fakes.mail(1..=20);
+    let slow = Fault::Delay(Duration::from_millis(300));
+    fakes.graph.fault("POST /messages", 99, slow);
+    let running = start(&fakes, &["run"], &[]);
+    until(async || !fakes.graph.folders(NEW).is_empty() && fakes.arrived(INBOX) > 0).await;
+    running.interrupt();
+    let id = running.end().exits(130).id();
+
+    let other = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+    let env = [
+        ("EMAIGRATOR_SECRETS__MASTER_KEY", other),
+        ("EMAIGRATOR_LISTEN", "127.0.0.1:0"),
+    ];
+    let why = "secrets.master_key: the stored passwords were locked with another key, put the old key \
+               back or add it to secrets.previous_keys";
+    let resume = ["resume", "--id", &id];
+    for (args, code, line) in [
+        (
+            &resume[..],
+            130,
+            format!("the work on a mailbox waits for the key: {why}"),
+        ),
+        (
+            &["serve"],
+            0,
+            format!("2 stored passwords do not open: {why}"),
+        ),
+    ] {
+        // As after the wait.
+        fakes
+            .change("update work set last_error = null, run_at = now()")
+            .await;
+        let waits = start(&fakes, args, &env);
+        let error = "select coalesce(last_error, '') from work where kind = 'mailbox'";
+        until(async || fakes.sql(error).await == "engine:key-service").await;
+        waits.interrupt();
+        let ended = waits.end().exits(code);
+        assert!(ended.err.contains(&line), "{ended:?}");
+        assert_eq!(fakes.sql("select status from jobs").await, "Running");
+        assert_eq!(fakes.sql(SECRETS).await, "2");
+    }
+    cli(&fakes, &resume, &[]).exits(0);
+    assert_eq!(fakes.arrived(INBOX), 20);
+}
+
+/// The state can be read while the key service is away.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_and_report_need_no_key() {
+    let (fakes, id) = finished().await;
+    // Refused before anybody is asked.
+    let env = [
+        ("EMAIGRATOR_SECRETS__MODE", "AzureKeyVault"),
+        ("EMAIGRATOR_SECRETS__KEY_URL", "not-an-address"),
+    ];
+    for command in ["status", "report"] {
+        cli(&fakes, &[command, "--id", &id], &env).exits(0);
+    }
+    cli(&fakes, &["resume", "--id", &id], &env).exits(7);
 }
 
 /// The real program with a database that never answers.

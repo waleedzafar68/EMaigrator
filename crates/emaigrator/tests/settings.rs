@@ -122,31 +122,19 @@ fn setting_names(source: &str) -> Vec<&str> {
 
 #[test]
 fn g46_every_setting_has_a_reader_or_a_task() {
-    // The task that first reads a setting deletes its name here.
-    let not_read_yet: Vec<&str> = "
-    "
-    .split_whitespace()
-    .collect();
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let source = fs::read_to_string(crates.join("core/src/settings.rs")).unwrap();
     let names = setting_names(&source);
     assert_eq!(names.len(), 28, "{names:?}");
-    for listed in &not_read_yet {
-        assert!(names.contains(listed), "{listed} is not a setting");
-    }
     let code: String = ["connectors", "engine", "server", "emaigrator"]
         .iter()
         .map(|name| code(&crates.join(name).join("src")))
         .collect();
     for name in names {
-        let read = code.match_indices(&format!(".{name}")).any(|(at, found)| {
+        let is_read = code.match_indices(&format!(".{name}")).any(|(at, found)| {
             !code[at + found.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
         });
-        let listed = not_read_yet.contains(&name);
-        assert!(
-            read != listed,
-            "{name}: read in the code {read}, listed as not read yet {listed}"
-        );
+        assert!(is_read, "nothing reads {name}");
     }
 }
 

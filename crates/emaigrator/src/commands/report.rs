@@ -21,9 +21,9 @@ pub async fn command(
     file: Option<PathBuf>,
 ) -> Result<Exit, Failure> {
     let (settings, _telemetry) = context.settings()?;
-    let (app, access) = context.current(settings).await?;
+    let (store, access) = context.current(&settings).await?;
     // Before the file: an unknown id must not empty the report of another migration.
-    unless(&context.stop, find(&app.store, access, id)).await?;
+    unless(&context.stop, find(&store, access, id)).await?;
     let mut opened;
     let out: &mut (dyn Write + Send) = match &file {
         None => {
@@ -38,7 +38,7 @@ pub async fn command(
         }
     };
     let written = async {
-        match csv::ledger(&app.store, access, id, out).await {
+        match csv::ledger(&store, access, id, out).await {
             Ok(()) => Ok(()),
             // As with `| head`: the reader has seen enough.
             Err(ReportError::Write(error)) if error.kind() == ErrorKind::BrokenPipe => Ok(()),

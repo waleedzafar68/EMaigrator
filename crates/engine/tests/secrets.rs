@@ -126,10 +126,19 @@ async fn core_new_13_envelope_is_bound_to_tenant_and_credential() {
     let mut changed = vector.clone();
     changed[0] = 2;
     assert!(broken(tenant, CREDENTIAL, &changed).await);
+    // The name of a key that this program does not have: it cannot know that the byte was changed.
+    let other_key = async |sealed: &[u8]| {
+        let opened = open(&*keys_a, tenant, CREDENTIAL, sealed).await;
+        matches!(opened, Err(SecretError::Config(text)) if text.starts_with("secrets.master_key: "))
+    };
     for at in 0..vector.len() {
         let mut changed = vector.clone();
         changed[at] ^= 1;
-        assert!(broken(tenant, CREDENTIAL, &changed).await, "byte {at}");
+        if (2..18).contains(&at) {
+            assert!(other_key(&changed).await, "byte {at}");
+        } else {
+            assert!(broken(tenant, CREDENTIAL, &changed).await, "byte {at}");
+        }
     }
 
     // A fresh data key and fresh nonces for every seal.
@@ -149,7 +158,7 @@ async fn core_new_13_envelope_is_bound_to_tenant_and_credential() {
     let new = seal(&*rotated, tenant, CREDENTIAL, &secret).await.unwrap();
     let keys_b = keys(OTHER_KEY, &[]).await;
     assert!(open(&*keys_b, tenant, CREDENTIAL, &new).await.is_ok());
-    assert!(broken(tenant, CREDENTIAL, &new).await);
+    assert!(other_key(&new).await);
 }
 
 #[tokio::test]

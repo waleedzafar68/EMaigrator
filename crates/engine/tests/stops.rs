@@ -409,6 +409,34 @@ async fn goes_on_after(fault: SecretError) {
     assert_eq!(fake.sign_ins().len(), 1);
 }
 
+/// A scan tries three times, so one failure is not its end.
+#[tokio::test]
+async fn a_scan_goes_on_after_a_key_service_that_was_away() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(A.0, INBOX, vec![msg(1)]);
+    let job = ready(&db, &[A]).await;
+    let away = Arc::new(Away {
+        key: keys(TEST_KEY, &[]).await,
+        fault: SecretError::Unavailable,
+        times: AtomicUsize::new(1),
+    });
+    let store = Store::connect(&settings(&db.pool), away.clone()).await;
+    let store = store.unwrap();
+    store.start_preflight(db.me, job).await.unwrap();
+    let stop = CancellationToken::new();
+    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let run = tokio::spawn(engine.run(stop.clone()));
+    let status = async || store.job(db.me, job).await.unwrap().status;
+    until("the end of the scan", ms(10_000), async || {
+        status().await != JobStatus::PreFlight
+    })
+    .await;
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(status().await, JobStatus::AwaitingApproval);
+    assert_eq!(away.times.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_large_folder_is_paused_between_two_chunks_and_copied_once() {
     let (db, fake) = (db().await, Fake::new());
