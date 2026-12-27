@@ -7,45 +7,59 @@
 //! missing, nothing is changed and the row fails with a code. A copy with our key was complete, because the key
 //! comes last, so it is never repaired: what the user took out of it stays out.
 //!
-//! A file is added only when one message and one entry have the Message-ID. When their seconds differ, the program
-//! must also have read every message for this destination folder, and no message for another folder may have the
-//! Message-ID. Several messages with one Message-ID are paired by the same second and the same files.
+//! A file is added only when the program knows one message and one entry with the Message-ID. When their seconds
+//! differ, the source must also have listed every folder and shown every message for this destination folder, and
+//! no message for another folder that the program knows may have the Message-ID. Several messages with one Message-ID
+//! are paired by the same second and the same files. An entry with the second of a message for another folder that no
+//! tool copied there is the copy of that message.
 //!
-//! Known limits:
-//! - Copied again: a message with neither a Message-ID nor a key of ours. A message that lay in another folder
-//!   than ours before the first reconcile, or was moved there while `note_copies` ran: the same Message-ID in
-//!   another folder can be another message of the source. The mail of a folder that was renamed at the source.
-//!   Mail that a retention rule moved to the online archive. Mail that the user moved to Drafts. The copy of
-//!   another tool whose repair failed, once the user has moved it: a row that was written forgets it.
-//! - Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as
-//!   one text, so each of their copies is right for each of them.
-//! - Which copy belongs to which of two such messages is stored, also when nobody can know it. When one of the
-//!   copies is deleted or loses a file later, the answer can be that of the wrong message.
-//! - One of two messages with one Message-ID counts as copied by mistake: when a tool that lost the dates copied one
-//!   twice and the other not at all. When a tool stored the time of the Date field, and the other message
-//!   came in just that second. When the other message lies outside the folders or dates of this migration, or left
-//!   the source before the program saw it.
-//! - The copy of a message that could not be read counts as that of another one with its Message-ID: when both came
-//!   in the same second, and then it can get a file of the other one too. When the other one has no file, or its
-//!   file looks like that of the copy under a new name.
-//! - A message is there twice when a tool stored the time of the Date field, and another message with its Message-ID
-//!   came in just that second: the copy is taken for that of the other one, and the message is copied again.
-//! - `SAME_MESSAGE_ID` can stay after a copy by hand: when the messages have different files, or came in one second.
-//! - A file that the other tool cut off counts as there, because only its name is compared.
-//! - A server that shows a file under another name keeps messages with one Message-ID unclear, also when all of them
-//!   are there.
-//! - Two old mailboxes that go into one new one: a message can take the copy of a message of the other mailbox with
-//!   its Message-ID, and add its file to it.
-//! - Of two folders that become one, only the files of the messages in the folder at work are known.
-//!   So when copies with one Message-ID lack files, the warning can be at the wrong message of them.
-//! - The files of messages with one Message-ID are compared up to `MOST_PAIRS`. In a larger group those without
-//!   a copy fail.
-//! - The half copy that a stop left behind stays when the row takes the copy of another tool afterwards. Only
-//!   `write` removes one.
-//! - After each stop `note_copies` starts again, and a folder that misses a message is listed again.
-//! - A folder that refuses its listing ends the mailbox at the first folder that misses a message, because that
-//!   message is looked for in every folder.
-//! - A text part that the source marks as inline is no attachment (`mime::attachments`), so nobody misses it.
+//! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
+//!
+//! A message is missing, and counts as copied:
+//! - It took the only copy of the other message, and can add its own file to it. The other message goes to another
+//!   folder and came in the same second. It goes to another folder and could not be read. It goes to this folder,
+//!   could not be read and came in the same second. It lies outside the folders or dates of this migration, or left
+//!   the source before the program saw it. It is in the second of two old mailboxes that go into one new one.
+//! - The same without adding a file, when the other message goes to this folder and could not be read, or its folder
+//!   was refused: this message has no file, or the copy has all its files. A file with the same name counts, whatever
+//!   is in it, and so does one of the same type and nearly the same size.
+//! - A tool copied the other message twice and this one not at all. It lost the dates, or both came in one second, or
+//!   the second copy lies here and the other message goes to another folder.
+//! - A tool stored the time of the Date field, and the other message came in just that second.
+//! - Which of two copies that look alike belongs to which message is stored, also when nobody can know it. When the
+//!   person deletes one of them, or it loses a file, the answer can be that of the wrong message.
+//!
+//! A file is missing, and nobody is told: when a tool cut it off, because only its name is compared. When the source
+//! marks a text part as inline, because that is no attachment (`mime::attachments`).
+//!
+//! A message is there twice:
+//! - It has neither a Message-ID nor a key of ours. Or its copy lay in another folder than ours before the first
+//!   reconcile, or was moved there while `note_copies` ran: the same Message-ID in another folder can be another
+//!   message of the source. The copy of another tool is also lost when its repair failed after we wrote the row once,
+//!   and the user moved it.
+//! - Its folder was renamed at the source. A retention rule moved its copy to the online archive. The user moved it
+//!   to Drafts.
+//! - A tool stored the time of the Date field, and the other message came in just that second. When that one goes to
+//!   another folder, only if nobody finds its copy there, as when the tool gave the folder another name.
+//! - The half copy that a stop left behind stays when the row takes the copy of another tool afterwards. Only `write`
+//!   removes one.
+//!
+//! Nothing is missing, or the person did it by hand, and the row stays open:
+//! - `SAME_MESSAGE_ID` after a copy by hand, when the messages have different files or came in one second.
+//! - The server shows a file under another name, and several messages have the Message-ID.
+//! - The tool lost the dates, and the person sorted one of the copies.
+//! - A group is larger than `MOST_PAIRS`: those without a copy fail.
+//! - Of two folders that become one only the files of the messages in the folder at work are known. So the warning can
+//!   be at the wrong message of them.
+//!
+//! A moved copy without its file, when the other message is possible: the row stays open until the person adds it.
+//!
+//! Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as one
+//! text, so each of their copies is right for each of them.
+//!
+//! Time: after each stop `note_copies` starts again, and a folder that misses a message is listed again. A destination
+//! folder that refuses its listing ends the mailbox at the first folder that misses a message, because that message is
+//! looked for in every folder.
 
 use std::{
     cell::LazyCell,
@@ -101,8 +115,17 @@ struct Rows {
     foreign: HashSet<DestId>,
     /// Message-IDs of these rows that a message for another destination folder has too.
     elsewhere: HashSet<IdentityKey>,
-    /// The source did not show every message that goes to this destination folder.
+    /// Of these the ones for which no tool made a copy, with their second. No message of this folder has both.
+    strangers: HashSet<(IdentityKey, i64)>,
+    /// The source refused a folder, or did not show every message that goes to this destination folder.
     is_partial: bool,
+}
+
+impl Rows {
+    /// Its copy can be that of another message, when it has not the second of this one.
+    fn has_twin(&self, row: &Row) -> bool {
+        self.is_partial || self.elsewhere.contains(&row.message.identity)
+    }
 }
 
 #[derive(Clone)]
@@ -122,13 +145,14 @@ struct Place {
 #[derive(Clone, Default)]
 pub(super) struct Merged {
     folders: Vec<i64>,
-    /// The source refuses to list one of them.
+    /// The source refuses to list a folder of the mailbox. The copy of a message in it can lie anywhere.
     is_refused: bool,
 }
 
 /// By folder all those that go to its destination folder. The names are compared as in `resolve_destinations`,
 /// because the ledger can have several spellings of one folder.
 pub(super) fn merged(folders: &[FolderRow]) -> HashMap<i64, Merged> {
+    let is_refused = folders.iter().any(|folder| folder.error.is_some());
     let mut merged: HashMap<_, Merged> = HashMap::new();
     for folder in folders {
         let (role, named) = standard_folder(&folder.dest);
@@ -136,7 +160,7 @@ pub(super) fn merged(folders: &[FolderRow]) -> HashMap<i64, Merged> {
         let rest: Vec<_> = rest.map(|name| lower(name)).collect();
         let merged = merged.entry((role, rest)).or_default();
         merged.folders.push(folder.id);
-        merged.is_refused |= folder.error.is_some();
+        merged.is_refused = is_refused;
     }
     let by_folder =
         |all: Merged| (all.folders.clone().into_iter()).map(move |id| (id, all.clone()));
@@ -182,6 +206,10 @@ pub(super) async fn note_copies(
         let copies = copies.filter(|(row, _)| is_new(row));
         let copies = copies.filter_map(|(row, place)| {
             let place = place.as_ref().filter(|place| place.is_sure)?;
+            // After a stop nobody would ask again whose copy it is.
+            if !place.has_date && rows.has_twin(row) {
+                return None;
+            }
             Some((row.message.id, place.id.0.clone()))
         });
         let (ids, copies): (Vec<_>, Vec<_>) = copies.unzip();
@@ -244,17 +272,23 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
         let mut conn = hold.pool().acquire().await?;
         let (mut here, mut others) = (Vec::new(), Vec::new());
         let (mut foreign, mut elsewhere) = (HashSet::new(), HashSet::new());
+        let mut strangers = HashSet::new();
         let query = sqlx::query_file!("src/sql/rows_elsewhere.sql", folder.id, &merged.folders);
         let mut stored = query.fetch(&mut *conn);
         while let Some(row) = stored.try_next().await? {
             let is_draft = row.attempts > 0 && row.status != "Migrated";
+            // One of our own says nothing: that of the tool can lie here all the same.
+            let has_copy = row.dest_id.is_some() && row.attempts == 0;
             let copy = row.dest_id.filter(|_| row.status != "Skipped");
             let copy = copy.map(DestId);
             foreign.extend(copy.clone());
             if row.is_merged {
                 others.push((open_row!(row), copy.filter(|_| !is_draft)));
             } else {
-                elsewhere.insert(IdentityKey::stored(row.identity_key));
+                let identity = IdentityKey::stored(row.identity_key);
+                let date = second(row.message_date).filter(|_| !has_copy);
+                strangers.extend(date.map(|date| (identity.clone(), date)));
+                elsewhere.insert(identity);
             }
         }
         drop(stored);
@@ -282,6 +316,11 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
                 copy,
             });
         }
+        for row in &here {
+            if let Some(date) = second(row.message.date) {
+                strangers.remove(&(row.message.identity.clone(), date));
+            }
+        }
         // One that left the source counts: its copy stays.
         let is_unreadable = |(row, _): &(OpenRow, _)| row.identity.as_str().starts_with("ref:");
         let is_partial = merged.is_refused || others.iter().any(is_unreadable);
@@ -290,6 +329,7 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
             others,
             foreign,
             elsewhere,
+            strangers,
             is_partial,
         })
     };
@@ -339,8 +379,7 @@ async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names:
         let files = files_of(names, row);
         // A moved copy is not among the entries here.
         let is_moved = place.as_ref().is_some_and(|place| place.folder.is_some());
-        let has_twin = rows.is_partial || rows.elsewhere.contains(&row.message.identity);
-        let whose = if has_twin && place.as_ref().is_some_and(|place| !place.has_date) {
+        let whose = if rows.has_twin(row) && place.as_ref().is_some_and(|place| !place.has_date) {
             Whose::Unknown
         } else if found.crowd[at] + usize::from(is_moved) > 1 {
             Whose::OneOfSeveral
@@ -496,6 +535,14 @@ impl<'a> Found<'a> {
             is_other: true,
         });
         let wanted: Vec<_> = here.chain(others).collect();
+        for entry in entries.iter() {
+            let id = entry.message_id.as_deref();
+            let id = id.and_then(IdentityKey::from_message_id);
+            let of = id.zip(second(entry.received_at));
+            if of.is_some_and(|of| self.rows.strangers.contains(&of)) {
+                self.taken.insert(entry.id.clone());
+            }
+        }
         let mut found = match_rows(&wanted, entries, &self.taken);
         if !found.ask.is_empty() {
             for &at in &found.ask {
@@ -827,7 +874,7 @@ enum Whose {
     Own,
     OneOfSeveral,
     /// It can be the copy of a message in another folder, or of one that the source did not show. So a row that
-    /// fails does not keep its id.
+    /// fails does not get its id.
     Unknown,
 }
 
@@ -852,7 +899,9 @@ async fn add_missing(
         if let Err(error) = hold.again(error, &mut failures).await {
             return match error.class {
                 ErrorClass::Rejected | ErrorClass::Gone | ErrorClass::Transient { .. } => {
-                    let copy = (whose != Whose::Unknown).then_some(&place.id);
+                    // An id that the row had stays: without it a copy that the user moved would be made again.
+                    let is_known = row.copy.as_ref() == Some(&place.id);
+                    let copy = (is_known || whose != Whose::Unknown).then_some(&place.id);
                     fail(unit, &[(row, copy)], &error.code).await
                 }
                 _ => Err(error),
@@ -1742,7 +1791,7 @@ mod tests {
 
     #[test]
     fn folders_with_one_destination_are_merged() {
-        let folder = |id: i64, dest: &[&str], error: Option<&str>| FolderRow {
+        let folder = |id: i64, dest: &[&str], refused: i64| FolderRow {
             id,
             source: FolderPath(vec![id.to_string()]),
             native: String::new(),
@@ -1751,25 +1800,28 @@ mod tests {
             enumerated_run: None,
             reconciled_run: None,
             verified_run: None,
-            error: error.map(ErrorCode::new),
+            error: (id == refused).then(|| ErrorCode::new("imap:command-no")),
         };
-        let merged = merged(&[
-            folder(1, &["Inbox"], None),
-            folder(2, &["Sent"], None),
-            folder(3, &["Sent Items"], Some("imap:command-no")),
-            folder(4, &["Work"], None),
-            folder(5, &["work"], None),
-            folder(6, &["Inbox", "Work"], None),
-        ]);
-        for (id, folders, is_refused) in [
-            (1, vec![1], false),
-            (2, vec![2, 3], true),
-            (3, vec![2, 3], true),
-            (4, vec![4, 5], false),
-            (6, vec![6], false),
-        ] {
-            assert_eq!(merged[&id].folders, folders);
-            assert_eq!(merged[&id].is_refused, is_refused);
+        // None, the first and the last. One that is refused holds for all.
+        for refused in [0, 1, 6] {
+            let merged = merged(&[
+                folder(1, &["Inbox"], refused),
+                folder(2, &["Sent"], refused),
+                folder(3, &["Sent Items"], refused),
+                folder(4, &["Work"], refused),
+                folder(5, &["work"], refused),
+                folder(6, &["Inbox", "Work"], refused),
+            ]);
+            for (id, folders) in [
+                (1, vec![1]),
+                (2, vec![2, 3]),
+                (3, vec![2, 3]),
+                (4, vec![4, 5]),
+                (6, vec![6]),
+            ] {
+                assert_eq!(merged[&id].folders, folders);
+                assert_eq!(merged[&id].is_refused, refused > 0);
+            }
         }
     }
 

@@ -108,7 +108,7 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^engine:message-crashed$", "MESSAGE_CRASHED", "The program made an error while it worked on this message.", "Run again. If the same message fails again, copy it by hand and report the problem.", Skip, Warning, ISSUES),
     rule(r"^engine:attachment-unreadable$", "ATTACHMENT_UNREADABLE", "An attachment of this message is damaged at the source and could not be added.", "Open the message at the source and save the attachment by hand.", Skip, Warning, ISSUES),
     rule(r"^engine:attachments-differ$", "ATTACHMENTS_DIFFER", "The copy in the new mailbox does not have the same attachments as the original, and the program cannot tell which one is missing.", "Open the message in both mailboxes and compare the attachments. Copy a missing one by hand. This warning stays when a file has another name.", Skip, Warning, ISSUES),
-    rule(r"^engine:same-message-id$", "SAME_MESSAGE_ID", "Several messages or copies have the same Message-ID, and the program cannot tell whether each message was copied.", "Compare these messages in both mailboxes, and copy by hand what is missing. There must be one copy for each of them, with its attachments. This warning can stay after that.", Skip, Warning, ISSUES),
+    rule(r"^engine:same-message-id$", "SAME_MESSAGE_ID", "This message, or its copy, may share its Message-ID with another one.", "Compare the messages with this Message-ID in both mailboxes, and copy by hand what is missing. There must be one copy for each of them, with its attachments. This warning can stay after that.", Skip, Warning, ISSUES),
     rule(r"^smtp:", "MAIL_NOT_SENT", "The mail server did not take the message.", "Check the [smtp] settings.", Retry, Info, CONFIG),
 ];
 
