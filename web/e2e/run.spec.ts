@@ -83,13 +83,17 @@ test("pause_shows_in_a_second_tab", async ({ page, context }, { repeatEachIndex 
 
 test("the_keyboard_alone_can_run_a_job", async ({ page }, { repeatEachIndex }) => {
   await plan(page, BOB, `keyboard-${repeatEachIndex}@new.example.com`);
-  const press = async (role: "button" | "link", name: string) => {
+  const reach = async (role: "button" | "link", name: string) => {
     const target = page.getByRole(role, { name, exact: true });
     await expect(target).toBeVisible();
     for (let tabs = 0; tabs < 30 && !(await target.evaluate((it) => it === document.activeElement)); tabs++) {
       await page.keyboard.press("Tab");
     }
     await expect(target).toBeFocused();
+    return target;
+  };
+  const press = async (...what: Parameters<typeof reach>) => {
+    await reach(...what);
     await page.keyboard.press("Enter");
   };
   /** Now, without a wait. */
@@ -107,6 +111,19 @@ test("the_keyboard_alone_can_run_a_job", async ({ page }, { repeatEachIndex }) =
   await expect(heading(page, "Copy complete")).toBeVisible({ timeout: 60_000 });
   // The buttons went away under the focus.
   expect(await hasFocus()).toBe(true);
+  const events = "**/api/v1/events*";
+  await page.route(events, (route) => route.abort());
   await openResults(page, () => press("link", "See the results"));
   await expect(heading(page, "Copy complete")).toBeFocused();
+  // The line is back, and the page hides its result until it has read the job.
+  const again = await reach("button", "Run again");
+  await page.route(/\/api\/v1\/migrations\/[^/]+$/, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await route.continue();
+  });
+  await page.unroute(events);
+  await expect(heading(page, "Copy ended")).toBeFocused();
+  await expect(again).toBeHidden();
+  await expect(heading(page, "Copy complete")).toBeVisible();
+  await expect(again).toBeFocused();
 });

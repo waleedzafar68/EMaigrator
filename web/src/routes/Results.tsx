@@ -187,7 +187,15 @@ function Page({ first }: { first: Migration }) {
           : <Skeleton label="Loading the results" />}
       </div>
 
-      {held ? <div ref={details} inert={isDoubted} style={isDoubted ? { visibility: "hidden" } : undefined} className="space-y-8"><Details {...held} sources={sources} onRefused={look} onShowFailed={showFailed} /></div> : null}
+      {held ? (
+        <div
+          ref={details} inert={isDoubted} style={isDoubted ? { visibility: "hidden" } : undefined}
+          hidden={isDoubted && unread !== null} // or a reader far down has an empty screen, and the reason stands above it
+          className="space-y-8 [&_button]:transition-colors" // with `visibility` in its transition a button cannot take the focus back
+        >
+          <Details {...held} sources={sources} onRefused={look} onShowFailed={showFailed} />
+        </div>
+      ) : null}
       {outcome && !isDeleted ? <Downloads id={job.id} deletesAt={outcome.results.logDeletesAt} /> : null}
       {hasRun && !isDeleted ? (
         <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
@@ -447,7 +455,7 @@ function Again({ job, isRepair, needsRun, isInVain, purpose, onRefused }: { job:
   const choices = [
     <Choice
       key="rerun" {...both} action="rerun" label="Run again" isMain={!isRepair && needsRun && !isInVain}
-      text={`${purpose}${goesOn ? " It goes on with the check and repair." : ""}`}
+      text={`${purpose}${goesOn ? " Run again goes on with the check and repair." : ""}`}
     />,
     <Choice
       key="reconcile" {...both} action="reconcile" label="Check and repair" isMain={isRepair}
@@ -511,7 +519,7 @@ function SignInHelp({ error, job, isOne }: { error: Explained; job: Migration; i
   const isMany = refusedSides(error, job).length > 1 || (provider === "imap" && !isOne);
   return (
     <p>
-      {!isAsked ? `Run again uses the stored ${secret}${isMany ? "s" : ""}. To change ${isMany ? "them" : "it"}`
+      {!isAsked ? `Run again uses the stored ${secret}${isMany ? "s" : ""}. To change ${isMany ? "them" : "it"} or anything else of the connection`
         : provider === "imap" ? "You can enter a new password with Run again. To change the username or the region"
         : `You can enter the ${secret} again with Run again. To change anything else of the connection`},{" "}
       <Link to="/migrations/new" className="text-accent-hover underline">start a new migration</Link>.

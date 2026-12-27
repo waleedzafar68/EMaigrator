@@ -616,12 +616,16 @@ describe("Results", () => {
     isBroken = true;
     snapshot("Completed");
     expect(tick()).toBeNull(); // a whole run could have ended between the reading and the stream
+    const details = document.querySelector("#folders")!;
+    expect(details.closest("[hidden]")).toBeNull();
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
+    expect(details.closest("[hidden]")).not.toBeNull(); // else a reader far down sees an empty screen, and not the reason
     expect(screen.queryByText("Loading the results")).not.toBeInTheDocument();
     isBroken = false;
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(tick()).not.toBeNull());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(details).toBeVisible();
   });
 
   it("still says that nothing was copied after the records were deleted", async () => {
@@ -879,7 +883,7 @@ describe("Results", () => {
   ])("says what Run again will do, by the rule of the server: %j", async (job, goesOn) => {
     await openResults({ job, results: { matched: false } });
     const text = "Recommended now. Use this for new mail and for messages that failed. It copies mail that is new and tries failed messages once more.";
-    expect(says(goesOn ? `${text} It goes on with the check and repair.` : text)).toBe(true);
+    expect(says(goesOn ? `${text} Run again goes on with the check and repair.` : text)).toBe(true);
   });
 
   it("says what Run again is for in each state", async () => {
@@ -1155,8 +1159,8 @@ describe("Results", () => {
   });
 
   it("says how to change a sign-in that was refused, for each kind of mail server", async () => {
-    const stored = (secret: string) => `Run again uses the stored ${secret}. To change it, start a new migration.`;
-    const PASSWORDS = "Run again uses the stored passwords. To change them, start a new migration.";
+    const stored = (secret: string) => `Run again uses the stored ${secret}. To change it or anything else of the connection, start a new migration.`;
+    const PASSWORDS = "Run again uses the stored passwords. To change them or anything else of the connection, start a new migration.";
     const { from, to } = ready.connections!;
     const gmail = { ...to!, provider: "gmail" as const, auth: "GmailServiceAccountDwd" as const };
     const error = (code: string) => anExplained({ code, detail: code, diagnosis: "Refused.", suggestion: "Check it.", helpUrl });
@@ -1192,6 +1196,11 @@ describe("Results", () => {
     const both = [mixed[0], { ...other, status: "Failed" as const, error: mixed[0].error }];
     await openResults({ job: { ...batch, status: "Failed" }, boxes: both, results: { matched: null, folders: [] } });
     expect(says(PASSWORDS)).toBe(true);
+    cleanup();
+    // But they share the app of Microsoft 365.
+    const app = both.map((box) => ({ ...box, error: error("GRAPH_SIGN_IN_REFUSED") }));
+    await openResults({ job: { ...batch, status: "Failed" }, boxes: app, results: { matched: null, folders: [] } });
+    expect(says(stored("client secret"))).toBe(true);
     cleanup();
     await openResults({ job: { status: "Failed", connections: { from, to: from } }, boxes: [mixed[0]], results: { matched: null, folders: [] } });
     expect(says(PASSWORDS)).toBe(true);
