@@ -1,5 +1,10 @@
 //! F-4: mail that comes during a move is copied by a second run, before the old mailbox goes.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers, not reached by allow-unwrap-in-tests"
+)]
+
 use std::time::Duration;
 
 use emaigrator_core::RetentionSettings;

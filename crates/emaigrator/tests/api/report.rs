@@ -184,10 +184,8 @@ async fn api_new_18_report_and_results_agree() {
     )
     .await;
     let csv = desk.report("").await;
-    assert!(
-        csv.text()
-            .contains("\r\nStatus in the program,Needs your attention\r\n")
-    );
+    let status = "\r\nStatus in the program,Needs your attention\r\n";
+    assert!(csv.text().contains(status));
 }
 
 /// Nobody signs numbers that still move.
