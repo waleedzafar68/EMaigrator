@@ -7,7 +7,7 @@ import { aMigration } from "../test/fixtures";
 
 const WORDS: Record<JobStatus, string> = {
   Draft: "Draft", PreFlight: "Scanning", AwaitingApproval: "Needs your approval", Running: "Copying", Paused: "Paused",
-  Completed: "Complete", Partial: "Needs your attention", Failed: "Failed", Cancelled: "Cancelled",
+  Completed: "Finished", Partial: "Needs your attention", Failed: "Failed", Cancelled: "Cancelled",
 };
 
 describe("status is never color alone", () => {

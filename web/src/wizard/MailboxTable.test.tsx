@@ -71,7 +71,7 @@ describe("MailboxTable", () => {
   it("names the states as the rows do", () => {
     render(<MailboxTable job={job} mailboxes={users(12, { 1: { status: "Pending" }, 2: { status: "Partial" } })} />);
     const options = within(screen.getByLabelText("Status")).getAllByRole("option").map((option) => option.textContent);
-    expect(options).toEqual(["All (12)", "Needs your attention (1)", "Not started (1)", "Complete (10)"]);
+    expect(options).toEqual(["All (12)", "Needs your attention (1)", "Not started (1)", "Finished (10)"]);
   });
 
   it("goes to the first new row when the last part is shown, without a jump", async () => {

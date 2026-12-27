@@ -303,7 +303,7 @@ describe("Results", () => {
     expect(says("Keep the old mailbox for now. To copy mail, choose other folders in a new migration. Start a new migration")).toBe(true);
     expect(screen.queryByRole("button", { name: /Run again|Run a second pass|Check and repair/ })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied");
-    expect(chip("Complete")).not.toBeInTheDocument();
+    expect(chip("Finished")).not.toBeInTheDocument();
     expect(document.title).toBe("Nothing was copied: alice@example.com - EMaigrator");
     expect(screen.queryByRole("region", { name: "Folders" })).not.toBeInTheDocument();
   });
@@ -780,14 +780,14 @@ describe("Results", () => {
   it("still says that nothing was copied after the records were deleted", async () => {
     await openResults({ job: { dataDeletedAt: "2027-03-27T12:00:00Z" }, results: { matched: null, folders: [], checkedAt: null, counts: { total: 0, migrated: 0, skipped: 0, failed: 0 } } });
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied");
-    expect(chip("Complete")).not.toBeInTheDocument();
+    expect(chip("Finished")).not.toBeInTheDocument();
     expect(page()).toContain("Keep the old mailbox for now.");
   });
 
   it("does not call a run complete that left something open", async () => {
     const first = await openResults({ boxes: [{ ...done, error: changed }], results: { matched: false } });
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(SHORT);
-    expect(chip("Complete")).not.toBeInTheDocument();
+    expect(chip("Finished")).not.toBeInTheDocument();
     expect(chip("Needs your attention")).toBeInTheDocument(); // the word of a run that ended this way by itself
     expect(document.title).toBe("Needs your attention: alice@example.com - EMaigrator");
     expect(says(KEEP)).toBe(true);
@@ -797,7 +797,7 @@ describe("Results", () => {
     cleanup();
     await openResults();
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Copy complete");
-    expect(chip("Complete")).toBeInTheDocument();
+    expect(chip("Finished")).toBeInTheDocument();
     expect(page()).toContain("Only mail was copied.");
     expect(says(KEEP)).toBe(false);
   });
@@ -809,7 +809,7 @@ describe("Results", () => {
       const { asked } = await openResults({ job: { mode } }, { "GET /results": () => new Promise((resolve) => { answer = resolve; }) });
       const isUnknown = () => {
         expect(heading()).toBe(`${what} ended`);
-        expect(chip("Complete")).not.toBeInTheDocument();
+        expect(chip("Finished")).not.toBeInTheDocument();
         expect(page()).not.toContain("Ended on"); // the job can be older than the last run
         expect(document.title).toBe(`${what} ended: alice@example.com - EMaigrator`);
       };
@@ -823,8 +823,8 @@ describe("Results", () => {
       await waitFor(() => expect(asked("GET /results")).toBe(2)); // before it, the answer would go to the first question
       answer(json(200, someResults()));
       await waitFor(() => expect(heading()).toBe(`${what} complete`));
-      expect(chip("Complete")).toBeInTheDocument();
-      expect(document.title).toBe("Complete: alice@example.com - EMaigrator");
+      expect(chip("Finished")).toBeInTheDocument();
+      expect(document.title).toBe(`${what} complete: alice@example.com - EMaigrator`);
       cleanup();
     }
   });

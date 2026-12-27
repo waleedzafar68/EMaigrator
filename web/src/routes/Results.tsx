@@ -127,8 +127,9 @@ function Page({ first }: { first: Migration }) {
   const isUnknown = outcome === null && job.status === "Completed";
   const title = useRef<HTMLHeadingElement>(null);
   const keepFocus = useKeepFocus(title);
-  const heading = isNone ? "Nothing was copied" : isUnknown ? `${job.mode === "reconcile" ? "Check and repair" : "Copy"} ended` : headingOf(shown);
-  useTitle(`${isNone || isUnknown ? heading : statusText(shown)}: ${nameOf(job)}`);
+  const what = job.mode === "reconcile" ? "Check and repair" : "Copy";
+  const heading = isNone ? "Nothing was copied" : isUnknown ? `${what} ended` : shown.status === "Completed" ? `${what} complete` : headingOf(shown);
+  useTitle(`${isNone || isUnknown || shown.status === "Completed" ? heading : statusText(shown)}: ${nameOf(job)}`);
   useEffect(() => { title.current?.focus(); }, []);
   // While the result is in doubt its details are hidden and not gone, or a half-written password would be lost at each snapshot. They keep their height, so a reader stays at the same place.
   const details = useRef<HTMLDivElement>(null);

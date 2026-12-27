@@ -11,7 +11,8 @@ const MAP: Record<Status, { text: string; Icon: LucideIcon; cls: string; bar: st
   Pending: { text: "Not started", Icon: Circle, cls: "text-idle", bar: "bg-idle" },
   Running: { text: "Copying", Icon: Play, cls: "text-accent", bar: "bg-accent" },
   Paused: { text: "Paused", Icon: Pause, cls: "text-idle", bar: "bg-idle" },
-  Completed: { text: "Complete", Icon: Check, cls: "text-success", bar: "bg-success" },
+  // Such a run can have left something open. Only the results page knows, and only it says "complete".
+  Completed: { text: "Finished", Icon: Check, cls: "text-success", bar: "bg-success" },
   Partial: { text: "Needs your attention", Icon: AlertTriangle, cls: "text-warning", bar: "bg-warning" },
   Failed: { text: "Failed", Icon: X, cls: "text-error", bar: "bg-error" },
   Cancelled: { text: "Cancelled", Icon: Ban, cls: "text-idle", bar: "bg-idle" },

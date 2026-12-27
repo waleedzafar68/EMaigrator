@@ -97,10 +97,10 @@ describe("StepRun", () => {
     const page = await openRun({ ...batch, progress: aProgress({ total: 10, migrated: 9, msgPerMin: 5 }) }, {}, [done, waiting]);
     const note = /^1 of 2 mailboxes is not counted yet\./;
     expect(screen.getByText(note)).toBeInTheDocument();
-    expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 mailboxes finished")).toBeInTheDocument();
     expect(screen.getByText("90% done")).toBeInTheDocument();
     expect(screen.queryByText("90%")).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("Copying your mail. 1 of 2 mailboxes complete.");
+    expect(screen.getByRole("status")).toHaveTextContent("Copying your mail. 1 of 2 mailboxes finished.");
     expect(row("b@old.com")).toHaveTextContent("Not counted yet");
     expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
     page.progress(aProgress({ msgPerMin: 5 }), { mailbox: { ...b, status: "Running" } });
@@ -112,7 +112,7 @@ describe("StepRun", () => {
     page.status("Cancelled");
     expect(screen.queryByText(note)).not.toBeInTheDocument();
     expect(screen.queryByText("100%")).not.toBeInTheDocument();
-    expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 mailboxes finished")).toBeInTheDocument();
   });
 
   it("counts with the plan while mailboxes of a batch are not counted", async () => {
@@ -367,12 +367,12 @@ describe("StepRun", () => {
   it("does not count with a plan in a check and repair, which has none", async () => {
     await openRun({ ...repairing, isBatch: true, mailboxCount: 2 }, {}, [{ ...a, status: "Completed" }, { ...b, status: "Pending", total: 0 }]);
     expect(screen.getByText(/^1 of 2 mailboxes is not counted yet\./)).toBeInTheDocument();
-    expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 mailboxes finished")).toBeInTheDocument();
   });
 
   it("g59_a_finished_run_links_to_its_results", async () => {
     const ends: [JobStatus, string, string][] = [
-      ["Completed", "complete", "Open the results and compare the number of messages in each folder before you stop using the old mailbox."],
+      ["Completed", "finished", "Open the results and compare the number of messages in each folder before you stop using the old mailbox."],
       ["Partial", "ended: some mail may be missing", "Keep the old mailbox for now. The results show what is missing and why. There you can run it again."],
       ["Failed", "failed", "The mail that was copied stays. Correct the problem first, then run it again from the results. Mail that is already there is not copied twice."],
       ["Cancelled", "cancelled", "The mail that was copied stays. The rest was not copied, so keep the old mailbox. You can run it again from the results."],
@@ -593,7 +593,7 @@ describe("StepRun", () => {
     const isSo = (now: string, text: string) => {
       expect(chip(now)).toBeInTheDocument();
       expect(within(row("a@old.com")).getByText(now)).toBeInTheDocument();
-      expect(within(row("b@old.com")).getByText("Complete")).toBeInTheDocument();
+      expect(within(row("b@old.com")).getByText("Finished")).toBeInTheDocument();
       expect(screen.getAllByText(/You can close this page/).map((line) => line.textContent)).toEqual([text]);
     };
     isSo(doing, note);
@@ -655,7 +655,7 @@ describe("StepRun", () => {
       },
     });
     await press("Pause");
-    await waitFor(() => expect(heading()).toHaveTextContent("Copy complete"));
+    await waitFor(() => expect(heading()).toHaveTextContent("Copy finished"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument(); // the page shows why
     expect(heading()).toHaveFocus();
   });
@@ -680,7 +680,7 @@ describe("StepRun", () => {
     await press("Pause");
     page.status((status = "Completed"));
     await act(async () => refuse());
-    expect(heading()).toHaveTextContent("Copy complete");
+    expect(heading()).toHaveTextContent("Copy finished");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     page.status("Running");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -808,7 +808,7 @@ describe("StepRun", () => {
     boxes = [{ ...a, status: "Completed", migrated: 10 }];
     await hide(false);
     expect(page.asked("GET ")).toBe(before + 1);
-    expect(heading()).toHaveTextContent("Copy complete");
+    expect(heading()).toHaveTextContent("Copy finished");
     expect(row("a@old.com")).toHaveTextContent("10 of 10");
     expect(page.streams).toHaveLength(2);
   });
@@ -1004,7 +1004,7 @@ describe("StepRun", () => {
     const page = await openRun();
     expect(document.title).toBe("Copying: alice@example.com - EMaigrator");
     page.status("Completed");
-    expect(document.title).toBe("Complete: alice@example.com - EMaigrator");
+    expect(document.title).toBe("Finished: alice@example.com - EMaigrator");
     page.unmount();
     await openRun({ ...running, isBatch: true, mailboxCount: 20 });
     expect(document.title).toBe("Copying: 20 mailboxes - EMaigrator");

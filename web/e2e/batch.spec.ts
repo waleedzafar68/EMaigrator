@@ -34,11 +34,11 @@ test("f1_batch_from_a_csv_file_in_the_browser", async ({ page }, { repeatEachInd
   await goOn(page);
   await page.getByRole("button", { name: "Start migration" }).click({ timeout: 30_000 });
 
-  await expect(heading(page, "Copy complete")).toBeVisible({ timeout: 60_000 });
+  await expect(heading(page, "Copy finished")).toBeVisible({ timeout: 60_000 });
   const table = page.getByRole("region", { name: "Mailboxes" });
   for (const source of [first, second]) {
     const row = table.getByRole("row").filter({ hasText: source });
-    await expect(row).toContainText("Complete");
+    await expect(row).toContainText("Finished");
     await expect(row).toContainText("2 of 2");
   }
   for (const box of boxes) expect(await held(box)).toEqual({ ...EMPTY, Inbox: 2 });

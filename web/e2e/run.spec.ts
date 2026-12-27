@@ -108,7 +108,7 @@ test("the_keyboard_alone_can_run_a_job", async ({ page }, { repeatEachIndex }) =
   await press("button", "Go back");
   expect(await hasFocus()).toBe(true);
   await expect(page.getByRole("button", { name: "Cancel" })).toBeFocused();
-  await expect(heading(page, "Copy complete")).toBeVisible({ timeout: 60_000 });
+  await expect(heading(page, "Copy finished")).toBeVisible({ timeout: 60_000 });
   // The buttons went away under the focus.
   expect(await hasFocus()).toBe(true);
   const events = "**/api/v1/events*";

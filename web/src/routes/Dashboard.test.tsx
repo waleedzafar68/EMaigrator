@@ -303,7 +303,7 @@ describe("Dashboard", () => {
     expect(groups()).toEqual([["In progress", "r1", "m9"]]);
     await act(async () => answer(page([old("m5"), old("m4")])));
     expect(groups()).toEqual([["In progress (3)", "r1", "m9", "m4"], ["Ended (1)", "m5"]]);
-    expect(within(jobs()[3]).getByText("Complete")).toBeInTheDocument();
+    expect(within(jobs()[3]).getByText("Finished")).toBeInTheDocument();
     expect(theLink("m5")).toHaveFocus(); // the newest of the new ones, though it stands last
     expect(screen.getByText("4 migrations")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Show older migrations" })).not.toBeInTheDocument();
@@ -371,10 +371,10 @@ describe("Dashboard", () => {
     expect(screen.queryByText(/messages a minute/)).not.toBeInTheDocument();
     job = { ...running, status: "Completed" };
     await act(() => vi.advanceTimersByTimeAsync(10_000));
-    expect(within(jobs()[0]).getByText("Complete")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText("Finished")).toBeInTheDocument();
     send("snapshot", { migrations: [{ id: "r1", status: "Completed", mode: "migrate", cancelling: false, progress: aProgress() }] });
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
-    expect(voice()).toBe("The connection is back. Complete: 1.");
+    expect(voice()).toBe("The connection is back. Finished: 1.");
   });
 
   it("reads the list when a hidden tab comes back, and keeps it when that fails", async () => {

@@ -120,7 +120,7 @@ export async function expectPlan(page: Page, source: string) {
 
 /** The run page says that all of it was copied, once. */
 export async function expectCopied(page: Page, all: number) {
-  await expect(heading(page, "Copy complete")).toBeVisible({ timeout: 60_000 });
+  await expect(heading(page, "Copy finished")).toBeVisible({ timeout: 60_000 });
   // A phone shows it in the table too.
   await expect(page.getByText(`${all} of ${all} messages`).filter({ visible: true }).first()).toBeVisible();
   for (const [name, value] of [["Copied", all], ["Already there", 0], ["Failed messages", 0]]) {

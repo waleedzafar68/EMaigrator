@@ -84,7 +84,7 @@ describe("the run page by keyboard and by ear", () => {
     expect(await heard()).toEqual(["Copying your mail. 30 percent."]);
     page.save({ status: "Completed" });
     page.status("Completed");
-    expect(await heard()).toEqual(["Copy complete."]);
+    expect(await heard()).toEqual(["Copy finished."]);
     watch.disconnect();
   });
 
@@ -115,7 +115,7 @@ describe("the run page by keyboard and by ear", () => {
     button("Pause").dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     page.status("Completed");
     expect(heading()).toHaveFocus();
-    expect(heading()).toHaveTextContent("Copy complete");
+    expect(heading()).toHaveTextContent("Copy finished");
     page.unmount();
 
     for (const elsewhere of [() => screen.getByRole("region", { name: "Mailboxes" }), () => screen.getByRole("link", { name: "New migration" })]) {

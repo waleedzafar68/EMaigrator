@@ -30,7 +30,7 @@ export const NO_DATA = "The data of this migration was deleted, so it cannot run
 function endOf({ status, startedAt, progress, dataDeletedAt }: Migration): [heading: string, next: string] | null {
   const next = (text: string) => (dataDeletedAt ? NO_DATA : text);
   switch (status) {
-    case "Completed": return ["complete", dataDeletedAt
+    case "Completed": return ["finished", dataDeletedAt
       ? "The data of this migration was deleted, so the results no longer show the numbers of each folder."
       : "Open the results and compare the number of messages in each folder before you stop using the old mailbox."];
     case "Partial": return ["ended: some mail may be missing", `Keep the old mailbox for now. ${next("The results show what is missing and why. There you can run it again.")}`];
@@ -99,7 +99,7 @@ export function StepRun() {
   const uncounted = isRunning && progress?.total && !hasEstimate ? open.filter((box) => box.total === 0).length : 0;
   // Not only while it runs: a mailbox that failed or was cancelled before its count is in no percentage.
   const isPart = isBatch && status !== "Completed" && !!progress?.total && !hasEstimate && mailboxes.some((box) => box.total === 0 && box.status !== "Completed");
-  const complete = `${mailboxes.filter((box) => box.status === "Completed").length.toLocaleString()} of ${count(mailboxes.length, "mailbox")} complete`;
+  const finished = `${mailboxes.filter((box) => box.status === "Completed").length.toLocaleString()} of ${count(mailboxes.length, "mailbox")} finished`;
 
   const heading = headingOf(job);
   const end = endOf(job);
@@ -109,7 +109,7 @@ export function StepRun() {
 
   if (stepFor(job) !== "run" && !end) return <Navigate to={`/migrations/${job.id}/${stepFor(job)}`} replace />;
 
-  const spoken = far?.percent == null || !isRunning ? "" : isPart ? ` ${complete}.` : ` ${Math.floor(far.percent / 10) * 10} percent.`;
+  const spoken = far?.percent == null || !isRunning ? "" : isPart ? ` ${finished}.` : ` ${Math.floor(far.percent / 10) * 10} percent.`;
   const waitsUntil = isBatch ? null : mailboxes[0]?.throttledUntil;
   const slow = (time: string | null) => (
     <p className="flex items-start gap-2 text-sm">
@@ -157,7 +157,7 @@ export function StepRun() {
         <div className="flex flex-col gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm">
           <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-1">
             {far.percent === null ? <span className="text-[length:var(--fs-h2)] font-semibold">{far.text}</span>
-              : isPart ? <span className="text-[length:var(--fs-h2)] font-semibold">{complete}</span>
+              : isPart ? <span className="text-[length:var(--fs-h2)] font-semibold">{finished}</span>
               : <span className="mono text-[length:var(--fs-display)] font-semibold leading-none">{far.percent}%</span>}
             <span className="text-sm text-fg-muted">{isPart ? far.share : isLost ? null : timeLeft(job)}</span>
           </div>
