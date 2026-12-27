@@ -177,21 +177,17 @@ impl RunResult {
         } else {
             "old mailbox"
         };
+        let look = if self.is_batch() {
+            self.look(name)
+        } else {
+            vec![]
+        };
         let mut advice = Vec::new();
-        // The mailboxes of the list below a good result: only they had no folder.
-        let untouched = self.mailboxes.iter().filter(|_| is_safe && self.is_batch());
-        let untouched: Vec<_> = untouched.filter(|row| !self.has_rows(row)).collect();
-        match untouched.as_slice() {
-            [] => {}
-            [one] => advice.push(format!(
-                "Do not delete {} before you have checked it.",
-                name(one.source.as_str())
-            )),
-            _ => {
-                let text =
-                    "Do not delete the old mailboxes in this list before you have checked them.";
-                advice.push(text.to_owned());
-            }
+        // It stands directly under the list and means only its mailboxes.
+        match look.len() {
+            1 if is_safe => advice.push("Keep this mailbox for now.".to_owned()),
+            2.. if is_safe => advice.push("Keep these mailboxes for now.".to_owned()),
+            _ => {}
         }
         if let Some(at) = self.results.checked_at.map(moment) {
             let mut text = if self.results.matched.is_some() {
@@ -216,7 +212,7 @@ impl RunResult {
             answer: self.answer(refused.len()),
             keep: (!is_safe).then(|| format!("Keep the {old} for now.")),
             reasons: self.reasons(refused.len()),
-            look: if self.is_batch() { self.look(name) } else { vec![] },
+            look,
             advice,
             part: is_part.then(|| {
                 format!(
@@ -225,11 +221,6 @@ impl RunResult {
             }),
             refused,
         }
-    }
-
-    fn has_rows(&self, mailbox: &Mailbox) -> bool {
-        let mut folders = self.results.folders.iter();
-        folders.any(|row| row.mailbox == mailbox.id)
     }
 
     fn reasons(&self, refused: usize) -> Vec<String> {
@@ -448,7 +439,7 @@ mod tests {
         });
         let shown = verification_csv(&batch, WAY);
         assert!(
-            !shown.contains(LOOK) && !shown.contains("Do not delete"),
+            !shown.contains(LOOK) && !shown.contains("Keep th"),
             "{shown}"
         );
         batch.results.folders.pop();
@@ -461,19 +452,27 @@ mod tests {
         let empty = "no folder that this migration covers, so nothing was copied";
         let checked = format!("{CHECKED_ALL} Look for new mail there before you delete them.");
         let part = part.replace("old mailbox", "old mailboxes");
-        let one = "Do not delete b@old.com before you have checked it.";
+        let one = "Keep this mailbox for now.";
         let second = format!("b@old.com: {empty}");
         assert_eq!(
             said(&batch),
             [answer, numbers, &second, one, &checked, &part]
         );
         batch.mailboxes.push(mailbox(3, "c@old.com", "c@old.com"));
-        let more = "Do not delete the old mailboxes in this list before you have checked them.";
+        let more = "Keep these mailboxes for now.";
         let third = format!("c@old.com: {empty}");
         assert_eq!(
             said(&batch),
             [answer, numbers, &second, &third, more, &checked, &part]
         );
+        // Below a bad result every old mailbox has to stay, not only these.
+        batch.results.matched = Some(false);
+        for listed in [2, 1] {
+            batch.mailboxes.truncate(1 + listed);
+            let said = said(&batch);
+            assert!(said.contains(&KEEP_ALL.to_owned()));
+            assert!(!said.iter().any(|text| text == one || text == more));
+        }
     }
 
     #[test]
