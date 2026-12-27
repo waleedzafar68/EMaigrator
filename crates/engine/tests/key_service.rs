@@ -17,8 +17,8 @@ use std::{
 
 use async_trait::async_trait;
 use common::{
-    Db, FAST, Fake, Log, PlainKey, TEST_KEY, account, approved, db, engine_on, finished, graph,
-    imap, keys, msg, ready, run_to_end, scope, settings, snapshot,
+    Db, FAST, Fake, Log, PlainKey, TEST_KEY, account, approved, awaiting, db, engine_on, finished,
+    graph, imap, keys, msg, ready, run_to_end, scope, settings, snapshot,
 };
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{EngineSettings, ErrorCode, JobStatus, Mode, Side};
@@ -451,7 +451,7 @@ async fn a_start_with_another_key_ends_no_job() {
         (
             local().await,
             Arc::new(OtherBytes),
-            "key service unavailable",
+            "the key service answered, but what it gave does not open the stored password",
         ),
     ];
     for (old, new, setting) in cases {
@@ -473,38 +473,46 @@ async fn a_start_with_another_key_ends_no_job() {
 
 #[tokio::test]
 async fn stored_passwords_that_no_key_fits_are_named_at_once() {
-    let log_of = async |db: &Db, keys| {
+    let log_of = async |db: &Db, keys, job| {
         let store = store_on(db, keys).await;
         let log = Log::default();
         let guard = log.catch();
-        store.look_for_other_keys().await.unwrap();
+        store.look_for_other_keys(job).await.unwrap();
         drop(guard);
         let text = log.text();
         let warnings = text.lines().filter(|line| line.contains(" WARN "));
         warnings.map(str::to_owned).collect::<Vec<_>>()
     };
     let db = db().await;
-    ready(&db, &[A, B]).await;
+    let job = ready(&db, &[A, B]).await;
     let nothing: [&str; 0] = [];
-    assert_eq!(log_of(&db, keys(TEST_KEY, &[]).await).await, nothing);
+    let same = keys(TEST_KEY, &[]).await;
+    assert_eq!(log_of(&db, same, None).await, nothing);
     let rotated = keys(OTHER_KEY, &[TEST_KEY]).await;
-    assert_eq!(log_of(&db, rotated).await, nothing);
-    let [line] = &log_of(&db, keys(OTHER_KEY, &[]).await).await[..] else {
-        unreachable!("not one line");
+    assert_eq!(log_of(&db, rotated, None).await, nothing);
+    let one_line = async |job, passwords| {
+        let lines = log_of(&db, keys(OTHER_KEY, &[]).await, job).await;
+        let text = format!(" {passwords} stored passwords do not open: secrets.master_key: ");
+        assert!(lines.len() == 1 && lines[0].contains(&text), "{lines:?}");
     };
-    let text = "3 stored passwords do not open: secrets.master_key: ";
-    assert!(line.contains(text), "{line}");
+    one_line(None, 3).await;
+    ready(&db, &[A]).await;
+    one_line(None, 5).await;
+    one_line(Some(job), 3).await;
 
-    // An id without the form of one is damage, and no setting brings that back.
+    // An id without the form of one is damage. No setting brings that password back, so it has to be
+    // typed again.
+    assert_eq!(db.store.missing_secrets(db.me, job).await.unwrap(), []);
     let damaged = "update credentials set sealed = set_byte(sealed, 2, ascii('g')) where mailbox_id is not null";
     sqlx::query(damaged).execute(&db.pool).await.unwrap();
-    let lines = log_of(&db, keys(OTHER_KEY, &[]).await).await;
-    assert!(lines[0].contains("2 stored passwords do not"), "{lines:?}");
-    assert_eq!(lines.len(), 1);
+    one_line(Some(job), 2).await;
+    let missing = db.store.missing_secrets(db.me, job).await.unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].mailbox, Some(account(B.0)));
     // A damaged row stops no start.
     let damaged = "update credentials set sealed = case side when 'from' then '\\x' else '\\x01ff'::bytea end";
     sqlx::query(damaged).execute(&db.pool).await.unwrap();
-    log_of(&db, keys(TEST_KEY, &[]).await).await;
+    log_of(&db, keys(TEST_KEY, &[]).await, None).await;
 }
 
 #[tokio::test]
@@ -619,6 +627,40 @@ async fn a_password_of_its_own_that_no_key_opens_is_not_replaced_by_the_one_of_t
     // The connections have theirs.
     let sides = other.view(db.me, job).await.unwrap().connections;
     assert!(sides.iter().all(|side| side.has_secret));
+}
+
+/// Before the first run too: a password that no key opens is not there, and nothing is deleted.
+#[tokio::test]
+async fn no_step_before_the_run_goes_on_with_a_password_that_no_key_opens() {
+    let db = db().await;
+    let job = ready(&db, &[A]).await;
+    let other = store_on(&db, keys(OTHER_KEY, &[]).await).await;
+    let mut kept = imap(A.0);
+    kept.secret = None;
+    let before = snapshot(&db).await;
+    let refused = other
+        .set_connection(db.me, job, kept.clone())
+        .await
+        .map(drop);
+    assert!(
+        matches!(refused, Err(StoreError::NotReady("VALIDATION_FAILED"))),
+        "{refused:?}"
+    );
+    let refused = other.start_preflight(db.me, job).await.map(drop);
+    assert!(
+        matches!(refused, Err(StoreError::NotReady("CONNECTION_NOT_TESTED"))),
+        "{refused:?}"
+    );
+    assert_eq!(snapshot(&db).await, before);
+    awaiting(&db, job, vec![]).await;
+    let before = snapshot(&db).await;
+    let refused = other.approve(db.me, job, 1, vec![]).await.map(drop);
+    assert!(
+        matches!(refused, Err(StoreError::NotReady("CONNECTION_NOT_TESTED"))),
+        "{refused:?}"
+    );
+    assert_eq!(snapshot(&db).await, before);
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
 }
 
 #[tokio::test]

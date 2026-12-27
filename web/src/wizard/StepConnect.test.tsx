@@ -119,9 +119,9 @@ describe("StepConnect", () => {
     expect(screen.getByText(/never stores/).textContent!.trim()).toBe("This tool copies your mail and never stores its contents.");
   });
 
-  it("asks again for a password that the server has deleted", async () => {
+  it("asks again for a password that the server has deleted or cannot open", async () => {
     await openStep("connect/from", { ...ready, connections: { from: { ...workmail, hasSecret: false }, to: m365 } });
-    expect(screen.getByLabelText("Password")).toHaveAccessibleDescription("Not stored any more. Type it again.");
+    expect(screen.getByLabelText("Password")).toHaveAccessibleDescription("Type it again: the stored one is gone or cannot be used.");
     expect(screen.getByLabelText("Password")).toBeRequired();
     expect(screen.queryByText(/Connected/)).not.toBeInTheDocument();
     expect(next()).toBeDisabled();

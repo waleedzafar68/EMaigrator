@@ -483,7 +483,8 @@ async fn approve_needs_the_secrets_too() {
     let refused = desk.approve(&json!([])).await;
     let refused = refused.refused(409, "CONNECTION_NOT_TESTED");
     let text = "A connection must be tested again, or its password typed again. Passwords are deleted \
-                when a run ends, and after 30 days in a job that waits.";
+                when a run ends, and after 30 days in a job that waits. They also cannot be used after a \
+                change of the master key.";
     assert_eq!(refused["message"], text);
     let shown = desk.get("").await.is(200);
     assert_eq!(shown["status"], "AwaitingApproval");

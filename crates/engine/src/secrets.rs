@@ -330,10 +330,13 @@ pub async fn open(
         envelope.payload,
         &row_of(tenant, credential),
     );
-    // What a service on the network gave for a data key is no proof of damage.
+    // What a service on the network gave for a data key is no proof of damage, so nothing ends.
     let plain = plain.map_err(|broken| {
         if keys.is_remote() {
-            SecretError::Unavailable
+            SecretError::Config(
+                "the key service answered, but what it gave does not open the stored password"
+                    .into(),
+            )
         } else {
             broken
         }
@@ -441,18 +444,20 @@ pub async fn credential_for(
 }
 
 /// The passwords of one job, or of all, that were locked with a key that these settings do not have: how
-/// their envelopes begin, how many there are, and the setting to look at.
+/// their envelopes begin, how many there are, and the setting to look at. `None`: the key id is damaged,
+/// and no setting helps.
 async fn other_keys(
     conn: &mut PgConnection,
     keys: &dyn KeyWrapper,
     job: Option<Uuid>,
-) -> Result<Vec<(Vec<u8>, i64, String)>, StoreError> {
+) -> Result<Vec<(Vec<u8>, i64, Option<String>)>, StoreError> {
     let rows = sqlx::query_file!("src/sql/key_ids.sql", job)
         .fetch_all(conn)
         .await?;
     let other = rows.into_iter().filter_map(|row| {
         match keys.knows(&String::from_utf8_lossy(&row.head[2..])) {
-            Err(SecretError::Config(setting)) => Some((row.head, row.passwords, setting)),
+            Err(SecretError::Config(setting)) => Some((row.head, row.passwords, Some(setting))),
+            Err(SecretError::Broken) => Some((row.head, row.passwords, None)),
             _ => None,
         }
     });
@@ -546,13 +551,15 @@ pub fn takes_new_secret(job: &Job) -> Result<(), StoreError> {
 }
 
 impl Store {
-    /// One line in the log when stored passwords were locked with a key that these settings do not have.
-    /// Their jobs only wait, so nobody would look for the reason.
-    pub async fn look_for_other_keys(&self) -> Result<(), StoreError> {
+    /// One line in the log when stored passwords, of this job or of all, were locked with a key that these
+    /// settings do not have. Their jobs only wait, so nobody would look for the reason.
+    pub async fn look_for_other_keys(&self, job: Option<Uuid>) -> Result<(), StoreError> {
         let mut conn = self.pool().acquire().await?;
         let mut locked = BTreeMap::new();
-        for (_, passwords, setting) in other_keys(&mut conn, &*self.keys, None).await? {
-            *locked.entry(setting).or_insert(0) += passwords;
+        for (_, passwords, setting) in other_keys(&mut conn, &*self.keys, job).await? {
+            if let Some(setting) = setting {
+                *locked.entry(setting).or_insert(0) += passwords;
+            }
         }
         for (setting, passwords) in locked {
             tracing::warn!("{passwords} stored passwords do not open: {setting}");

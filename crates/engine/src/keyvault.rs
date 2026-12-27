@@ -241,6 +241,7 @@ impl KeyWrapper for KeyVault {
         true
     }
 
+    /// Every id in the form of a version counts as known: only the vault can say that it is gone.
     fn knows(&self, key_id: &str) -> Result<(), SecretError> {
         if is_version(key_id) {
             Ok(())
@@ -789,6 +790,9 @@ mod tests {
             (refusal(StatusCode::BadRequest), "refused the sign-in"),
             (ErrorKind::Other, "refused the sign-in"),
             (ErrorKind::Connection, "network"),
+            // Not Entra: a page in between, and a proxy that wants a password.
+            (refusal(StatusCode::Found), "network"),
+            (refusal(StatusCode::ProxyAuthenticationRequired), "network"),
         ] {
             let vault = Arc::new(Vault::default());
             let transport = Some(Transport::new(vault.clone()));
@@ -951,7 +955,9 @@ mod tests {
     #[tokio::test]
     async fn only_the_managed_identity_passes_the_proxy_by() {
         const NAME: &str = "keyvault::tests::only_the_managed_identity_passes_the_proxy_by";
-        if std::env::var_os("IDENTITY_ENDPOINT").is_some() {
+        // A name of our own: a machine in Azure sets `IDENTITY_ENDPOINT` itself.
+        const CHILD: &str = "EMAIGRATOR_PROXY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
             return asks_all_three().await;
         }
         // Gives this answer to everybody and notes the first line of each request.
@@ -981,6 +987,7 @@ mod tests {
         let (proxy, passed) = listen(format!("HTTP/1.1 502 Bad Gateway\r\n{head} 0\r\n\r\n"));
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         let child = child.args(["--exact", NAME]).env_clear().envs([
+            (CHILD, "1".to_owned()),
             ("IDENTITY_ENDPOINT", format!("{metadata}/token")),
             ("IDENTITY_HEADER", "x".to_owned()),
             ("AZURE_AUTHORITY_HOST", "https://127.0.0.1:1".to_owned()),

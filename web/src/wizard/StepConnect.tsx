@@ -71,7 +71,7 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
     value: secret,
     required: !saved?.hasSecret,
     hint: saved && isOpen(migration)
-      ? (saved.hasSecret ? `Saved. Leave empty to keep it. After a change of ${SECRET[provider].belongsTo}, type it again.` : "Not stored any more. Type it again.")
+      ? (saved.hasSecret ? `Saved. Leave empty to keep it. After a change of ${SECRET[provider].belongsTo}, type it again.` : "Type it again: the stored one is gone or cannot be used.")
       : undefined,
   };
   const account = { name: "accountEmail", autoComplete: "off", defaultValue: settings.accountEmail };
