@@ -39,7 +39,7 @@ async function openEnded(job: Partial<Migration>, answers: Answers = {}) {
     "POST /reconcile": start,
     ...answers,
   });
-  await screen.findByRole("heading", { name: /^(Run it again|Start a new migration)$/ });
+  await screen.findByRole("heading", { name: /^(Run it again|What to do next|Start a new migration)$/ });
   return page;
 }
 
@@ -206,7 +206,7 @@ describe("RunAgain", () => {
 
   it("says at each button what it does", async () => {
     await openEnded(ended);
-    expect(button("Run a second pass")).toHaveAccessibleDescription(/It copies mail that is new/);
+    expect(button("Run a second pass")).toHaveAccessibleDescription(/A second pass copies new mail/);
     expect(button("Check and repair")).toHaveAccessibleDescription(/compares both mailboxes/);
   });
 

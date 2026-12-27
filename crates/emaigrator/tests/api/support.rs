@@ -166,10 +166,15 @@ impl TestApp {
         id
     }
 
-    /// One pair of mailboxes, with both connections saved and tested.
+    /// One pair of new and empty mailboxes, with both connections saved and tested.
     pub async fn job_ready_to_scan(&self, c: &Client) -> Uuid {
         self.imap.add_user(SOURCE, SECRET);
         self.graph.add_mailbox(DEST);
+        self.another_job(c).await
+    }
+
+    /// For the same pair, whose mail stays as it is.
+    pub async fn another_job(&self, c: &Client) -> Uuid {
         let id = self.draft(c).await;
         for (side, body) in [
             ("from", self.imap_side(SOURCE)),

@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { Link } from "react-router-dom";
 import type { Migration } from "../api/types";
 import { day } from "../wizard/format";
 import { RunAgain, type RunAgainProps } from "./RunAgain";
@@ -13,7 +14,22 @@ export const againLabel = (job: Migration) => (canPassAgain(job) ? "Run a second
 export const outsideText = ({ before }: Migration, now: number) =>
   before !== null && Date.parse(before) <= now ? `Mail from ${day(before)} on is outside this migration.` : "";
 
+/** Where the steps of the switch stand. */
+export const SWITCH = "switch";
+export const switchTitle = ({ mailboxCount }: Migration) => `How to switch to the new ${mailboxCount > 1 ? "mailboxes" : "mailbox"}`;
+
+/** What happens to the passwords after the first pass, and when the second one asks for them. */
+function passwordText({ keepSecretsUntil, connections: { from, to } }: Migration, now: number) {
+  if (keepSecretsUntil === null) return "The second pass asks for the passwords again, because no day was chosen until which to keep them.";
+  if (Date.parse(keepSecretsUntil) <= now) return "The second pass asks for the passwords again, because the day until which they were kept is over.";
+  const last = day(keepSecretsUntil);
+  return from?.hasSecret && to?.hasSecret ? `The passwords are deleted by themselves on ${last}. After that, a second pass asks for them again.`
+    : `A second pass asks for each password that is gone. The others are deleted by themselves on ${last}.`;
+}
+
 type Props = Omit<RunAgainProps, "action" | "label" | "describedBy"> & {
+  /** What a person does before the button, when it is the recommended one. */
+  lead: string;
   /** What a new run is for now. */
   purpose: string;
   /** Messages that a person has to save or to compare fail in each pass. */
@@ -21,49 +37,65 @@ type Props = Omit<RunAgainProps, "action" | "label" | "describedBy"> & {
 };
 
 /** How a person moves the mail for good: the steps around the switch, the button, and what a second pass does not do. */
-export function SecondPass({ purpose, isByHand, ...button }: Props) {
+export function SecondPass({ lead, purpose, isByHand, ...button }: Props) {
   const { job } = button;
   const id = useId();
   const [now] = useState(Date.now);
-  const old = job.mailboxCount > 1 ? "old mailboxes" : "old mailbox";
-  const last = job.keepSecretsUntil !== null && Date.parse(job.keepSecretsUntil) > now ? day(job.keepSecretsUntil) : null;
+  const boxes = job.mailboxCount > 1 ? "mailboxes" : "mailbox";
+  const before = job.before && day(job.before);
+  const isOutside = outsideText(job, now) !== "";
+  const place = job.to === "graph" ? "Microsoft 365" : "the new provider";
+  const start = (
+    <div className="space-y-3">
+      <p id={id} className="max-w-prose">{button.isMain ? `${lead} ` : ""}{purpose}</p>
+      <RunAgain {...button} action="rerun" label={againLabel(job)} describedBy={id} />
+    </div>
+  );
   return (
-    <section aria-labelledby={`${id}-title`} className="space-y-4 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] [overflow-wrap:anywhere]">
+    <section aria-labelledby={SWITCH} className="space-y-4 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] [overflow-wrap:anywhere]">
       <div className="space-y-1">
-        <h4 id={`${id}-title`} className="font-semibold">Before you switch to the new {job.mailboxCount > 1 ? "mailboxes" : "mailbox"}</h4>
-        <p className="text-sm">Mail keeps arriving in the {old} until your domain points to the new provider.{job.before ? "" : " A second pass copies it."}</p>
+        <h4 id={SWITCH} tabIndex={-1} className="font-semibold outline-none!">{switchTitle(job)}</h4>
+        <p className="max-w-prose">
+          New mail goes to the old {boxes} until your domain points to the new provider. A second pass is one more run{before ? " of this migration." : ": it copies the mail that has arrived since."}
+        </p>
       </div>
-      {job.before ? (
-        <p className="rounded-[var(--radius)] border border-warning-line bg-warning-bg p-3 text-sm">
-          A second pass leaves out mail from {day(job.before)} on. Start a new migration for that mail.
+      {before ? (
+        <p className="rounded-[var(--radius)] border border-warning-line bg-warning-bg p-3">
+          This migration copies only mail from before {before}. A second pass does not copy newer mail.{isOutside ? "" : " Start a new migration for that mail."}
         </p>
       ) : null}
-      <ol className="list-decimal space-y-2 pl-5 text-sm">
-        <li>Some days before the switch, lower the TTL of the MX record to 3,600 seconds or less. The MX record of your domain says where new mail goes.</li>
+      {button.isMain ? start : null}
+      <ol className="max-w-prose list-decimal space-y-2 pl-6">
         <li>
-          Run the migration once. You have done this.{" "}
-          {last ? `The passwords may stay until ${last}. Until then, a pass asks only for one that is gone or was refused.`
-            : "No day is set until which the passwords may stay, so they are deleted when a pass ends, and the next pass asks for them again."}
+          Some days before the switch, open the DNS settings of your domain at the company that manages it. Find the MX record: it says where new mail goes. Set its TTL to 3,600 seconds or
+          less. The TTL says how long other mail servers remember the old record.
         </li>
-        <li>
-          Create every alias, group and shared mailbox {job.to === "graph" ? "in Microsoft 365" : "at the new provider"}. Then change the MX record. New mail now starts to arrive there, and
-          mail to an address that does not exist is refused.
-        </li>
-        <li>From now on, work only in the new {job.mailboxCount > 1 ? "mailboxes" : "mailbox"}. Wait at least 72 hours, and until no new mail arrives in the {old}.</li>
-        <li>Press “Run a second pass”. Repeat it until it copies 0 messages and {isByHand ? "no others failed than those named above" : "none failed"}.</li>
-        <li>{last ? `The passwords are deleted by themselves on ${last}.` : "The passwords are deleted by themselves when a pass ends."}</li>
+        <li>Run the migration once. You have done this. {passwordText(job, now)}</li>
+        <li>{job.to === "graph" ? "In" : "At"} {place}, create every alias, group and shared mailbox. After the switch, mail to an address that does not exist there is refused.</li>
+        <li>Change the MX record to the value that {place} gives you for your domain. New mail now starts to arrive in the new {boxes}.</li>
+        <li>From now on, work only in the new {boxes}. Wait at least 72 hours. Then check that no new mail arrives in the old {boxes} any more.</li>
+        {isOutside ? (
+          <li>
+            Do not use “Run a second pass” for the new mail. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link> for the same {boxes} and leave Only
+            mail before empty. Mail that is already there is found and not copied twice. Then go on with the results page of that migration.
+          </li>
+        ) : (
+          <li>
+            Press “Run a second pass”. Repeat it until the page shows 0 under Copied and {isByHand ? "names no new problem" : "0 under Failed"}. Messages that people deleted on purpose in the
+            new {boxes} show as missing. That is all right.
+          </li>
+        )}
+        <li>Do what the top of {isOutside ? "that" : "this"} page says. Only then delete the old {boxes}.</li>
       </ol>
-      <div className="space-y-3">
-        <p id={id} className="text-sm">{button.isMain ? "Recommended now. " : ""}{purpose}</p>
-        <RunAgain {...button} action="rerun" label={againLabel(job)} describedBy={id} />
-      </div>
-      <div className="space-y-1 text-sm text-fg-muted">
-        <p className="font-medium text-fg">What a second pass does not do</p>
-        <p>
-          A second pass copies new messages{job.before ? ` from before ${day(job.before)}` : ""}. It does not carry over that a message was read, moved or deleted in the old mailbox after the first pass. A message that you moved to
-          another folder in the old mailbox is copied again into that folder. A message that you deleted for good in the new mailbox is not copied again. It counts as missing, and
-          Check and repair brings it back.
-        </p>
+      {button.isMain ? null : start}
+      <div className="max-w-prose space-y-1">
+        <p className="font-medium">What a second pass does not do</p>
+        <ul className="list-disc space-y-1 pl-6">
+          {before ? <li>It does not copy mail from {before} on.</li> : null}
+          <li>It does not repeat what you do in the old mailbox after the first run, such as reading or deleting a message.</li>
+          <li>If you move a message to another folder in the old mailbox, it is copied again into that folder.</li>
+          <li>If you delete a message for good in the new mailbox, it is not copied again. While it is still in the old mailbox, it shows as missing, and Check and repair brings it back.</li>
+        </ul>
       </div>
     </section>
   );

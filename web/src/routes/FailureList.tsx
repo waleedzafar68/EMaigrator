@@ -10,6 +10,10 @@ const isRaisable = ({ error }: Results["failures"][number]) => error.code === "G
 /** Its copy is at the destination, and only a person can tell whether something of it is missing. The codes that the server counts in `toCompare`. */
 export const isToCompare = ({ error }: { error: Explained | null }) => ["SAME_MESSAGE_ID", "ATTACHMENTS_DIFFER", "ATTACHMENT_UNREADABLE"].includes(error?.code ?? "");
 
+const HOW = "The message log names the folder and the date of each message. The date is the day on which the message arrived in the old mailbox. "
+  + "Open this folder in both mailboxes and look for mail of this day. "
+  + "The Message-ID is a code that each message carries. Many mail programs show it in the details or the source of a message.";
+
 interface Props {
   failures: Results["failures"];
   /** How many the log shows. `null` when it can also hold some of an earlier run. */
@@ -27,24 +31,24 @@ export function FailureList({ failures, total, onShow }: Props) {
       {failed.length ? (
         <Reasons id="why-failed" heading="Why messages failed" show={total === null || toCompare.length ? "Show the failed messages" : `Show the ${count(total, "failed message")}`} onShow={onShow} failures={failed} />
       ) : null}
-      {toCompare.length ? <Reasons id="to-compare" heading="Messages to compare by hand" show="Show them in the message log" onShow={onShow} failures={toCompare} /> : null}
+      {toCompare.length ? <Reasons id="to-compare" heading="Messages to compare by hand" show="Show them in the message log" onShow={onShow} failures={toCompare} help={HOW} /> : null}
     </>
   );
 }
 
 /** What the page itself adds to the advice of the server. */
 function adviceFor(failure: Results["failures"][number]) {
-  if (isToCompare(failure)) return <p>When you have compared {failure.count === 1 ? "it" : "them"} and nothing is missing, this point is done.</p>;
   if (!isTooLarge(failure)) return null;
   return <p>Another run does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p>;
 }
 
-function Reasons({ id, heading, show, onShow, failures }: { id: string; heading: string; show: string } & Pick<Props, "failures" | "onShow">) {
+function Reasons({ id, heading, show, onShow, failures, help }: { id: string; heading: string; show: string; help?: string } & Pick<Props, "failures" | "onShow">) {
   return (
     <section className="space-y-3">
       <div>
         <h3 id={id} tabIndex={-1} className="font-semibold outline-none!">{heading}</h3>
         <button type="button" onClick={onShow} className="min-h-6 text-sm text-accent-hover underline print:hidden">{show}</button>
+        {help ? <p className="max-w-prose">{help}</p> : null}
       </div>
       <ul className="space-y-3">
         {failures.map((failure) => (

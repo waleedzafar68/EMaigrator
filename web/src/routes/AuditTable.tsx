@@ -61,6 +61,8 @@ export const AuditTable = memo(function AuditTable({ entries, isRunning = false,
                 <th scope="row" className="font-medium sm:min-w-40 lg:min-w-64 [overflow-wrap:anywhere]">
                   {/* The server forgets the subjects before the rest of the log. */}
                   {subject ? <span dir="auto">{subject}</span> : <span className="mono">{messageId ?? "No message ID"}</span>}
+                  {/* The advice says to look for it. */}
+                  {subject && messageId && isToCompare({ error }) ? <span className="mono block text-xs font-normal"> {messageId}</span> : null}
                 </th>
                 <td className="sm:min-w-40">
                   <span className={`flex items-start gap-1.5 ${cls}`}><Icon size={14} aria-hidden className="mt-[3px] shrink-0" />{text}</span>

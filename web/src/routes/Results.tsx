@@ -15,7 +15,7 @@ import { Button, buttonVariants } from "../components/ui/button";
 import { folded } from "../lib/passwords";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import { useTitle } from "../lib/useTitle";
-import { count, formatElapsed, localDay, nameOf, repaired, some, timeOf } from "../wizard/format";
+import { count, day, formatElapsed, localDay, nameOf, repaired, some, timeOf } from "../wizard/format";
 import { isLive, isOpen } from "../wizard/ResumeStep";
 import { hasLimits, scopeLines } from "../wizard/ScopeLines";
 import { headingOf } from "../wizard/StepRun";
@@ -24,7 +24,7 @@ import { MessageLog } from "./AuditTable";
 import { FailureList, isToCompare, isTooLarge } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
-import { againLabel, canPassAgain, outsideText, SecondPass } from "./SecondPass";
+import { againLabel, canPassAgain, outsideText, SecondPass, SWITCH, switchTitle } from "./SecondPass";
 
 const focusOn = (...ids: string[]) => ids.map((id) => document.getElementById(id)).find((heading) => heading)?.focus();
 
@@ -351,8 +351,8 @@ function sharedText(shared: MailboxProgress[][]) {
 /** Whose copies are missing, and what brings them back. */
 function lostText(missing: number, owners: string | null) {
   const [messages, them] = missing === 1 ? ["message", "it"] : ["messages", "them"];
-  if (!owners) return `Check and repair copies the missing ${messages} again.`;
-  return `The missing ${messages} ${missing === 1 ? "is" : "are"} from ${owners}. Check and repair copies ${them} again.`;
+  const again = owners ? `The missing ${messages} ${missing === 1 ? "is" : "are"} from ${owners}. Check and repair copies ${them} again.` : `Check and repair copies the missing ${messages} again.`;
+  return `${again} If somebody deleted ${them} for good in the new mailbox on purpose, do not use it: it brings ${them} back. Then this point is done.`;
 }
 
 /** Whose messages failed, and where the reasons stand. */
@@ -385,6 +385,9 @@ function dueOf(time: string | null, now: number): string | null {
   return localDay(time) === localDay(new Date(now).toISOString()) ? "today" : `before ${localDay(time)}`;
 }
 
+/** After a step that only a person can do. */
+const STAYS = "The page cannot see this, so its warning stays.";
+
 type Sources = { sources: Map<string, string> | null };
 
 function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { onShowFailed: () => void }) {
@@ -407,6 +410,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   const untouched = untouchedOf(outcome);
   const isOne = untouched.length === 1;
   const isHand = isByHand(outcome);
+  const outside = outsideText(job, now);
   const mayGo = isSafe(outcome) || isHand;
   const shared = sharedOf(mailboxes);
   const hasNewMailStep = mayGo && !isClosed(job);
@@ -426,7 +430,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
     why.length > 3 ? `and ${count(why.length - 3, "more reason")} below` : null,
     unread.length ? `${of(unread.map(({ source }) => source))}A folder of the new mailbox could not be read, so nobody knows whether every copy is there.` : null,
     changed.length ? `${of(changed.map(({ source }) => source))}The old mailbox changed after this run had read its list of messages, for example by new mail.${
-      missing ? " Check and repair copies what is new there too." : ` Choose ${againLabel(job)} to copy what is new there.`}` : null,
+      missing ? " Check and repair copies what is new there too." : ` Choose ${againLabel(job)} to copy what is new there.`}${outside ? ` It copies only mail from before ${day(job.before!)}.` : ""}` : null,
     waiting.length ? (
       <>
         {count(waiting.length, "mailbox")} {waiting.length === 1 ? "was" : "were"} not started in this run{sources ? <>: {some(waiting)}. <EachMailbox id={job.id} /></> : "."}
@@ -487,14 +491,23 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
               {isHand && toCompare ? (
                 <li>
                   Compare {toCompare === 1 ? "the message" : `the ${count(toCompare, "message")}`} by hand.{comparing ? ` ${toCompare === 1 ? "It is" : "They are"} from ${comparing}.` : ""}{" "}
-                  <span className="print:hidden"><JumpLink to={["to-compare"]}>See how</JumpLink>.{" "}</span>When you have compared {toCompare === 1 ? "it" : "them"} and nothing is missing, this point is done.
+                  <span className="print:hidden"><JumpLink to={["to-compare"]}>How to compare {toCompare === 1 ? "it" : "them"}</JumpLink>.{" "}</span>If nothing is missing, this point is done. {STAYS}
                 </li>
               ) : null}
-              {shared.length ? <li>{sharedText(shared)} Then this point is done. The page cannot see this, so its warning stays.</li> : null}
+              {shared.length ? <li>{sharedText(shared)} Then this point is done. {STAYS}</li> : null}
               {hasLimits(job) ? <li>Look at the rest of {its} mail in your mail program, and save what you need. This page says nothing about that mail.</li> : null}
               {/* The deletion takes the folder lists, and leaves the dates. */}
               {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
-              {hasNewMailStep ? <li className={isDeleted ? undefined : "print:hidden"}>If new mail has arrived there since, {isDeleted ? `start a new migration for it.` : `choose ${againLabel(job)}. ${outsideText(job, now)}`.trim()}</li> : null}
+              {/* Else new mail goes on to a mailbox that is about to go. */}
+              <li>
+                If new mail for your domain still goes to the {old}, switch the domain first.
+                {canPassAgain(job) ? <span className="print:hidden"> The steps are under <JumpLink to={[SWITCH]}>{switchTitle(job)}</JumpLink>.</span> : null}
+              </li>
+              {hasNewMailStep ? (
+                <li className={isDeleted ? undefined : "print:hidden"}>
+                  If new mail has arrived there since, {!isDeleted && !outside ? `choose ${againLabel(job)}.` : `start a new migration for it.${isDeleted ? "" : ` This one copies only mail from before ${day(job.before!)}.`}`}
+                </li>
+              ) : null}
               <li>Save {its} contacts, calendars and mail rules. Only mail was copied.</li>
               {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink>{shared.length ? "" : " as your proof"}{due ? `, ${due}` : ""}.</li>}
             </ol>
@@ -548,10 +561,19 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
       <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
       {staysEmpty(outcome) ? null : (
-        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} isHand={isByHand(outcome)} purpose={purposeOf(outcome, now)} onRefused={onRefused} onStarted={onStarted} />
+        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} isHand={isByHand(outcome)} lead={leadOf(outcome, now)} purpose={purposeOf(outcome, now)} onRefused={onRefused} onStarted={onStarted} />
       )}
     </>
   );
+}
+
+/** Before the button for the run that is recommended. An advice that is more than a new run comes first, or the run fails again. */
+function leadOf(outcome: Outcome, now: number): string {
+  const { job } = outcome;
+  if (reasonsOf(outcome).some(({ error }) => error.suggestion && !/^(Run|Use Check and repair|If |Nothing to do)/.test(error.suggestion))) {
+    return `First do what stands under What went wrong. Then use ${againLabel(job)}.`;
+  }
+  return canPassAgain(job) && !outsideText(job, now) ? "Recommended now, and again in step 6." : "Recommended now.";
 }
 
 /** What a new run is for now. */
@@ -559,18 +581,19 @@ function purposeOf(outcome: Outcome, now: number): string {
   const { job, mailboxes, results: { matched } } = outcome;
   const outside = outsideText(job, now);
   const say = (text: string) => `${text} ${outside}`.trim();
-  if (matched === null) return say("It copies the mail that was not copied yet and tries failed messages once more.");
-  if (isByHand(outcome)) return isClosed(job) ? outside : say("Use this for new mail."); // the limit for large messages can have been raised
+  const it = canPassAgain(job) ? "A second pass" : "Run again";
+  if (matched === null) return say(`${it} copies the mail that was not copied yet and tries failed messages once more.`);
+  if (isByHand(outcome)) return isClosed(job) ? outside : say(`${it} copies new mail.`); // the limit for large messages can have been raised
   if (isClosed(job) && matched) return say("There is nothing more to copy now.");
-  if (isClosed(job) && !mailboxes.some(({ error }) => isSource(error))) return say("Use this for messages that failed. It tries them once more.");
-  return say("Use this for new mail and for messages that failed. It copies mail that is new and tries failed messages once more.");
+  if (isClosed(job) && !mailboxes.some(({ error }) => isSource(error))) return say(`${it} tries failed messages once more.`);
+  return say(`${it} copies new mail and tries failed messages once more.`);
 }
 
 /**
  * `isRepair`: copies are missing, and only a check and repair brings them back. `needsRun`: a new run can bring mail that is not known to be there.
- * `isHand`: only a person can do the rest. `purpose`: of a new run.
+ * `isHand`: only a person can do the rest. `lead` and `purpose`: of a new run.
  */
-function Again({ job, mailboxes, isRepair, needsRun, isHand, purpose, onRefused, onStarted }: { isRepair: boolean; needsRun: boolean; isHand: boolean; purpose: string } & Pick<RunAgainProps, "job" | "mailboxes" | "onRefused" | "onStarted">) {
+function Again({ job, mailboxes, isRepair, needsRun, isHand, lead, purpose, onRefused, onStarted }: { isRepair: boolean; needsRun: boolean; isHand: boolean; lead: string; purpose: string } & Pick<RunAgainProps, "job" | "mailboxes" | "onRefused" | "onStarted">) {
   /** From an answer to one of the buttons, so that the other does not ask for a secret that the server has taken. */
   const [answered, setAnswered] = useState<Migration | null>(null);
   const now = answered ?? job;
@@ -589,13 +612,13 @@ function Again({ job, mailboxes, isRepair, needsRun, isHand, purpose, onRefused,
   const goesOn = job.mode === "reconcile" && job.status !== "Completed"; // the rule of the server
   const hasSteps = canPassAgain(job);
   const choices = [
-    hasSteps ? <SecondPass key="rerun" {...both} isMain={!isRepair && needsRun} purpose={purpose} isByHand={isHand} /> : <Choice
-      key="rerun" {...both} action="rerun" label="Run again" isMain={!isRepair && needsRun}
-      text={`${purpose}${goesOn ? " Run again goes on with the check and repair." : ""}`}
+    hasSteps ? <SecondPass key="rerun" {...both} isMain={!isRepair && needsRun} lead={lead} purpose={purpose} isByHand={isHand} /> : <Choice
+      key="rerun" {...both} action="rerun" label="Run again" isMain={!isRepair && needsRun} lead={lead}
+      text={`${purpose}${goesOn ? " It goes on with the check and repair." : ""}`}
     />,
     <Choice
-      key="reconcile" {...both} action="reconcile" label="Check and repair" isMain={isRepair}
-      text="Use this when copied mail is not in the new mailbox any more. It compares both mailboxes and copies what is missing."
+      key="reconcile" {...both} action="reconcile" label="Check and repair" isMain={isRepair} lead="Recommended, unless somebody deleted this mail on purpose."
+      text="Use Check and repair when copied mail is not in the new mailbox any more. It compares both mailboxes and copies what is missing."
     >
       <div className="text-sm">
         <Disclosure label="If you used another tool before">
@@ -604,7 +627,7 @@ function Again({ job, mailboxes, isRepair, needsRun, isHand, purpose, onRefused,
       </div>
     </Choice>,
   ];
-  return <NextStep heading="Run it again"><div className={`grid gap-6 ${hasSteps ? "" : "md:grid-cols-2"}`}>{isRepair ? choices.reverse() : choices}</div></NextStep>;
+  return <NextStep heading={hasSteps ? "What to do next" : "Run it again"}><div className={`grid gap-6 ${hasSteps ? "" : "md:grid-cols-2"}`}>{isRepair ? choices.reverse() : choices}</div></NextStep>;
 }
 
 const NextStep = ({ heading, children }: { heading: string; children: ReactNode }) => (
@@ -614,11 +637,11 @@ const NextStep = ({ heading, children }: { heading: string; children: ReactNode 
   </section>
 );
 
-function Choice({ text, children, ...button }: { text: string; children?: ReactNode } & Omit<RunAgainProps, "describedBy">) {
+function Choice({ lead, text, children, ...button }: { lead: string; text: string; children?: ReactNode } & Omit<RunAgainProps, "describedBy">) {
   const id = useId();
   return (
     <div className="space-y-3">
-      <p id={id} className="text-sm">{button.isMain ? "Recommended now. " : ""}{text}</p>
+      <p id={id} className="text-sm">{button.isMain ? `${lead} ` : ""}{text}</p>
       <RunAgain {...button} describedBy={id} />
       {children}
     </div>

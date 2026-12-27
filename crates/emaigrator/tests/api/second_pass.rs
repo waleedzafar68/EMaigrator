@@ -96,6 +96,44 @@ async fn f4_second_pass_copies_only_new_mail() {
     }
 }
 
+/// The page sends a person to a new migration when the end date of the first one has passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn f4_a_new_migration_copies_the_mail_after_the_end_date_and_nothing_twice() {
+    let app = TestApp::start().await;
+    let desk = ready(&app).await;
+    mail(&app, 1..=10);
+    // Without a Message-ID a copy is known by its content.
+    let bare = message(None, "no id", "text", &[]);
+    app.imap.append(SOURCE, "INBOX", "", DATE, &bare);
+    let until = OffsetDateTime::now_utc() + time::Duration::days(2);
+    let until = until.format(&Rfc3339).unwrap();
+    let limited = json!({ "isBatch": false, "pairs": [], "before": "2026-02-01T00:00:00Z", "keepSecretsUntil": until });
+    desk.ask(Method::PUT, "/scope", &limited).await.is(200);
+    desk.scan().await;
+    desk.approve(&json!([])).await.is(200);
+    desk.until("Completed").await;
+    let newer = message(Some("<new@source.com>"), "new", "text", &[]);
+    let march = "05-Mar-2026 10:00:00 +0000";
+    app.imap.append(SOURCE, "INBOX", "", march, &newer);
+    let there = || app.graph.folder(DEST, &["Inbox"]).len();
+    let (_, shown, [_, copied, _, failed]) = again(&desk, "Completed").await;
+    assert_eq!(([copied, failed], there()), ([0, 0], 11), "{shown}");
+    assert_eq!(shown["matched"], json!(true)); // the page has to say what this leaves out
+
+    let next = Desk {
+        app: &app,
+        client: desk.client.clone(),
+        id: app.another_job(&desk.client).await,
+    };
+    next.scan().await;
+    next.approve(&json!([])).await.is(200);
+    next.until("Completed").await;
+    let shown = next.get("/results").await.is(200);
+    assert_eq!(shown["matched"], json!(true), "{shown}");
+    assert_eq!(shown["counts"]["migrated"], json!(1), "{shown}");
+    assert_eq!(there(), 12);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn f4_passwords_go_on_the_chosen_day() {
     let app = TestApp::start().await;
