@@ -82,6 +82,7 @@ describe("the run page by keyboard and by ear", () => {
     expect(await heard()).toEqual(["The connection is back. Copying your mail. 20 percent."]);
     page.progress({ migrated: 6 });
     expect(await heard()).toEqual(["Copying your mail. 30 percent."]);
+    page.save({ status: "Completed" });
     page.status("Completed");
     expect(await heard()).toEqual(["Copy complete."]);
     watch.disconnect();

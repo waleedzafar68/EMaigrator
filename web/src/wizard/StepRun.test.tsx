@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JobStatus, MailboxProgress, Migration, Progress, StreamEvents } from "../api/types";
@@ -393,6 +393,11 @@ describe("StepRun", () => {
     await openRun({ ...running, status: "Cancelled" }, {}, [ended, { ...b, status: "Cancelled" }]);
     expect(says(late)).toBe(false);
     expect(screen.getByText(/The rest was not copied, so keep the old mailbox\./)).toBeInTheDocument();
+    cleanup();
+    fakeEventSource();
+    await openStep("run", { ...running, status: "Cancelled" }, { "GET /mailboxes": () => new Promise(() => {}) });
+    expect(await screen.findByText(/The rest was not copied, so keep the old mailbox\./)).toBeInTheDocument();
+    expect(says(late)).toBe(false);
   });
 
   it("says that nothing was copied by a run that never began", async () => {

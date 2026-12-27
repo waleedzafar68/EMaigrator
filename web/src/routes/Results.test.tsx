@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuditEntry, FolderResult, JobStatus, MailboxProgress, Migration, Results } from "../api/types";
 import { json, refusal } from "../test/app";
-import { fakeEventSource } from "../test/fakeEventSource";
+import { FakeEventSource, fakeEventSource } from "../test/fakeEventSource";
 import { router } from "../app/router";
 import { aFolder, aMailbox, aMigration, anExplained, aProgress, someResults } from "../test/fixtures";
 import { openStep, ready } from "../test/wizard";
@@ -32,7 +32,9 @@ async function openResults(
   await screen.findByRole("heading", { level: 2 });
   return {
     ...page,
-    status: (status: JobStatus) => act(() => streams.at(-1)!.send("status", { migrationId: id, status })),
+    /** All in one task. */
+    status: (...all: JobStatus[]) => act(() => all.forEach((status) => streams.at(-1)!.send("status", { migrationId: id, status }))),
+    cut: () => act(() => streams.at(-1)!.fail(FakeEventSource.CONNECTING)),
     /** What a stream sends first, also when its line is back. */
     snapshot: (status: JobStatus) =>
       act(() => streams.at(-1)!.send("snapshot", { migrations: [{ id, status, mode: "migrate", cancelling: false, progress: aProgress() }] })),
@@ -323,11 +325,11 @@ describe("Results", () => {
 
   it("gives no advice that needs a new run when each mailbox needs its password again", async () => {
     const boxes = [{ ...done, status: "Partial" as const, error: changed }, other];
-    const folders = [aFolder({ destMissing: 2 }), aFolder({ mailboxId: "b2" })];
+    const folders = [aFolder({ destMissing: 2 }), aFolder({ mailboxId: "b2" }), closed(["Team"])];
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes, results: { matched: false, folders, failures: [{ error: lost, count: 1 }] } });
     expect(says("New mail arrived.")).toBe(true);
     expect(says("2 messages were copied and are not at the destination any more.")).toBe(true);
-    expect(page()).not.toMatch(/New mail arrived\. Run|Use Check and repair|Check and repair copies/);
+    expect(page()).not.toMatch(/New mail arrived\. Run|Ask for access|Use Check and repair|Check and repair copies/);
     expect(screen.getAllByText(/This migration needs one password for each mailbox/)).toHaveLength(1);
   });
 
@@ -372,6 +374,72 @@ describe("Results", () => {
     expect(says(FALSE)).toBe(true);
   });
 
+  it("shows no result of an older run when only events tell of a whole run", async () => {
+    // It began and ended between two looks of the server, or the line stood still and gave both at once.
+    for (const told of [["Completed"], ["Running", "Completed"]] as JobStatus[][]) {
+      let matched = true;
+      const { save, snapshot, status } = await openResults({}, { "GET /results": () => json(200, someResults({ matched })) });
+      snapshot("Completed");
+      await waitFor(() => expect(tick()).not.toBeNull());
+      save({ finishedAt: "2026-12-27T12:00:00Z" });
+      matched = false;
+      status(...told);
+      await waitFor(() => expect(says(FALSE)).toBe(true));
+      expect(tick()).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("does not give the result of an older run to a run that ended while it was read", async () => {
+    let answer = () => {};
+    let reads = 0;
+    let job: Partial<Migration> = ended;
+    let matched = true;
+    const { asked } = await openResults({}, {
+      "GET ": () => (++reads === 2 ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(job))); }) : json(200, aMigration(job))),
+      "GET /results": () => json(200, someResults({ matched })),
+    });
+    await waitFor(() => expect(reads).toBe(2));
+    await act(async () => {});
+    [job, matched] = [{ ...ended, finishedAt: "2026-12-27T12:00:00Z" }, false];
+    answer();
+    await waitFor(() => expect(says(FALSE)).toBe(true));
+    expect(tick()).toBeNull();
+    expect(asked("GET /results")).toBe(1);
+  });
+
+  it.each([["cut", true], ["closed in a hidden tab", false]])("shows no result after its line was away until it has read the job: %s", async (_, isCut) => {
+    let answer: (() => void) | null = null;
+    let isSlow = false;
+    const limit = vi.spyOn(AbortSignal, "timeout");
+    const { cut, snapshot, asked } = await openResults({}, {
+      "GET ": () => (isSlow ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(ended))); }) : json(200, aMigration(ended))),
+    });
+    snapshot("Completed");
+    await waitFor(() => expect(tick()).not.toBeNull());
+    isSlow = true;
+    limit.mockClear();
+    if (isCut) cut();
+    expect(tick()).not.toBeNull(); // and the page says that it may be out of date
+    snapshot("Completed");
+    await waitFor(() => expect(answer).not.toBeNull());
+    expect(limit).toHaveBeenCalledWith(10_000);
+    expect(tick()).toBeNull();
+    expect(screen.queryByRole("term")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Copy ended");
+    const before = asked("GET /results");
+    answer!();
+    await waitFor(() => expect(tick()).not.toBeNull());
+    expect(asked("GET /results")).toBe(before); // nothing new, so nothing is read again
+  });
+
+  it("still says that nothing was copied after the records were deleted", async () => {
+    await openResults({ job: { dataDeletedAt: "2027-03-27T12:00:00Z" }, results: { matched: null, folders: [], checkedAt: null, counts: { total: 0, migrated: 0, skipped: 0, failed: 0 } } });
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied");
+    expect(chip("Complete")).not.toBeInTheDocument();
+    expect(page()).toContain("Keep the old mailbox for now.");
+  });
+
   it("does not call a run complete that left something open", async () => {
     const first = await openResults({ boxes: [{ ...done, error: changed }], results: { matched: false } });
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(SHORT);
@@ -401,7 +469,9 @@ describe("Results", () => {
       };
       isUnknown();
       answer(refusal(500, "INTERNAL", "Something went wrong on the server."));
-      await userEvent.click(await screen.findByRole("button", { name: "Try again" }));
+      const again = await screen.findByRole("button", { name: "Try again" });
+      isUnknown();
+      await userEvent.click(again);
       isUnknown();
       answer(json(200, someResults()));
       await waitFor(() => expect(heading()).toBe(`${what} complete`));
@@ -440,6 +510,9 @@ describe("Results", () => {
       }
       cleanup();
     }
+    await openResults({ job: { before: "2026-07-01T00:00:00Z" } });
+    expect(says(PART)).toBe(true);
+    cleanup();
     await openResults();
     expect(says(PART)).toBe(false);
   });

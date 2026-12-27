@@ -82,7 +82,8 @@ function useOutcome({ id, status, finishedAt, dataDeletedAt }: Migration, isWant
   useEffect(() => {
     if (!isWanted) return;
     let active = true;
-    Promise.all([getMigration(id), getMailboxes(id), getResults(id)]).then(
+    // The job first: beside a job that is newer, the result of the run before would pass for that of the last one.
+    getMigration(id).then(async (job) => [job, ...await Promise.all([getMailboxes(id), getResults(id)])] as const).then(
       ([job, mailboxes, results]) => {
         if (!active) return;
         setOutcome({ job, mailboxes, results });
@@ -96,13 +97,13 @@ function useOutcome({ id, status, finishedAt, dataDeletedAt }: Migration, isWant
 }
 
 function Page({ first }: { first: Migration }) {
-  const { job, mailboxes, link, look } = useRun(first);
+  const { job, mailboxes, link, look, isDoubted } = useRun(first);
   const isRunning = isLive(job);
   const hasRun = job.status !== "Cancelled" || job.startedAt !== null;
   const { outcome: read, error, retry } = useOutcome(job, !isRunning && hasRun);
   // The stream tells the end of a run without its time, and without the secrets that went with it.
-  const outcome = useMemo(() => read && withAdvice(job.finishedAt ? { ...read, job } : read), [read, job]);
-  const isNone = outcome !== null && isEmpty(outcome);
+  const outcome = useMemo(() => (isDoubted ? null : read && withAdvice(job.finishedAt ? { ...read, job } : read)), [read, job, isDoubted]);
+  const isNone = outcome !== null && hasNothing(outcome);
   // The server calls a run complete that has done its work, also when it left something open.
   const isShort = outcome !== null && job.status === "Completed" && !isSafe(outcome);
   const shown: Migration = isShort ? { ...job, status: "Partial" } : job;
@@ -162,8 +163,11 @@ function Page({ first }: { first: Migration }) {
 const isSource = (error: Explained | null) => error?.code === "SOURCE_CHANGED";
 /** The filters of the job fit no folder, so another run would copy nothing either. */
 const isEmpty = ({ job, results }: Outcome) => job.status === "Completed" && !job.dataDeletedAt && results.matched === null && !results.folders.length;
+/** The same after the deletion, which leaves no folder to tell it from an empty mailbox. */
+const hasNothing = (outcome: Outcome) =>
+  isEmpty(outcome) || (outcome.job.dataDeletedAt !== null && outcome.job.status === "Completed" && !outcome.results.counts.total);
 const isSafe = ({ job, mailboxes, results }: Outcome) =>
-  results.matched === true || (job.dataDeletedAt !== null && job.status === "Completed" && mailboxes.every(({ error }) => !error));
+  results.matched === true || (job.dataDeletedAt !== null && job.status === "Completed" && results.counts.total > 0 && mailboxes.every(({ error }) => !error));
 /** The check has found every copy that the log names. */
 const isProven = ({ matched, folders, counts }: ResultsData) =>
   matched !== null && folders.reduce((sum, { destFound }) => sum + (destFound ?? 0), 0) === counts.migrated + counts.skipped;

@@ -11,6 +11,7 @@ const REST = 5_000;
 export function useRows<T extends { id: string }>(ask: () => Promise<PageOf<T>>, first: PageOf<T> | null = null) {
   const [page, setPage] = useState(first);
   const [error, setError] = useState<ApiError | null>(null);
+  const [isDoubted, setIsDoubted] = useState(false);
   const own = useRef({
     isHere: false,
     /** What the stream told, for each answer that is under way. */
@@ -18,6 +19,8 @@ export function useRows<T extends { id: string }>(ask: () => Promise<PageOf<T>>,
     /** Numbers of reads: the last one that went out, and the last one that was taken. */
     asked: 0,
     taken: 0,
+    /** The first read that ends the doubt. */
+    renewed: 0,
     rest: undefined as ReturnType<typeof setTimeout> | undefined,
     isDue: false,
   });
@@ -64,6 +67,7 @@ export function useRows<T extends { id: string }>(ask: () => Promise<PageOf<T>>,
       if (!me.isHere || number < me.taken) return;
       me.taken = number;
       setError(null);
+      if (number >= me.renewed) setIsDoubted(false);
       setPage((last) => {
         const end = next.items.at(-1)?.id ?? "";
         const older = next.nextAfter && last ? last.items.filter((row) => row.id < end) : [];
@@ -74,6 +78,13 @@ export function useRows<T extends { id: string }>(ask: () => Promise<PageOf<T>>,
     }
   }, [ask, watch]);
 
+  /** Reads now, and doubts the rows until an answer is there that was asked for from now on. */
+  const renew = useCallback(() => {
+    own.current.renewed = own.current.asked + 1;
+    setIsDoubted(true);
+    void read();
+  }, [read]);
+
   /** At most one read in 5 s. The last wish always leads to one. */
   const readSoon = useCallback(() => {
     if (own.current.rest) own.current.isDue = true;
@@ -83,6 +94,7 @@ export function useRows<T extends { id: string }>(ask: () => Promise<PageOf<T>>,
   /** The answer to an action. Every read until now is older. */
   const take = useCallback((next: PageOf<T>) => {
     own.current.taken = ++own.current.asked;
+    setIsDoubted(false);
     setPage(next);
   }, []);
 
@@ -91,5 +103,5 @@ export function useRows<T extends { id: string }>(ask: () => Promise<PageOf<T>>,
     return { items: [...(last?.items ?? []), ...next.items.filter((row) => !known.has(row.id))], nextAfter: next.nextAfter };
   }), []);
 
-  return { page, error, tell, watch, read, readSoon, take, append };
+  return { page, error, isDoubted, tell, watch, read, renew, readSoon, take, append };
 }

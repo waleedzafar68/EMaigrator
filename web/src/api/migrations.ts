@@ -30,7 +30,7 @@ export const createMigration = () =>
 export const listMigrations = (q?: { status?: JobStatus; q?: string; after?: string; limit?: number }) =>
   apiFetch<PageOf<Migration>>(`/migrations${query(q)}`);
 
-export const getMigration = (id: string) => apiFetch<Migration>(at(id));
+export const getMigration = (id: string, signal?: AbortSignal) => apiFetch<Migration>(at(id), { signal });
 export const deleteMigration = (id: string) => apiFetch<void>(at(id), { method: "DELETE" });
 
 export const setEndpoints = (id: string, body: SetEndpointsRequest) =>
