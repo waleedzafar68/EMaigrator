@@ -28,12 +28,12 @@ GRAPH_ATTACHMENT_FAILED: graph:attachment-upload-failed graph:attachment-not-fou
 GRAPH_SIGNED_MESSAGE_TOO_LARGE: graph:too_large_signed graph:413:too_large_signed graph:too-large-signed
 GRAPH_MESSAGE_TOO_LARGE: graph:413 graph:too-large graph:400:ErrorMessageSizeExceeded
 GRAPH_NOT_FOUND: graph:404:ErrorItemNotFound
-GRAPH_REQUEST_REFUSED: graph:400 graph:400:unknown graph:400:Request_BadRequest graph:400:ErrorItemSave graph:409:nameAlreadyExists
+GRAPH_REQUEST_REFUSED: graph:400 graph:400:unknown graph:400:Request_BadRequest graph:400:ErrorItemSave
 GRAPH_MESSAGE_UNREADABLE: graph:400:ErrorMimeContentInvalid graph:400:ErrorMimeContentInvalidBase64String graph:500:ErrorMimeContentConversionFailed graph:500:ErrorContentConversionFailed graph:500:ErrorCorruptData graph:500:ErrorItemCorrupt
 GRAPH_VIRUS_FOUND: graph:400:ErrorVirusDetected graph:404:ErrorVirusMessageDeleted
 GRAPH_RECIPIENT_INVALID: graph:400:ErrorInvalidRecipients
 GRAPH_CHANGED_MEANWHILE: graph:409:ErrorIrresolvableConflict graph:412:ErrorIrresolvableConflict
-GRAPH_FOLDER_NAME_TAKEN: graph:409:ErrorFolderExists graph:400:ErrorFolderExists
+GRAPH_FOLDER_NAME_TAKEN: graph:409:ErrorFolderExists graph:400:ErrorFolderExists graph:409:nameAlreadyExists
 GRAPH_FOLDER_NOT_CREATED: graph:400:ErrorFolderSave graph:400:ErrorFolderSaveFailed graph:400:ErrorFolderSavePropertyError
 GRAPH_FOLDER_GONE: graph:404:ErrorFolderNotFound graph:404:ErrorParentFolderNotFound graph:404:ErrorToFolderNotFound
 GRAPH_DETAIL_REFUSED: graph:400:ErrorItemSavePropertyError graph:400:ErrorPropertyUpdate
@@ -194,6 +194,34 @@ fn f20_a_known_word_never_costs_mail() {
             "{code}"
         );
     }
+}
+
+/// One text stands for every place that a code can come from.
+#[test]
+fn the_advice_is_true_wherever_the_code_comes_from() {
+    let text = |code: &str| {
+        let rule = rule(code).unwrap();
+        format!("{} {}", rule.diagnosis, rule.suggestion)
+    };
+    // The name of the button.
+    for rule in ERROR_RULES {
+        assert!(!rule.suggestion.contains("(reconcile)"), "{}", rule.pattern);
+    }
+    // A run that has ended has no check before it any more.
+    let plan = text("engine:folder-plan-failed");
+    assert!(plan.contains("Start a new migration."), "{plan}");
+    // Also between two runs.
+    let gone = text("engine:source-gone");
+    assert!(!gone.contains("during the run"), "{gone}");
+    // A scan waits a much shorter time than a run.
+    let away = text("engine:unreachable");
+    assert!(!away.contains("day"), "{away}");
+    // A folder has no message that somebody could copy.
+    let refused = text("imap:command-no");
+    assert!(refused.contains("the mail of this folder"), "{refused}");
+    // A part of the limit is that of this program, which nobody can raise.
+    let large = text("imap:too-big");
+    assert!(!large.contains("raise"), "{large}");
 }
 
 #[test]
