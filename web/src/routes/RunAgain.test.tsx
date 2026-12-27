@@ -101,9 +101,10 @@ describe("RunAgain", () => {
       expect(field(SOURCE)).toHaveFocus();
       const start = button("Start");
       expect(start).toHaveAttribute("aria-disabled", "true");
-      expect(start).toHaveAccessibleDescription(`${name} Fill in the 2 fields to start.`);
+      expect(start).toHaveAccessibleDescription(`${name} 2 of 2 fields are empty. Next: ${SOURCE}.`);
       await userEvent.type(field(SOURCE)!, "pw-1");
       expect(start).toHaveAttribute("aria-disabled", "true");
+      expect(start).toHaveAccessibleDescription(`${name} 1 of 2 fields is empty. Next: ${DEST}.`);
       await userEvent.click(start);
       expect(sent()).toEqual([]);
       await userEvent.type(field(DEST)!, "cs-1");
@@ -346,8 +347,19 @@ describe("RunAgain", () => {
       await press(name);
       await waitFor(() => expect(field(SOURCE)).toHaveFocus());
       const fields = [passwordOf("alice"), passwordOf("b"), passwordOf("c"), field(DEST)];
+      expect(screen.getByText(/deleted when the run ended/)).toHaveTextContent(
+        "The passwords of the mailboxes and the client secret were deleted when the run ended. Enter them again to start. "
+        + "The mailbox passwords are those of the old mailboxes.",
+      );
+      for (const user of ["alice", "b", "c"]) expect(passwordOf(user)).not.toHaveAccessibleDescription();
+      // Before the fields that it takes away.
+      const csv = screen.getByLabelText("CSV file");
+      expect(csv.compareDocumentPosition(passwordOf("b")!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(csv).toHaveAccessibleDescription(
+        /\. Use a file instead of typing\. It replaces the password fields of all mailboxes except alice@example\.com\. Up to 5 MiB and 10,000 pairs\.$/,
+      );
       expect(document.querySelectorAll("main input[type=password]")).toHaveLength(4);
-      expect(button("Start")).toHaveAccessibleDescription(`${name} Fill in the 4 fields to start.`);
+      expect(button("Start")).toHaveAccessibleDescription(`${name} 4 of 4 fields are empty. Next: ${SOURCE}.`);
       for (const [i, text] of ["pw-alice", "pw-b", "pw-c", "cs-1"].entries()) {
         expect(button("Start")).toHaveAttribute("aria-disabled", "true");
         await userEvent.type(fields[i]!, text);
@@ -371,11 +383,11 @@ describe("RunAgain", () => {
     const file = new File(["x"], "pairs.csv", { type: "text/csv" });
     await userEvent.upload(screen.getByLabelText("CSV file"), file);
     await waitFor(() => expect(passwordOf("b")).not.toBeInTheDocument());
-    expect(button("Start")).toHaveAccessibleDescription(/Fill in the 2 fields to start\.$/);
+    expect(button("Start")).toHaveAccessibleDescription(/ 2 of 2 fields are empty\. Next: Password for alice@example\.com\.$/);
     // Without the file its fields are back, and empty.
     await userEvent.click(screen.getByLabelText("CSV file"));
     expect(passwordOf("b")).toHaveValue("");
-    expect(button("Start")).toHaveAccessibleDescription(/Fill in the 4 fields to start\.$/);
+    expect(button("Start")).toHaveAccessibleDescription(/ 4 of 4 fields are empty\. Next: Password for alice@example\.com\.$/);
     await userEvent.upload(screen.getByLabelText("CSV file"), file);
     await userEvent.type(field(SOURCE)!, "pw-alice");
     await userEvent.type(field(DEST)!, "cs-1");
@@ -438,7 +450,11 @@ describe("RunAgain", () => {
     await press("Run again");
     await waitFor(() => expect(screen.getByLabelText("CSV file")).toBeRequired());
     expect(document.querySelectorAll("main input[type=password]")).toHaveLength(2);
-    expect(button("Start")).toHaveAccessibleDescription(/Choose the CSV file and fill in the 2 fields to start\.$/);
+    expect(button("Start")).toHaveAccessibleDescription(/Choose the CSV file\. 2 of 2 fields are empty\. Next: Password for alice@example\.com\.$/);
+    expect(screen.getByLabelText("CSV file")).toHaveAccessibleDescription(/\. Its passwords are for all mailboxes except alice@example\.com\. Up to/);
+    await userEvent.type(field(SOURCE)!, "pw-1");
+    await userEvent.type(field(DEST)!, "cs-1");
+    expect(button("Start")).toHaveAccessibleDescription(/ Choose the CSV file to start\.$/);
   });
 
   it("stays closed when the mailboxes cannot be read", async () => {
@@ -453,5 +469,38 @@ describe("RunAgain", () => {
     await press("Run again");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     expect(sent()).toEqual([]);
+  });
+
+  it("asks for every secret that went while the page was open, also in a batch", async () => {
+    const { sent, step } = await openEnded({ ...batch, connections: { from: workmail, to: m365 } }, {
+      ...taken,
+      "POST /rerun": (save) => {
+        if (sent().length > 1) return save({ status: "Running" });
+        save({ connections: { from, to } });
+        return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.");
+      },
+    });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    for (const user of ["alice", "b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(step()).toBe("run"));
+    expect(sent().map(([call]) => call)).toEqual(["POST /rerun", "PUT /scope", "PUT /connection/from", "PUT /connection/to", "POST /rerun"]);
+  });
+
+  it("says where a password is missing: in the file or in the fields", async () => {
+    await openEnded({ ...batch, connections: { from, to: m365 } }, { ...taken, "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.") });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    for (const user of ["alice", "b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
+    await press("Start");
+    expect(await screen.findByRole("alert")).toHaveTextContent("A password is still missing. Each mailbox of this migration needs one.");
+    await userEvent.upload(screen.getByLabelText("CSV file"), new File(["x"], "pairs.csv", { type: "text/csv" }));
+    await waitFor(() => expect(passwordOf("b")).not.toBeInTheDocument());
+    await press("Start");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(
+      "The CSV file has no password for at least one mailbox. Add a row for each mailbox of this migration, then choose the file again.",
+    ));
   });
 });

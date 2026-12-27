@@ -11,7 +11,6 @@ import { Button } from "../components/ui/button";
 import { HELP } from "../lib/help";
 import { csvForm, hasOwnPasswords, isSameAddress, MOST_FIELDS, typedFor } from "../lib/passwords";
 import { useAction } from "../lib/useAction";
-import { count } from "../wizard/format";
 import { wayOut } from "../wizard/wayOut";
 
 const SIDES: ConnectionSide[] = ["from", "to"];
@@ -39,6 +38,13 @@ function secretsOfBatch({ job, sides, others }: Asked): string {
   const secret = SECRETS[job.connections.to!.provider];
   return `The passwords of the mailboxes${!sides.includes("to") ? "" : secret ? ` and the ${secret}` : " and the password of the destination"}`;
 }
+
+/** The label of the field for the secret of a connection. */
+const labelOf = ({ provider, settings: { accountEmail } }: ConnectionView) =>
+  provider === "gmail" ? "Service account JSON"
+  : provider === "graph" ? "Client secret of the Microsoft 365 app"
+  : accountEmail ? passwordFor(accountEmail) : "Password";
+const passwordFor = (address: string) => `Password for ${address}`;
 
 const isUntested = (refused: unknown) => refused instanceof ApiError && refused.code === "CONNECTION_NOT_TESTED";
 
@@ -75,10 +81,10 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
   });
   const opens = () => navigate(`/migrations/${id}/run`);
 
-  async function readAll(): Promise<Asked> {
-    const { from, to } = job.connections;
+  async function readAll(now: Migration): Promise<Asked> {
+    const { from, to } = now.connections;
     const others = (await getMailboxes(id)).filter(({ source }) => !isSameAddress(from!.settings.accountEmail, source));
-    return { job, sides: to && !to.hasSecret ? SIDES : ["from"], others };
+    return { job: now, sides: to && !to.hasSecret ? SIDES : ["from"], others };
   }
 
   /** With the fields for `all`, or for the secrets that are gone. */
@@ -89,17 +95,17 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
     setIsAsking(true);
   }
 
-  /** `false`: nothing has started, because a secret was deleted since the page was read. */
+  /** Gives the job as it is now when nothing has started, because a secret was deleted since the page was read. */
   async function startNow() {
     try {
       await start();
-      return true;
+      return null;
     } catch (refused) {
       if (!isUntested(refused)) throw refused;
       const now = await getMigration(id);
       if (!missing(now).length && !isPasswordBatch(now)) throw refused;
       onAnswer(now);
-      return false;
+      return now;
     }
   }
 
@@ -116,7 +122,9 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
     }
     for (const side of sides) await putSecret(side, connections[side]!, secrets[side]);
     await start().catch((refused: unknown) => {
-      throw isUntested(refused) ? new ApiError(409, "A password is still missing. Each mailbox of this migration needs one.") : refused;
+      throw !isUntested(refused) ? refused : new ApiError(409, file
+        ? "The CSV file has no password for at least one mailbox. Add a row for each mailbox of this migration, then choose the file again."
+        : "A password is still missing. Each mailbox of this migration needs one.");
     });
   }
 
@@ -150,9 +158,13 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
   const others = asked?.others ?? [];
   const onlyFile = others.length > MOST_FIELDS;
   const boxes = file || onlyFile ? [] : others;
-  const fields = [...sides, ...boxes.map(passwordOf)];
+  const secretField = (side: ConnectionSide) => (sides.includes(side) ? [[side, labelOf(job.connections[side]!)] as const] : []);
+  // In the order of the page.
+  const fields = [...secretField("from"), ...boxes.map((box) => [passwordOf(box), passwordFor(box.source)] as const), ...secretField("to")];
+  const empty = fields.filter(([name]) => !filled[name]);
   const needsFile = onlyFile && !file;
-  const isFilled = !needsFile && fields.every((name) => filled[name]);
+  const isFilled = !needsFile && !empty.length;
+  const account = job.connections.from?.settings.accountEmail;
   const out = (refused: ApiError) => (refused.code === "CONNECTION_NOT_TESTED" ? null : wayOut(refused, job));
   return (
     <div className="space-y-3">
@@ -170,8 +182,11 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
           if (event.detail > 1 || isStarting.current) return;
           if (isAsking) setIsAsking(false);
           else if (open.length && !isPasswordBatch(job)) ask(null);
-          else if (open.length) void run(readAll, ask);
-          else void run(async () => (await startNow()) || (isPasswordBatch(job) ? readAll() : null), (all) => (all === true ? opens() : ask(all)));
+          else if (open.length) void run(() => readAll(job), ask);
+          else void run(async () => {
+            const now = await startNow();
+            return now && { all: isPasswordBatch(now) ? await readAll(now) : null };
+          }, (refused) => (refused ? ask(refused.all) : opens()));
         }}
       >
         {!busy ? label : open.length ? "Please wait…" : "Starting…"}
@@ -204,26 +219,29 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
               <p className="text-sm">
                 {asked ? secretsOfBatch(asked) : secretsOf(open.map((side) => job.connections[side]!))} can no longer be used.
                 {" "}Enter {sides.length + others.length === 1 ? "it" : "them"} again to start.
+                {others.length ? " The mailbox passwords are those of the old mailboxes." : ""}
               </p>
             ) : null}
-            {sides.includes("from") ? <SecretField side="from" isMany={!asked && job.mailboxCount > 1} connection={job.connections.from!} /> : null}
-            {boxes.map((box) => (
-              <Field key={box.id} name={passwordOf(box)} label={`Password for ${box.source}`} type="password" autoComplete="new-password" hint="For the old mailbox" />
-            ))}
+            {sides.includes("from") ? <SecretField side="from" isMany={!asked && job.mailboxCount > 1} hasHint={!others.length} connection={job.connections.from!} /> : null}
             {others.length ? (
               <CsvField
                 hasPasswords required={onlyFile}
-                hint={`${onlyFile ? "Its passwords are for the other mailboxes." : "It takes the place of the fields of the other mailboxes."} Up to 5 MiB and 10,000 pairs.`}
+                hint={`${onlyFile ? "Its passwords are for" : "Use a file instead of typing. It replaces the password fields of"} all mailboxes except ${account}. Up to 5 MiB and 10,000 pairs.`}
                 onFile={(chosen) => {
                   setFile(chosen);
                   if (chosen) setFilled(({ from, to }) => ({ from, to })); // the other fields go away with what they hold
                 }}
               />
             ) : null}
+            {boxes.map((box) => (
+              <Field key={box.id} name={passwordOf(box)} label={passwordFor(box.source)} type="password" autoComplete="new-password" />
+            ))}
             {sides.includes("to") ? <SecretField side="to" isMany={job.mailboxCount > 1} connection={job.connections.to!} /> : null}
             {isFilled ? null : (
               <p id={why} className="text-sm text-fg-muted">
-                {needsFile ? "Choose the CSV file and fill" : "Fill"} in {fields.length === 1 ? "the field" : `the ${count(fields.length, "field")}`} to start.
+                {needsFile ? `Choose the CSV file${empty.length ? ". " : " to start."}` : ""}
+                {!empty.length ? "" : fields.length === 1 ? "Fill in the field to start."
+                  : `${empty.length} of ${fields.length} fields ${empty.length === 1 ? "is" : "are"} empty. Next: ${empty[0][1]}.`}
               </p>
             )}
           </Form>
@@ -233,15 +251,16 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
   );
 }
 
-function SecretField({ side, isMany, connection: { provider, settings } }: { side: ConnectionSide; isMany: boolean; connection: ConnectionView }) {
+function SecretField({ side, isMany, hasHint = true, connection }: { side: ConnectionSide; isMany: boolean; hasHint?: boolean; connection: ConnectionView }) {
+  const { provider } = connection;
+  const label = labelOf(connection);
   const hint = `For the ${side === "from" ? "old" : "new"} ${isMany ? "mailboxes" : "mailbox"}`;
-  if (provider === "gmail") return <AreaField name={side} label="Service account JSON" hint={hint} rows={6} required autoComplete="off" />;
-  const { accountEmail } = settings;
-  const field = { name: side, type: "password", autoComplete: "new-password" };
-  if (provider !== "graph") return <Field {...field} hint={hint} label={accountEmail ? `Password for ${accountEmail}` : "Password"} />;
+  if (provider === "gmail") return <AreaField name={side} label={label} hint={hint} rows={6} required autoComplete="off" />;
+  const field = { name: side, label, type: "password", autoComplete: "new-password" };
+  if (provider !== "graph") return <Field {...field} hint={hasHint ? hint : undefined} />;
   return (
     <div>
-      <Field {...field} hint={`${hint}. This is the secret that you entered when you set up the connection.`} label="Client secret of the Microsoft 365 app" />
+      <Field {...field} hint={`${hint}. This is the secret that you entered when you set up the connection.`} />
       <HelpLink href={HELP.graph}>How to get a client secret</HelpLink>
     </div>
   );
