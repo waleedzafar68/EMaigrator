@@ -389,6 +389,45 @@ describe("Results", () => {
     expect(says(KEEP)).toBe(false);
   });
 
+  it("says nothing good before the result is known, or when it cannot be read", async () => {
+    const heading = () => screen.getByRole("heading", { level: 2 }).textContent;
+    for (const [mode, what] of [["migrate", "Copy"], ["reconcile", "Check and repair"]] as const) {
+      let answer: (result: Response) => void = () => {};
+      await openResults({ job: { mode } }, { "GET /results": () => new Promise((resolve) => { answer = resolve; }) });
+      const isUnknown = () => {
+        expect(heading()).toBe(`${what} ended`);
+        expect(chip("Complete")).not.toBeInTheDocument();
+        expect(document.title).toBe(`${what} ended: alice@example.com - EMaigrator`);
+      };
+      isUnknown();
+      answer(refusal(500, "INTERNAL", "Something went wrong on the server."));
+      await userEvent.click(await screen.findByRole("button", { name: "Try again" }));
+      isUnknown();
+      answer(json(200, someResults()));
+      await waitFor(() => expect(heading()).toBe(`${what} complete`));
+      expect(chip("Complete")).toBeInTheDocument();
+      expect(document.title).toBe("Complete: alice@example.com - EMaigrator");
+      cleanup();
+    }
+  });
+
+  it("fills the button that helps, and none when nothing is open", async () => {
+    const ways: [Partial<Migration>, Partial<Results>, string | null][] = [
+      [{}, { matched: false }, "Run again"],
+      [{}, { matched: null }, "Run again"],
+      [{ status: "Partial" }, { matched: false }, "Run again"],
+      [{}, { matched: false, folders: [aFolder({ destMissing: 1 })] }, "Check and repair"],
+      [{}, {}, null],
+      [{ status: "Cancelled" }, {}, null], // the cancel came too late
+    ];
+    for (const [job, results, name] of ways) {
+      await openResults({ job, results });
+      const filled = ["Run again", "Check and repair"].filter((label) => screen.getByRole("button", { name: label }).classList.contains("bg-primary"));
+      expect(filled, JSON.stringify([job, results])).toEqual(name ? [name] : []);
+      cleanup();
+    }
+  });
+
   it("says that only a part of the mail was to be copied, after each end", async () => {
     const PART = "This migration was set to copy only a part of the mail. This page says nothing about the rest. Check it before you delete the old mailbox.";
     for (const matched of [true, false, null]) {

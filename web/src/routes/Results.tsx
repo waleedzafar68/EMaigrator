@@ -106,10 +106,11 @@ function Page({ first }: { first: Migration }) {
   // The server calls a run complete that has done its work, also when it left something open.
   const isShort = outcome !== null && job.status === "Completed" && !isSafe(outcome);
   const shown: Migration = isShort ? { ...job, status: "Partial" } : job;
+  const isUnknown = outcome === null && job.status === "Completed";
   const title = useRef<HTMLHeadingElement>(null);
   const keepFocus = useKeepFocus(title);
-  const heading = isNone ? "Nothing was copied" : headingOf(shown);
-  useTitle(`${isNone ? heading : statusText(shown)}: ${nameOf(job)}`);
+  const heading = isNone ? "Nothing was copied" : isUnknown ? `${job.mode === "reconcile" ? "Check and repair" : "Copy"} ended` : headingOf(shown);
+  useTitle(`${isNone || isUnknown ? heading : statusText(shown)}: ${nameOf(job)}`);
   useEffect(() => { title.current?.focus(); }, []);
 
   const { from, to } = job.connections;
@@ -122,7 +123,7 @@ function Page({ first }: { first: Migration }) {
         <div>
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <h2 ref={title} tabIndex={-1} className="text-[length:var(--fs-h1)] font-semibold outline-none!">{heading}</h2>
-            {isShort ? null : <StatusChip status={job.status} mode={job.mode} cancelling={job.cancelling} />}
+            {isShort || isUnknown ? null : <StatusChip status={job.status} mode={job.mode} cancelling={job.cancelling} />}
           </div>
           <div className="mt-1 text-sm text-fg-muted [overflow-wrap:anywhere]">
             <ProviderRoute from={job.from} to={job.to} />
@@ -291,15 +292,15 @@ function Details({ sources, onRefused, ...outcome }: Outcome & Sources & Pick<Ru
       {isEmpty(outcome) ? null : (
         <section className="space-y-4">
           <h3 id="run-again" tabIndex={-1} className="font-semibold outline-none!">{job.dataDeletedAt ? "Copy more mail" : "Run it again"}</h3>
-          <Again job={job} isRepair={missing > 0} onRefused={onRefused} />
+          <Again job={job} isRepair={missing > 0} needsRun={!isSafe(outcome)} onRefused={onRefused} />
         </section>
       )}
     </>
   );
 }
 
-/** `isRepair`: copies are missing, and only a check and repair brings them back. */
-function Again({ job, isRepair, onRefused }: { job: Migration; isRepair: boolean } & Pick<RunAgainProps, "onRefused">) {
+/** `isRepair`: copies are missing, and only a check and repair brings them back. `needsRun`: not all mail is known to be there. */
+function Again({ job, isRepair, needsRun, onRefused }: { job: Migration; isRepair: boolean; needsRun: boolean } & Pick<RunAgainProps, "onRefused">) {
   /** From an answer to one of the buttons, so that the other does not ask for a secret that the server has taken. */
   const [answered, setAnswered] = useState<Migration | null>(null);
   if (job.dataDeletedAt) {
@@ -317,7 +318,7 @@ function Again({ job, isRepair, onRefused }: { job: Migration; isRepair: boolean
   return (
     <div className="grid gap-6 md:grid-cols-2">
       <Choice
-        {...both} action="rerun" label="Run again" isMain={!isRepair && job.status !== "Completed"}
+        {...both} action="rerun" label="Run again" isMain={!isRepair && needsRun}
         text={`Copies mail that is new and tries failed messages once more.${goesOn ? " It goes on with the check and repair." : ""}`}
       />
       <Choice
