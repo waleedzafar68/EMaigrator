@@ -326,7 +326,7 @@ fn own_issues(source: &FolderPath, path: &FolderPath, limits: &Limits, merge: bo
         }
         let shown = found.iter().map(|&sign| match sign {
             sign if sign.is_control() => format!("U+{:04X}", u32::from(sign)),
-            sign => sign.to_string(),
+            sign => format!("\"{sign}\""),
         });
         let shown = shown.collect::<Vec<_>>().join(" ");
         let text = match found.len() {
@@ -1246,11 +1246,11 @@ mod tests {
             ("a/", "Folder name is empty."),
             (
                 " /b:c",
-                "The folder name contains a character that the destination does not allow: :",
+                "The folder name contains a character that the destination does not allow: \":\"",
             ),
             (
                 "a\\b:/c:?",
-                "The folder name contains characters that the destination does not allow: \\ : ?",
+                "The folder name contains characters that the destination does not allow: \"\\\" \":\" \"?\"",
             ),
         ] {
             let issues = analyze(ProviderId::Imap, ProviderId::Graph, &[named(&[name])]).issues;
@@ -1262,7 +1262,7 @@ mod tests {
         let issues = analyze(ProviderId::Imap, ProviderId::Imap, &[unseen]).issues;
         assert_eq!(
             issues[0].description,
-            "The folder name contains characters that the destination does not allow: / U+0009"
+            "The folder name contains characters that the destination does not allow: \"/\" U+0009"
         );
     }
 

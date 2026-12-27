@@ -32,7 +32,7 @@ export function anIssue(change?: Partial<PreflightIssue>): PreflightIssue {
   return {
     id: "i1", issueType: "IllegalFolderName", severity: "Warning", mailboxId: "b1", path: ["Rechnungen: 2024"], count: 12,
     recommendedAction: "SanitizeFolderName", options: ["SanitizeFolderName", "RenameFolder"],
-    description: "The folder name contains a character that the destination does not allow: :", ...change,
+    description: "The folder name contains a character that the destination does not allow: \":\"", ...change,
   };
 }
 
