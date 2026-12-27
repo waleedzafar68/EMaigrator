@@ -98,6 +98,26 @@ fn minutes(minutes: std::ops::Range<u64>) -> std::ops::Range<Duration> {
     Duration::from_mins(minutes.start)..Duration::from_mins(minutes.end)
 }
 
+/// The same person at an IMAP server, with the password `pw`.
+async fn open_imap(google: &FakeGmail, imap: &FakeImap) -> Box<dyn MailSource> {
+    let settings = ImapSettings {
+        allowed_private_hosts: vec!["localhost".into()],
+        allowed_ports: vec![imap.port()],
+        extra_ca_file: Some(imap.ca_file()),
+    };
+    let graph = GraphSettings::default();
+    let connectors = Connectors::new(settings, graph, fast(), google.urls()).unwrap();
+    let mut at = endpoint_with("pw".into());
+    at.credential.auth = AuthMethod::ImapBasic;
+    at.spec = ConnectionSpec::Imap {
+        host: "localhost".into(),
+        port: imap.port(),
+        tls: ImapTls::Implicit,
+        account: None,
+    };
+    connectors.source(&at).await.unwrap()
+}
+
 fn mail(id: &str) -> Vec<u8> {
     message(Some(&format!("<{id}@x.example>")), "s", "text", &[])
 }
@@ -300,11 +320,12 @@ async fn g41_folded_message_id_gives_the_same_key() {
     assert_eq!(count(&google, "format=raw"), 0);
 }
 
-/// Google gives the headers in one form and the whole message in another. A second look in the
-/// other form must not make a second copy.
+/// Google gives the headers in one form and the whole message in another, and IMAP has its own. A
+/// second look in another form must not make a second copy.
 #[tokio::test]
 async fn both_forms_of_a_message_give_the_same_key() {
-    let google = FakeGmail::start(USER).await;
+    let (google, imap) = (FakeGmail::start(USER).await, FakeImap::start('/').await);
+    imap.add_user(USER, "pw");
     let ids = [
         "<a\r\n b@x.example>",
         "<a\r\n\tb@x.example>",
@@ -319,21 +340,29 @@ async fn both_forms_of_a_message_give_the_same_key() {
     for (n, id) in (0..).zip(ids) {
         let raw = format!("Message-ID: {id}\r\nSubject: s\r\n\r\ntext");
         google.add_message(&["INBOX"], MS + n, raw.as_bytes());
+        let date = "02-Jan-2026 03:04:05 +0000";
+        imap.append(USER, "INBOX", "", date, raw.as_bytes());
     }
-    let source = open(&google).await;
-    let inbox = source.list_folders().await.unwrap().remove(0);
     let mut keys = Vec::new();
-    for attachments in [false, true] {
+    for (source, attachments) in [
+        (open(&google).await, false),
+        (open(&google).await, true),
+        (open_imap(&google, &imap).await, false),
+    ] {
+        let folders = source.list_folders().await.unwrap();
+        let inbox = folders.iter().find(|f| f.role == FolderRole::Inbox);
         let query = ListQuery {
             attachments,
             ..ListQuery::default()
         };
-        let found = list(&*source, &inbox, query).await.into_iter().map(meta);
+        let found = list(&*source, inbox.unwrap(), query).await;
+        let found = found.into_iter().map(meta);
         let key = |m: MessageMeta| (m.identity, m.message_id);
         keys.push(found.map(key).collect::<Vec<_>>());
     }
     assert_eq!(count(&google, "format=raw"), ids.len());
     assert_eq!((keys[0].len(), &keys[0]), (ids.len(), &keys[1]));
+    assert_eq!(keys[0], keys[2]);
     assert_eq!(keys[0][0].0.as_str(), "mid:a b@x.example");
     // U+0000 goes, and no blank takes its place.
     assert_eq!(keys[0][8].0.as_str(), "mid:ab@x.example");
@@ -418,22 +447,7 @@ async fn a_message_gets_the_same_key_from_gmail_and_from_imap() {
         imap.append(USER, "INBOX", "", &date, mail);
     }
     let gmail = open(&google).await;
-    let settings = ImapSettings {
-        allowed_private_hosts: vec!["localhost".into()],
-        allowed_ports: vec![imap.port()],
-        extra_ca_file: Some(imap.ca_file()),
-    };
-    let graph = GraphSettings::default();
-    let connectors = Connectors::new(settings, graph, fast(), google.urls()).unwrap();
-    let mut at = endpoint_with("pw".into());
-    at.credential.auth = AuthMethod::ImapBasic;
-    at.spec = ConnectionSpec::Imap {
-        host: "localhost".into(),
-        port: imap.port(),
-        tls: ImapTls::Implicit,
-        account: None,
-    };
-    let imap = connectors.source(&at).await.unwrap();
+    let imap = open_imap(&google, &imap).await;
     let mut keys = Vec::new();
     for source in [gmail, imap] {
         let folders = source.list_folders().await.unwrap();
