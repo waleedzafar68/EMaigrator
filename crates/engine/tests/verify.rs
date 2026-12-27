@@ -709,15 +709,16 @@ async fn a_message_that_cannot_be_read_any_more_is_still_at_the_source() {
 /// Another tool made the copy, so only its id tells that it is ours.
 #[tokio::test]
 async fn a_copy_without_a_key_is_found_by_its_id() {
+    // `put` gives no key. Ten messages of the source came before.
+    let own = "put-11";
     for (id, folder, status, numbers) in [
-        ("", INBOX, JobStatus::Completed, "10 10 0"),
-        ("", &["Projects"], JobStatus::Completed, "10 10 0"),
+        (own, INBOX, JobStatus::Completed, "10 10 0"),
+        (own, &["Projects"], JobStatus::Completed, "10 10 0"),
         ("another", INBOX, JobStatus::Partial, "10 9 1"),
     ] {
         let (db, fake, job) = ten().await;
         ends(&db, &fake, job, JobStatus::Completed, None).await;
         fake.remove(NEW, INBOX, 1);
-        // `put` gives no key, and the empty id.
         fake.put(NEW, folder, msgs([1]));
         let held = "update ledger set dest_id = $1 where source_ref = '1'";
         let held = sqlx::query(held).bind(id).execute(&db.pool);

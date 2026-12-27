@@ -1835,9 +1835,15 @@ async fn attachments_are_listed_past_the_first_page() {
             .all(|f| f.size.is_some() && f.content_type.as_deref() == kind)
     );
     assert_eq!(listed[1].attachments, Attachments::Known(Vec::new()));
-    // Two pages for the first message, and none for the second one, which has no file.
+    // Two pages for the first message, and one for the second one: that it has no file is known
+    // only then.
     let requests = setup.requests(before);
-    let expected = ["GET messages", "GET attachments", "GET attachments"];
+    let expected = [
+        "GET messages",
+        "GET attachments",
+        "GET attachments",
+        "GET attachments",
+    ];
     assert_eq!(calls(&requests), expected);
     assert!(!requests.iter().any(|line| line.contains("contentId")));
 }

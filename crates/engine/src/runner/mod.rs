@@ -4,6 +4,7 @@ mod email;
 mod lease;
 mod mailbox;
 mod preflight;
+mod reconcile;
 mod verify;
 
 use std::{collections::VecDeque, future::pending, io::ErrorKind, sync::Arc, time::Duration};

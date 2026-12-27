@@ -8,14 +8,15 @@ use std::{
 };
 
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emaigrator_connectors::{ConnectionSpec, ConnectorFactory, Endpoint, ImapTls};
 use emaigrator_core::{
-    Access, Account, Attachments, Attempt, AuthMethod, DatabaseSettings, DestEntry, DestId,
-    EngineSettings, ErrorClass, ErrorCode, Flags, Folder, FolderPath, IdentityFields, IdentityKey,
-    Issue, ItemKind, JobStatus, ListItem, ListQuery, MailDestination, MailError, MailSource,
-    MessageMeta, MigrationKey, Opened, Part, Plan, Probe, ProviderId, RawMessage,
+    Access, Account, AttachmentMeta, Attachments, Attempt, AuthMethod, DatabaseSettings, DestEntry,
+    DestId, EngineSettings, ErrorClass, ErrorCode, Flags, Folder, FolderPath, IdentityFields,
+    IdentityKey, Issue, ItemKind, JobStatus, ListItem, ListQuery, MailDestination, MailError,
+    MailSource, MessageMeta, MigrationKey, Opened, Part, Plan, Probe, ProviderId, RawMessage,
     RetentionSettings, SecretMode, SecretSettings, Side, SourceCaps, SourceRef, TenantId,
-    WriteJournal, WriteRequest, Written, known_role,
+    WriteJournal, WriteRequest, Written, known_role, mime,
 };
 use emaigrator_engine::{
     Engine, KeyWrapper, LEASE, NewConnection, Pair, Scope, SecretError, Store, Timing, control,
@@ -365,12 +366,52 @@ pub fn msg(n: u32) -> Msg {
     }
 }
 
-/// A message where it lies. `id` and `key`: only at a destination.
+impl Msg {
+    /// One attachment more. An empty name: the part says none.
+    pub fn with(mut self, name: &str, content_type: &str, bytes: &[u8]) -> Self {
+        let text = String::from_utf8(self.raw).unwrap();
+        let (rest, boundary) = text.trim_end().rsplit_once("\r\n--").unwrap();
+        let boundary = boundary.strip_suffix("--").unwrap();
+        let name = match name {
+            "" => String::new(),
+            name => format!("; filename=\"{name}\""),
+        };
+        // An attached mail must not be encoded (RFC 2046, section 5.2.1).
+        let (encoding, body) = match content_type {
+            "message/rfc822" => ("7bit", String::from_utf8(bytes.to_vec()).unwrap()),
+            _ => ("base64", STANDARD.encode(bytes)),
+        };
+        let raw = format!(
+            "{rest}\r\n--{boundary}\r\nContent-Type: {content_type}\r\n\
+             Content-Disposition: attachment{name}\r\n\
+             Content-Transfer-Encoding: {encoding}\r\n\r\n{body}\r\n--{boundary}--\r\n"
+        );
+        self.raw = raw.into_bytes();
+        self.size = Some(self.raw.len() as u64);
+        self
+    }
+
+    fn files(&self) -> Vec<AttachmentMeta> {
+        mime::attachments(&RawMessage(self.raw.clone().into()))
+    }
+}
+
+/// A message where it lies. `id`, `key` and `files`: only at a destination.
 #[derive(Clone)]
 struct Held {
     msg: Msg,
     id: DestId,
     key: Option<MigrationKey>,
+    files: Vec<AttachmentMeta>,
+}
+
+/// A message at the destination, as `Fake::everything_at` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copy {
+    pub n: u32,
+    pub id: String,
+    pub message_id: Option<String>,
+    pub files: Vec<Option<String>>,
 }
 
 struct Place {
@@ -405,11 +446,17 @@ struct World {
     sign_ins: Vec<(String, String)>,
     written: Vec<(String, Flags, Vec<String>)>,
     ids: u32,
+    puts: u32,
+    added: Vec<(u32, Option<String>, Vec<u8>)>,
+    hides_attachments: bool,
+    stops_adding_after: Option<usize>,
+    stores_attachments_as: Option<Change>,
     pace: std::time::Duration,
     after_writes: Vec<(usize, Act)>,
 }
 
 type Act = Box<dyn FnOnce(&Fake) + Send>;
+type Change = Box<dyn Fn(&mut AttachmentMeta) + Send + Sync>;
 
 impl World {
     fn place(&mut self, account: &str, folder: &[&str]) -> &mut Place {
@@ -443,6 +490,43 @@ impl World {
             _ => Ok(()),
         }
     }
+
+    fn held(&mut self, messages: Vec<Msg>) -> Vec<Held> {
+        let held = |msg: Msg| {
+            self.puts += 1;
+            Held {
+                id: DestId(format!("put-{}", self.puts)),
+                key: None,
+                files: self.stored(msg.files()),
+                msg,
+            }
+        };
+        messages.into_iter().map(held).collect()
+    }
+
+    /// What the destination makes of these attachments.
+    fn stored(&self, mut files: Vec<AttachmentMeta>) -> Vec<AttachmentMeta> {
+        if let Some(change) = &self.stores_attachments_as {
+            files.iter_mut().for_each(change);
+        }
+        files
+    }
+
+    /// The message with this id, in whatever folder.
+    /// Not found in another folder: a destination without fixed ids needs the right one.
+    fn message(
+        &mut self,
+        account: &str,
+        folder: &Folder,
+        id: &DestId,
+    ) -> Result<&mut Held, MailError> {
+        let place = self.native(account, &folder.native).into_iter();
+        let mut held = place.flat_map(|place| &mut place.held);
+        held.find(|held| held.id == *id).ok_or_else(|| MailError {
+            class: ErrorClass::Rejected,
+            code: ErrorCode::new("graph:404:ErrorItemNotFound"),
+        })
+    }
 }
 
 fn folder_gone() -> MailError {
@@ -452,20 +536,13 @@ fn folder_gone() -> MailError {
     }
 }
 
-fn held(msg: Msg) -> Held {
-    Held {
-        msg,
-        id: DestId(String::new()),
-        key: None,
-    }
-}
-
 /// A `ConnectorFactory` with both ends in memory, keyed by address. It honours `Attempt::Repeat` and
 /// ignores `ListQuery.window`. A call is in the journal as soon as it begins, by a name such as
 /// `source a@old.example.com`, `list_messages Inbox`, `open Inbox 7`, `ensure_folder A_B`, `write 7` or
-/// `list_entries Inbox`. A fault of `list_messages Inbox 7` makes that one message `Unreadable`, one of
-/// `list_messages Inbox before 7` breaks the listing there, and one of `answer to write 7` comes when
-/// the message is already there.
+/// `list_entries Inbox`. A repair is `attachments_of 7` and `add_attachments 7`. A fault of `list_messages Inbox 7` makes that one message `Unreadable`, one of
+/// `list_messages Inbox before 7` breaks the listing there, and one of `answer to write 7` or
+/// `answer to add_attachments 7` comes when all is stored already, and one of `list_entries Inbox 7`
+/// leaves that message out. A block of those waits there too.
 #[derive(Clone, Default)]
 pub struct Fake(Arc<Mutex<World>>);
 
@@ -501,20 +578,21 @@ impl Fake {
     /// Adds them, makes the folder.
     pub fn put(&self, account: &str, folder: &[&str], messages: Vec<Msg>) {
         let mut world = self.world();
-        let place = world.place(account, folder);
-        place.held.extend(messages.into_iter().map(held));
+        let held = world.held(messages);
+        world.place(account, folder).held.extend(held);
     }
 
     /// One more folder with the same path under another native name, as no connector may list it.
     pub fn put_twin(&self, account: &str, folder: &[&str], messages: Vec<Msg>) {
         let mut world = self.world();
         let path = world.place(account, folder).path.clone();
+        let held = world.held(messages);
         world.accounts.get_mut(account).unwrap().push(Place {
             native: format!("{path} twin"),
             path,
             selectable: true,
             counted: true,
-            held: messages.into_iter().map(held).collect(),
+            held,
         });
     }
 
@@ -605,6 +683,62 @@ impl Fake {
             .collect()
     }
 
+    /// The attachment names of the first message n of the folder.
+    pub fn files_of(&self, account: &str, folder: &[&str], n: u32) -> Vec<Option<String>> {
+        let mut world = self.world();
+        let held = &world.place(account, folder).held;
+        let held = held.iter().find(|held| held.msg.n == n).unwrap();
+        held.files.iter().map(|file| file.name.clone()).collect()
+    }
+
+    /// The first message n of the folder has no attachments any more.
+    pub fn drop_files(&self, account: &str, folder: &[&str], n: u32) {
+        let mut world = self.world();
+        let held = &mut world.place(account, folder).held;
+        let held = held.iter_mut().find(|held| held.msg.n == n).unwrap();
+        held.files.clear();
+    }
+
+    /// Id and attachment names of every message, by folder.
+    pub fn everything_at(&self, account: &str) -> Vec<(String, Vec<Copy>)> {
+        let world = self.world();
+        let copy = |held: &Held| Copy {
+            n: held.msg.n,
+            id: held.id.0.clone(),
+            message_id: held.msg.message_id.clone(),
+            files: held.files.iter().map(|file| file.name.clone()).collect(),
+        };
+        let places = world.accounts.get(account).into_iter().flatten();
+        let folder = |place: &Place| {
+            let copies = place.held.iter().map(copy).collect();
+            (place.path.to_string(), copies)
+        };
+        places.map(folder).collect()
+    }
+
+    /// Message, name and bytes of each file that `add_attachments` stored.
+    pub fn added(&self) -> Vec<(u32, Option<String>, Vec<u8>)> {
+        self.world().added.clone()
+    }
+
+    /// `list_entries` and `attachments_of` answer `Unknown`.
+    pub fn hide_attachments(&self) {
+        self.world().hides_attachments = true;
+    }
+
+    /// The next `add_attachments` stores this many files, then the answer is lost.
+    pub fn stop_adding_after(&self, files: usize) {
+        self.world().stops_adding_after = Some(files);
+    }
+
+    /// What the destination makes of each attachment from now on.
+    pub fn store_attachments_as(
+        &self,
+        change: impl Fn(&mut AttachmentMeta) + Send + Sync + 'static,
+    ) {
+        self.world().stores_attachments_as = Some(Box::new(change));
+    }
+
     pub fn queries(&self) -> Vec<ListQuery> {
         self.world().queries.clone()
     }
@@ -628,9 +762,13 @@ impl Fake {
     }
 
     async fn call(&self, name: String) -> Result<(), MailError> {
+        self.world().journal.push(name.clone());
+        self.answer(name).await
+    }
+
+    async fn answer(&self, name: String) -> Result<(), MailError> {
         let block = {
-            let mut world = self.world();
-            world.journal.push(name.clone());
+            let world = self.world();
             world.blocks.get(&name).map(|(reach, opened)| {
                 reach.send_replace(true);
                 opened.clone()
@@ -691,7 +829,7 @@ impl Open {
         places.into_iter().flatten().map(Place::folder).collect()
     }
 
-    fn items(&self, folder: &Folder) -> Vec<Result<ListItem, MailError>> {
+    fn items(&self, folder: &Folder, attachments: bool) -> Vec<Result<ListItem, MailError>> {
         let mut world = self.fake.world();
         let Some(place) = world.native(&self.account, &folder.native) else {
             return vec![Err(folder_gone())];
@@ -710,6 +848,11 @@ impl Open {
                 items.push(Ok(ListItem::Unreadable { at, error }));
                 continue;
             }
+            let attachments = if attachments {
+                Attachments::Known(msg.files())
+            } else {
+                Attachments::Unknown
+            };
             let id = msg.message_id.as_deref();
             let identity = id
                 .and_then(IdentityKey::from_message_id)
@@ -731,25 +874,39 @@ impl Open {
                 flags: msg.flags,
                 labels: msg.labels,
                 size: msg.size,
-                attachments: Attachments::Unknown,
+                attachments,
                 kind: msg.kind,
             }))));
         }
         items
     }
 
-    fn entries(&self, folder: &Folder) -> Result<Vec<Result<DestEntry, MailError>>, MailError> {
+    fn entries(
+        &self,
+        folder: &Folder,
+        attachments: bool,
+    ) -> Result<Vec<Result<DestEntry, MailError>>, MailError> {
         let mut world = self.fake.world();
+        let shows = attachments && !world.hides_attachments;
         let end = world.fault(&format!("end of list_entries {}", folder.path));
         let place = world.native(&self.account, &folder.native);
         let place = place.ok_or_else(folder_gone)?;
+        let mut messages = place.held.clone();
+        messages.retain(|held| {
+            let left_out = format!("list_entries {} {}", folder.path, held.msg.n);
+            world.fault(&left_out).is_ok()
+        });
         let entry = |held: &Held| DestEntry {
             id: held.id.clone(),
             message_id: held.msg.message_id.clone(),
             key: held.key,
-            attachments: Attachments::Unknown,
+            attachments: if shows {
+                Attachments::Known(held.files.clone())
+            } else {
+                Attachments::Unknown
+            },
         };
-        let entries = place.held.iter().map(entry).map(Ok);
+        let entries = messages.iter().map(entry).map(Ok);
         Ok(entries.chain(end.err().map(Err)).collect())
     }
 }
@@ -780,7 +937,10 @@ impl MailSource for Open {
         stream::once(async move {
             self.fake.world().queries.push(query);
             let name = format!("list_messages {}", folder.path);
-            self.fake.call(name).await.map(|()| self.items(folder))
+            self.fake
+                .call(name)
+                .await
+                .map(|()| self.items(folder, query.attachments))
         })
         .flat_map(|listed| stream::iter(listed.unwrap_or_else(|error| vec![Err(error)])))
         .then(async |item| {
@@ -865,24 +1025,32 @@ impl MailDestination for Open {
             raw: request.raw.0.to_vec(),
             ..msg(meta.at.0.parse().unwrap())
         };
-        let mut world = self.fake.world();
-        let place = world.native(&self.account, &to.native).unwrap();
-        place.held.push(Held {
-            msg,
-            id: id.clone(),
-            key,
-        });
         let line = (
             message_id.unwrap_or_default(),
             meta.flags,
             meta.labels.clone(),
         );
-        world.written.push(line);
-        world.fault(&format!("answer to write {}", meta.at.0))?;
-        let count = world.written.len();
-        let due = world.after_writes.extract_if(.., |(at, _)| *at == count);
-        let due: Vec<_> = due.collect();
-        drop(world);
+        let count = {
+            let mut world = self.fake.world();
+            let files = world.stored(msg.files());
+            let place = world.native(&self.account, &to.native).unwrap();
+            place.held.push(Held {
+                msg,
+                id: id.clone(),
+                key,
+                files,
+            });
+            world.written.push(line);
+            world.written.len()
+        };
+        self.fake
+            .answer(format!("answer to write {}", meta.at.0))
+            .await?;
+        let due: Vec<_> = {
+            let mut world = self.fake.world();
+            let due = world.after_writes.extract_if(.., |(at, _)| *at == count);
+            due.collect()
+        };
         for (_, act) in due {
             act(&self.fake);
         }
@@ -892,12 +1060,12 @@ impl MailDestination for Open {
     fn list_entries<'a>(
         &'a self,
         folder: &'a Folder,
-        _: bool,
+        attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         stream::once(async move {
             let name = format!("list_entries {}", folder.path);
             self.fake.call(name).await?;
-            self.entries(folder)
+            self.entries(folder, attachments)
         })
         .flat_map(|listed| {
             let entries = match listed {
@@ -909,8 +1077,50 @@ impl MailDestination for Open {
         .boxed()
     }
 
-    async fn add_attachments(&self, _: &Folder, _: &DestId, _: Vec<Part>) -> Result<(), MailError> {
-        unimplemented!("no reconcile yet")
+    async fn add_attachments(
+        &self,
+        folder: &Folder,
+        at: &DestId,
+        parts: Vec<Part>,
+    ) -> Result<(), MailError> {
+        let n = self.fake.world().message(&self.account, folder, at)?.msg.n;
+        self.fake.call(format!("add_attachments {n}")).await?;
+        let stops = {
+            let mut world = self.fake.world();
+            let stops = world.stops_adding_after.take();
+            for part in parts.into_iter().take(stops.unwrap_or(usize::MAX)) {
+                let name = Some(part.name).filter(|name| !name.is_empty());
+                world.added.push((n, name.clone(), part.bytes.to_vec()));
+                let file = AttachmentMeta {
+                    name,
+                    size: Some(part.bytes.len() as u64),
+                    content_type: Some(part.content_type),
+                };
+                let file = world.stored(vec![file]);
+                world.message(&self.account, folder, at)?.files.extend(file);
+            }
+            stops
+        };
+        if stops.is_some() {
+            return Err(MailError {
+                class: ErrorClass::Transient { retry_after: None },
+                code: ErrorCode::new("graph:connection-lost"),
+            });
+        }
+        self.fake
+            .answer(format!("answer to add_attachments {n}"))
+            .await
+    }
+
+    async fn attachments_of(&self, folder: &Folder, at: &DestId) -> Result<Attachments, MailError> {
+        let n = self.fake.world().message(&self.account, folder, at)?.msg.n;
+        self.fake.call(format!("attachments_of {n}")).await?;
+        let mut world = self.fake.world();
+        if world.hides_attachments {
+            return Ok(Attachments::Unknown);
+        }
+        let files = world.message(&self.account, folder, at)?.files.clone();
+        Ok(Attachments::Known(files))
     }
 }
 
@@ -959,8 +1169,17 @@ pub async fn finished(db: &Db, job: Uuid) -> JobStatus {
 
 /// `Engine::run`, stops at a finished status, fails after 20 s.
 pub async fn run_to_end(db: &Db, fake: &Arc<Fake>, job: Uuid) -> JobStatus {
+    run_to_end_with(db, fake, job, EngineSettings::default()).await
+}
+
+pub async fn run_to_end_with(
+    db: &Db,
+    fake: &Arc<Fake>,
+    job: Uuid,
+    settings: EngineSettings,
+) -> JobStatus {
     let stop = CancellationToken::new();
-    let run = tokio::spawn(engine(db, fake).run(stop.clone()));
+    let run = tokio::spawn(engine_with(db, fake, settings).run(stop.clone()));
     let status = finished(db, job).await;
     stop.cancel();
     run.await.unwrap().unwrap();

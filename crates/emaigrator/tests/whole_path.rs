@@ -15,7 +15,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{
     BODY, DATE, Fakes, NEW, OLD, PASSWORD, assert_complete, cli, fakes, lead_mailbox,
-    lead_mailbox_with, lead_message, program, start,
+    lead_mailbox_with, lead_message, lead_text, program, start,
 };
 use emaigrator::{build::build, profile::Profile, settings::load_from};
 use emaigrator_core::{Access, ErrorCode, JobStatus, Side};
@@ -394,6 +394,60 @@ async fn a_second_run_copies_nothing() {
     let more = &writes(&fakes)[before..];
     assert!(more.iter().all(|line| tested.contains(line)), "{more:?}");
     assert_complete(&fakes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_9_in_a_reconcile_leaves_no_draft() {
+    let fakes = fakes().await;
+    lead_mailbox(&fakes);
+    let id = cli(&fakes, &["run"], &[]).exits(0).id();
+    let lost = &fakes.graph.folder(NEW, &["Inbox"])[2];
+    fakes.graph.remove(NEW, &["Inbox"], &lost.id);
+    let held = Fault::Delay(Duration::from_secs(30));
+    fakes.graph.fault("PATCH /messages/*", 1, held);
+    let before = sent(&fakes, "PATCH", "");
+    let running = start(&fakes, &["reconcile", "--id", &id], &[]);
+    until(async || sent(&fakes, "PATCH", "") > before).await;
+    running.kill();
+    assert_eq!(fakes.arrived(&["Drafts"]), 1);
+    let state = "select count(*) from ledger where status = 'Writing' and dest_id is not null";
+    assert_eq!(fakes.sql(&format!("select ({state})::text")).await, "1");
+    fakes
+        .change("update work set lease_until = now() where state = 'leased'")
+        .await;
+    cli(&fakes, &["resume", "--id", &id], &[]).exits(0);
+    assert_complete(&fakes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconcile_adds_the_files_that_another_tool_left_out_and_nothing_else() {
+    let fakes = fakes().await;
+    lead_mailbox(&fakes);
+    let id = cli(&fakes, &["run"], &[]).exits(0).id();
+    let unchanged = async |what: &str| {
+        let before = writes(&fakes).len();
+        cli(&fakes, &["reconcile", "--id", &id], &[]).exits(0);
+        let tested = of_a_connection_test();
+        let more = &writes(&fakes)[before..];
+        let changes: Vec<_> = more.iter().filter(|line| !tested.contains(line)).collect();
+        assert!(changes.is_empty(), "{what}: {changes:?}");
+        assert_complete(&fakes);
+    };
+    unchanged("our own copy").await;
+
+    // Its files take upload sessions, and one of them is a picture in the text.
+    let first = "2026-01-02T07:30:01Z";
+    let inbox = fakes.graph.folder(NEW, &["Inbox"]);
+    let copy = inbox
+        .iter()
+        .find(|mail| mail.received.as_deref() == Some(first));
+    fakes.graph.remove(NEW, &["Inbox"], &copy.unwrap().id);
+    fakes
+        .graph
+        .add_message(NEW, &["Inbox"], &lead_text(1), first, 9);
+    cli(&fakes, &["reconcile", "--id", &id], &[]).exits(0);
+    assert_complete(&fakes);
+    unchanged("after the repair").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

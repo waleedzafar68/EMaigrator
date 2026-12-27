@@ -30,6 +30,7 @@ pub struct FolderRow {
     pub role: FolderRole,
     pub dest: FolderPath,
     pub enumerated_run: Option<i32>,
+    pub reconciled_run: Option<i32>,
     pub verified_run: Option<i32>,
     pub error: Option<ErrorCode>,
 }
@@ -165,6 +166,7 @@ struct FolderColumns {
     role: String,
     dest_path: JsonValue,
     enumerated_run: Option<i32>,
+    reconciled_run: Option<i32>,
     verified_run: Option<i32>,
     error_code: Option<String>,
 }
@@ -180,6 +182,7 @@ impl TryFrom<FolderColumns> for FolderRow {
             role: word(row.role)?,
             dest: decode(row.dest_path)?,
             enumerated_run: row.enumerated_run,
+            reconciled_run: row.reconciled_run,
             verified_run: row.verified_run,
             error: row.error_code.map(|code| ErrorCode::new(&code)),
         })
@@ -196,7 +199,7 @@ pub(crate) fn occurrence(stored: i32) -> sqlx::Result<u32> {
 }
 
 /// A size that does not fit counts as unknown.
-fn size(stored: Option<i64>) -> Option<u64> {
+pub(crate) fn size(stored: Option<i64>) -> Option<u64> {
     stored.and_then(|size| u64::try_from(size).ok())
 }
 

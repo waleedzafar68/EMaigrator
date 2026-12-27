@@ -12,8 +12,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use emaigrator_core::{
-    AuthMethod, DestEntry, DestId, ErrorClass, ErrorCode, Folder, FolderPath, MailDestination,
-    MailError, Part, WriteJournal, WriteRequest, Written,
+    Attachments, AuthMethod, DestEntry, DestId, ErrorClass, ErrorCode, Folder, FolderPath,
+    MailDestination, MailError, Part, WriteJournal, WriteRequest, Written,
 };
 use futures_core::stream::BoxStream;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -277,6 +277,14 @@ impl MailDestination for GraphMailbox {
         parts: Vec<Part>,
     ) -> Result<(), MailError> {
         self.add_attachments(at, &parts).await
+    }
+
+    async fn attachments_of(
+        &self,
+        _folder: &Folder,
+        at: &DestId,
+    ) -> Result<Attachments, MailError> {
+        self.files_of(&at.0).await.map(Attachments::Known)
     }
 }
 

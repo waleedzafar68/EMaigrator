@@ -106,6 +106,7 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^engine:secret-unreadable$", "SECRET_UNREADABLE", "The stored password is gone or damaged.", "Enter the password again.", Nothing, Blocker, SECRETS),
     rule(r"^engine:key-service$", "KEY_SERVICE_FAILED", "The key that opens the stored password was not available.", "The log of the program names the reason. After a change of the master key or of secrets.mode, put the old setting back, or add the old key to secrets.previous_keys. With Azure Key Vault, check that it can be reached and that every version of the key is still enabled.", Retry, Blocker, SECRETS),
     rule(r"^engine:message-crashed$", "MESSAGE_CRASHED", "The program made an error while it worked on this message.", "Run again. If the same message fails again, copy it by hand and report the problem.", Skip, Warning, ISSUES),
+    rule(r"^engine:attachment-unreadable$", "ATTACHMENT_UNREADABLE", "An attachment of this message is damaged at the source and could not be added.", "Open the message at the source and save the attachment by hand.", Skip, Warning, ISSUES),
     rule(r"^smtp:", "MAIL_NOT_SENT", "The mail server did not take the message.", "Check the [smtp] settings.", Retry, Info, CONFIG),
 ];
 

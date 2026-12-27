@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare save_folder(uuid, jsonb, text, text, jsonb)\ninsert into folders (mailbox_id, source_path, native, role, dest_path) values ($1, $2, $3, $4, $5)\non conflict (mailbox_id, source_path) do update set native = excluded.native, role = excluded.role\nreturning id, source_path, native, role, dest_path, enumerated_run, verified_run, error_code\n",
+  "query": "-- prepare folders_of(uuid)\nselect id, source_path, native, role, dest_path, enumerated_run, reconciled_run, verified_run, error_code from folders where mailbox_id = $1 order by id\n",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "reconciled_run",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "reconciled_run"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "verified_run",
         "type_info": "Int4",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "error_code",
         "type_info": "Text",
         "origin": {
@@ -94,11 +105,7 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Jsonb",
-        "Text",
-        "Text",
-        "Jsonb"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -109,8 +116,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "894d582683919524b585c1b327097913ffa44691f1d53d4373bf95231ba5f4b3"
+  "hash": "dbaffb709863e5f3fabae15f8cd52ae3507c73881c83ec95f444ae6c45df7a70"
 }

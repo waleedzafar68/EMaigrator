@@ -15,10 +15,11 @@ use std::{
 use async_trait::async_trait;
 use emaigrator_connectors::{Credential, Endpoint};
 use emaigrator_core::{
-    Account, Attachments, Attempt, DestId, ErrorClass, ErrorCode, Folder, FolderFix, FolderPath,
-    FolderRole, IssueType, ItemKind, ListItem, ListQuery, MailDestination, MailError, MailSource,
-    MessageMeta, MigrationKey, Mode, Opened, ProviderId, Side, SourceRef, TenantId, Window,
-    WriteJournal, WriteRequest, Written, destination_limits, in_scope, resolve_destinations,
+    Account, AttachmentMeta, Attachments, Attempt, DestId, ErrorClass, ErrorCode, Folder,
+    FolderFix, FolderPath, FolderRole, IdentityKey, IssueType, ItemKind, ListItem, ListQuery,
+    MailDestination, MailError, MailSource, MessageMeta, MigrationKey, Mode, Opened, ProviderId,
+    Side, SourceRef, TenantId, Window, WriteJournal, WriteRequest, Written, destination_limits,
+    in_scope, resolve_destinations,
 };
 use futures_util::{FutureExt, StreamExt, future::join, stream};
 use sqlx::{PgPool, PgTransaction, types::JsonValue};
@@ -31,7 +32,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Engine, LeaseGuard, Rate, Timing, retry_wait, server_away, sql_state, verify::verify_mailbox,
+    Engine, LeaseGuard, Rate, Timing,
+    reconcile::{reconcile_folder, to_add},
+    retry_wait, server_away, sql_state,
+    verify::verify_mailbox,
 };
 use crate::{
     Counts, SecretError, Store, StoreError,
@@ -47,7 +51,7 @@ use crate::{
 type R<T> = Result<T, MailError>;
 
 /// Listed messages that one transaction stores.
-const CHUNK: usize = 1000;
+pub(super) const CHUNK: usize = 1000;
 /// Counted for a message whose size nobody knows.
 const UNKNOWN_SIZE: u64 = 35 * 1024 * 1024;
 
@@ -151,7 +155,7 @@ struct Shown {
 }
 
 pub(super) struct Progress {
-    counts: Counts,
+    pub(super) counts: Counts,
     rate: Rate,
     pub(super) folder: Option<FolderPath>,
     throttled_until: Option<OffsetDateTime>,
@@ -237,7 +241,7 @@ impl Hold {
     }
 
     /// `Err`: nothing new may begin. Reads the wish at most every `poll`.
-    async fn check(&self) -> R<()> {
+    pub(super) async fn check(&self) -> R<()> {
         if let Some(error) = self.halted.get() {
             return Err(error.clone());
         }
@@ -268,7 +272,7 @@ impl Hold {
     }
 
     /// Waits when the same request is worth another try. `Err`: it is not, or the work must stop.
-    async fn again(&self, error: MailError, failures: &mut usize) -> R<()> {
+    pub(super) async fn again(&self, error: MailError, failures: &mut usize) -> R<()> {
         let throttled = matches!(error.class, ErrorClass::Throttled { .. });
         let wait = retry_wait(self.timing(), error, failures)?;
         if throttled {
@@ -296,7 +300,7 @@ impl Hold {
     }
 
     /// Three times the size of the message: what the work on it can take.
-    async fn memory(&self, size: Option<u64>) -> R<SemaphorePermit<'_>> {
+    pub(super) async fn memory(&self, size: Option<u64>) -> R<SemaphorePermit<'_>> {
         let kib = size
             .unwrap_or(UNKNOWN_SIZE)
             .saturating_mul(3)
@@ -307,7 +311,7 @@ impl Hold {
         permit.await?.map_err(|_| interrupted())
     }
 
-    async fn count(&self, tx: &mut PgTransaction<'_>) -> R<()> {
+    pub(super) async fn count(&self, tx: &mut PgTransaction<'_>) -> R<()> {
         let counts = self.db(ledger::counts(tx, self.mailbox, self.run_no()));
         let counts = counts.await?;
         lock(&self.progress).counts = counts;
@@ -385,7 +389,7 @@ impl Hold {
     }
 
     /// After a commit that made a row Migrated.
-    async fn made_progress(&self) -> R<()> {
+    pub(super) async fn made_progress(&self) -> R<()> {
         if !self.copied.load(Ordering::Relaxed) {
             self.db(queue::made_progress(self.pool(), &self.lease))
                 .await?;
@@ -438,8 +442,15 @@ pub(super) struct Unit<'h> {
     pub(super) dest: Endpoint,
     pub(super) settings: JobSettings,
     /// Filled by the first call of `find_moved`.
-    moved: OnceCell<Entries>,
+    moved: OnceCell<Vec<(Folder, Entries)>>,
+    /// Mode `Reconcile`: the attachments of each source message that has some, by row of `folders`. Only in
+    /// memory. A folder that this claim did not list, or that cannot hold mail, is not there.
+    pub(super) names: Mutex<HashMap<i64, Names>>,
+    /// Filled by the first folder that this claim did not list.
+    pub(super) source_folders: OnceCell<Vec<Folder>>,
 }
+
+pub(super) type Names = HashMap<SourceRef, Vec<AttachmentMeta>>;
 
 pub(super) struct JobSettings {
     tenant: TenantId,
@@ -456,8 +467,8 @@ pub(super) struct JobSettings {
 
 /// A source folder, and where its mail goes.
 pub(super) struct Route {
-    source: Folder,
-    dest: Folder,
+    pub(super) source: Folder,
+    pub(super) dest: Folder,
 }
 
 /// What a destination folder holds, by migration key. `others`: the ids of the entries without a key.
@@ -504,6 +515,8 @@ async fn work(hold: &Hold) -> R<()> {
         hold,
         settings,
         moved: OnceCell::new(),
+        names: Mutex::default(),
+        source_folders: OnceCell::new(),
     };
     let mut dests = HashMap::new();
     if unit.settings.enumerated_run != Some(hold.run_no()) {
@@ -670,6 +683,7 @@ impl Unit<'_> {
         let mut numbers = Numbers::default();
         // A folder that cannot hold mail counts as empty.
         if folder.selectable {
+            lock(&self.names).insert(id, Names::new());
             self.list_messages(id, folder, &mut numbers).await?;
         }
         loop {
@@ -690,21 +704,24 @@ impl Unit<'_> {
         let window = self.settings.window;
         let query = ListQuery {
             window,
-            attachments: false,
+            attachments: self.settings.mode == Mode::Reconcile,
         };
         let mut items = self.from.list_messages(folder, query);
         let (mut chunk, mut unreadable, mut left_out) = (Vec::new(), Vec::new(), 0_u64);
         let mut is_empty = true;
         while let Some(item) = items.next().await {
             match item {
-                Ok(ListItem::Message(meta)) if wanted(&meta, window) => chunk.push(NewRow {
-                    identity: meta.identity,
-                    at: meta.at,
-                    message_id: meta.message_id,
-                    size: meta.size,
-                    date: meta.received_at,
-                    subject: meta.subject.filter(|_| self.settings.store_subjects),
-                }),
+                Ok(ListItem::Message(meta)) if wanted(&meta, window) => {
+                    self.keep_names(id, &meta);
+                    chunk.push(NewRow {
+                        identity: meta.identity,
+                        at: meta.at,
+                        message_id: meta.message_id,
+                        size: meta.size,
+                        date: meta.received_at,
+                        subject: meta.subject.filter(|_| self.settings.store_subjects),
+                    });
+                }
                 Ok(ListItem::Message(_)) => left_out += 1,
                 Ok(ListItem::Unreadable { at, error }) => unreadable.push((at, error.code)),
                 // The folder vanished: whatever it held is gone.
@@ -734,6 +751,17 @@ impl Unit<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Keeps the attachments of a listed message, when a repair could add any.
+    pub(super) fn keep_names(&self, folder: i64, meta: &MessageMeta) {
+        if let Attachments::Known(files) = &meta.attachments
+            && !to_add(files, &Attachments::Known(Vec::new())).is_empty()
+        {
+            let mut names = lock(&self.names);
+            let names = names.entry(folder).or_default();
+            names.insert(meta.at.clone(), files.clone());
+        }
     }
 
     async fn seed(
@@ -776,7 +804,11 @@ impl Unit<'_> {
         let hold = self.hold;
         lock(&hold.progress).rate = Rate::new(Instant::now());
         for row in self.folders().await? {
-            self.copy_folder(row, dests).await?;
+            if self.settings.mode == Mode::Reconcile {
+                reconcile_folder(self, row, dests).await?;
+            } else {
+                self.copy_folder(row, dests).await?;
+            }
         }
         Ok(())
     }
@@ -790,14 +822,15 @@ impl Unit<'_> {
         hold.db(rows).await
     }
 
-    async fn copy_folder(&self, folder: FolderRow, dests: &mut HashMap<i64, Folder>) -> R<()> {
-        let (hold, id) = (self.hold, folder.id);
-        let mut rows = self.open_rows(id, 0).await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
+    /// Makes the destination folder when it is not there.
+    pub(super) async fn route(
+        &self,
+        folder: FolderRow,
+        dests: &mut HashMap<i64, Folder>,
+    ) -> R<Route> {
+        let hold = self.hold;
         lock(&hold.progress).folder = Some(folder.source.clone());
-        let dest = match dests.entry(id) {
+        let dest = match dests.entry(folder.id) {
             Entry::Occupied(known) => known.get().clone(),
             // An earlier claim listed the folder.
             Entry::Vacant(place) => {
@@ -805,7 +838,7 @@ impl Unit<'_> {
                 place.insert(dest).clone()
             }
         };
-        let route = Route {
+        Ok(Route {
             source: Folder {
                 path: folder.source,
                 native: folder.native,
@@ -815,7 +848,16 @@ impl Unit<'_> {
                 count: None,
             },
             dest,
-        };
+        })
+    }
+
+    async fn copy_folder(&self, folder: FolderRow, dests: &mut HashMap<i64, Folder>) -> R<()> {
+        let (hold, id) = (self.hold, folder.id);
+        let mut rows = self.open_rows(id, 0).await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let route = self.route(folder, dests).await?;
         // Another job may have copied into it since the last claim.
         let here = if route.dest.count == Some(0) {
             Entries::default()
@@ -831,25 +873,17 @@ impl Unit<'_> {
 
     async fn copy_page(&self, id: i64, route: &Route, here: &Entries, rows: Vec<OpenRow>) -> R<()> {
         let hold = self.hold;
-        let mut found = Vec::new();
-        // Rows with one identity key are never written at the same time: after a lost answer the
-        // destination looks for a draft by Message-ID, and could take the one of the other row.
-        let mut groups: Vec<Vec<OpenRow>> = Vec::new();
-        let mut group_of = HashMap::new();
+        let (mut found, mut missing) = (Vec::new(), Vec::new());
         for row in rows {
             let key = MigrationKey::new(&row.identity, &route.source.path, row.occurrence);
             let there = match here.keys.get(&key) {
                 Some(there) => Some(there.clone()),
-                None => find_moved(self, key, None).await?,
+                None => find_moved(self, key, None).await?.map(|(_, id)| id),
             };
             if let Some(there) = there {
                 found.push((row.id, there));
-                continue;
-            }
-            let group = *group_of.entry(row.identity.clone()).or_insert(groups.len());
-            match groups.get_mut(group) {
-                Some(group) => group.push(row),
-                None => groups.push(vec![row]),
+            } else {
+                missing.push((row.identity.clone(), row));
             }
         }
         if !found.is_empty() {
@@ -860,12 +894,37 @@ impl Unit<'_> {
             hold.db(tx.commit()).await?;
             hold.made_progress().await?;
         }
-        let copies = self.hold.engine.settings.copies_per_mailbox;
+        let copy = |row| async move { copy_row(self, route, &row).await };
+        self.in_groups(missing, copy).await
+    }
+
+    /// Several messages at once. Rows with one identity key are never written at the same time: after a lost
+    /// answer the destination looks for a draft by Message-ID, and could take the one of the other row.
+    pub(super) async fn in_groups<T, F>(
+        &self,
+        rows: Vec<(IdentityKey, T)>,
+        act: impl Fn(T) -> F,
+    ) -> R<()>
+    where
+        F: Future<Output = R<()>>,
+    {
+        let hold = self.hold;
+        let mut groups: Vec<Vec<T>> = Vec::new();
+        let mut group_of = HashMap::new();
+        for (identity, row) in rows {
+            let group = *group_of.entry(identity).or_insert(groups.len());
+            match groups.get_mut(group) {
+                Some(group) => group.push(row),
+                None => groups.push(vec![row]),
+            }
+        }
+        let act = &act;
+        let copies = hold.engine.settings.copies_per_mailbox;
         stream::iter(groups)
             .for_each_concurrent(copies, |group| async move {
                 for row in group {
                     let done = match hold.check().await {
-                        Ok(()) => copy_row(self, route, &row).await,
+                        Ok(()) => act(row).await,
                         stopped => stopped,
                     };
                     if let Err(error) = done {
@@ -881,26 +940,44 @@ impl Unit<'_> {
     }
 
     /// `entries` of every destination folder that may hold a message of ours.
-    async fn all_entries(&self) -> R<Entries> {
-        let hold = self.hold;
-        let others = self.settings.mode == Mode::Reconcile;
-        let mut all = Entries::default();
-        for folder in hold.call(|| self.to.list_folders()).await? {
-            if may_hold_moved(&folder) {
-                let found = hold.call(|| entries(&*self.to, &folder, others));
-                let found = or_gone(found.await)?;
-                all.keys.extend(found.keys);
-                all.others.extend(found.others);
-            }
+    async fn all_entries(&self) -> R<Vec<(Folder, Entries)>> {
+        let mut all = Vec::new();
+        if self.settings.mode != Mode::Reconcile {
+            self.add_entries(&*self.to, false, &mut all).await?;
+            return Ok(all);
+        }
+        // A message that the user moves during the first look, into a folder that is read already or is new,
+        // is in none of them. Opened again, because a connector keeps the folders that it has read.
+        let (hold, connectors) = (self.hold, &self.hold.engine.connectors);
+        for _ in 0..2 {
+            let to = hold.call(|| connectors.destination(&self.dest)).await?;
+            self.add_entries(&*to, true, &mut all).await?;
         }
         Ok(all)
+    }
+
+    async fn add_entries(
+        &self,
+        to: &dyn MailDestination,
+        others: bool,
+        all: &mut Vec<(Folder, Entries)>,
+    ) -> R<()> {
+        let hold = self.hold;
+        for folder in hold.call(|| to.list_folders()).await? {
+            if may_hold_moved(&folder) {
+                let found = hold.call(|| entries(to, &folder, others));
+                let found = or_gone(found.await)?;
+                all.push((folder, found));
+            }
+        }
+        Ok(())
     }
 }
 
 /// The folder vanished, and with it what was listed so far.
-fn or_gone(found: R<Entries>) -> R<Entries> {
+pub(super) fn or_gone<T: Default>(found: R<T>) -> R<T> {
     match found {
-        Err(error) if error.class == ErrorClass::Gone => Ok(Entries::default()),
+        Err(error) if error.class == ErrorClass::Gone => Ok(T::default()),
         found => found,
     }
 }
@@ -932,10 +1009,16 @@ pub(super) async fn find_moved(
     unit: &Unit<'_>,
     key: MigrationKey,
     held: Option<&DestId>,
-) -> Result<Option<DestId>, MailError> {
+) -> Result<Option<(Folder, DestId)>, MailError> {
     let all = unit.moved.get_or_try_init(|| unit.all_entries()).await?;
-    let by_id = || held.filter(|&id| all.others.contains(id));
-    Ok(all.keys.get(&key).or_else(by_id).cloned())
+    // The second look at a folder is the newer one.
+    let mut all = all.iter().rev();
+    let by_key = all
+        .clone()
+        .find_map(|(folder, there)| Some((folder, there.keys.get(&key)?)));
+    let by_id = || all.find_map(|(folder, there)| Some((folder, there.others.get(held?)?)));
+    let found = by_key.or_else(by_id);
+    Ok(found.map(|(folder, id)| (folder.clone(), id.clone())))
 }
 
 /// Copies one message and stores what happened to it. `Err`: the whole claim ends, and the row stays open.
@@ -1032,7 +1115,7 @@ async fn try_row(
 
 /// One hostile message must not stop its mailbox in every claim. The text of the panic may hold mail,
 /// so nobody logs it.
-async fn caught<T>(row: i64, work: impl Future<Output = R<T>>) -> R<T> {
+pub(super) async fn caught<T>(row: i64, work: impl Future<Output = R<T>>) -> R<T> {
     AssertUnwindSafe(work)
         .catch_unwind()
         .await

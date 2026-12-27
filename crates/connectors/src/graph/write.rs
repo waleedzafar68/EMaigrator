@@ -72,7 +72,6 @@ struct Item {
     parent_folder_id: Option<String>,
     created_date_time: Option<String>,
     internet_message_id: Option<String>,
-    has_attachments: Option<bool>,
     single_value_extended_properties: Option<Vec<Property>>,
 }
 
@@ -101,6 +100,8 @@ impl Item {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct File {
+    #[serde(rename = "@odata.type")]
+    kind: Option<String>,
     name: Option<String>,
     size: Option<i64>,
     content_type: Option<String>,
@@ -517,7 +518,7 @@ impl GraphMailbox {
         attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         let first = format!(
-            "{}?$top=1000&$select=id,internetMessageId,hasAttachments&$expand={}",
+            "{}?$top=1000&$select=id,internetMessageId&$expand={}",
             messages_of(&folder.native),
             with_key()
         );
@@ -545,10 +546,11 @@ impl GraphMailbox {
     }
 
     async fn entry(&self, item: Item, attachments: bool) -> Result<DestEntry, MailError> {
-        let attachments = match (attachments, item.has_attachments) {
-            (false, _) => Attachments::Unknown,
-            (true, Some(false)) => Attachments::Known(Vec::new()),
-            (true, _) => Attachments::Known(self.files_of(&item.id).await?),
+        // `hasAttachments` says false for a message whose files are all inline.
+        let attachments = if attachments {
+            Attachments::Known(self.files_of(&item.id).await?)
+        } else {
+            Attachments::Unknown
         };
         Ok(DestEntry {
             key: item.key().and_then(parse_key),
@@ -558,12 +560,18 @@ impl GraphMailbox {
         })
     }
 
-    async fn files_of(&self, id: &str) -> Result<Vec<AttachmentMeta>, MailError> {
+    pub(super) async fn files_of(&self, id: &str) -> Result<Vec<AttachmentMeta>, MailError> {
         let path = format!("{}/attachments?$select=name,size,contentType", message(id));
         let (files, _) = self.all::<File>(path).await?;
         let meta = |file: File| {
-            let mail = file
-                .content_type
+            // Graph shows an attached email as an item, without a type.
+            let item = file.kind.as_deref() == Some("#microsoft.graph.itemAttachment");
+            let content_type = if item {
+                Some("message/rfc822".to_owned())
+            } else {
+                file.content_type
+            };
+            let mail = content_type
                 .as_ref()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("message/rfc822"));
             AttachmentMeta {
@@ -572,7 +580,7 @@ impl GraphMailbox {
                     Some(own) if mail => own.to_owned(),
                     _ => name,
                 }),
-                content_type: file.content_type,
+                content_type,
                 size: file.size.and_then(|size| u64::try_from(size).ok()),
             }
         };

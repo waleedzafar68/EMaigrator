@@ -64,6 +64,7 @@ FOLDER_PLAN_FAILED: engine:folder-plan-failed
 SECRET_UNREADABLE: engine:secret-unreadable
 KEY_SERVICE_FAILED: engine:key-service
 MESSAGE_CRASHED: engine:message-crashed
+ATTACHMENT_UNREADABLE: engine:attachment-unreadable
 MAIL_NOT_SENT: smtp:451 smtp:550 smtp:unreachable
 ";
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare folder_rows(bigint)\nselect id, identity_key, occurrence, source_ref, message_id, size_bytes, message_date, subject, status, dest_id from ledger where folder_id = $1 order by id\n",
+  "query": "-- prepare folder_rows(bigint)\nselect id, identity_key, occurrence, source_ref, message_id, size_bytes, message_date, subject, status, dest_id, attempts from ledger where folder_id = $1 order by id\n",
   "describe": {
     "columns": [
       {
@@ -112,6 +112,17 @@
             "name": "dest_id"
           }
         }
+      },
+      {
+        "ordinal": 10,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "attempts"
+          }
+        }
       }
     ],
     "parameters": {
@@ -129,8 +140,9 @@
       true,
       true,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "ad3378dbe7acc5cdb6def8b1fc6c87a2d8eb7cfaf0525454fabc7b6d73842129"
+  "hash": "4a218fa4c63baeba3767c471b23354d1674c8beb731a889ea423740276786be3"
 }

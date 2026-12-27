@@ -395,7 +395,7 @@ pub fn lead_message(n: u32) -> Vec<u8> {
 }
 
 /// Message `n` without its files. Number 6 is in Latin-1, with bytes that are no UTF-8.
-fn lead_text(n: u32) -> Vec<u8> {
+pub fn lead_text(n: u32) -> Vec<u8> {
     let (id, subject) = (lead_id(n), format!("subject-canary-{n}"));
     let mime = message(id.as_deref(), &subject, &format!("{BODY} Grüße {n}"), &[]);
     if n != 6 {
