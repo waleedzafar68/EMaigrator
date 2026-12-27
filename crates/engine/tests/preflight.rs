@@ -1115,6 +1115,28 @@ async fn a_mailbox_that_is_away_does_not_hide_the_wrong_passwords() {
     assert_eq!(errors(db, job).await, [limit, None, wrong.clone(), wrong]);
 }
 
+/// One that is away is asked again, also when a wrong password stands before it.
+#[tokio::test]
+async fn a_wrong_password_before_it_does_not_hide_a_mailbox_that_is_away() {
+    let (db, fake) = (db().await, Fake::new());
+    let all = many(2);
+    let pairs: Vec<_> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+    let away = failing(ErrorClass::Unavailable, "imap:limit");
+    for (source, error) in [(pairs[0].0, wrong), (pairs[1].0, away)] {
+        fake.fail(&format!("source {source}"), 1000, error);
+    }
+    let job = ready(&db, &pairs).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+    let [wrong, limit] = ["imap:auth-failed", "imap:limit"].map(|code| Some(code.to_owned()));
+    assert_eq!(code(&found), limit.as_deref());
+    assert_eq!(items(&db, job).await, "dead 3");
+    assert_eq!(errors(&db, job).await, [wrong, limit]);
+}
+
 fn many(count: usize) -> Vec<(String, String)> {
     let name = |n, side| format!("u{n:03}@{side}.example.com");
     (0..count)
