@@ -1,16 +1,18 @@
-//! The profile of one migration, a JSON file. No error repeats a value of it, except
-//! the name of an unknown provider: a secret may stand in the wrong place.
+//! The profile of one migration, a JSON file. No error repeats a value of it, except the name of an
+//! unknown provider and a source address that is there twice: a secret may stand in the wrong place.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     io::ErrorKind,
+    marker::PhantomData,
     path::Path,
 };
 
 use emaigrator_connectors::{ConnectionSpec, providers};
 use emaigrator_core::{Account, AuthMethod, FolderPath, ProviderId, Side};
 use emaigrator_engine::{Pair, Scope};
+use emaigrator_server::pairs_csv;
 use serde::{
     Deserialize, Deserializer,
     de::{DeserializeOwned, MapAccess, Visitor},
@@ -192,35 +194,31 @@ impl Profile {
         })
     }
 
-    /// Exactly one pair, the two accounts of the connections. 08.1 takes more.
-    pub fn scope(&self, from: &Connection, to: &Connection) -> Result<Scope, Failure> {
-        let raw: RawScope = self.part("scope")?;
-        let [pair] = &raw.pairs[..] else {
-            let count = raw.pairs.len();
-            return Err(wrong(
-                "scope",
-                &format!("pairs: exactly one pair of mailboxes is needed, here are {count}"),
-            ));
-        };
-        for (name, address, connection) in [
-            ("sourceMailbox", &pair.sourcemailbox, from),
-            ("destMailbox", &pair.destmailbox, to),
-        ] {
-            if !connection
-                .account
-                .as_str()
-                .eq_ignore_ascii_case(address.trim())
-            {
-                let side = if connection.side == Side::From {
-                    "from"
-                } else {
-                    "to"
-                };
-                let problem =
-                    format!("pairs: {name} must be the accountEmail of the settings in {side}");
-                return Err(wrong("scope", &problem));
+    /// The source mailbox of each pair. `connect test` needs no scope: without one it is the account of the connection.
+    pub fn sources(&self, from: &Connection) -> Result<Vec<Account>, Failure> {
+        if self.0.contains_key("scope") {
+            let raw: RawScope = self.part("scope")?;
+            if raw.pairs.len() > 1 {
+                let pairs = many(raw.pairs, from)?.into_iter();
+                return Ok(pairs.map(|pair| pair.source).collect());
             }
         }
+        Ok(vec![from.account.clone()])
+    }
+
+    pub fn scope(&self, from: &Connection, to: &Connection) -> Result<Scope, Failure> {
+        let mut raw: RawScope = self.part("scope")?;
+        let pairs = std::mem::take(&mut raw.pairs);
+        let pairs = match &pairs[..] {
+            [] => {
+                return Err(wrong(
+                    "scope",
+                    "pairs: at least one pair of mailboxes is needed",
+                ));
+            }
+            [pair] => vec![one(pair, from, to)?],
+            _ => many(pairs, from)?,
+        };
         let (since, before) = (moment("since", raw.since)?, moment("before", raw.before)?);
         if since
             .zip(before)
@@ -233,19 +231,15 @@ impl Profile {
             Some(_) => self.part("storesubjects")?,
         };
         Ok(Scope {
-            is_batch: raw.isbatch,
-            pairs: vec![Pair {
-                source: from.account.clone(),
-                dest: to.account.clone(),
-                source_secret: None,
-            }],
+            is_batch: raw.isbatch || pairs.len() > 1,
+            pairs,
             include: paths("includeFolders", raw.includefolders)?,
             exclude: paths("excludeFolders", raw.excludefolders)?,
             since,
             before,
             store_subjects,
             keep_secrets_until: None,
-            typed_for: None,
+            typed_for: Some((from.spec.clone(), from.auth)),
         })
     }
 
@@ -262,6 +256,47 @@ impl Profile {
             invalid(&format!("{name}: {safe}"))
         })
     }
+}
+
+/// The two accounts of the connections.
+fn one(pair: &RawPair, from: &Connection, to: &Connection) -> Result<Pair, Failure> {
+    for (name, address, connection, side) in [
+        ("sourceMailbox", &pair.sourcemailbox, from, "from"),
+        ("destMailbox", &pair.destmailbox, to, "to"),
+    ] {
+        let account = connection.account.as_str();
+        if !account.eq_ignore_ascii_case(address.trim()) {
+            let problem =
+                format!("pairs: {name} must be the accountEmail of the settings in {side}");
+            return Err(wrong("scope", &problem));
+        }
+    }
+    Ok(Pair {
+        source: from.account.clone(),
+        dest: to.account.clone(),
+        source_secret: None,
+    })
+}
+
+/// The same rules as for the pairs of the web app. Nothing says yet which passwords are there.
+fn many(pairs: Vec<RawPair>, from: &Connection) -> Result<Vec<Pair>, Failure> {
+    let rows = (1..).zip(pairs).map(|(row, pair)| pairs_csv::RawPair {
+        row,
+        source: pair.sourcemailbox,
+        dest: pair.destmailbox,
+        secret: None,
+    });
+    let pairs = pairs_csv::check(rows.collect(), None)
+        .map_err(|problems| wrong("scope", &format!("pairs: {}", problems.join(" "))))?;
+    let account = from.account.as_str();
+    let mut sources = pairs.iter().map(|pair| pair.source.as_str());
+    // Its password is the one of the connection, and each pair must have one.
+    if from.auth.one_secret_per_mailbox() && !sources.any(|one| one.eq_ignore_ascii_case(account)) {
+        let problem =
+            "pairs: the accountEmail of the settings in from must be the sourceMailbox of one pair";
+        return Err(wrong("scope", problem));
+    }
+    Ok(pairs)
 }
 
 /// For a person who looks for the file.
@@ -303,29 +338,29 @@ fn wrong(part: &str, problem: &str) -> Failure {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Node {
-    Object(Fields),
+    Object(Fields<Node>),
     List(Vec<Node>),
     Other(Value),
 }
 
-struct Fields(Vec<(String, Node)>);
+pub(crate) struct Fields<T>(pub Vec<(String, T)>);
 
-impl<'de> Deserialize<'de> for Fields {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Fields<T> {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        input.deserialize_map(FieldsVisitor)
+        input.deserialize_map(FieldsVisitor(PhantomData))
     }
 }
 
-struct FieldsVisitor;
+struct FieldsVisitor<T>(PhantomData<T>);
 
-impl<'de> Visitor<'de> for FieldsVisitor {
-    type Value = Fields;
+impl<'de, T: Deserialize<'de>> Visitor<'de> for FieldsVisitor<T> {
+    type Value = Fields<T>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields<T>, A::Error> {
         let mut fields = Vec::new();
         while let Some(field) = map.next_entry()? {
             fields.push(field);

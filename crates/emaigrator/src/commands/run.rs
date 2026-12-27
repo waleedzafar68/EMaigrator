@@ -1,21 +1,22 @@
 //! `emaigrator run`, `resume` and `reconcile`
 
-use emaigrator_core::{Access, JobStatus, Mode, Plan, Severity};
+use emaigrator_core::{Access, Account, JobStatus, Mode, Plan, Severity, Side};
 use emaigrator_engine::{Job, Resolution, StoreError};
 use emaigrator_server::AppState;
+use secrecy::SecretString;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
     Context, find, numbers,
-    preflight::{LAST_WORDS, Wanted, create, delete, run_job, scan},
+    preflight::{LAST_WORDS, Wanted, create, delete, note_errors, run_job, scan},
     unless,
 };
 use crate::{
     cli::{Exit, Failure},
-    output::{Checked, Console, Ended, Numbers, Outcome, explained},
-    prompt::secret,
+    output::{Checked, Console, Ended, Numbers, Outcome},
+    prompt::{secret, source_secrets},
 };
 
 const WAITING: &str = "Waiting: another process works on this mailbox. If it was killed, the wait ends after 60 seconds.";
@@ -23,14 +24,15 @@ const WAITING: &str = "Waiting: another process works on this mailbox. If it was
 const BESIDE: &str = "Another process still works on this mailbox. If it is a server with this database, it goes on with the migration.";
 
 pub async fn from_profile(context: Context<'_, '_>, accept_fixes: bool) -> Result<Exit, Failure> {
-    let wanted = Wanted::read(context.options.profile.as_deref())?;
+    let mut wanted = Wanted::read(context.options.profile.as_deref())?;
     let (settings, _telemetry) = context.settings()?;
     let secrets = wanted.secrets(context.console, &context.stop).await?;
     let (app, access) = context.migrated(settings).await?;
     let job = create(&app, access).await?;
     context.console.note(&format!("Migration {job}"));
     let approved = async {
-        let (scan_no, plan) = scan(&app, access, job, wanted, secrets, &context.stop).await?;
+        let (console, stop) = (&mut *context.console, &context.stop);
+        let (scan_no, plan) = scan(console, &app, access, job, wanted, secrets, stop).await?;
         for line in Checked::from(&plan).text().lines() {
             context.console.note(line);
         }
@@ -157,24 +159,9 @@ async fn begin(
         }
         S::Cancelled if found.run_no == 0 => Err(StoreError::InvalidState(status).into()),
         S::Completed | S::Partial | S::Failed | S::Cancelled => {
-            let missing = async { Ok(store.missing_secrets(access, id).await?) };
-            let missing = unless(stop, missing).await?;
-            // 08.1 reads the passwords of a batch.
-            if let Some(mailbox) = missing.iter().find_map(|entry| entry.mailbox.as_ref()) {
-                return Err(Failure::config(format!(
-                    "The password of {} is needed. Enter it in the web app.",
-                    mailbox.as_str()
-                )));
-            }
-            let mut secrets = Vec::new();
-            for entry in missing {
-                let secret = secret(console, stop, entry.side, entry.provider, entry.auth).await?;
-                secrets.push((entry.side, secret));
-            }
+            let secrets = secrets(stop, console, app, access, id).await?;
             let started = async {
-                for (side, secret) in secrets {
-                    store.renew_secret(access, id, side, None, secret).await?;
-                }
+                store.renew_secrets(access, id, secrets).await?;
                 match again {
                     Again::Rerun => store.rerun(access, id).await?,
                     Again::Reconcile => store.reconcile(access, id).await?,
@@ -184,6 +171,47 @@ async fn begin(
             unless(stop, started).await
         }
     }
+}
+
+/// What a finished job needs before it can start again. Stores nothing.
+async fn secrets(
+    stop: &CancellationToken,
+    console: &mut Console<'_>,
+    app: &AppState,
+    access: Access,
+    id: Uuid,
+) -> Result<Vec<(Side, Option<Account>, SecretString)>, Failure> {
+    let store = &app.store;
+    let read = async {
+        let missing = store.missing_secrets(access, id).await?;
+        let view = store.view(access, id).await?;
+        Ok((missing, view, store.mailboxes(access, id).await?))
+    };
+    let (missing, view, mailboxes) = unless(stop, read).await?;
+    let source = view.connections.iter().find(|one| one.side == Side::From);
+    let account = source.and_then(|source| source.spec.default_account());
+    let mut sources: Vec<_> = mailboxes.into_iter().map(|one| one.source).collect();
+    sources.extend(account.cloned());
+
+    let (own, shared): (Vec<_>, Vec<_>) = missing
+        .into_iter()
+        .partition(|one| one.side == Side::From && one.auth.one_secret_per_mailbox());
+    let mut secrets = Vec::new();
+    if let Some(first) = own.first() {
+        let how = (first.provider, first.auth);
+        // Without a mailbox it is the password of the connection. All or none, so that none moves to the next place.
+        let of = own.iter().map(|one| one.mailbox.as_ref().or(account));
+        let of: Option<Vec<_>> = of.map(Option::<&Account>::cloned).collect();
+        let of = of.ok_or_else(|| Failure::config("The source connection has no account."))?;
+        let found = source_secrets(console, stop, how, &sources, &of).await?;
+        let each = own.into_iter().zip(found);
+        secrets.extend(each.map(|(one, secret)| (one.side, one.mailbox, secret)));
+    }
+    for one in shared {
+        let secret = secret(console, stop, one.side, one.provider, one.auth).await?;
+        secrets.push((one.side, None, secret));
+    }
+    Ok(secrets)
 }
 
 /// Works until the job has ended, then prints its result.
@@ -226,13 +254,7 @@ async fn copy(
     }
     // From here on the exit code is the one of the job, whatever else fails.
     match app.store.mailboxes(access, job).await {
-        Ok(mailboxes) => {
-            for mailbox in mailboxes {
-                if let Some(code) = &mailbox.error_code {
-                    console.note(&format!("{}: {}", mailbox.source.as_str(), explained(code)));
-                }
-            }
-        }
+        Ok(mailboxes) => note_errors(console, &mailboxes),
         Err(error) => console.note(&Failure::from(error).text),
     }
     if ended.status == S::Paused {

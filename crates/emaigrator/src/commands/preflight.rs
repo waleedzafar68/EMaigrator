@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use emaigrator_core::{Access, ErrorCode, JobStatus, Mode, Plan, ProviderId, Severity, Side};
-use emaigrator_engine::{NewConnection, Scope, StoreError, control};
+use emaigrator_engine::{Mailbox, NewConnection, Pair, Scope, StoreError, control};
 use emaigrator_server::AppState;
 use secrecy::SecretString;
 use tokio::time::timeout;
@@ -15,19 +15,20 @@ use crate::{
     cli::{Exit, Failure},
     output::{Checked, Console, explained},
     profile::{Connection, Profile},
-    prompt::secret,
+    prompt::{secret, source_secrets},
 };
 
 /// For the last words to the database after an error or Ctrl+C. A silent connection must not hold the program.
 pub(super) const LAST_WORDS: Duration = Duration::from_secs(10);
 
 pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
-    let wanted = Wanted::read(context.options.profile.as_deref())?;
+    let mut wanted = Wanted::read(context.options.profile.as_deref())?;
     let (settings, _telemetry) = context.settings()?;
     let secrets = wanted.secrets(context.console, &context.stop).await?;
     let (app, access) = context.migrated(settings).await?;
     let job = create(&app, access).await?;
-    let scanned = scan(&app, access, job, wanted, secrets, &context.stop).await;
+    let stop = &context.stop;
+    let scanned = scan(context.console, &app, access, job, wanted, secrets, stop).await;
     let printed = scanned.and_then(|(_, plan)| {
         context.console.result(&Checked::from(&plan))?;
         let blocked = plan
@@ -66,15 +67,30 @@ impl Wanted {
         Ok(Self { from, to, scope })
     }
 
+    /// The secrets of both connections. Each other mailbox with a password of its own gets it into its pair.
     pub async fn secrets(
-        &self,
+        &mut self,
         console: &mut Console<'_>,
         stop: &CancellationToken,
     ) -> Result<[SecretString; 2], Failure> {
-        let mut ask = async |of: &Connection| {
-            secret(console, stop, of.side, of.spec.provider(), of.auth).await
+        let Self { from, to, scope } = self;
+        let sources: Vec<_> = scope.pairs.iter().map(|pair| pair.source.clone()).collect();
+        let account = from.account.as_str();
+        let has_own = |pair: &&mut Pair| {
+            let same = pair.source.as_str().eq_ignore_ascii_case(account);
+            from.auth.one_secret_per_mailbox() && !same
         };
-        Ok([ask(&self.from).await?, ask(&self.to).await?])
+        let own: Vec<_> = scope.pairs.iter_mut().filter(has_own).collect();
+        let mut of = vec![from.account.clone()];
+        of.extend(own.iter().map(|pair| pair.source.clone()));
+        let how = (from.spec.provider(), from.auth);
+        let mut found = source_secrets(console, stop, how, &sources, &of).await?;
+        let connection = found.remove(0);
+        for (pair, secret) in own.into_iter().zip(found) {
+            pair.source_secret = Some(secret);
+        }
+        let dest = secret(console, stop, to.side, to.spec.provider(), to.auth).await?;
+        Ok([connection, dest])
     }
 }
 
@@ -88,6 +104,7 @@ pub(super) async fn create(app: &AppState, access: Access) -> Result<Uuid, Failu
 
 /// Saves and tests both sides, then scans. The caller deletes the job when this fails.
 pub(super) async fn scan(
+    console: &mut Console<'_>,
     app: &AppState,
     access: Access,
     job: Uuid,
@@ -138,6 +155,11 @@ pub(super) async fn scan(
         (JobStatus::AwaitingApproval, Some(plan)) => Ok((found.preflight_no, plan)),
         (JobStatus::PreFlight, _) => Err(Failure::cancelled()),
         (JobStatus::Draft, _) => {
+            // The caller deletes the job, and with it these errors.
+            let mailboxes = store.mailboxes(access, job).await?;
+            if mailboxes.len() > 1 {
+                note_errors(console, &mailboxes);
+            }
             let reason = found
                 .error_code
                 .as_ref()
@@ -148,6 +170,15 @@ pub(super) async fn scan(
         (status, _) => {
             let text = format!("Somebody else changed the migration, it is {status:?} now.");
             Err(Failure::new(Exit::Failed, text))
+        }
+    }
+}
+
+/// One line for each mailbox with an error.
+pub(super) fn note_errors(console: &mut Console<'_>, mailboxes: &[Mailbox]) {
+    for mailbox in mailboxes {
+        if let Some(code) = &mailbox.error_code {
+            console.note(&format!("{}: {}", mailbox.source.as_str(), explained(code)));
         }
     }
 }

@@ -67,23 +67,26 @@ async fn g10_preflight_from_the_command_line_ends_with_a_plan() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn g69_zero_two_or_mismatched_pairs_stop_before_the_database() {
+async fn g69_zero_or_mismatched_pairs_stop_before_the_database() {
     let fakes = fakes().await;
     cli(&fakes, &["migrate"], &[]).exits(0);
     let pair = |source, dest| json!({ "sourceMailbox": source, "destMailbox": dest });
+    let (b, y) = ("b@old.example.com", "y@new.example.com");
     for pairs in [
         json!([]),
-        json!([
-            pair(OLD, NEW),
-            pair("b@old.example.com", "y@new.example.com")
-        ]),
-        json!([pair("b@old.example.com", NEW)]),
-        json!([pair(OLD, "y@new.example.com")]),
+        json!([pair(b, NEW)]),
+        json!([pair(OLD, y)]),
+        // Whose password would be the one of the connection?
+        json!([pair(b, NEW), pair("c@old.example.com", y)]),
+        json!([pair(OLD, NEW), pair("A@OLD.example.com", y)]),
+        json!([pair(OLD, NEW), pair(b, "")]),
+        json!([pair(OLD, NEW), pair("no address", y)]),
     ] {
         fakes.profile(&json!({ "pairs": pairs }));
         for command in ["run", "preflight"] {
             let refused = cli(&fakes, &[command], &[]).exits(7);
             assert!(refused.err.contains("scope.pairs"), "{refused:?}");
+            assert!(!refused.err.contains("no address"), "{refused:?}");
         }
     }
     assert_eq!(fakes.sql(JOBS).await, "0");
@@ -1652,7 +1655,7 @@ async fn a_job_cancelled_before_its_first_run_exits_7() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_batch_of_the_browser_is_refused_before_a_secret_is_asked_for() {
+async fn a_batch_of_the_browser_names_the_mailboxes_without_a_password() {
     let (fakes, id) = finished().await;
     fakes
         .change(
@@ -1660,9 +1663,20 @@ async fn a_batch_of_the_browser_is_refused_before_a_secret_is_asked_for() {
                  select gen_random_uuid(), id, 2, 'b@old.example.com', 'y@new.example.com' from jobs",
         )
         .await;
+    // The password of one mailbox, as it was before the job had two.
+    for secret in ["", PASSWORD] {
+        let env = [("EMAIGRATOR_SECRET_FROM", secret)];
+        let refused = cli(&fakes, &["resume", "--id", &id], &env).exits(7);
+        assert!(refused.err.contains("b@old.example.com"), "{refused:?}");
+    }
+    // One pair, but not of the account of the connection: whose password would it be?
+    fakes
+        .change("delete from mailboxes where position = 1")
+        .await;
+    let refused = cli(&fakes, &["resume", "--id", &id], &[]).exits(7);
+    assert!(refused.err.contains("JSON object"), "{refused:?}");
+    assert_eq!(fakes.sql(SECRETS).await, "0");
     let env = [("EMAIGRATOR_SECRET_FROM", ""), ("EMAIGRATOR_SECRET_TO", "")];
-    let refused = cli(&fakes, &["resume", "--id", &id], &env).exits(7);
-    assert!(refused.err.contains("b@old.example.com"), "{refused:?}");
     fakes
         .change("update jobs set data_deleted_at = now()")
         .await;
