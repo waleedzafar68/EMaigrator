@@ -41,7 +41,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   try {
     res = await fetch(`${BASE}${path}`, {
       ...init,
-      signal: init.signal ?? AbortSignal.timeout(LIMIT),
+      signal: AbortSignal.any([AbortSignal.timeout(LIMIT), ...(init.signal ? [init.signal] : [])]),
       credentials: "include", // httpOnly auth cookie; no token in localStorage
       headers: {
         // The browser names the type of a FormData itself, because only it knows the boundary.

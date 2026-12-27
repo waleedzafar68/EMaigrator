@@ -69,6 +69,7 @@ export const getResults = (id: string) => apiFetch<Results>(`${at(id)}/results`)
 export const getAudit = (
   id: string,
   q?: { q?: string; failuresOnly?: boolean; mailboxId?: string; after?: string; limit?: number },
-) => apiFetch<PageOf<AuditEntry>>(`${at(id)}/audit${query(q)}`);
+  signal?: AbortSignal,
+) => apiFetch<PageOf<AuditEntry>>(`${at(id)}/audit${query(q)}`, { signal });
 export const reportUrl = (id: string, format: "csv" | "pdf") => `/api/v1${at(id)}/report?format=${format}`;
 export const deleteData = (id: string) => apiFetch<void>(`${at(id)}/data`, { method: "DELETE" });

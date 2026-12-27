@@ -176,7 +176,7 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
   const send = useRef<HTMLButtonElement>(null);
   const [sent, setSent] = useState<string[]>([]);
 
-  useEffect(() => { if (!isStart) form.current?.querySelector<HTMLElement>("[role=status], input")?.focus(); }, [isStart]);
+  useEffect(() => { if (!isStart) form.current?.querySelector<HTMLElement>("[role=status], input, textarea")?.focus(); }, [isStart]);
   useEffect(() => {
     if (!error) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);

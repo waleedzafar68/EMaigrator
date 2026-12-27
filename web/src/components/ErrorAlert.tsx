@@ -10,9 +10,11 @@ export interface ErrorAlertProps {
   traceId?: string | null;
   /** What to do next, below the message. */
   children?: ReactNode;
+  /** It was there from the start, so nobody has to be interrupted for it. */
+  isQuiet?: boolean;
 }
 
-export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, children }: ErrorAlertProps) {
+export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, children, isQuiet }: ErrorAlertProps) {
   const [open, setOpen] = useState(false);
   const reasons = Object.entries(fields).flatMap(([name, texts]) => {
     if (name === "pairs") return texts; // each says itself which row it is about
@@ -21,7 +23,7 @@ export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, chi
   });
   const hasTech = Boolean(technicalDetail || traceId);
   return (
-    <div role="alert" tabIndex={-1} className="rounded-[6px] border border-[color:var(--throttled-line)] bg-[color:var(--throttled-bg)] p-3 text-sm">
+    <div role={isQuiet ? undefined : "alert"} tabIndex={-1} className="rounded-[6px] border border-[color:var(--throttled-line)] bg-[color:var(--throttled-bg)] p-3 text-sm">
       <div className="flex items-start gap-2">
         <AlertTriangle size={16} className="mt-0.5 shrink-0 text-throttled" aria-hidden />
         <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
@@ -62,10 +64,10 @@ export const HelpLink = ({ href, children }: { href: string; children: ReactNode
 );
 
 /** What a mail server refused, and what to do about it. `guide` when the server names no page for it. */
-export function ExplainedAlert({ error, guide, children }: { error: Explained; guide?: string; children?: ReactNode }) {
+export function ExplainedAlert({ error, guide, children, isQuiet }: { error: Explained; guide?: string } & Pick<ErrorAlertProps, "children" | "isQuiet">) {
   const href = error.helpUrl ?? guide;
   return (
-    <ErrorAlert message={error.diagnosis} technicalDetail={`${error.code} ${error.detail}`}>
+    <ErrorAlert message={error.diagnosis} technicalDetail={`${error.code} ${error.detail}`} isQuiet={isQuiet}>
       <p>{error.suggestion}</p>
       {href ? <HelpLink href={href}>Read the guide</HelpLink> : null}
       {children}

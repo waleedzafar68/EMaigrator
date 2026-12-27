@@ -19,11 +19,14 @@ const MAP: Record<Status, { text: string; Icon: LucideIcon; cls: string; bar: st
 
 interface Shown { status: Status; mode?: MigrationMode; cancelling?: boolean }
 
+/** A server that is newer than this page can have a status that the page does not know. */
+const lookFor = (status: Status) => MAP[status] ?? { ...MAP.Pending, text: status };
+
 export const statusText = ({ status, mode, cancelling }: Shown) =>
-  cancelling ? "Cancelling" : status === "Running" && mode === "reconcile" ? "Checking" : MAP[status].text;
+  cancelling ? "Cancelling" : status === "Running" && mode === "reconcile" ? "Checking" : lookFor(status).text;
 
 /** The look of what it is, or of what it will be. */
-const lookOf = ({ status, cancelling }: Shown) => MAP[cancelling ? "Cancelled" : status];
+const lookOf = ({ status, cancelling }: Shown) => lookFor(cancelling ? "Cancelled" : status);
 
 export const statusBar = (shown: Shown) => lookOf(shown).bar;
 

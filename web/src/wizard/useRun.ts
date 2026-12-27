@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApiError } from "../api/client";
 import { type Link, openEvents } from "../api/events";
 import { getMailboxes, getMigration } from "../api/migrations";
@@ -37,6 +37,19 @@ export function useRun(first: Migration): {
     readMailboxesSoon();
   }, [readJobSoon, readMailboxesSoon]);
   useReturn(look);
+
+  const job = jobs!.items[0];
+  const isRunning = isLive(job);
+  const wasRunning = useRef(isRunning);
+  // The stream does not tell when a new run began. The read after its first refusal would, and the page would take that for one more run.
+  useEffect(() => {
+    if (isRunning && !wasRunning.current) {
+      void readJob();
+      void readMailboxes();
+    }
+    wasRunning.current = isRunning;
+  }, [isRunning, readJob, readMailboxes]);
+
   useEffect(() => { void readMailboxes(); }, [readMailboxes]);
   useEffect(() => { if (unread) readMailboxesSoon(); }, [unread, readMailboxesSoon]);
   useEffect(
@@ -70,5 +83,5 @@ export function useRun(first: Migration): {
     [run, watch, id, readJob, take],
   );
 
-  return { job: jobs!.items[0], mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget };
+  return { job, mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget };
 }

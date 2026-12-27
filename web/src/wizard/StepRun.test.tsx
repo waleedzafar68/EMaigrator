@@ -224,6 +224,8 @@ describe("StepRun", () => {
     await act(() => vi.advanceTimersByTimeAsync(10 * 60_000));
     expect(screen.queryByText(/wait until/)).not.toBeInTheDocument();
     expect(says(`The mail server told us to slow down. ${what} continues by itself. You do not need to do anything.`)).toBe(true);
+    page.progress(slow, { mode: job.mode ?? "migrate", mailbox: waits(2027, 0, 4, 14, 20) });
+    expect(says(text("14:20"))).toBe(true);
   });
 
   it.each<[string, Partial<Migration>, string]>([
@@ -361,6 +363,23 @@ describe("StepRun", () => {
     }
   });
 
+  it.each<[JobStatus, Partial<Migration>, string]>([
+    ["Partial", {}, "Keep the old mailbox for now. "],
+    ["Failed", {}, "The mail that was copied stays. "],
+    ["Failed", { progress: aProgress({ migrated: 0 }) }, "Nothing was copied in this run. "],
+    ["Cancelled", {}, "The mail that was copied stays. The rest was not copied, so keep the old mailbox. "],
+  ])("does not offer another run when the data was deleted: %s, %o", async (status, job, first) => {
+    const page = await openRun({ ...running, ...job, status, dataDeletedAt: "2027-04-04T10:00:00Z" });
+    const text = `${first}The data of this migration was deleted, so it cannot run again. Create a new migration to copy the rest.`;
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(page.container).not.toHaveTextContent(/run it again/);
+  });
+
+  it("does not send anybody to numbers that were deleted", async () => {
+    await openRun({ ...running, status: "Completed", dataDeletedAt: "2027-04-04T10:00:00Z" });
+    expect(screen.getByText("The data of this migration was deleted, so the results no longer show the numbers of each folder.")).toBeInTheDocument();
+  });
+
   it("says that nothing was copied by a run that never began", async () => {
     await openRun({ ...running, status: "Cancelled", startedAt: null, progress: aProgress({ total: 0, migrated: 0 }) });
     expect(screen.getByText("Nothing was copied. To copy this mail, start a new migration.")).toBeInTheDocument();
@@ -415,6 +434,7 @@ describe("StepRun", () => {
   ])("never says 100 percent when some mail may be missing: %s", async (_, job, text) => {
     const page = await openRun({ ...running, ...job, status: "Partial" });
     expect(screen.getAllByText(text)).toHaveLength(1);
+    expect(screen.queryAllByText("3,171 of 4,000 messages")).toHaveLength(job.mode ? 1 : 0);
     expect(page.container).not.toHaveTextContent("100%");
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument(); // a full one looks like "all done"
   });
@@ -425,7 +445,24 @@ describe("StepRun", () => {
     expect(screen.getByText("1,239 of 5,000 messages tried, 5 failed")).toBeInTheDocument();
   });
 
+  it("says that the rate is being measured in the first minute of a run, not 0", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2027-01-04T10:00:20Z") });
+    const page = await openRun({ ...running, progress: aProgress({ migrated: 14 }) });
+    const rate = () => tiles()["Messages a minute"];
+    expect(rate()).toBe("Measuring…");
+    page.progress(aProgress({ migrated: 14, msgPerMin: 30 }));
+    expect(rate()).toBe("30");
+    page.progress(aProgress({ migrated: 14 }));
+    page.status("Paused");
+    expect(rate()).toBe("0");
+    page.status("Running");
+    expect(rate()).toBe("Measuring…");
+    await act(() => vi.advanceTimersByTimeAsync(40_000));
+    expect(rate()).toBe("0");
+  });
+
   it("follows a check and repair by its folders", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2027-01-04T11:00:00Z") });
     const page = await openRun(repairing);
     expect(heading()).toHaveTextContent("Checking and repairing your mail");
     expect(chip("Checking")).toBeInTheDocument();
@@ -626,6 +663,22 @@ describe("StepRun", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("keeps the first refusal in a new run that began while the page was open", async () => {
+    let job: Partial<Migration> = { ...running, status: "Completed" };
+    const page = await openRun(job, {
+      "GET ": () => json(200, aMigration(job)),
+      "POST /pause": () => refusal(409, "INVALID_STATE", "This is not possible at this point of the migration."),
+    });
+    const before = page.asked("GET ");
+    job = { ...running, startedAt: "2027-01-04T11:00:00Z" };
+    page.status("Running");
+    await waitFor(() => expect(page.asked("GET ")).toBe(before + 1)); // the stream does not tell when it began
+    await press("Pause");
+    expect(await screen.findByRole("alert")).toHaveTextContent("This is not possible at this point of the migration.");
+    await waitFor(() => expect(page.asked("GET ")).toBe(before + 2)); // after the refusal
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
   it("takes back that the server cannot be reached when the connection is back", async () => {
     const page = await openRun(running, { "POST /pause": () => { throw new TypeError("Failed to fetch"); } });
     await press("Pause");
@@ -762,7 +815,9 @@ describe("StepRun", () => {
   });
 
   it("follows a new run after one that has ended, also in the other mode", async () => {
-    const page = await openRun({ ...running, status: "Completed" });
+    let job: Partial<Migration> = { ...running, status: "Completed" };
+    const page = await openRun(job, { "GET ": () => json(200, aMigration(job)) });
+    job = repairing;
     page.progress(repairing.progress!, { mode: "reconcile" });
     page.status("Running");
     expect(heading()).toHaveTextContent("Checking and repairing your mail");
@@ -799,8 +854,8 @@ describe("StepRun", () => {
 
   it("asks before it cancels, and closes the question when the run ends or the server refuses", async () => {
     let cancel = () => refusal(500, "INTERNAL", "Something went wrong on the server.");
-    const pause = later();
-    const page = await openRun(running, { "POST /cancel": () => cancel(), "POST /pause": pause.answer });
+    const [pause, resume] = [later(), later()];
+    const page = await openRun(running, { "POST /cancel": () => cancel(), "POST /pause": pause.answer, "POST /resume": resume.answer });
     const isAsking = () => [says(QUESTION), !!button("Yes, cancel"), !!button("Go back"), !button("Pause"), !button("Cancel")];
     const [yes, no] = [Array(5).fill(true), Array(5).fill(false)];
     await press("Cancel");
@@ -827,7 +882,12 @@ describe("StepRun", () => {
     await press("Cancel"); // the answer to Pause is not there yet
     expect(button("Yes, cancel")).not.toBeInTheDocument();
     await pause.finish({ status: "Paused" });
-    expect(screen.getByText("Nothing more is copied until you press Resume. You can close this page.")).toBeInTheDocument();
+    const paused = "Nothing more is copied until you press Resume. You can close this page.";
+    expect(screen.getByText(paused)).toBeInTheDocument();
+    await press("Resume");
+    expect(button("Resuming…")).toBeInTheDocument();
+    expect(screen.getByText(paused)).toBeInTheDocument();
+    await resume.finish({ status: "Paused" });
 
     cancel = () => json(200, aMigration({ ...running, cancelling: true }));
     await press("Cancel");

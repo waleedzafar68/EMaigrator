@@ -32,7 +32,7 @@ export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: Ma
       <table className="w-full text-left text-sm">
         <caption className="px-3 pt-3 pb-1 text-left font-medium">Mailboxes</caption>
         <thead>
-          <tr className="border-b border-border text-xs text-fg-muted">
+          <tr className="border-b border-border text-xs text-fg-muted max-sm:sr-only">
             {HEADS.filter((head) => hasFolder || head !== "Folder").map((head, i) => <th key={head} scope="col" className={`px-3 py-2 font-medium ${i > 1 ? "max-sm:hidden" : ""}`}>{head}</th>)}
           </tr>
         </thead>
@@ -42,9 +42,9 @@ export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: Ma
             const isOpen = status === "Pending" || status === "Running";
             const uncounted = total > 0 ? null : isOpen ? "Not counted yet" : status === "Failed" || status === "Cancelled" ? "Not counted" : null;
             return (
-              <tr key={id} id={rowOf(id)} tabIndex={-1} className="border-b border-border align-top last:border-0 [&>*]:px-3 [&>*]:py-2">
-                <th scope="row" className="font-medium max-sm:w-2/5 sm:min-w-32 [overflow-wrap:anywhere]"><Address>{source}</Address></th>
-                <td className="max-sm:[&_span]:whitespace-normal sm:min-w-40">
+              <tr key={id} id={rowOf(id)} tabIndex={-1} className="border-b border-border align-top last:border-0 max-sm:block max-sm:py-2 [&>*]:px-3 max-sm:[&>*]:py-0.5 sm:[&>*]:py-2">
+                <th scope="row" className="font-medium max-sm:block sm:min-w-32 [overflow-wrap:anywhere]"><Address>{source}</Address></th>
+                <td className="max-sm:block max-sm:[&_span]:whitespace-normal sm:min-w-40">
                   <StatusChip status={isOpen && job.status === "Paused" ? "Paused" : status} mode={job.mode} cancelling={isOpen && job.cancelling} />
                   <p className="mt-1 sm:hidden">{uncounted ?? `${doneOf(mailbox).toLocaleString()} of ${count(total, "message")}`}</p>
                   {failed ? <p className="sm:hidden">{failed.toLocaleString()} failed</p> : null}
@@ -76,7 +76,7 @@ export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: Ma
 
 /** The time until which a mail server lets us wait. `null` when it has come, also when the server tells nothing new. */
 export function Waiting({ until, children }: { until: string; children: (time: string | null) => ReactNode }) {
-  const [isOver, setIsOver] = useState(false);
+  const [isOver, setIsOver] = useState(() => Date.parse(until) <= Date.now());
   const [today] = useState(() => new Date().toDateString());
   useEffect(() => {
     const timer = setTimeout(() => setIsOver(true), Date.parse(until) - Date.now());

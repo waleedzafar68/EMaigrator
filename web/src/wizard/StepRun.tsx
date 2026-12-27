@@ -23,29 +23,36 @@ const ThroughputChart = lazy(() => import("./ThroughputChart"));
 
 const CANCELLING = "Messages being copied now are finished first. Then the run stops.";
 
+/** The server refuses another run then. */
+export const NO_DATA = "The data of this migration was deleted, so it cannot run again. Create a new migration to copy the rest.";
+
 /** How a run ended, and what to do next. */
-function endOf({ status, startedAt, progress }: Migration): [heading: string, next: string] | null {
+function endOf({ status, startedAt, progress, dataDeletedAt }: Migration): [heading: string, next: string] | null {
+  const next = (text: string) => (dataDeletedAt ? NO_DATA : text);
   switch (status) {
-    case "Completed": return ["complete", "Open the results and compare the number of messages in each folder before you stop using the old mailbox."];
-    case "Partial": return ["ended: some mail may be missing", "Keep the old mailbox for now. The results show what is missing and why. There you can run it again."];
+    case "Completed": return ["complete", dataDeletedAt
+      ? "The data of this migration was deleted, so the results no longer show the numbers of each folder."
+      : "Open the results and compare the number of messages in each folder before you stop using the old mailbox."];
+    case "Partial": return ["ended: some mail may be missing", `Keep the old mailbox for now. ${next("The results show what is missing and why. There you can run it again.")}`];
     // "In this run": the page does not know whether an earlier one has copied something.
     case "Failed": return ["failed", progress?.migrated || progress?.skipped || progress?.reconcile?.backfilled
-      ? "The mail that was copied stays. Correct the problem first, then run it again from the results. Mail that is already there is not copied twice."
-      : "Nothing was copied in this run. Correct the problem first, then run it again from the results."];
+      ? `The mail that was copied stays. ${next("Correct the problem first, then run it again from the results. Mail that is already there is not copied twice.")}`
+      : `Nothing was copied in this run. ${next("Correct the problem first, then run it again from the results.")}`];
     case "Cancelled": return ["cancelled", startedAt
-      ? "The mail that was copied stays. The rest was not copied, so keep the old mailbox. You can run it again from the results."
+      ? `The mail that was copied stays. The rest was not copied, so keep the old mailbox. ${next("You can run it again from the results.")}`
       : "Nothing was copied. To copy this mail, start a new migration."];
     default: return null;
   }
 }
 
-function headingOf(job: Migration) {
+export function headingOf(job: Migration) {
   const isRepair = job.mode === "reconcile";
   const what = isRepair ? "Check and repair" : "Copy";
   if (job.cancelling) return `${what} is being cancelled`;
   if (job.status === "Paused") return `${what} paused`;
   const end = endOf(job);
-  return end ? `${what} ${end[0]}` : `${isRepair ? "Checking and repairing" : "Copying"} your mail`;
+  if (end) return `${what} ${end[0]}`;
+  return isLive(job) ? `${isRepair ? "Checking and repairing" : "Copying"} your mail` : job.status;
 }
 
 /** What a person who wants to leave has to know. */
@@ -106,13 +113,17 @@ export function StepRun() {
       The mail server told us to {time ? `wait until ${time}` : `slow down${isBatch ? " for some mailboxes" : ""}`}. {mode === "reconcile" ? "The work" : "Copying"} continues by itself{time ? " then" : ""}. You do not need to do anything.
     </p>
   );
+  const rate = progress?.msgPerMin.toLocaleString();
   const numbers = progress && [
     ["Copied", progress.migrated],
     ...(progress.reconcile ? [["Attachments added", progress.reconcile.backfilled]] : []),
     ["Already there", progress.reconcile?.skipped ?? progress.skipped],
     ["Failed messages", progress.failed],
-    ...(isRunning && !isLost ? [["Messages a minute", progress.msgPerMin]] : []),
-  ] as [string, number][];
+    ...(isRunning && !isLost ? [["Messages a minute", goesOn && !progress.msgPerMin && job.startedAt
+      // Not 0: it looks like a standstill beside the first messages.
+      ? <Waiting key={job.startedAt} until={new Date(Date.parse(job.startedAt) + 60_000).toISOString()}>{(time) => (time ? "Measuring…" : rate)}</Waiting>
+      : rate]] : []),
+  ] as [string, ReactNode][];
 
   return (
     <div className="space-y-5" {...keepFocus}>
@@ -175,7 +186,7 @@ export function StepRun() {
           {numbers.map(([label, value]) => (
             <div key={label} className="flex flex-col justify-between rounded-[var(--radius)] border border-border bg-surface px-3 py-2.5">
               <dt className="text-xs text-fg-muted">{label}</dt>
-              <dd className="mono text-sm">{value.toLocaleString()}</dd>
+              <dd className="mono text-sm">{typeof value === "number" ? value.toLocaleString() : value}</dd>
             </div>
           ))}
         </dl>

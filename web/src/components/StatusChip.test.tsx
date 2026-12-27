@@ -16,6 +16,11 @@ describe("StatusChip", () => {
     expect(container.querySelector("[role], [aria-live]")).toBeNull();
   });
 
+  it("shows a status that this page does not know as it is", () => {
+    const { container } = render(<StatusChip status={"Archived" as JobStatus} />);
+    expect(container).toHaveTextContent(/^Archived$/);
+  });
+
   it("names a check and repair, and a cancel that is under way", () => {
     const { container, rerender } = render(<StatusChip status="Running" mode="reconcile" />);
     expect(container).toHaveTextContent(/^Checking$/);

@@ -217,11 +217,11 @@ function Job({ m, layout, isLost }: { m: Migration; layout: Layout; isLost: bool
   const paused = m.status === "Paused" && !m.cancelling ? <p>Nothing is copied until you press Resume.</p> : null;
   if (layout === "list") {
     return (
-      <li className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3 xl:grid xl:grid-cols-[1fr_13rem_11rem_10rem]">
+      <li className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3 md:grid md:grid-cols-[1fr_11rem] xl:grid-cols-[1fr_13rem_11rem_10rem]">
         <div className="basis-full">{who}</div>
-        <div className="text-sm text-fg-muted empty:max-xl:hidden">{words}{paused}</div>
+        <div className="text-sm text-fg-muted empty:max-md:hidden md:max-xl:row-start-2">{words}{paused}</div>
         {chip}
-        <div className="xl:justify-self-end">{open}</div>
+        <div className="md:justify-self-end md:max-xl:col-start-2 md:max-xl:row-start-1">{open}</div>
       </li>
     );
   }

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Migration } from "../api/types";
 import { admin, fakeServer, json, open, refusal } from "../test/app";
 import { FakeEventSource, fakeEventSource } from "../test/fakeEventSource";
-import { aMailbox, aMigration, aProgress } from "../test/fixtures";
+import { aFolder, aMailbox, aMigration, anExplained, aProgress, someResults } from "../test/fixtures";
 import { authFailed, openStep, ready } from "../test/wizard";
 
 describe("axe a11y", () => {
@@ -54,6 +54,25 @@ describe("axe a11y", () => {
     const pause = screen.queryByRole("button", { name: "Pause" });
     if (pause) await userEvent.click(pause);
     expect(await axe(container), "reconnecting").toHaveNoViolations();
+  });
+
+  it("the results page has no detectable violations, also with its password fields", async () => {
+    fakeEventSource();
+    const error = anExplained({ helpUrl: "https://emaigrator.com/docs/errors/" });
+    const gone = { from: { ...ready.connections!.from!, hasSecret: false }, to: { ...ready.connections!.to!, hasSecret: false } };
+    const entry = { mailboxId: "b1", subject: null, messageId: "m@x", date: null, sourceFolder: ["A"], destFolder: ["B"], sizeBytes: 1 };
+    const { container } = await openStep("results", { ...ready, status: "Partial", startedAt: "2026-12-27T10:00:00Z", connections: gone }, {
+      "GET /mailboxes": () => json(200, [aMailbox({ status: "Partial", error })]),
+      "GET /results": () => json(200, someResults({
+        matched: false, failures: [{ error, count: 2 }],
+        folders: [aFolder({ destMissing: 1 }), aFolder({ source: ["Team"], sourceCount: null, destFound: null, destMissing: null, error })],
+      })),
+      "GET /audit": () => json(200, { items: [{ ...entry, id: "1", status: "Failed", error }, { ...entry, id: "2", status: "Migrated", error: null }], nextAfter: "2" }),
+    });
+    await screen.findByRole("button", { name: "Load more" });
+    for (const name of ["Run again", "Check and repair"]) await userEvent.click(screen.getByRole("button", { name }));
+    expect(container.querySelectorAll("input[type=password]")).toHaveLength(4);
+    expect(await axe(container)).toHaveNoViolations();
   });
 
   const wrong = (field: string) => () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { [field]: ["No."] });

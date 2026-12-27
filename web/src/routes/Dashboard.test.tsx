@@ -113,6 +113,8 @@ describe("Dashboard", () => {
     now = job({ status: "Running", startedAt: ends.startedAt });
     view.status("m1", "Running"); // approved in another window
     await act(() => vi.advanceTimersByTimeAsync(5000));
+    for (const press of ["Paused", "Running"] as const) view.status("m1", press); // its start is known
+    await act(() => vi.advanceTimersByTimeAsync(5000));
     view.status("m1", "Cancelled");
     expect(theLink("m1")).toHaveTextContent(/^See the results$/);
     expect(view.asked()).toBe(2);

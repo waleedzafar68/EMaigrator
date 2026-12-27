@@ -97,7 +97,7 @@ describe("apiFetch", () => {
     expect(await refusal(apiFetch("/x"))).toMatchObject({ status: 0, message: "The server cannot be reached." });
   });
 
-  it.each(["the answer", "its end"])("ends a request that waits for %s, after the longest time of the server", async (what) => {
+  it.each([["the answer", undefined], ["its end", undefined], ["the answer", new AbortController().signal]])("ends a request that waits for %s, after the longest time of the server (signal of the caller: %s)", async (what, own) => {
     vi.useFakeTimers();
     // The fake clock does not reach the real AbortSignal.timeout.
     vi.spyOn(AbortSignal, "timeout").mockImplementation((time) => {
@@ -110,7 +110,7 @@ describe("apiFetch", () => {
       return what === "the answer" ? silence : Promise.resolve({ status: 200, text: () => silence });
     });
     const ended = vi.fn();
-    void apiFetch("/x", { method: "POST" }).catch(ended);
+    void apiFetch("/x", { method: "POST", signal: own }).catch(ended);
     await vi.advanceTimersByTimeAsync(180_000);
     expect(ended).not.toHaveBeenCalled(); // the server answers a slow test after 3 minutes itself
     await vi.advanceTimersByTimeAsync(20_000);

@@ -1,159 +1,319 @@
-import { useEffect, useState } from "react";
-import { useParams } from "react-router-dom";
-import { AlertTriangle, Check, Download, Lock, MinusCircle, RefreshCw, Wrench } from "lucide-react";
-import type { AuditEntry, JobStatus, Results as ResultsData } from "../api/types";
-import { getAudit, getResults, reconcile, rerun, reportUrl } from "../api/migrations";
-import { Button } from "../components/ui/button";
-import { Input } from "../components/ui/input";
-import { ErrorAlert } from "../components/ErrorAlert";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Link, Navigate, useParams } from "react-router-dom";
+import { AlertTriangle, Check, Download, HelpCircle } from "lucide-react";
+import { ApiError } from "../api/client";
+import { getMailboxes, getMigration, getResults, reportUrl } from "../api/migrations";
+import type { Explained, MailboxProgress, Migration, Results as ResultsData } from "../api/types";
+import { Announcer } from "../components/Announcer";
+import { ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
+import { ProviderRoute } from "../components/ProviderRoute";
 import { errorAlertProps } from "../components/states/fromApiError";
-import { useAction } from "../lib/useAction";
-import { formatElapsed } from "../wizard/format";
-import { AuditTable } from "./AuditTable";
+import { ReconnectingIndicator } from "../components/states/ReconnectingIndicator";
+import { Skeleton } from "../components/states/Skeleton";
+import { StatusChip, statusText } from "../components/StatusChip";
+import { Button } from "../components/ui/button";
+import { useKeepFocus } from "../lib/useKeepFocus";
+import { useTitle } from "../lib/useTitle";
+import { count, formatElapsed, nameOf } from "../wizard/format";
+import { isLive, isOpen } from "../wizard/ResumeStep";
+import { headingOf, NO_DATA } from "../wizard/StepRun";
+import { useRun } from "../wizard/useRun";
+import { MessageLog } from "./AuditTable";
+import { FailureList } from "./FailureList";
+import { FolderTable, pathText } from "./FolderTable";
+import { needsNewJob, RunAgain } from "./RunAgain";
 
-// Statuses where a run is still active — the page must not claim completion or offer a new reconcile.
-const IN_PROGRESS: JobStatus[] = ["PreFlight", "AwaitingApproval", "Running", "Paused"];
+const dateOf = (time: string) => new Date(time).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+const clockOf = (time: string) => new Date(time).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
-function resultsHeader(data: ResultsData): string {
-  if (data.status === "Completed") return "Migration complete";
-  if (IN_PROGRESS.includes(data.status)) return `Run in progress — ${data.status}`;
-  return `Migration complete — ${data.status}`;
-}
+/** "A, B, C and 2 more" */
+const some = (names: string[]) => names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${(names.length - 3).toLocaleString()} more` : "");
 
-function Stat({ icon, value, label, cls }: { icon: React.ReactNode; value: string; label: string; cls: string }) {
-  return (
-    <div className="flex items-center gap-2.5 rounded-[var(--radius)] border border-border bg-surface-raised px-3.5 py-2.5">
-      <span className={cls}>{icon}</span>
-      <span>
-        <span className="mono block text-base font-semibold text-fg">{value}</span>
-        <span className="block text-xs text-fg-muted">{label}</span>
-      </span>
-    </div>
-  );
-}
+/** What the last run has done, read in one go so that its parts fit each other. */
+interface Outcome { job: Migration; mailboxes: MailboxProgress[]; results: ResultsData }
 
+/** Each job has a page of its own, so nothing of the job before is shown or clicked. */
 export function Results() {
   const { id = "" } = useParams();
-  const [data, setData] = useState<ResultsData | null>(null);
+  return <JobResults key={id} id={id} />;
+}
+
+function JobResults({ id }: { id: string }) {
+  const [first, setFirst] = useState<Migration | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [audit, setAudit] = useState<AuditEntry[]>([]);
-  const [failuresOnly, setFailuresOnly] = useState(false);
-  const [q, setQ] = useState("");
-  const [debouncedQ, setDebouncedQ] = useState("");
-  const [reconciling, setReconciling] = useState(false);
-  const [reconcileError, setReconcileError] = useState<unknown>(null);
-  const [reconcileStarted, setReconcileStarted] = useState(false);
-  const again = useAction();
-
-  const onReconcile = () => {
-    setReconcileError(null);
-    setReconciling(true);
-    void reconcile(id)
-      .then(() => setReconcileStarted(true))
-      .catch((e: unknown) => setReconcileError(e)) // 401 redirects globally; show anything else
-      .finally(() => setReconciling(false));
-  };
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedQ(q), 300);
-    return () => clearTimeout(t);
-  }, [q]);
-
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
-    void getResults(id)
-      .then((r) => { if (active) setData(r); })
-      .catch((e: unknown) => { if (active) setError(e); }); // 401 redirects globally; show anything else
+    getMigration(id).then(
+      (job) => { if (active) setFirst(job); },
+      (failure: unknown) => { if (active) setError(failure); }, // 401 redirects globally; show anything else
+    );
     return () => { active = false; };
-  }, [id]);
+  }, [id, attempt]);
 
+  if (error instanceof ApiError && error.status === 404) {
+    return (
+      <ErrorAlert message="This migration does not exist or belongs to someone else.">
+        <Link to="/" className="text-accent-hover underline">Go to your migrations</Link>
+      </ErrorAlert>
+    );
+  }
+  if (error) return <Unread error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} />;
+  if (!first) return <Skeleton label="Loading the results" />;
+  if (isOpen(first) || first.status === "PreFlight") return <Navigate to={`/migrations/${id}`} replace />;
+  return <Page first={first} />;
+}
+
+const Unread = ({ error, retry }: { error: unknown; retry: () => void }) => (
+  <ErrorAlert {...errorAlertProps(error)}>
+    <Button type="button" variant="outline" size="sm" onClick={retry}>Try again</Button>
+  </ErrorAlert>
+);
+
+function useOutcome({ id, finishedAt, dataDeletedAt }: Migration, isWanted: boolean) {
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [attempt, setAttempt] = useState(0);
+  // A new run has begun, so these are the numbers of the one before.
+  if (!isWanted && (outcome || error)) {
+    setOutcome(null);
+    setError(null);
+  }
   useEffect(() => {
+    if (!isWanted) return;
     let active = true;
-    void getAudit(id, { q: debouncedQ, failuresOnly }).then((page) => { if (active) setAudit(page.items); }).catch(() => {});
+    Promise.all([getMigration(id), getMailboxes(id), getResults(id)]).then(
+      ([job, mailboxes, results]) => {
+        if (!active || isLive(job)) return; // the stream tells that a new run began
+        setOutcome({ job, mailboxes, results });
+        setError(null);
+      },
+      (failure: unknown) => { if (active) setError(failure); },
+    );
     return () => { active = false; };
-  }, [id, debouncedQ, failuresOnly]);
+  }, [id, finishedAt, dataDeletedAt, isWanted, attempt]);
+  return { outcome, error, retry: () => { setError(null); setAttempt((n) => n + 1); } };
+}
 
-  if (error) return <ErrorAlert {...errorAlertProps(error)} />;
-  if (!data) return <div role="status" aria-label="Loading results" className="h-24 animate-pulse rounded bg-surface-2" />;
+function Page({ first }: { first: Migration }) {
+  const { job, mailboxes, link } = useRun(first);
+  const isRunning = isLive(job);
+  const hasRun = job.status !== "Cancelled" || job.startedAt !== null;
+  const { outcome, error, retry } = useOutcome(job, !isRunning && hasRun);
+  const title = useRef<HTMLHeadingElement>(null);
+  const keepFocus = useKeepFocus(title);
+  const heading = headingOf(job);
+  useTitle(`${statusText(job)}: ${nameOf(job)}`);
+  useEffect(() => { title.current?.focus(); }, []);
 
+  const { from, to } = job.connections;
+  const sources = mailboxes.length > 1 ? new Map(mailboxes.map(({ id, source }) => [id, source])) : null;
+  const isDeleted = Boolean((outcome?.job ?? job).dataDeletedAt);
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-[length:var(--fs-h1)] font-semibold">{resultsHeader(data)}</h2>
-        <p className="mt-1 text-sm text-fg-muted">
-          {data.counts.total.toLocaleString()} messages
-          {data.matched ? <Check size={14} aria-hidden className="ml-1 inline text-success" /> : null}
-          {data.durationSeconds != null ? <span className="mono"> · Took {formatElapsed(data.durationSeconds)}</span> : null}
-        </p>
-      </div>
-
-      <div className="grid gap-[var(--grid-gap)] sm:grid-cols-3">
-        <Stat icon={<Check size={18} aria-hidden />} cls="text-success" value={data.counts.migrated.toLocaleString()} label="migrated" />
-        <Stat icon={<AlertTriangle size={18} aria-hidden />} cls="text-warning" value={data.counts.failed.toLocaleString()} label="failed" />
-        <Stat icon={<MinusCircle size={18} aria-hidden />} cls="text-fg-muted" value={String(data.counts.skipped)} label="skipped" />
-      </div>
-
-      <div className="space-y-2 rounded-[var(--radius)] border border-border bg-surface-raised p-4">
-        <h3 className="flex items-center gap-2 font-medium"><Wrench size={16} aria-hidden className="text-accent" /> Reconcile / repair</h3>
-        <p className="text-sm text-fg-muted">
-          Re-scan the destination and copy any messages still missing + backfill missing attachments. Non-destructive · idempotent.
-        </p>
-        {reconcileStarted || IN_PROGRESS.includes(data.status) ? (
-          <p role="status" className="inline-flex items-center gap-1.5 text-sm text-accent">
-            <RefreshCw size={14} aria-hidden className="animate-spin" />
-            {reconcileStarted ? "Reconcile started — now running." : "A run is already running — reconcile again once it finishes."}
-          </p>
-        ) : (
-          <Button type="button" onClick={onReconcile} disabled={reconciling}>
-            {reconciling ? "Reconciling…" : "Reconcile / repair"}
-          </Button>
-        )}
-        {reconcileError ? <ErrorAlert {...errorAlertProps(reconcileError)} /> : null}
-      </div>
-
-      {data.failures.length ? (
-        <div className="space-y-2 rounded-[var(--radius)] border border-warning-line bg-warning-bg p-4">
-          <h3 className="flex items-center gap-2 font-medium"><AlertTriangle size={16} aria-hidden className="text-warning" /> Not copied</h3>
-          <ul className="space-y-1 text-sm">
-            {data.failures.map((f, i) => (
-              <li key={i} className="flex items-center justify-between gap-3">
-                <span>{f.error.diagnosis}</span>
-                <span className="mono">{f.count.toLocaleString()}</span>
-              </li>
-            ))}
-          </ul>
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              aria-disabled={again.busy}
-              onClick={() => void again.run(() => rerun(id))}
-            >
-              <RefreshCw size={14} aria-hidden /> {again.busy ? "Starting…" : "Re-run unfinished items"}
-            </Button>
-            <span className="text-sm text-fg-muted">idempotent · free</span>
+    <div className="max-w-[1000px] space-y-8" {...keepFocus}>
+      <Announcer link={link} text={outcome ? `${heading}. ${verdictOf(outcome)}` : `${heading}.`} />
+      <div className="space-y-4">
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <h2 ref={title} tabIndex={-1} className="text-[length:var(--fs-h1)] font-semibold outline-none!">{heading}</h2>
+            <StatusChip status={job.status} mode={job.mode} cancelling={job.cancelling} />
           </div>
-          {again.error ? <ErrorAlert {...errorAlertProps(again.error)} /> : null}
+          <div className="mt-1 text-sm text-fg-muted [overflow-wrap:anywhere]">
+            <ProviderRoute from={job.from} to={job.to} />
+            <p>{job.isBatch || !from || !to ? count(job.mailboxCount, "mailbox") : `${from.settings.accountEmail} to ${to.settings.accountEmail}`}</p>
+            {outcome?.results.durationSeconds == null ? null : <p>Took {formatElapsed(outcome.results.durationSeconds)}</p>}
+          </div>
         </div>
-      ) : null}
-
-      <div className="flex flex-wrap items-center gap-3">
-        <Input aria-label="Search audit" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search" className="h-9 w-56" />
-        <label className="flex items-center gap-1.5 text-sm">
-          <input type="checkbox" checked={failuresOnly} onChange={(e) => setFailuresOnly(e.target.checked)} className="accent-[var(--accent)]" /> Failures only
-        </label>
-        <a href={reportUrl(id, "csv")} className="ml-auto inline-flex items-center gap-1.5 text-accent hover:underline"><Download size={14} aria-hidden /> Export CSV</a>
-        <a href={reportUrl(id, "pdf")} className="inline-flex items-center gap-1.5 text-accent hover:underline"><Download size={14} aria-hidden /> Export PDF</a>
+        <ReconnectingIndicator state={link} />
+        {isRunning ? (
+          <p>
+            {job.status === "Paused" && !job.cancelling ? "This run is paused." : "This run is still going on."} The results are ready when it ends.{" "}
+            <Link to={`/migrations/${job.id}/run`} className="text-accent-hover underline">See how far it is</Link>
+          </p>
+        ) : !hasRun ? (
+          <p>
+            Nothing was copied. To copy this mail, start a new migration.{" "}
+            <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link>
+          </p>
+        ) : outcome ? <Verdict {...outcome} />
+          : error ? <Unread error={error} retry={retry} />
+          : <Skeleton label="Loading the results" />}
       </div>
 
-      <AuditTable entries={audit} />
-
-      {data.logDeletesAt ? (
-        <p className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
-          <Lock size={14} aria-hidden /> This log auto-deletes on {new Date(data.logDeletesAt).toLocaleDateString()}. <button type="button" disabled title="Coming in a future release" className="text-accent opacity-50">Delete now</button>
-        </p>
-      ) : null}
+      {outcome ? <Details {...outcome} /> : null}
+      {hasRun && !isDeleted ? <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} /> : null}
+      {outcome && !isDeleted ? <Downloads id={job.id} deletesAt={outcome.results.logDeletesAt} /> : null}
     </div>
   );
 }
+
+const isSource = (error: Explained | null) => error?.code === "SOURCE_CHANGED";
+/** The filters of the job fit no folder, so another run would copy nothing either. */
+const isEmpty = ({ job, results }: Outcome) => job.status === "Completed" && !job.dataDeletedAt && results.matched === null && !results.folders.length;
+const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissing }) => sum + (destMissing ?? 0), 0);
+
+/** Whether all mail arrived, in one sentence. */
+function verdictOf({ job, mailboxes, results }: Outcome): string {
+  const { matched, folders } = results;
+  if (job.dataDeletedAt) return `The records of this migration were deleted on ${dateOf(job.dataDeletedAt)}.`;
+  if (matched) return "Every message that this migration covers is at the destination.";
+  if (matched === false) return "The two mailboxes do not match yet.";
+  const refused = folders.filter(({ error }) => error);
+  if (refused.length) {
+    const of = new Map(mailboxes.map(({ id, source }) => [id, source]));
+    const names = refused.map(({ mailboxId, source }) => pathText(source) + (of.size > 1 ? ` (${of.get(mailboxId)})` : ""));
+    return `Not complete: the source refused to open ${some(names)}.`;
+  }
+  if (isEmpty({ job, mailboxes, results })) return "No folder was in the scope of this migration.";
+  return "Not checked: the run ended before every folder was compared.";
+}
+
+function Verdict(outcome: Outcome) {
+  const { job, mailboxes, results } = outcome;
+  const { matched, checkedAt, counts } = results;
+  const isDeleted = Boolean(job.dataDeletedAt);
+  const missing = missingOf(results);
+  const changed = mailboxes.find(({ error }) => isSource(error))?.error;
+  const waiting = mailboxes.filter(({ startedAt }) => !startedAt).length;
+  const [Icon, cls] = isDeleted ? [HelpCircle, "text-fg-muted"] as const : matched ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
+  const reasons = isDeleted || matched ? [] : [
+    counts.failed ? `${count(counts.failed, "message")} could not be copied.` : null,
+    missing ? `${count(missing, "message")} ${missing === 1 ? "was copied and is" : "were copied and are"} not at the destination any more.${needsNewJob(job) ? "" : ` Check and repair copies ${missing === 1 ? "it" : "them"} again.`}` : null,
+    changed ? `${changed.diagnosis} ${changed.suggestion}` : null,
+    waiting ? `${count(waiting, "mailbox")} ${waiting === 1 ? "was" : "were"} not started in this run.` : null,
+  ].filter((text) => text !== null);
+  const isSafe = matched || (isDeleted && job.status === "Completed");
+  return (
+    <div className="flex items-start gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)]">
+      <Icon size={20} aria-hidden data-verdict={isDeleted ? "deleted" : String(matched)} className={`mt-0.5 shrink-0 ${cls}`} />
+      <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
+        <p className="text-[length:var(--fs-h2)] leading-snug font-semibold">{verdictOf(outcome)}</p>
+        {isDeleted ? <p>The numbers below stay, but nobody can say any more whether the mailboxes match.</p> : null}
+        {reasons.length ? <ul className="list-disc space-y-1 pl-5">{reasons.map((text) => <li key={text}>{text}</li>)}</ul> : null}
+        {isSafe ? null : (
+          <p>
+            Keep the old mailbox for now.{" "}
+            {isEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
+              <a
+                href="#run-again" className="text-accent-hover underline"
+                onClick={(event) => {
+                  event.preventDefault(); // the address stays as it is
+                  document.getElementById("run-again")?.focus();
+                }}
+              >
+                See what to do next
+              </a>
+            )}
+          </p>
+        )}
+        {checkedAt && matched !== null && !isDeleted ? (
+          <p className="text-sm text-fg-muted">
+            Checked on {dateOf(checkedAt)} at {clockOf(checkedAt)}. Mail that reached the old mailbox later is not in this result.
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function Details({ job, mailboxes, results }: Outcome) {
+  const { counts, folders, failures } = results;
+  const sources = mailboxes.length > 1 ? new Map(mailboxes.map(({ id, source }) => [id, source])) : null;
+  const isDone = mailboxes.every(({ status }) => status === "Completed" || status === "Partial");
+  const added = job.progress?.reconcile?.backfilled ?? 0;
+  const numbers: [string, number][] = [["Copied", counts.migrated], ["Already there", counts.skipped], ["Failed", counts.failed], ...(isDone ? [["Total", counts.total] as [string, number]] : [])];
+  return (
+    <>
+      <section className="space-y-3">
+        <h3 className="font-semibold">Messages</h3>
+        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fit,minmax(8rem,1fr))]">
+          {numbers.map(([label, value]) => (
+            <div key={label} className="rounded-[var(--radius)] border border-border bg-surface px-3 py-2.5">
+              <dt className="text-xs text-fg-muted">{label}</dt>
+              <dd className="mono text-[length:var(--fs-h2)] font-semibold">{value.toLocaleString()}</dd>
+            </div>
+          ))}
+        </dl>
+        {added ? <p className="text-sm">{count(added, "message")} that {added === 1 ? "was" : "were"} already there got {added === 1 ? "its" : "their"} missing attachments.</p> : null}
+        {isDone ? null : <p className="text-sm">This run did not finish. Messages that it had not reached are in none of these numbers.</p>}
+      </section>
+      <MailboxErrors mailboxes={mailboxes} results={results} />
+      <FolderTable folders={folders} sources={sources} />
+      <FailureList failures={failures} />
+      <section className="space-y-4">
+        <h3 id="run-again" tabIndex={-1} className="font-semibold outline-none!">{job.dataDeletedAt ? "Copy more mail" : "Run it again"}</h3>
+        <Again job={job} />
+      </section>
+    </>
+  );
+}
+
+function Again({ job }: { job: Migration }) {
+  if (job.dataDeletedAt) {
+    return (
+      <p className="text-sm">
+        {job.status === "Completed" ? "The data of this migration was deleted, so it cannot run again. Create a new migration to copy new mail." : NO_DATA}{" "}
+        <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link>
+      </p>
+    );
+  }
+  if (needsNewJob(job)) return <RunAgain migration={job} action="rerun" label="Run again" />;
+  const goesOn = job.mode === "reconcile" && job.status !== "Completed"; // the rule of the server
+  return (
+    <div className="grid gap-6 md:grid-cols-2">
+      <Choice text={`Copies mail that is new and tries failed messages once more.${goesOn ? " It goes on with the check and repair." : ""}`}>
+        <RunAgain migration={job} action="rerun" label="Run again" />
+      </Choice>
+      <Choice text="Compares both mailboxes and copies mail that is missing at the destination. Mail that another tool copied also gets its missing attachments. If that tool put mail into a different folder, the mail is copied again.">
+        <RunAgain migration={job} action="reconcile" label="Check and repair" />
+      </Choice>
+    </div>
+  );
+}
+
+const Choice = ({ text, children }: { text: string; children: ReactNode }) => (
+  <div className="space-y-3"><p className="text-sm">{text}</p>{children}</div>
+);
+
+/** Why mailboxes did not end well, one entry for each reason. What the verdict or the folder table says is left out. */
+function MailboxErrors({ mailboxes, results }: { mailboxes: MailboxProgress[]; results: ResultsData }) {
+  const { matched, folders } = results;
+  const isSaid = ({ id, error }: MailboxProgress) =>
+    (matched !== true && isSource(error)) || (error?.code === "MISSING_AT_DESTINATION" && missingOf(results) > 0)
+    || folders.some((folder) => folder.mailboxId === id && folder.error?.detail === error?.detail);
+  const reasons = new Map<string, { error: Explained; sources: string[] }>();
+  for (const box of mailboxes) {
+    if (!box.error || isSaid(box)) continue;
+    const reason = reasons.get(box.error.detail) ?? { error: box.error, sources: [] };
+    reason.sources.push(box.source);
+    reasons.set(box.error.detail, reason);
+  }
+  if (!reasons.size) return null;
+  return (
+    <section className="space-y-3">
+      <h3 className="font-semibold">What went wrong</h3>
+      <ul className="space-y-3">
+        {[...reasons.values()].map(({ error, sources }) => (
+          <li key={error.detail} className="space-y-1">
+            {mailboxes.length > 1 ? <p className="text-sm font-medium [overflow-wrap:anywhere]">{some(sources)}</p> : null}
+            <ExplainedAlert error={error} isQuiet />
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+const Downloads = ({ id, deletesAt }: { id: string; deletesAt: string | null }) => (
+  <section className="space-y-2">
+    <h3 className="font-semibold">Download the report</h3>
+    <p className="flex flex-wrap gap-x-5 gap-y-1">
+      {([["csv", "Report as a table (CSV)"], ["pdf", "Report to print (PDF)"]] as const).map(([format, text]) => (
+        <a key={format} href={reportUrl(id, format)} className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
+          <Download size={14} aria-hidden /> {text}
+        </a>
+      ))}
+    </p>
+    {deletesAt ? <p className="text-sm text-fg-muted">The message log and the folder numbers are deleted on {dateOf(deletesAt)}.</p> : null}
+  </section>
+);
