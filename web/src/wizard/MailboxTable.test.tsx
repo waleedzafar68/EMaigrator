@@ -93,17 +93,22 @@ describe("MailboxTable", () => {
     expect(screen.getAllByRole("rowheader").map((head) => head.textContent)).toEqual(["user4@old.comto shared@new.com"]);
   });
 
-  it("offers the guide once when all failed mailboxes have one reason", () => {
+  it("says what to do once, with the guide, when all failed mailboxes have one reason", () => {
     const bad = (error = authFailed) => ({ status: "Failed" as const, error });
     const links = () => screen.getAllByRole("link").map((link) => link.textContent);
     const { rerender } = render(<MailboxTable job={job} mailboxes={users(3, { 1: bad(), 2: bad() })} />);
     expect(links()).toEqual(["Read the guide for the failed mailboxes (new tab)"]);
     expect(screen.getByRole("link").compareDocumentPosition(screen.getByRole("table"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(screen.getAllByText(`${authFailed.diagnosis} ${authFailed.suggestion}`)).toHaveLength(2);
+    const table = screen.getByRole("table");
+    expect(within(table).getAllByText(authFailed.diagnosis)).toHaveLength(2); // and nothing after it
+    expect(screen.getByText(`All failed mailboxes: ${authFailed.suggestion}`).compareDocumentPosition(table)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     rerender(<MailboxTable job={job} mailboxes={users(3, { 1: bad() })} />);
     expect(links()).toEqual(["Read the guide (new tab)"]);
+    expect(screen.queryByText(/^All failed mailboxes/)).not.toBeInTheDocument();
+    expect(within(table).getByText(`${authFailed.diagnosis} ${authFailed.suggestion}`)).toBeInTheDocument();
     rerender(<MailboxTable job={job} mailboxes={users(3, { 1: bad(), 2: bad({ ...authFailed, code: "OTHER" }) })} />);
     expect(links()).toEqual(["Read the guide (new tab)", "Read the guide (new tab)"]);
+    expect(within(table).getAllByText(`${authFailed.diagnosis} ${authFailed.suggestion}`)).toHaveLength(2);
   });
 
   it("says no number of failed messages for a mailbox that was never counted", () => {

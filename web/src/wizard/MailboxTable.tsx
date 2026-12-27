@@ -63,7 +63,7 @@ export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: Ma
   const wanted = search.trim().toLowerCase();
   const found = all.filter((box) => (!status || box.status === status) && (!wanted || `${box.source}\n${box.dest}`.toLowerCase().includes(wanted)));
   const failed = mailboxes.flatMap((box) => (box.status === "Failed" && box.error ? [box.error] : []));
-  const guide = failed.length > 1 && failed.every(({ code, helpUrl }) => code === failed[0].code && helpUrl === failed[0].helpUrl) ? failed[0].helpUrl : null;
+  const guide = failed.length > 1 && failed[0].helpUrl && failed.every(({ code, helpUrl }) => code === failed[0].code && helpUrl === failed[0].helpUrl) ? failed[0] : null;
 
   /** The last press takes the button away, and the focus with it. The new rows begin where the button was. */
   function showMore() {
@@ -88,7 +88,12 @@ export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: Ma
           </p>
         </div>
       ) : null}
-      {guide ? <HelpLink href={guide}>Read the guide for the failed mailboxes</HelpLink> : null}
+      {guide ? (
+        <div className="text-sm">
+          <p>All failed mailboxes: {guide.suggestion}</p>
+          <HelpLink href={guide.helpUrl!}>Read the guide for the failed mailboxes</HelpLink>
+        </div>
+      ) : null}
       <Rows job={job} mailboxes={found.slice(0, most)} hasGuide={guide !== null} />
       {found.length > most ? (
         <div className="flex flex-wrap items-center gap-3">
@@ -100,7 +105,7 @@ export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: Ma
   );
 }
 
-/** `hasGuide`: the guide for the failed ones stands above the table. */
+/** `hasGuide`: what to do about the failed ones stands above the table. */
 function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: MailboxProgress[]; hasGuide: boolean }) {
   return (
     <div role="region" aria-label="Mailboxes" tabIndex={0} className="overflow-x-auto rounded-[var(--radius)] border border-border bg-surface-raised">
@@ -115,6 +120,7 @@ function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: Mailbox
           {mailboxes.map((mailbox) => {
             const { id, source, dest, status, total, failed, currentFolder, throttledUntil, error } = mailbox;
             const isOpen = status === "Pending" || status === "Running";
+            const isAbove = hasGuide && status === "Failed";
             const uncounted = total > 0 ? null : isOpen ? "Not counted yet" : status === "Failed" || status === "Cancelled" ? "Not counted" : null;
             return (
               <tr key={id} id={rowOf(id)} tabIndex={-1} className="border-b border-border align-top last:border-0 max-sm:block max-sm:py-2 [&>*]:px-3 max-sm:[&>*]:py-0.5 sm:[&>*]:py-2">
@@ -137,8 +143,8 @@ function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: Mailbox
                   ) : null}
                   {error ? (
                     <div className="mt-1 space-y-1">
-                      <p>{error.diagnosis} {error.suggestion}</p>
-                      {error.helpUrl && !(hasGuide && status === "Failed") ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
+                      <p>{error.diagnosis}{isAbove ? null : ` ${error.suggestion}`}</p>
+                      {error.helpUrl && !isAbove ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
                     </div>
                   ) : null}
                 </td>
