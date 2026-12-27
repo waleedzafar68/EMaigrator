@@ -1,0 +1,107 @@
+import { expect, type Page } from "@playwright/test";
+import {
+  ALICE, CLIENT, connectDestination, connectSource, exclude, expectCopied, expectPlan, goOn, heading, held, plan, server, TENANT, test,
+} from "./support";
+
+const start = (page: Page) => page.getByRole("button", { name: "Start migration" }).click();
+
+test("g100_the_shipped_build_scans_and_copies_in_a_browser", async ({ page }, { repeatEachIndex }) => {
+  const mailbox = `wizard-${repeatEachIndex}@new.example.com`;
+  await plan(page, ALICE, mailbox);
+  await start(page);
+  await expectCopied(page, 12);
+  expect(await held(page, mailbox)).toBe(12);
+
+  const [, id] = /\/migrations\/([^/]+)\/run$/.exec(page.url())!;
+  const job = await page.evaluate(async (id) => (await fetch(`/api/v1/migrations/${id}`)).json(), id);
+  expect(job.status).toBe("Completed");
+  await page.getByRole("link", { name: "See the results" }).click();
+  await expect(page).toHaveURL(`/migrations/${id}/results`);
+});
+
+test("a_reload_on_every_step_keeps_the_values", async ({ page }, { repeatEachIndex }) => {
+  const mailbox = `reload-${repeatEachIndex}@new.example.com`;
+  const backAndReload = async (title: string) => {
+    await page.getByRole("link", { name: "Back" }).click();
+    await expect(heading(page, title)).toBeVisible();
+    await page.reload();
+  };
+
+  await page.goto("/migrations/new");
+  // Not what the step begins with.
+  await page.getByRole("radio", { name: "Check and repair" }).check();
+  await goOn(page);
+  await expect(heading(page, "Copy mail from where to where?")).toBeVisible();
+  await backAndReload("What do you want to do?");
+  await expect(page.getByRole("radio", { name: "Check and repair" })).toBeChecked();
+  await page.getByRole("radio", { name: "Copy mail" }).check();
+  await goOn(page);
+
+  await goOn(page);
+  await expect(heading(page, "Connect the source: WorkMail or IMAP")).toBeVisible();
+  await backAndReload("Copy mail from where to where?");
+  await expect(page.getByRole("radio", { name: "WorkMail or IMAP" })).toBeChecked();
+  await expect(page.getByRole("radio", { name: "Microsoft 365" })).toBeChecked();
+  await goOn(page);
+
+  await connectSource(page, ALICE);
+  await page.reload();
+  await expect(page.getByRole("radio", { name: "Other IMAP server" })).toBeChecked();
+  await expect(page.getByLabel("Server", { exact: true })).toHaveValue("localhost");
+  await expect(page.getByLabel("Port")).toHaveValue(String(server().imapPort));
+  await expect(page.getByLabel("Username")).toHaveValue(ALICE);
+  await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Password", { exact: true })).toHaveAccessibleDescription(/^Saved\./);
+  await expect(page.getByText("Connected. The last test passed.")).toBeVisible();
+  await goOn(page);
+
+  await connectDestination(page, mailbox);
+  await page.reload();
+  await expect(page.getByLabel("Directory (tenant) ID")).toHaveValue(TENANT);
+  await expect(page.getByLabel("Application (client) ID")).toHaveValue(CLIENT);
+  await expect(page.getByLabel("Mailbox address")).toHaveValue(mailbox);
+  await expect(page.getByLabel("Client secret", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Client secret", { exact: true })).toHaveAccessibleDescription(/^Saved\./);
+  await goOn(page);
+
+  await exclude(page, "Archive");
+  await page.getByLabel("Only mail since").fill("2020-02-01");
+  await goOn(page);
+  await expectPlan(page, ["2 folders", "12 messages"]);
+  await backAndReload("What do you want to copy?");
+  await expect(page.getByLabel("Exclude folders")).toHaveValue("Archive");
+  await expect(page.getByLabel("Only mail since")).toHaveValue("2020-02-01");
+  await goOn(page);
+
+  await expectPlan(page, ["2 folders", "12 messages"]);
+  await page.reload();
+  await expectPlan(page, ["2 folders", "12 messages"]);
+  await start(page);
+  await expect(heading(page, "Copying your mail")).toBeVisible();
+  await page.reload();
+  await expectCopied(page, 12);
+});
+
+test("no_page_scrolls_sideways_on_a_phone", async ({ page }, { repeatEachIndex }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const fits = async () => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), page.url()).toBeLessThanOrEqual(320);
+    // It scrolls by itself, so the page around it would not tell.
+    expect(await page.locator("main").evaluate((main) => main.scrollWidth - main.clientWidth), page.url()).toBeLessThanOrEqual(0);
+  };
+  await plan(page, ALICE, `phone-${repeatEachIndex}@new.example.com`, fits);
+  await start(page);
+  await expect(heading(page, "Copying your mail")).toBeVisible();
+  await fits();
+  await expectCopied(page, 12);
+  await fits();
+  // Else it would measure the page before, or the grey box.
+  const answer = page.waitForResponse(/\/api\/.*\/results$/);
+  await page.getByRole("link", { name: "See the results" }).click();
+  await answer;
+  await expect(page.getByLabel("Loading results")).toBeHidden();
+  await fits();
+  await page.goto("/");
+  await expect(page.getByRole("list").getByText(ALICE).first()).toBeVisible();
+  await fits();
+});
