@@ -907,11 +907,17 @@ async fn started_by_person(db: &Db, job: Uuid) {
 async fn a_mail_says_how_many_mailboxes_are_not_finished() {
     let (one, two, refused) = (&[B][..], &[A, B][..], "source b@old.example.com");
     let cases = [
-        (two, false, "Needs your decision", "1 of 2", 1),
-        (one, false, "Failed", "1 of 1", 0),
-        (two, true, "Cancelled", "2 of 2", 0),
+        (
+            two,
+            false,
+            ("Needs your decision", "needs your decision"),
+            "1 of 2",
+            1,
+        ),
+        (one, false, ("Failed", "failed"), "1 of 1", 0),
+        (two, true, ("Cancelled", "was cancelled"), "2 of 2", 0),
     ];
-    for (pairs, cancelled, status, unfinished, copied) in cases {
+    for (pairs, cancelled, (status, end), unfinished, copied) in cases {
         let (db, fake) = (db().await, Fake::new());
         for (account, _) in [A, B] {
             fake.put(account, &["Inbox"], vec![msg(1)]);
@@ -933,7 +939,7 @@ async fn a_mail_says_how_many_mailboxes_are_not_finished() {
         run.abort();
         let text = post.mails.lock().unwrap()[0].text.clone();
         let expected = format!(
-            "Your migration from IMAP to Microsoft 365 has ended.\n\nStatus: {status}\n\
+            "Your migration from IMAP to Microsoft 365 {end}.\n\nStatus: {status}\n\
              Mailboxes not finished: {unfinished}\nCopied: {copied}\nAlready there: 0\nFailed: 0\n\n\
              Results and report: http://localhost:8080/migrations/{job}/results\n"
         );

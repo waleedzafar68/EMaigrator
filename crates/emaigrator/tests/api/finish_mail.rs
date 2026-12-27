@@ -123,7 +123,7 @@ impl Desk {
         }
     }
 
-    /// A job whose run has just ended, as the engine leaves it: one mailbox for each `[migrated, skipped, failed]`.
+    /// A job whose run has just ended, as the engine leaves it: one mailbox with one folder for each `[migrated, skipped, failed]`.
     async fn over(&self, status: &str, mailboxes: &[[i32; 3]]) -> Uuid {
         let job = self.app.draft(&self.client).await;
         self.over_again(job, status, mailboxes).await;
@@ -141,6 +141,10 @@ impl Desk {
             let made = made.bind(migrated).bind(skipped).bind(failed);
             made.execute(&mut *tx).await.unwrap();
         }
+        let folders = "insert into folders (mailbox_id, source_path, native, dest_path)
+             select id, '[\"Inbox\"]', 'Inbox', '[\"Inbox\"]' from mailboxes where job_id = $1 on conflict do nothing";
+        let folders = sqlx::query(folders).bind(job);
+        folders.execute(&mut *tx).await.unwrap();
         let ended = "update jobs set status = $2, run_no = run_no + 1, finished_at = now() where id = $1 returning run_no";
         let ended = sqlx::query_scalar(ended).bind(job).bind(status);
         let run: i32 = ended.fetch_one(&mut *tx).await.unwrap();
@@ -165,8 +169,15 @@ impl Desk {
 
     fn text(&self, job: Uuid, from: &str, to: &str, status: &str, counts: [i32; 3]) -> String {
         let ([copied, already, failed], url) = (counts, &self.app.url);
+        let end = match status {
+            "Complete" => "is complete",
+            "Needs your decision" => "needs your decision",
+            "Nothing was copied" => "copied nothing",
+            "Failed" => "failed",
+            _ => "was cancelled",
+        };
         format!(
-            "Your migration from {from} to {to} has ended.\n\nStatus: {status}\nCopied: {copied}\n\
+            "Your migration from {from} to {to} {end}.\n\nStatus: {status}\nCopied: {copied}\n\
              Already there: {already}\nFailed: {failed}\n\nResults and report: {url}/migrations/{job}/results\n"
         )
     }
@@ -329,10 +340,19 @@ async fn new_mail_at_the_source_has_its_line() {
     desk.let_go().await;
     desk.mail_is_over(job).await;
     let (_, subject, text) = read(&server.mails()[0]);
-    assert_eq!(subject, "Your IMAP → Microsoft 365 migration is complete");
+    assert_eq!(
+        subject,
+        "Your IMAP → Microsoft 365 migration needs your decision"
+    );
     let rule = explain(&ErrorCode::new("engine:source-changed")).unwrap();
     let line = format!("Failed: 0\n{} {}\n\n", rule.diagnosis, rule.suggestion);
-    let expected = desk.text(job, "IMAP", "Microsoft 365", "Complete", [9, 2, 0]);
+    let expected = desk.text(
+        job,
+        "IMAP",
+        "Microsoft 365",
+        "Needs your decision",
+        [9, 2, 0],
+    );
     assert_eq!(text, expected.replace("Failed: 0\n\n", &line));
 
     // It comes for each end of a run, and another code of a mailbox has no line.
@@ -360,6 +380,55 @@ async fn new_mail_at_the_source_has_its_line() {
             read(&server.mails()[nr]).2,
             expected.replace("Failed: 0\n\n", line)
         );
+    }
+}
+
+/// As on the page. The filters of the job fit no folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_any_folder_copied_nothing() {
+    let server = FakeSmtp::start(&[]).await;
+    let desk = Desk::start(server.port(), SmtpTls::None).await;
+    let subject = |n: usize| read(&server.mails()[n]).1;
+    let nothing = "Your IMAP → Microsoft 365 migration copied nothing";
+    let complete = "Your IMAP → Microsoft 365 migration is complete";
+    let mut mails = 0;
+    desk.hold_mails().await;
+    for (change, status, expected, word) in [
+        (
+            "delete from folders",
+            "Completed",
+            nothing,
+            "Nothing was copied",
+        ),
+        // One mailbox of two has a folder.
+        (
+            "delete from folders where mailbox_id in (select id from mailboxes where position = 1)",
+            "Completed",
+            complete,
+            "Complete",
+        ),
+        // Its folders are gone, and nobody knows any more.
+        (
+            "delete from folders; update jobs set data_deleted_at = now()",
+            "Completed",
+            complete,
+            "Complete",
+        ),
+        (
+            "delete from folders",
+            "Failed",
+            "Your IMAP → Microsoft 365 migration failed",
+            "Failed",
+        ),
+    ] {
+        let job = desk.over(status, &[[0; 3], [0; 3]]).await;
+        desk.sql(change).await;
+        desk.let_go().await;
+        desk.mail_is_over(job).await;
+        assert_eq!(subject(mails), expected);
+        let text = desk.text(job, "IMAP", "Microsoft 365", word, [0; 3]);
+        assert_eq!(read(&server.mails()[mails]).2, text);
+        mails += 1;
     }
 }
 

@@ -89,9 +89,16 @@ impl Engine {
         };
         let from = label(facts.from_provider, facts.source_kind.as_deref())?;
         let to = label(facts.to_provider, None)?;
+        let changed = facts.source_changed.unwrap_or_default();
+        // The words of the page. The run went well, and something is open all the same.
         let (status, end) = match word(facts.status)? {
-            JobStatus::Completed => ("Complete", "is complete"),
-            JobStatus::Partial => ("Needs your decision", "needs your decision"),
+            JobStatus::Completed if facts.no_folder == Some(true) => {
+                ("Nothing was copied", "copied nothing")
+            }
+            JobStatus::Completed if !changed => ("Complete", "is complete"),
+            JobStatus::Completed | JobStatus::Partial => {
+                ("Needs your decision", "needs your decision")
+            }
             JobStatus::Failed => ("Failed", "failed"),
             JobStatus::Cancelled => ("Cancelled", "was cancelled"),
             _ => return Err(unfit("end of a run").into()),
@@ -103,7 +110,6 @@ impl Engine {
             (Some(some @ 1..), Some(all)) => format!("Mailboxes not finished: {some} of {all}\n"),
             _ => String::new(),
         };
-        let changed = facts.source_changed.unwrap_or_default();
         let changed = changed.then(|| explain(&ErrorCode::new("engine:source-changed")));
         let changed = changed.flatten().map_or_else(String::new, |rule| {
             format!("{} {}\n", rule.diagnosis, rule.suggestion)
@@ -113,7 +119,7 @@ impl Engine {
             to: word(facts.email)?,
             subject: format!("Your {from} → {to} migration {end}"),
             text: format!(
-                "Your migration from {from} to {to} has ended.\n\n\
+                "Your migration from {from} to {to} {end}.\n\n\
                  Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n{changed}\n\
                  Results and report: {url}/migrations/{job}/results\n"
             ),
