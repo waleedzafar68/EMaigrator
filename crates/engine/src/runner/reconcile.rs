@@ -7,8 +7,9 @@
 //! missing, nothing is changed and the row fails with a code. A copy with our key was complete, because the key
 //! comes last, so it is never repaired: what the user took out of it stays out.
 //!
-//! A file is added only when one message and one entry have the Message-ID. Several messages with one Message-ID
-//! are paired by the same second and the same files.
+//! A file is added only when one message and one entry have the Message-ID. When their seconds differ, the program
+//! must also have read every message for this destination folder, and no message for another folder may have the
+//! Message-ID. Several messages with one Message-ID are paired by the same second and the same files.
 //!
 //! Known limits:
 //! - Copied again: a message with neither a Message-ID nor a key of ours. A message that lay in another folder
@@ -18,9 +19,23 @@
 //!   another tool whose repair failed, once the user has moved it: a row that was written forgets it.
 //! - Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as
 //!   one text, so each of their copies is right for each of them.
+//! - Which copy belongs to which of two such messages is stored, also when nobody can know it. When one of the
+//!   copies is deleted or loses a file later, the answer can be that of the wrong message.
 //! - One of two messages with one Message-ID counts as copied by mistake: when a tool that lost the dates copied one
 //!   twice and the other not at all. When a tool stored the time of the Date field, and the other message
-//!   came in just that second. When the other message lies outside the folders or dates of this migration.
+//!   came in just that second. When the other message lies outside the folders or dates of this migration, or left
+//!   the source before the program saw it.
+//! - The copy of a message that could not be read counts as that of another one with its Message-ID: when both came
+//!   in the same second, and then it can get a file of the other one too. When the other one has no file, or its
+//!   file looks like that of the copy under a new name.
+//! - A message is there twice when a tool stored the time of the Date field, and another message with its Message-ID
+//!   came in just that second: the copy is taken for that of the other one, and the message is copied again.
+//! - `SAME_MESSAGE_ID` can stay after a copy by hand: when the messages have different files, or came in one second.
+//! - A file that the other tool cut off counts as there, because only its name is compared.
+//! - A server that shows a file under another name keeps messages with one Message-ID unclear, also when all of them
+//!   are there.
+//! - Two old mailboxes that go into one new one: a message can take the copy of a message of the other mailbox with
+//!   its Message-ID, and add its file to it.
 //! - Of two folders that become one, only the files of the messages in the folder at work are known.
 //!   So when copies with one Message-ID lack files, the warning can be at the wrong message of them.
 //! - The files of messages with one Message-ID are compared up to `MOST_PAIRS`. In a larger group those without
@@ -32,7 +47,10 @@
 //!   message is looked for in every folder.
 //! - A text part that the source marks as inline is no attachment (`mime::attachments`), so nobody misses it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    cell::LazyCell,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use emaigrator_core::{
     AttachmentMeta, Attachments, DestEntry, DestId, ErrorClass, ErrorCode, Folder, IdentityKey,
@@ -81,6 +99,10 @@ struct Rows {
     others: Vec<(OpenRow, Option<DestId>)>,
     /// Ids that are no copy of the rows here: other rows hold them, or they are drafts.
     foreign: HashSet<DestId>,
+    /// Message-IDs of these rows that a message for another destination folder has too.
+    elsewhere: HashSet<IdentityKey>,
+    /// The source did not show every message that goes to this destination folder.
+    is_partial: bool,
 }
 
 #[derive(Clone)]
@@ -88,23 +110,36 @@ struct Place {
     /// `None`: in the own destination folder of its row.
     folder: Option<Folder>,
     id: DestId,
+    /// It has the second of its message. `false` too when nobody knows.
+    has_date: bool,
     /// It has our key.
     ours: bool,
     /// Nothing else can be its copy.
     is_sure: bool,
 }
 
+/// The folders that go to one destination folder.
+#[derive(Clone, Default)]
+pub(super) struct Merged {
+    folders: Vec<i64>,
+    /// The source refuses to list one of them.
+    is_refused: bool,
+}
+
 /// By folder all those that go to its destination folder. The names are compared as in `resolve_destinations`,
 /// because the ledger can have several spellings of one folder.
-pub(super) fn merged(folders: &[FolderRow]) -> HashMap<i64, Vec<i64>> {
-    let mut merged: HashMap<_, Vec<_>> = HashMap::new();
+pub(super) fn merged(folders: &[FolderRow]) -> HashMap<i64, Merged> {
+    let mut merged: HashMap<_, Merged> = HashMap::new();
     for folder in folders {
         let (role, named) = standard_folder(&folder.dest);
         let rest = folder.dest.segments()[named..].iter();
         let rest: Vec<_> = rest.map(|name| lower(name)).collect();
-        merged.entry((role, rest)).or_default().push(folder.id);
+        let merged = merged.entry((role, rest)).or_default();
+        merged.folders.push(folder.id);
+        merged.is_refused |= folder.error.is_some();
     }
-    let by_folder = |ids: Vec<i64>| ids.clone().into_iter().map(move |id| (id, ids.clone()));
+    let by_folder =
+        |all: Merged| (all.folders.clone().into_iter()).map(move |id| (id, all.clone()));
     merged.into_values().flat_map(by_folder).collect()
 }
 
@@ -119,7 +154,7 @@ fn is_over(unit: &Unit<'_>, folder: &FolderRow) -> bool {
 pub(super) async fn note_copies(
     unit: &Unit<'_>,
     folders: &[FolderRow],
-    merged: &HashMap<i64, Vec<i64>>,
+    merged: &HashMap<i64, Merged>,
     dests: &mut HashMap<i64, Folder>,
 ) -> R<()> {
     let hold = unit.hold;
@@ -168,7 +203,7 @@ pub(super) async fn note_copies(
 pub(super) async fn reconcile_folder(
     unit: &Unit<'_>,
     folder: &FolderRow,
-    merged: &[i64],
+    merged: &Merged,
     dests: &mut HashMap<i64, Folder>,
 ) -> R<()> {
     let (hold, id) = (unit.hold, folder.id);
@@ -203,25 +238,26 @@ pub(super) async fn reconcile_folder(
     hold.made_progress().await
 }
 
-/// `merged`: the folders that go to the same destination folder.
-async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &[i64]) -> R<Rows> {
+async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows> {
     let hold = unit.hold;
     let read = async {
         let mut conn = hold.pool().acquire().await?;
         let (mut here, mut others) = (Vec::new(), Vec::new());
-        let mut foreign = HashSet::new();
-        let query = sqlx::query_file!("src/sql/rows_elsewhere.sql", folder.id, merged);
-        let mut elsewhere = query.fetch(&mut *conn);
-        while let Some(row) = elsewhere.try_next().await? {
+        let (mut foreign, mut elsewhere) = (HashSet::new(), HashSet::new());
+        let query = sqlx::query_file!("src/sql/rows_elsewhere.sql", folder.id, &merged.folders);
+        let mut stored = query.fetch(&mut *conn);
+        while let Some(row) = stored.try_next().await? {
             let is_draft = row.attempts > 0 && row.status != "Migrated";
             let copy = row.dest_id.filter(|_| row.status != "Skipped");
             let copy = copy.map(DestId);
             foreign.extend(copy.clone());
             if row.is_merged {
                 others.push((open_row!(row), copy.filter(|_| !is_draft)));
+            } else {
+                elsewhere.insert(IdentityKey::stored(row.identity_key));
             }
         }
-        drop(elsewhere);
+        drop(stored);
         let mut stored = sqlx::query_file!("src/sql/folder_rows.sql", folder.id).fetch(&mut *conn);
         while let Some(row) = stored.try_next().await? {
             let done = row.status == "Migrated";
@@ -246,10 +282,15 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &[i64]) -> R<Rows>
                 copy,
             });
         }
+        // One that left the source counts: its copy stays.
+        let is_unreadable = |(row, _): &(OpenRow, _)| row.identity.as_str().starts_with("ref:");
+        let is_partial = merged.is_refused || others.iter().any(is_unreadable);
         Ok::<_, sqlx::Error>(Rows {
             here,
             others,
             foreign,
+            elsewhere,
+            is_partial,
         })
     };
     hold.db(read).await
@@ -298,20 +339,27 @@ async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names:
         let files = files_of(names, row);
         // A moved copy is not among the entries here.
         let is_moved = place.as_ref().is_some_and(|place| place.folder.is_some());
-        let is_alone = found.crowd[at] + usize::from(is_moved) <= 1;
+        let has_twin = rows.is_partial || rows.elsewhere.contains(&row.message.identity);
+        let whose = if has_twin && place.as_ref().is_some_and(|place| !place.has_date) {
+            Whose::Unknown
+        } else if found.crowd[at] + usize::from(is_moved) > 1 {
+            Whose::OneOfSeveral
+        } else {
+            Whose::Own
+        };
         match place {
             Some(place) if place.ours || has_none(files) => complete.push((row, &place.id)),
             None if found.unclear.contains(&at) => unclear.push((row, None)),
-            place => work.push((row.message.identity.clone(), (row, place, files, is_alone))),
+            place => work.push((row.message.identity.clone(), (row, place, files, whose))),
         }
     }
     for chunk in complete.chunks(CHUNK) {
         hold.check().await?;
         settle(unit, folder, chunk).await?;
     }
-    unit.in_groups(work, |(row, place, files, is_alone)| async move {
+    unit.in_groups(work, |(row, place, files, whose)| async move {
         match place {
-            Some(place) => add_missing(unit, folder, route, row, place, files, is_alone).await,
+            Some(place) => add_missing(unit, folder, route, row, place, files, whose).await,
             None => copy_again(unit, route, row).await,
         }
     })
@@ -397,24 +445,27 @@ impl<'a> Found<'a> {
     fn by_ledger(&mut self, entries: &[DestEntry]) -> HashSet<MigrationKey> {
         let mut keys: HashMap<_, Vec<_>> = HashMap::new();
         for entry in entries {
-            keys.entry(entry.key).or_default().push(&entry.id);
+            keys.entry(entry.key).or_default().push(entry);
         }
-        let others: HashSet<_> = keys.remove(&None).into_iter().flatten().collect();
+        let others = keys.remove(&None).into_iter().flatten();
+        let others: HashMap<_, _> = others.map(|entry| (&entry.id, entry)).collect();
         for (row, place) in self.rows.here.iter().zip(&mut self.places) {
             let held = row.copy.as_ref();
-            let id = match keys.get(&Some(row.key)) {
+            let entry = match keys.get(&Some(row.key)) {
                 // The user can have made a second one.
                 Some(ours) => ours
                     .iter()
-                    .find(|&&id| Some(id) == held)
-                    .or(ours.first())
-                    .copied(),
-                None => held.filter(|id| others.contains(id) && self.taken.insert((*id).clone())),
+                    .find(|entry| Some(&entry.id) == held)
+                    .or(ours.first()),
+                None => held
+                    .and_then(|id| others.get(id))
+                    .filter(|entry| self.taken.insert(entry.id.clone())),
             };
-            *place = id.map(|id| Place {
+            *place = entry.map(|entry| Place {
                 folder: None,
-                id: id.clone(),
-                ours: !others.contains(id),
+                id: entry.id.clone(),
+                has_date: has_date(row, entry),
+                ours: entry.key.is_some(),
                 is_sure: true,
             });
         }
@@ -434,8 +485,8 @@ impl<'a> Found<'a> {
                 Attachments::Known(files) => Some(files),
                 Attachments::Unknown => None,
             },
-            has_copy: place.is_some(),
-            is_other: false,
+            has_copy: place.as_ref().is_some_and(|place| place.folder.is_none()),
+            is_other: place.is_some(),
         });
         let there: HashSet<_> = entries.iter().map(|entry| &entry.id).collect();
         let others = self.rows.others.iter().map(|(message, copy)| Wanted {
@@ -459,7 +510,8 @@ impl<'a> Found<'a> {
             }
             found = match_rows(&wanted, entries, &self.taken);
         }
-        for (at, place) in self.places.iter_mut().enumerate() {
+        let rows = self.rows.here.iter().zip(&mut self.places);
+        for (at, (row, place)) in rows.enumerate() {
             match found.rows[at] {
                 Match::Entry { at, is_sure } => {
                     let id = entries[at].id.clone();
@@ -467,6 +519,7 @@ impl<'a> Found<'a> {
                     *place = Some(Place {
                         folder: None,
                         id,
+                        has_date: has_date(row, &entries[at]),
                         ours: false,
                         is_sure,
                     });
@@ -494,6 +547,7 @@ impl<'a> Found<'a> {
                     *place = Some(Place {
                         folder: Some(folder),
                         id,
+                        has_date: false,
                         ours: is_ours,
                         is_sure: true,
                     });
@@ -509,13 +563,19 @@ fn second(date: Option<OffsetDateTime>) -> Option<i64> {
     date.map(OffsetDateTime::unix_timestamp)
 }
 
+fn has_date(row: &Row, entry: &DestEntry) -> bool {
+    let sent = second(row.message.date);
+    sent.is_some() && sent == second(entry.received_at)
+}
+
 /// A message that goes to this destination folder, from this source folder or another one.
 struct Wanted<'a> {
     message: &'a OpenRow,
     /// `None`: nobody knows.
     files: Option<&'a [AttachmentMeta]>,
-    /// Its row needs no answer here: it has its copy, or it is in another folder.
+    /// Its copy is in this destination folder.
     has_copy: bool,
+    /// Its row needs no answer here: it is in another folder, or its copy is.
     is_other: bool,
 }
 
@@ -618,8 +678,9 @@ fn match_group(
         all[row].files.is_some() && is_whole(files(row), shown(at).unwrap_or_default())
     };
     let is_same = |row: usize, at: usize| {
-        is_whole(row, at)
-            && shown(at).is_some_and(|there| is_wrapped(there) || has_all(there, files(row)))
+        let is_signed = files(row).iter().any(|file| is(file, &SEALED));
+        let is_one = |there| is_signed && is_wrapped(there) || has_all(there, files(row));
+        is_whole(row, at) && shown(at).is_some_and(is_one)
     };
     let sent = |at: usize| second(all[at].message.date);
     let received = |at: usize| second(entries[at].received_at);
@@ -759,8 +820,18 @@ struct Tries<'h> {
     added: bool,
 }
 
-/// Adds the attachments that the copy lacks, and stores what happened. `is_alone`: no other message and no other
-/// entry has its Message-ID, else nothing is added. `Err`: the whole claim ends.
+/// What the Message-ID says about the copy of a row. Only its own one gets files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// No other message and no other entry has it.
+    Own,
+    OneOfSeveral,
+    /// It can be the copy of a message in another folder, or of one that the source did not show. So a row that
+    /// fails does not keep its id.
+    Unknown,
+}
+
+/// Adds the attachments that the copy lacks, and stores what happened. `Err`: the whole claim ends.
 async fn add_missing(
     unit: &Unit<'_>,
     folder: i64,
@@ -768,20 +839,21 @@ async fn add_missing(
     row: &Row,
     place: &Place,
     files: &Attachments,
-    is_alone: bool,
+    whose: Whose,
 ) -> R<()> {
     let hold = unit.hold;
     let (mut tries, mut failures) = (Tries::default(), 0);
     while let Err(error) = caught(
         row.message.id,
-        try_add(unit, route, row, place, files, is_alone, &mut tries),
+        try_add(unit, route, row, place, files, whose, &mut tries),
     )
     .await
     {
         if let Err(error) = hold.again(error, &mut failures).await {
             return match error.class {
                 ErrorClass::Rejected | ErrorClass::Gone | ErrorClass::Transient { .. } => {
-                    fail(unit, &[(row, Some(&place.id))], &error.code).await
+                    let copy = (whose != Whose::Unknown).then_some(&place.id);
+                    fail(unit, &[(row, copy)], &error.code).await
                 }
                 _ => Err(error),
             };
@@ -828,7 +900,7 @@ async fn try_add<'h>(
     row: &Row,
     place: &Place,
     files: &Attachments,
-    is_alone: bool,
+    whose: Whose,
     tries: &mut Tries<'h>,
 ) -> R<()> {
     if *files == Attachments::Unknown && opened(unit, route, row, tries).await?.is_none() {
@@ -851,7 +923,7 @@ async fn try_add<'h>(
     // The listing may read a file name in another way, and it does not know the sizes.
     let missing = match missing_files(&raw, &there) {
         Missing::Nothing => return Ok(()),
-        Missing::These(files) if is_alone => files,
+        Missing::These(files) if whose == Whose::Own => files,
         Missing::These(_) => {
             let code = "engine:same-message-id";
             return Err(failure(ErrorClass::Rejected, code));
@@ -952,10 +1024,15 @@ fn missing_files(raw: &RawMessage, there: &Attachments) -> Missing {
                 Missing::Unclear
             }
         }
-        Attachments::Known(there) => compare(&files, there, |one, two| {
-            let parts = mime::parts(raw, &[one, two]);
-            matches!(&parts[..], [one, two] if one.bytes == two.bytes)
-        }),
+        Attachments::Known(there) => {
+            let every: Vec<_> = (0..files.len()).collect();
+            let parts = LazyCell::new(|| mime::parts(raw, &every));
+            // One that is damaged is left out, and then no place is right.
+            let same = |one: usize, two: usize| {
+                parts.len() == files.len() && parts[one].bytes == parts[two].bytes
+            };
+            compare(&files, there, same)
+        }
         Attachments::Unknown => Missing::Unclear,
     }
 }
@@ -1084,7 +1161,7 @@ fn compare(
 
 #[cfg(test)]
 mod tests {
-    use emaigrator_core::{Attachments, FolderPath, MigrationKey, RawMessage};
+    use emaigrator_core::{Attachments, FolderPath, FolderRole, MigrationKey, RawMessage};
     use time::{Duration, OffsetDateTime};
 
     use super::*;
@@ -1606,19 +1683,107 @@ mod tests {
             ..message(2, 1, 1)
         };
         assert_eq!(copies(&unknown), unclear);
+        let one = OpenRow {
+            size: None,
+            ..message(1, 1, 1)
+        };
+        let wanted = [&one, &unknown].map(|message| Wanted {
+            message,
+            files: Some(&[]),
+            has_copy: false,
+            is_other: false,
+        });
+        let found = match_rows(&wanted, &[entry(0, 1)], &HashSet::new());
+        assert_eq!(found.rows, unclear, "two unknown sizes are not equal");
+    }
+
+    /// Microsoft 365 shows a signed message as one file. That is the copy of no message without files.
+    #[test]
+    fn a_wrapped_file_is_the_copy_of_a_signed_message_only() {
+        use Match::Unclear;
+        const SIGNED: &[File<'_>] = &[
+            ("a.pdf", PDF, 0),
+            ("smime.p7s", "application/pkcs7-signature", 0),
+        ];
+        const WRAPPED: &[File<'_>] = &[("smime.p7m", "multipart/signed", 9_000)];
+        let rows = [(1, NONE), (2, SIGNED)];
+        for (entries, expected) in [
+            ([(8, WRAPPED), (9, NONE)], [one(1), one(0)]),
+            ([(8, NONE), (9, WRAPPED)], [one(0), one(1)]),
+            ([(8, WRAPPED), (9, WRAPPED)], [Unclear, Unclear]),
+        ] {
+            assert_eq!(matched(&rows, &[], &entries, true).0, expected);
+        }
+    }
+
+    #[test]
+    fn two_unknown_dates_are_not_the_same() {
+        let has_date = |date, received_at| {
+            let message = OpenRow {
+                date,
+                ..message(1, 1, 1)
+            };
+            let row = Row {
+                key: MigrationKey::new(&message.identity, &FolderPath(vec!["Inbox".into()]), 1),
+                message,
+                done: false,
+                copy: None,
+            };
+            let entry = DestEntry {
+                received_at,
+                ..entry(0, 1)
+            };
+            has_date(&row, &entry)
+        };
+        assert!(has_date(Some(at(1)), Some(at(1))));
+        assert!(!has_date(Some(at(1)), Some(at(2))));
+        assert!(!has_date(None, None));
+    }
+
+    #[test]
+    fn folders_with_one_destination_are_merged() {
+        let folder = |id: i64, dest: &[&str], error: Option<&str>| FolderRow {
+            id,
+            source: FolderPath(vec![id.to_string()]),
+            native: String::new(),
+            role: FolderRole::None,
+            dest: FolderPath(dest.iter().map(ToString::to_string).collect()),
+            enumerated_run: None,
+            reconciled_run: None,
+            verified_run: None,
+            error: error.map(ErrorCode::new),
+        };
+        let merged = merged(&[
+            folder(1, &["Inbox"], None),
+            folder(2, &["Sent"], None),
+            folder(3, &["Sent Items"], Some("imap:command-no")),
+            folder(4, &["Work"], None),
+            folder(5, &["work"], None),
+            folder(6, &["Inbox", "Work"], None),
+        ]);
+        for (id, folders, is_refused) in [
+            (1, vec![1], false),
+            (2, vec![2, 3], true),
+            (3, vec![2, 3], true),
+            (4, vec![4, 5], false),
+            (6, vec![6], false),
+        ] {
+            assert_eq!(merged[&id].folders, folders);
+            assert_eq!(merged[&id].is_refused, is_refused);
+        }
     }
 
     /// Another tool copied message 1, and so did we. Its twin of the same second has no copy.
     #[test]
     fn an_entry_beside_our_own_copy_is_not_certain() {
-        let [one, two] = [message(1, 1, 1), message(2, 1, 2)];
-        let wanted = [(&one, true), (&two, false)].map(|(message, has_copy)| Wanted {
+        let [first, second] = [message(1, 1, 1), message(2, 1, 2)];
+        let wanted = [(&first, true), (&second, false)].map(|(message, has_copy)| Wanted {
             message,
             files: Some(&[]),
             has_copy,
             is_other: false,
         });
-        let key = MigrationKey::new(&one.identity, &FolderPath(vec!["Inbox".into()]), 1);
+        let key = MigrationKey::new(&first.identity, &FolderPath(vec!["Inbox".into()]), 1);
         let ours = DestEntry {
             key: Some(key),
             ..entry(0, 1)
@@ -1631,6 +1796,9 @@ mod tests {
         let found = match_rows(&wanted, &entries, &taken);
         assert_eq!(found.rows[1], Match::Missing);
         assert_eq!(found.crowd, [3, 3]);
+        // The same for a message that has its Message-ID alone.
+        let found = match_rows(&wanted[1..], &entries, &HashSet::new());
+        assert_eq!(found.rows, [one(1)]);
         // The copy that a row holds has the right date, so this tool keeps dates, and the other entry is a stranger.
         let entries = [entry(0, 1), entry(1, 9)];
         let taken = HashSet::from([entries[0].id.clone()]);

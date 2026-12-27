@@ -1478,6 +1478,20 @@ async fn a_damaged_file_does_not_bring_the_good_one_with_its_name_twice() {
     }
 }
 
+/// Which of the two is there, only their bytes could say.
+#[tokio::test]
+async fn a_damaged_file_is_not_compared_with_the_good_one_of_its_size() {
+    let good = picture(b'b', 10_010);
+    let mut source = pictures(&[&picture(b'a', 10_000), &good]);
+    let text = String::from_utf8(source.raw).unwrap();
+    source.raw = text.replacen("YWFh", "!WFh", 1).into_bytes();
+    let copy = vec![pictures(&[&good])];
+    let (db, fake, job) = pair(&[(INBOX, vec![source])], &[(INBOX, copy)]).await;
+    assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+    assert_eq!(row(&db, job, 1).await, DIFFER);
+    assert_eq!(changes(&fake), [""; 0]);
+}
+
 #[tokio::test]
 async fn attachments_that_only_differ_are_left_alone_and_named() {
     let pdfs = with_pdf().with("b.pdf", PDF, b"two");
@@ -1831,6 +1845,18 @@ fn dated(msg: Msg, like: u32) -> Msg {
     Msg { received, ..msg }
 }
 
+/// The id of entry n at the destination.
+fn id_of(fake: &Fake, n: u32) -> String {
+    let there = fake.everything_at(NEW).into_iter();
+    let mut there = there.flat_map(|(_, copies)| copies);
+    there.find(|copy| copy.n == n).unwrap().id
+}
+
+/// The copy of another tool. It has a number of its own.
+fn entry(n: u32, msg: Msg) -> Msg {
+    Msg { n, ..msg }
+}
+
 /// Two source folders that become one. The plan is approved, and nothing is copied yet.
 async fn into_one(
     folders: [&str; 2],
@@ -2124,7 +2150,6 @@ async fn the_look_at_all_folders_stores_only_what_is_certain() {
 /// One message and two entries with its Message-ID. Only a whole one can be its copy.
 #[tokio::test]
 async fn a_message_with_two_entries_is_not_repaired() {
-    let entry = |n, msg| Msg { n, ..msg };
     for (there, stored) in [
         ([entry(11, msg(1)), entry(12, with_pdf())], "Migrated"),
         ([entry(11, msg(1)), entry(12, msg(1))], SAME_ID),
@@ -2162,12 +2187,361 @@ async fn the_copy_of_a_row_that_failed_is_not_given_to_another_folder() {
     assert!(held[0] == id && held[1] != id, "{held:?}");
 }
 
-// The three limits of the module comment: what happens then.
+// What the program does not know of: a twin that it cannot read, or that goes to another folder.
+
+fn unreadable() -> MailError {
+    error(ErrorClass::Rejected, "imap:command-no")
+}
+
+/// The only entry is the copy of message 2, and message 1 has a file. In the first run the source shows only
+/// message 1: it refuses the folder of the other one, or cannot read it.
+#[tokio::test]
+async fn a_file_is_not_added_while_a_twin_cannot_be_read() {
+    for keeps_dates in [true, false] {
+        for story in ["one folder", "first", "last", "one message of the last"] {
+            let what = format!("{story}, dates {keeps_dates}");
+            let [one, two] = direct_and_list();
+            let day = if keeps_dates { 2 } else { 50 };
+            let there = vec![entry(12, dated(two.clone(), day))];
+            let (db, fake, job) = if story == "one folder" {
+                let (db, fake, job) = pair(&[(INBOX, vec![one, two])], &[(INBOX, there)]).await;
+                fake.fail("list_messages Inbox 2", 1, unreadable());
+                (db, fake, job)
+            } else {
+                let [first, last] = PAIR;
+                let folders = if story == "first" {
+                    [last, first]
+                } else {
+                    PAIR
+                };
+                let (db, fake, job) = into_one(folders, [vec![one], vec![two]], there).await;
+                let message = if story.contains("message") { " 2" } else { "" };
+                let call = format!("list_messages {}{message}", folders[1]);
+                fake.fail(&call, 1, unreadable());
+                (db, fake, job)
+            };
+            assert_eq!(reconcile(&db, &fake, job).await, PARTIAL, "{what}");
+            assert_eq!(changes(&fake), [""; 0], "{what}");
+            assert_eq!(row(&db, job, 1).await, SAME_ID, "{what}");
+            assert!(!ids_of_rows(&db, job).await.contains(&id_of(&fake, 12)));
+            // All can be read now. With their dates the two are told apart.
+            let (status, written) = if keeps_dates {
+                (COMPLETED, vec!["write 1"])
+            } else {
+                (PARTIAL, vec![])
+            };
+            for _ in 0..2 {
+                assert_eq!(reconcile(&db, &fake, job).await, status, "{what}");
+                assert_eq!(changes(&fake), written, "{what}");
+            }
+            assert_eq!(contents(&fake, 12), [], "{what}");
+        }
+    }
+}
+
+/// The same for ever, and also after the message with the unknown identity has left the source.
+#[tokio::test]
+async fn a_twin_that_can_never_be_read_keeps_the_file_out_of_its_copy() {
+    let [one, two] = direct_and_list();
+    let there = vec![entry(12, two.clone())];
+    let (db, fake, job) = pair(&[(INBOX, vec![one, two])], &[(INBOX, there)]).await;
+    fake.fail("list_messages Inbox 2", usize::MAX, unreadable());
+    for run in 1..=3 {
+        assert_eq!(reconcile(&db, &fake, job).await, PARTIAL, "{run}");
+        assert_eq!(changes(&fake), [""; 0], "{run}");
+        assert_eq!(row(&db, job, 1).await, SAME_ID, "{run}");
+        if run == 2 {
+            fake.remove(OLD, INBOX, 2);
+        }
+    }
+}
+
+/// An unreadable message holds up no other one: a copy with the second of its message is repaired.
+#[tokio::test]
+async fn a_copy_with_the_second_of_its_message_is_repaired_beside_an_unreadable_one() {
+    let mail: &[(&[&str], _)] = &[(INBOX, vec![with_pdf(), msg(2)])];
+    let (db, fake, job) = pair(mail, &[(INBOX, msgs([1]))]).await;
+    fake.fail("list_messages Inbox 2", 1, unreadable());
+    assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+    assert_eq!(changes(&fake), ["add_attachments 1"]);
+    assert_eq!(row(&db, job, 1).await, "Migrated");
+}
+
+/// The twin is in the ledger, but it goes to another folder. The entry has its second.
+#[tokio::test]
+async fn a_file_is_not_added_to_the_copy_of_a_twin_that_goes_to_another_folder() {
+    let [one, two] = direct_and_list();
+    // The person moved the copy of message 2, or, at the source, message 2 itself.
+    let mail: &[(&[&str], _)] = &[(INBOX, vec![one]), (&["Lists"], vec![two.clone()])];
+    let (db, fake, job) = pair(mail, &[(INBOX, vec![entry(12, two)])]).await;
+    for _ in 0..2 {
+        assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+        assert_eq!(changes(&fake), ["write 2"]);
+        assert_eq!(row(&db, job, 1).await, SAME_ID);
+        assert_eq!(ids_of_rows(&db, job).await[0], "-");
+    }
+    assert_eq!(contents(&fake, 12), []);
+}
+
+/// The person deleted our copy of message 1, or moved the copy of the tool. The first leaves only the copy of the
+/// twin, and of the second nobody knows the date.
+#[tokio::test]
+async fn a_copy_that_is_found_late_gets_no_file_while_a_twin_cannot_be_read() {
+    let [one, two] = direct_and_list();
+    for is_moved in [false, true] {
+        let mail: &[(&[&str], _)] = &[(INBOX, vec![one.clone()])];
+        let (db, fake, job) = if is_moved {
+            let (db, fake, job) = pair(mail, &[(INBOX, vec![entry(12, one.clone())])]).await;
+            assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+            fake.move_to(NEW, INBOX, 12, &["Projects"]);
+            fake.keep_files(NEW, &["Projects"], 12, |_| false);
+            (db, fake, job)
+        } else {
+            let (db, fake, job) = copied(mail).await;
+            fake.remove(NEW, INBOX, 1);
+            fake.put(NEW, INBOX, vec![entry(12, two.clone())]);
+            (db, fake, job)
+        };
+        let before = changes(&fake);
+        fake.put(OLD, INBOX, vec![two.clone()]);
+        fake.fail("list_messages Inbox 2", 1, unreadable());
+        assert_eq!(reconcile(&db, &fake, job).await, PARTIAL, "{is_moved}");
+        assert_eq!(changes(&fake), before, "{is_moved}");
+        assert_eq!(row(&db, job, 1).await, SAME_ID, "{is_moved}");
+    }
+}
+
+/// The person moves a copy whose message stands once in its folder. Then nobody knows the date of the copy.
+#[tokio::test]
+async fn mail_to_oneself_stays_as_it_is() {
+    let sent = Msg {
+        n: 2,
+        ..dated(with_pdf(), 2)
+    };
+    let mail: &[(&[&str], _)] = &[(INBOX, vec![with_pdf()]), (&["Sent"], vec![sent])];
+    let (db, fake, job) = pair(mail, mail).await;
+    assert_at_rest(&db, &fake, job, "at its place").await;
+    fake.move_to(NEW, INBOX, 1, &["Projects"]);
+    assert_at_rest(&db, &fake, job, "moved").await;
+}
+
+/// The tool copied message 1, and our own job did so too. The copy of its twin failed. Now the person sees two
+/// equal ones and moves or deletes one. The other one is no copy of message 2.
+#[tokio::test]
+async fn a_copy_that_the_user_sorted_makes_no_room_for_the_twin() {
+    for merged in [false, true] {
+        for keeps_dates in [true, false] {
+            for (story, sorted) in [("ours", 1), ("that of the tool", 11), ("ours is gone", 0)] {
+                let what = format!("merged {merged}, dates {keeps_dates}, {story}");
+                let [one, two] = at_once([msg(1), resized(twin(2, 1))]);
+                let copy = if keeps_dates {
+                    one.clone()
+                } else {
+                    dated(one.clone(), 50)
+                };
+                let (db, fake) = (db().await, Fake::new());
+                let folders = if merged { PAIR } else { ["A:B"; 2] };
+                fake.put(OLD, &[folders[0]], vec![two]);
+                fake.put(OLD, &[folders[1]], vec![one]);
+                fake.put(NEW, TWO, vec![entry(11, copy)]);
+                let job = approved(&db, &[A]).await;
+                fake.fail("write 2", 1, invalid());
+                assert_eq!(run_to_end(&db, &fake, job).await, PARTIAL);
+                if sorted == 0 {
+                    fake.remove(NEW, TWO, 1);
+                } else {
+                    fake.move_to(NEW, TWO, sorted, &["Projects"]);
+                }
+                let status = reconcile(&db, &fake, job).await;
+                let copies = fake.everything_at(NEW).into_iter();
+                let has_two = copies.flat_map(|(_, all)| all).any(|copy| copy.n == 2);
+                assert!(has_two || status == PARTIAL, "{what}");
+            }
+        }
+    }
+}
+
+/// Two old mailboxes become one. What a row of the other mailbox holds is no less the copy of this message.
+#[tokio::test]
+async fn a_copy_that_a_row_of_another_mailbox_holds_is_not_made_again() {
+    let (db, fake) = (db().await, Fake::new());
+    let other = "b@old.example.com";
+    fake.put(OLD, INBOX, msgs([1]));
+    fake.put(other, INBOX, msgs([1]));
+    fake.put(NEW, INBOX, vec![entry(11, msg(1))]);
+    let job = ready(&db, &[A, (other, NEW)]).await;
+    for _ in 0..2 {
+        assert_at_rest(&db, &fake, job, "one copy for both").await;
+    }
+}
+
+/// The copy of the row lies in another folder, and here is one more with its Message-ID.
+#[tokio::test]
+async fn a_moved_copy_is_not_repaired_when_another_entry_is_in_the_folder() {
+    let whole = || vec![(INBOX, vec![with_pdf()])];
+    let (db, fake, job) = pair(&whole(), &whole()).await;
+    assert_at_rest(&db, &fake, job, "whole").await;
+    fake.move_to(NEW, INBOX, 1, &["Projects"]);
+    fake.drop_files(NEW, &["Projects"], 1);
+    fake.put(NEW, INBOX, vec![entry(11, msg(1))]);
+    assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+    assert_eq!(changes(&fake), [""; 0]);
+}
+
+/// The person moved the message at the source. The row that it had holds the id, but answers for nothing now.
+#[tokio::test]
+async fn the_id_of_a_row_whose_message_is_gone_is_free() {
+    for merged in [true, false] {
+        let folders = if merged { PAIR } else { ["Lists", "Inbox"] };
+        let to: &[&str] = if merged { TWO } else { INBOX };
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(OLD, &[folders[0]], vec![with_pdf()]);
+        fake.put(OLD, &[folders[1]], msgs([3]));
+        fake.put(
+            NEW,
+            if merged { TWO } else { &["Lists"] },
+            vec![entry(11, with_pdf())],
+        );
+        let job = ready(&db, &[A]).await;
+        fake.fail("attachments_of 11", usize::MAX, invalid());
+        assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+        assert_eq!(ids_of_rows(&db, job).await[0], id_of(&fake, 11));
+        fake.heal();
+        fake.remove(OLD, &[folders[0]], 1);
+        fake.put(OLD, &[folders[1]], vec![with_pdf()]);
+        if !merged {
+            fake.move_to(NEW, &["Lists"], 11, to);
+        }
+        assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+        assert_eq!(changes(&fake), ["write 3"], "{merged}");
+    }
+}
+
+/// The same in one folder: of two equal messages the person deleted the one whose row holds the id.
+#[tokio::test]
+async fn the_id_of_a_row_that_is_gone_is_free_for_its_twin() {
+    let (db, fake, job) = pair(
+        &[(INBOX, vec![with_pdf()])],
+        &[(INBOX, vec![entry(11, with_pdf())])],
+    )
+    .await;
+    fake.fail("attachments_of 11", usize::MAX, invalid());
+    assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+    let equal = Msg { n: 2, ..with_pdf() };
+    fake.put(OLD, INBOX, vec![equal]);
+    fake.fail("write 2", usize::MAX, invalid());
+    assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+    let held = id_of(&fake, 11);
+    assert_eq!(ids_of_rows(&db, job).await, [&held, "-"]);
+    fake.heal();
+    fake.remove(OLD, INBOX, 1);
+    let before = changes(&fake);
+    assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+    assert_eq!(changes(&fake), before);
+    assert_eq!(row(&db, job, 2).await, "Migrated");
+}
+
+/// Row 1 failed in this claim after a write that was cut off. Its half copy lies in the folder, and is no reason
+/// to give the entry of the tool to its twin.
+#[tokio::test]
+async fn a_known_draft_is_no_copy_of_its_row() {
+    for merged in [false, true] {
+        let [one, two] = at_once([msg(1), resized(twin(2, 1))]);
+        let (db, fake) = (db().await, Fake::new());
+        let folders = if merged { PAIR } else { ["A:B"; 2] };
+        fake.put(OLD, &[folders[0]], vec![two]);
+        fake.put(OLD, &[folders[1]], vec![one.clone()]);
+        fake.put(NEW, TWO, vec![entry(11, one.clone()), entry(12, one)]);
+        let job = ready(&db, &[A]).await;
+        let draft = id_of(&fake, 11);
+        let failed = format!(
+            "create function failed() returns trigger language plpgsql as $$ begin
+                 new.status := 'Failed'; new.attempts := 1; new.dest_id := '{draft}';
+                 new.error_code := 'graph:test'; return new; end $$;
+             create trigger failed before insert on ledger for each row when (new.source_ref = '1')
+                 execute function failed()"
+        );
+        sqlx::raw_sql(AssertSqlSafe(failed))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(reconcile(&db, &fake, job).await, PARTIAL, "{merged}");
+        assert_eq!(row(&db, job, 2).await, SAME_ID, "{merged}");
+        assert_eq!(changes(&fake), [""; 0], "{merged}");
+    }
+}
+
+/// The folder of the source vanishes between its listing and its turn. The done row still counts, so the second
+/// entry of message 1 is not taken for the copy of message 2.
+#[tokio::test]
+async fn a_done_row_counts_when_its_folder_vanishes_during_the_run() {
+    let mail: &[(&[&str], _)] = &[
+        (&["A"], msgs([3])),
+        (&["B"], msgs([4])),
+        (&["C"], msgs([1])),
+    ];
+    let (db, fake, job) = pair(mail, mail).await;
+    assert_at_rest(&db, &fake, job, "whole").await;
+    fake.put(OLD, &["A"], msgs([5]));
+    fake.put(OLD, &["B"], msgs([6]));
+    fake.put(OLD, &["C"], vec![twin(2, 1)]);
+    fake.put(NEW, &["C"], vec![entry(11, msg(1))]);
+    // The first claim ends after this, and the next one asks the source for its folders again.
+    fake.after_writes(1, |fake| fake.remove_folder(OLD, &["C"]));
+    fake.fail("write 6", 1, away());
+    assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+    assert_eq!(row(&db, job, 2).await, "Skipped engine:source-gone");
+}
+
+// The limits of the module comment: what happens then.
+
+/// Both are whole, and the tool stored the time of the `Date` field: the second in which message 1 came. The same
+/// picture comes from a tool that copied message 1 twice. One copy too many harms less than a missing message.
+#[tokio::test]
+async fn limit_a_message_with_the_date_of_the_other_one_is_there_twice() {
+    let two = twin(2, 1);
+    for (one, two) in [
+        (msg(1), two.clone()),
+        (with_pdf(), two.clone()),
+        (with_pdf(), two.with("b.pdf", PDF, b"two")),
+    ] {
+        for turn in [false, true] {
+            let mut there = vec![entry(11, one.clone()), entry(12, dated(two.clone(), 1))];
+            if turn {
+                there.reverse();
+            }
+            let mail = vec![one.clone(), two.clone()];
+            let (db, fake, job) = pair(&[(INBOX, mail)], &[(INBOX, there)]).await;
+            for _ in 0..2 {
+                assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+                assert_eq!(changes(&fake), ["write 2"]);
+            }
+        }
+    }
+}
+
+/// Nobody can read message 2, and its copy is the only one. It came in the second of message 1, or message 1 has
+/// no file that the copy could lack.
+#[tokio::test]
+async fn limit_the_copy_of_an_unreadable_twin_counts_as_that_of_a_message() {
+    let [direct, list] = at_once(direct_and_list());
+    let with_other = twin(2, 1).with("b.pdf", PDF, b"two");
+    for (one, two, changed) in [
+        (direct, list, vec!["add_attachments 12"]),
+        (msg(1), with_other, vec![]),
+    ] {
+        let there = vec![entry(12, two.clone())];
+        let (db, fake, job) = pair(&[(INBOX, vec![one, two])], &[(INBOX, there)]).await;
+        fake.fail("list_messages Inbox 2", 1, unreadable());
+        assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+        assert_eq!(row(&db, job, 1).await, "Migrated");
+        assert_eq!(changes(&fake), changed);
+    }
+}
 
 /// One twin is there twice and the other one not at all, and no date says so.
 #[tokio::test]
 async fn limit_a_second_copy_of_one_twin_counts_as_the_copy_of_the_other() {
-    let entry = |n, msg| Msg { n, ..msg };
     for (twins, there) in [
         // The tool lost the dates, or both came in one second.
         ([msg(1), twin(2, 1)], [dated(msg(1), 50), dated(msg(1), 51)]),
@@ -2427,7 +2801,7 @@ async fn the_ids_of_other_folders_are_read_at_once_in_a_large_mailbox() {
              message_id, size_bytes)
          select f.mailbox_id, f.id, 1, 'mid:' || g || '@mail.example.com', '17:' || g, 'Migrated',
              repeat('A', 130) || f.id || '-' || g, g || '@mail.example.com', 5000
-         from folders f join mailboxes m on m.id = f.mailbox_id, generate_series(1, 30000) g
+         from folders f join mailboxes m on m.id = f.mailbox_id, generate_series(1, 50000) g
          where m.job_id = $1",
     ];
     for fill in fill {
@@ -2441,9 +2815,12 @@ async fn the_ids_of_other_folders_are_read_at_once_in_a_large_mailbox() {
         .fetch_one(&mut *c)
         .await
         .unwrap();
-    let elsewhere = sqlx::query(include_str!("../src/sql/rows_elsewhere.sql")).bind(folder);
-    let elsewhere = elsewhere.bind(vec![folder]);
-    assert_eq!(elsewhere.fetch_all(&mut *c).await.unwrap().len(), 30_000);
+    // Each folder has its own destination, or both have one.
+    for merged in [vec![folder], vec![folder, folder + 1]] {
+        let elsewhere = sqlx::query(include_str!("../src/sql/rows_elsewhere.sql")).bind(folder);
+        let elsewhere = elsewhere.bind(merged).fetch_all(&mut *c).await;
+        assert_eq!(elsewhere.unwrap().len(), 50_000);
+    }
 }
 
 // ---------- folders ----------
@@ -3049,11 +3426,37 @@ struct Twins {
     known: BTreeMap<u32, (u32, Msg)>,
     received: BTreeMap<u32, OffsetDateTime>,
     /// A run has seen them, and which of them are at the source no more.
-    listed: usize,
+    seen: HashSet<u32>,
     gone: HashSet<u32>,
+    /// What the source cannot show, and whether that stays so.
+    unseen: Unseen,
+    is_for_ever: bool,
+    /// Also makes the cases that the module comment names as limits.
+    has_limits: bool,
     bad: Vec<String>,
     /// Rows, those that failed, and those of a clean group.
     ended: [usize; 3],
+}
+
+#[derive(Clone, Copy)]
+enum Unseen {
+    Nothing,
+    Message(u32),
+    Folder(&'static str),
+}
+
+/// The names of the files of an entry, and those of a message.
+fn names_there(copy: &Copy) -> Vec<String> {
+    let mut names: Vec<_> = copy.files.iter().flatten().cloned().collect();
+    names.sort();
+    names
+}
+
+fn names_of(text: &Msg) -> Vec<String> {
+    let files = mime::attachments(&RawMessage(text.raw.clone().into()));
+    let mut names: Vec<_> = files.into_iter().filter_map(|file| file.name).collect();
+    names.sort();
+    names
 }
 
 impl Twins {
@@ -3074,7 +3477,10 @@ impl Twins {
                 let mut new = twin(n, 900 + group);
                 for file in 0..[0, 0, 1, 2][self.dice.roll(4)] {
                     let name = ["a.pdf", "b.pdf"][self.dice.roll(2)];
-                    new = new.with(name, PDF, format!("{n}/{file}").as_bytes());
+                    // The limit that a file with another name and nearly the same size counts as there.
+                    let is_large = name == "b.pdf" && !self.has_limits;
+                    let text = format!("{n}/{file}{}", " ".repeat(usize::from(is_large) * 9_000));
+                    new = new.with(name, PDF, text.as_bytes());
                 }
                 let second = [0, 0, 5, 10][self.dice.roll(4)];
                 new.received = msg(900 + group).received + time::Duration::seconds(second);
@@ -3157,67 +3563,159 @@ impl Twins {
             .count()
     }
 
-    /// The limit that nobody can see: a second copy of one twin in the place of another one. The entry too many.
+    /// The limit that nobody can see: the copies look as if each message had its own, and one that is there twice
+    /// has the place of one that is missing. Gives the entry too many.
     fn hidden(&self) -> Option<u32> {
         let there = self.there();
-        let messages = |text: &Msg| {
-            let same = |(_, other): &&(u32, Msg)| content(other) == content(text);
-            self.known.values().filter(same).count()
-        };
-        for (group, text) in self.known.values() {
-            if self.count(text, |_| true, &there) >= messages(text) {
-                continue;
-            }
-            // This one is missing.
-            let twins = there
-                .values()
-                .filter(|copy| self.known[&(copy.n % 1_000)].0 == *group);
-            let twins: Vec<_> = twins.collect();
-            let seconds: HashSet<_> = self
-                .known
-                .values()
-                .filter(|of| of.0 == *group)
-                .map(|of| of.1.received)
-                .collect();
-            let has_dates = twins.iter().any(|copy| seconds.contains(&self.date(copy)));
-            for copy in &twins {
-                let own = &self.known[&(copy.n % 1_000)].1;
-                let hides = |other: &Copy| {
-                    let date = self.date(other);
-                    !Self::is_ours(other)
-                        && if has_dates {
-                            date == text.received
-                        } else {
-                            true
-                        }
-                };
-                if hides(copy) && self.count(own, hides, &there) > messages(own) {
-                    return Some(copy.n);
+        for group in 0..3 {
+            let messages = self.known.values().filter(|of| of.0 == group);
+            let messages: Vec<_> = messages.map(|of| &of.1).collect();
+            let entries = there.values().filter(|copy| self.group(copy) == group);
+            let entries: Vec<_> = entries.collect();
+            let seconds: HashSet<_> = messages.iter().map(|text| text.received).collect();
+            let has_dates = entries
+                .iter()
+                .any(|copy| seconds.contains(&self.date(copy)));
+            for second in seconds {
+                let is_near = |date| !has_dates || date == second;
+                let near = messages.iter().filter(|text| is_near(text.received));
+                let near: Vec<_> = near.collect();
+                let (mut missing, mut too_many) = (Vec::new(), Vec::new());
+                let mut texts: Vec<_> = near.iter().map(|text| content(text)).collect();
+                texts.sort();
+                texts.dedup();
+                for text in texts {
+                    let same = near.iter().filter(|other| content(other) == text);
+                    let same: Vec<_> = same.collect();
+                    let is_own = |copy: &&&Copy| content(self.own(copy)) == text;
+                    let has = entries.iter().filter(is_own).count();
+                    missing.extend((has..same.len()).map(|_| names_of(same[0])));
+                    let copies = entries.iter().filter(is_own);
+                    let copies = copies.filter(|copy| is_near(self.date(copy)));
+                    let mut copies: Vec<_> = copies.collect();
+                    let whole = names_of(same[0]).len();
+                    // Those that are whole first, and of them our own.
+                    copies.sort_by_key(|copy| (whole - copy.files.len(), copy.n));
+                    too_many.extend(copies.into_iter().skip(same.len()).copied());
+                }
+                let mut look: Vec<_> = too_many.iter().map(|copy| names_there(copy)).collect();
+                look.sort();
+                missing.sort();
+                // Or a copy without one of its files looks like a third message: all of them say "complete".
+                let mut wanted: Vec<_> = near.iter().map(|text| names_of(text)).collect();
+                let has = entries.iter().filter(|copy| is_near(self.date(copy)));
+                let mut has: Vec<_> = has.map(|copy| names_there(copy)).collect();
+                wanted.sort();
+                has.sort();
+                let is_hidden = missing == look || (wanted == has && !too_many.is_empty());
+                if !missing.is_empty() && is_hidden {
+                    return Some(too_many[0].n);
                 }
             }
         }
         None
     }
 
+    fn group(&self, copy: &Copy) -> u32 {
+        self.known[&(copy.n % 1_000)].0
+    }
+
+    fn own(&self, copy: &Copy) -> &Msg {
+        &self.known[&(copy.n % 1_000)].1
+    }
+
+    /// The limit that an unsure pair is stored: once one of two copies that look alike is gone or lacks a file,
+    /// the answer is that of the wrong message.
+    fn is_like_another(&self, copy: &Copy) -> bool {
+        let own = self.own(copy);
+        let has_date = self.date(copy) == own.received;
+        self.known.values().any(|(group, other)| {
+            *group == self.group(copy)
+                && content(other) != content(own)
+                && (!has_date || other.received == own.received)
+                && names_of(other) == names_of(own)
+        })
+    }
+
+    fn is_unseen(&self, n: u32) -> bool {
+        match self.unseen {
+            Unseen::Nothing => false,
+            Unseen::Message(one) => one == n,
+            Unseen::Folder(folder) => self.holds(folder, n),
+        }
+    }
+
+    /// The limits about a message that the source does not show: its copy looks like that of another one.
+    fn is_mistaken(&self) -> bool {
+        let there = self.there();
+        let (unseen, seen): (Vec<_>, Vec<_>) =
+            self.known.iter().partition(|of| self.is_unseen(*of.0));
+        let copies = |text: &Msg| {
+            let text = content(text);
+            let own = there
+                .values()
+                .filter(move |copy| content(self.own(copy)) == text);
+            own.collect::<Vec<_>>()
+        };
+        seen.iter().any(|(_, (group, text))| {
+            let names = names_of(text);
+            let whole = copies(text).into_iter();
+            let whole = whole.filter(|copy| copy.files.len() == names.len());
+            let equal = seen.iter().filter(|of| content(&of.1.1) == content(text));
+            let has_copy = whole.count() >= equal.count();
+            let unseen = unseen.iter().filter(|(_, (of, _))| of == group);
+            !has_copy
+                && unseen
+                    .flat_map(|(_, (_, other))| copies(other))
+                    .any(|copy| {
+                        let there = names_there(copy);
+                        self.date(copy) == text.received
+                            || names.iter().all(|name| there.contains(name))
+                    })
+        })
+    }
+
+    /// The source refuses what it does not show, in this run.
+    fn refuse(&mut self) {
+        if !self.has_limits && self.is_mistaken() {
+            self.unseen = Unseen::Nothing;
+        }
+        for folder in self.from {
+            let call = match self.unseen {
+                Unseen::Folder(refused) if refused == *folder => format!("list_messages {folder}"),
+                Unseen::Message(n) => format!("list_messages {folder} {n}"),
+                _ => continue,
+            };
+            self.fake.fail(&call, usize::MAX, unreadable());
+        }
+    }
+
     async fn check(&mut self, db: &Db, job: Uuid, what: &str) {
-        while let Some(second) = self.hidden() {
+        while let Some(second) = self.hidden().filter(|_| !self.has_limits) {
             self.fake.remove(NEW, &[self.to], second);
         }
+        self.refuse();
         let before = self.there();
         let status = reconcile(db, &self.fake, job).await;
+        self.fake.heal();
         let after = self.there();
-        self.listed = self.known.len();
+        let seen = self.known.keys().filter(|n| !self.is_unseen(**n));
+        self.seen.extend(seen.copied().collect::<Vec<_>>());
         let mut bad = Vec::new();
 
-        // 1. Only the copy of a message whose Message-ID stands once gets files, and only its own.
+        // 1. Only the copy of a message whose Message-ID stands once gets files, and only its own. When the source
+        // does not show everything, the copy has the second of its message too.
         for (id, was) in &before {
             let Some(is) = after.get(id) else {
                 bad.push(format!("{} is gone", was.n));
                 continue;
             };
             let (group, own) = &self.known[&(was.n % 1_000)];
+            let twins = self.known.iter().filter(|(_, of)| of.0 == *group);
+            let is_sure = twins.clone().count() == 1 || self.date(was) == own.received;
             let own = files_of(own);
-            let alone = self.known.values().filter(|of| of.0 == *group).count() == 1
+            let alone = is_sure
+                && twins.filter(|(n, _)| !self.is_unseen(**n)).count() == 1
                 && before
                     .values()
                     .filter(|copy| copy.message_id == Self::id(*group))
@@ -3236,7 +3734,8 @@ impl Twins {
                 ));
             }
         }
-        let rows = self.failed(db, job).await;
+        let rows = self.rows(db, job, "Failed").await;
+        let done = self.rows(db, job, "Migrated").await;
         for (n, (group, text)) in &self.known {
             if self.gone.contains(n) {
                 continue;
@@ -3250,6 +3749,11 @@ impl Twins {
             if status == COMPLETED && self.count(text, is_whole, &after) < messages {
                 bad.push(format!("{n} is not there"));
             }
+            // The same for each row that is done. Of two folders the warning can be at the wrong row.
+            let is_done = self.from.len() == 1 && done.contains(n) && !self.is_unseen(*n);
+            if is_done && self.count(text, is_whole, &after) == 0 {
+                bad.push(format!("{n} is done and not there"));
+            }
             // 3. A whole copy with the date of its message is not made again.
             let has_date = |copy: &Copy| is_whole(copy) && self.date(copy) == text.received;
             let had = self.count(text, has_date, &before);
@@ -3260,9 +3764,10 @@ impl Twins {
             // And the program does not give up on everything: dates and files say all here.
             let mut seconds = HashSet::new();
             let twins = self.known.values().filter(|of| of.0 == *group);
-            let is_clean = twins
-                .map(|of| of.1.received)
-                .all(|date| seconds.insert(date))
+            let is_clean = matches!(self.unseen, Unseen::Nothing)
+                && twins
+                    .map(|of| of.1.received)
+                    .all(|date| seconds.insert(date))
                 && before
                     .values()
                     .filter(|copy| copy.message_id == Self::id(*group))
@@ -3279,13 +3784,18 @@ impl Twins {
         }
         let bad = bad.into_iter().map(|bad| format!("{what}: {bad}"));
         self.bad.extend(bad);
+        if !self.is_for_ever {
+            self.unseen = Unseen::Nothing;
+        }
     }
 
-    /// The messages whose row failed.
-    async fn failed(&self, db: &Db, job: Uuid) -> HashSet<u32> {
-        let rows = "select coalesce(string_agg(l.source_ref, ' '), '') from ledger l
-                    join mailboxes m on m.id = l.mailbox_id where m.job_id = $1 and l.status = 'Failed'";
-        let rows = ask(db, job, rows).await;
+    /// The messages whose row has this status.
+    async fn rows(&self, db: &Db, job: Uuid, status: &str) -> HashSet<u32> {
+        let rows = format!(
+            "select coalesce(string_agg(l.source_ref, ' '), '') from ledger l
+             join mailboxes m on m.id = l.mailbox_id where m.job_id = $1 and l.status = '{status}'"
+        );
+        let rows = ask(db, job, &rows).await;
         rows.split_whitespace()
             .map(|n| n.parse().unwrap())
             .collect()
@@ -3297,12 +3807,14 @@ impl Twins {
             let some = 1 + u32::try_from(self.dice.roll(self.known.len())).unwrap();
             let there: Vec<_> = self.there().into_values().collect();
             let copy = (!there.is_empty()).then(|| &there[self.dice.roll(there.len())]);
+            let copy = copy.filter(|copy| self.has_limits || !self.is_like_another(copy));
             match self.dice.roll(5) {
                 0 | 1 => {
                     let n = self.arrive(self.known[&some].0);
                     self.tool(n);
                 }
-                2 if some as usize <= self.listed && self.gone.insert(some) => {
+                // Of mail that left before the program saw it nobody can say whose the copy is.
+                2 if self.seen.contains(&some) && self.gone.insert(some) => {
                     for folder in self.from {
                         if self.holds(folder, some) {
                             self.fake.remove(OLD, &[folder], some);
@@ -3340,13 +3852,13 @@ const ROUTES: [(&[&str], &str); 4] = [
     (&["Work", "work"], "Work"),
 ];
 
-const TWINS: u64 = 1_000;
+const TWINS: u64 = 250;
 
-#[tokio::test]
-async fn random_twins_against_the_truth() {
+/// The wrong results. `part`: the four of them run beside each other.
+async fn random_twins(part: u64, has_limits: bool) -> Vec<String> {
     let db = db().await;
     let (mut bad, mut ended) = (Vec::new(), [0; 3]);
-    for seed in 0..TWINS {
+    for seed in part * TWINS..(part + 1) * TWINS {
         let mut dice = Dice(seed);
         let (from, to) = ROUTES[dice.roll(ROUTES.len())];
         let mut twins = Twins {
@@ -3357,8 +3869,11 @@ async fn random_twins_against_the_truth() {
             to,
             known: BTreeMap::new(),
             received: BTreeMap::new(),
-            listed: 0,
+            seen: HashSet::new(),
             gone: HashSet::new(),
+            unseen: Unseen::Nothing,
+            is_for_ever: false,
+            has_limits,
             bad: Vec::new(),
             ended: [0; 3],
         };
@@ -3368,6 +3883,12 @@ async fn random_twins_against_the_truth() {
                 twins.tool(n);
             }
         }
+        twins.is_for_ever = twins.dice.roll(3) == 0;
+        twins.unseen = match twins.dice.roll(6) {
+            0 => Unseen::Folder(from[twins.dice.roll(from.len())]),
+            1 => Unseen::Message(1 + u32::try_from(twins.dice.roll(twins.known.len())).unwrap()),
+            _ => Unseen::Nothing,
+        };
         // Our own job was here before, and some of its copies failed.
         let was_here = twins.dice.roll(4) == 0;
         let job = if was_here {
@@ -3399,6 +3920,33 @@ async fn random_twins_against_the_truth() {
         "rows {rows}, failed {failed}, in a clean group {clean}, wrong {}",
         bad.len()
     );
-    assert!(clean * 5 > rows, "{ended:?}");
-    assert_eq!(bad, [""; 0]);
+    // None of a run in which the source does not show everything.
+    assert!(clean * 8 > rows, "{ended:?}");
+    bad
+}
+
+#[tokio::test]
+async fn random_twins_against_the_truth_1() {
+    assert_eq!(random_twins(0, false).await, [""; 0]);
+}
+
+#[tokio::test]
+async fn random_twins_against_the_truth_2() {
+    assert_eq!(random_twins(1, false).await, [""; 0]);
+}
+
+#[tokio::test]
+async fn random_twins_against_the_truth_3() {
+    assert_eq!(random_twins(2, false).await, [""; 0]);
+}
+
+#[tokio::test]
+async fn random_twins_against_the_truth_4() {
+    assert_eq!(random_twins(3, false).await, [""; 0]);
+}
+
+/// So the four above leave something out only where the module comment names a limit.
+#[tokio::test]
+async fn random_twins_meet_the_named_limits_with_the_switch() {
+    assert_ne!(random_twins(0, true).await, [""; 0]);
 }
