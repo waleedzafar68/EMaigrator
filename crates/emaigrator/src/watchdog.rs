@@ -22,6 +22,11 @@ const LOOKS: u32 = 12;
 /// computer under heavy load), the thread that looks stands still too: that costs one look, however long it takes.
 /// shortcut: one task that blocks while other workers are free is not seen. When that happens to somebody, let the loop
 /// of the engine beat too.
+#[expect(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "as thread::spawn, which takes no name"
+)]
 pub fn start(limit: Duration) {
     let step = limit / LOOKS;
     let beats = Arc::new(AtomicU64::new(0));
@@ -32,7 +37,9 @@ pub fn start(limit: Duration) {
             beats.fetch_add(1, Relaxed);
         }
     });
-    thread::spawn(move || {
+    // The name is what a look at the running program finds.
+    let look = thread::Builder::new().name("watchdog".to_owned());
+    let started = look.spawn(move || {
         let (mut last, mut silent) = (0, 0);
         while silent < LOOKS {
             thread::sleep(step);
@@ -53,4 +60,5 @@ pub fn start(limit: Duration) {
         thread::sleep(Duration::from_millis(200));
         exit(Exit::Failed as i32);
     });
+    started.expect("the system starts one more thread");
 }

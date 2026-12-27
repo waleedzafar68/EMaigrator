@@ -1,6 +1,10 @@
 # Makes THIRD-PARTY-LICENSES, the licences of everything that is inside the program: the crates that are linked for
-# Linux, the npm packages of the web app, the fonts. With cargo-about 0.9.3 (cargo install --locked cargo-about
-# --version 0.9.3 --features cli) and after "npm ci" in web/, from the top folder, after a change of a dependency:
+# Linux, the npm packages of the web app, the Rust standard library, musl, the fonts. From the top folder, after a
+# change of a dependency or of Rust. It needs:
+# - cargo install --locked cargo-about --version 0.9.3 --features cli
+# - npm ci in web/
+# - the sources of the standard library: rustup component add rust-src. Homebrew has them already.
+# - the tag of the musl that Rust links: strings $(rustc --print target-libdir)/self-contained/libc.a in the build image
 #
 # cargo about generate -c about.toml -m crates/emaigrator/Cargo.toml about.hbs -o THIRD-PARTY-LICENSES
 # (cd web && npm query ':root *.prod, #tailwindcss, #tw-animate-css') | node -e '
@@ -9,6 +13,24 @@
 #     for (const file of fs.readdirSync(p.path).filter((name) => /^(licen[cs]e|notice|copying)/i.test(name)))
 #       console.log(fs.readFileSync(`${p.path}/${file}`, "utf8"));
 #   }' >> THIRD-PARTY-LICENSES
+# (
+#   rust=$(rustc --print sysroot)
+#   part() { printf '\n%s\n%s\n\n' "$(printf %78s | tr ' ' -)" "$1"; }
+#   part 'The Rust standard library (MIT, parts of it BSD-2-Clause and Unicode-3.0)'
+#   sed -n '/<h2.*Out-of-tree/q; s/.*<b>Copyright:<.b> \(.*\)<.p>/Copyright \1/p' "$rust"/share/doc/rust*/COPYRIGHT-library.html | LC_ALL=C sort -u
+#   echo
+#   cat "$rust/share/doc/cargo/LICENSE-MIT" "$rust"/share/doc/rust*/licenses/BSD-2-Clause.txt "$rust"/share/doc/rust*/licenses/Unicode-3.0.txt
+#   cd "$rust/lib/rustlib/src/rust/library"
+#   find . -maxdepth 3 -iname 'licen[cs]e*' ! -iname '*apache*' | LC_ALL=C sort | while read -r file; do
+#     part "The Rust standard library, ${file#./}"
+#     cat "$file"
+#   done
+#   part 'musl 1.2.5 (MIT)'
+#   musl=$(mktemp -d)
+#   git clone -q -c advice.detachedHead=false --depth 1 --branch v1.2.5 git://git.musl-libc.org/musl "$musl"
+#   cat "$musl/COPYRIGHT"
+#   rm -rf "$musl"
+# ) >> THIRD-PARTY-LICENSES
 #
 # When task 06.4 has brought the fonts, also:
 # cat crates/server/assets/fonts/LICENCES.md >> THIRD-PARTY-LICENSES

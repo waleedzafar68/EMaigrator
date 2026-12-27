@@ -64,6 +64,9 @@ g90_container_runs_as_non_root() {
 g90_health_command_needs_no_shell() {
   [ "$(config '{{json .Config.Healthcheck.Test}}')" = '["CMD","/emaigrator","health"]' ]
   wait_for 60 is_healthy
+  # The other half of G-90: a program that hangs ends by itself. The image has no shell to look with.
+  threads=$(docker run --rm --pid "container:$app" "$postgres" sh -c 'cat /proc/1/task/*/comm')
+  echo "$threads" | grep -qx watchdog || { echo "no thread is named watchdog"; return 1; }
   docker stop "$db" >/dev/null
   # The server asks the database at most once a second, and its last good answer counts until then.
   sleep 2
