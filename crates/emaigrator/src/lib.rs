@@ -8,3 +8,4 @@ pub mod profile;
 pub mod prompt;
 pub mod settings;
 pub mod telemetry;
+pub mod watchdog;

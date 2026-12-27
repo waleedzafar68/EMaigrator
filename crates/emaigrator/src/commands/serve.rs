@@ -27,7 +27,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{Context, migrate, unless};
-use crate::cli::{Exit, Failure};
+use crate::{
+    cli::{Exit, Failure},
+    watchdog,
+};
 
 /// For open requests after the stop. An open event stream never ends by itself.
 const LAST_REQUESTS: Duration = Duration::from_secs(5);
@@ -38,7 +41,11 @@ const CONNECTIONS: usize = 512;
 /// For a client that takes nothing, although data waits for it. Else it would keep its place for ever.
 const STUCK: Duration = Duration::from_secs(60);
 
+/// Without a turn for any task, for so long, the process ends. As long as a lease: then others may take its work.
+const HANG: Duration = Duration::from_secs(60);
+
 pub async fn command(context: Context<'_, '_>) -> Result<Exit, Failure> {
+    watchdog::start(HANG);
     match start(context).await {
         // A signal is the normal end, also during the start.
         Err(failure) if failure.exit == Exit::Cancelled => Ok(Exit::Success),

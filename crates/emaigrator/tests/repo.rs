@@ -5,26 +5,23 @@ use std::{fs, path::Path};
 const SECRET_SCAN: &str = r#"docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --config /repo/.gitleaks.toml --redact --no-banner"#;
 
 /// The jobs of `ci.yml`, each with a command it must run. The eleventh job, `advisories`, has a workflow of
-/// its own. `None`: 07.1 replaces the step of that job.
-const CI_JOBS: [(&str, Option<&str>); 10] = [
-    ("fmt", Some("cargo fmt --all --check")),
-    (
-        "clippy",
-        Some("cargo clippy --workspace --all-targets --locked"),
-    ),
-    ("test", Some("scripts/findings-check.sh")),
-    ("contract-sql", Some("scripts/contract-sql.sh")),
-    ("web", Some("npm run scan:bundle")),
-    ("openapi-drift", Some("scripts/openapi.sh")),
+/// its own.
+const CI_JOBS: [(&str, &str); 10] = [
+    ("fmt", "cargo fmt --all --check"),
+    ("clippy", "cargo clippy --workspace --all-targets --locked"),
+    ("test", "scripts/findings-check.sh"),
+    ("contract-sql", "scripts/contract-sql.sh"),
+    ("web", "npm run scan:bundle"),
+    ("openapi-drift", "scripts/openapi.sh"),
     (
         "licences",
-        Some("cargo deny --all-features --locked check bans licenses sources"),
+        "cargo deny --all-features --locked check bans licenses sources",
     ),
-    ("secrets-scan", Some(SECRET_SCAN)),
-    ("image", None),
+    ("secrets-scan", SECRET_SCAN),
+    ("image", "IMAGE=emaigrator:dev sh scripts/tests/image.sh"),
     (
         "docs-words",
-        Some(r#"plans=$(git ls-files plans) && test -z "$plans""#),
+        r#"plans=$(git ls-files plans) && test -z "$plans""#,
     ),
 ];
 
@@ -73,9 +70,7 @@ fn every_job_of_the_contract_exists() {
                 .any(|line| line.starts_with("    timeout-minutes: ")),
             "job {name} has no time limit"
         );
-        if let Some(command) = command {
-            assert!(runs(&text, command), "job {name} does not run {command}");
-        }
+        assert!(runs(&text, command), "job {name} does not run {command}");
     }
     // The script does not see a `.sqlx` that no longer fits its statement.
     let check = "cargo sqlx prepare --workspace --check";

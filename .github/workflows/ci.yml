@@ -197,19 +197,22 @@ jobs:
 
   image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Task 07.1 replaces this step with the build of the image.
-      - name: Not switched on yet
-        run: |
-          if [ -e deploy/Dockerfile ]; then
-            echo "::error::deploy/Dockerfile exists: give this job its real steps"
-            exit 1
-          fi
-          echo "::warning::image checks nothing until deploy/Dockerfile exists"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          load: true
+          tags: emaigrator:dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: shellcheck scripts/*.sh scripts/tests/*.sh
+      - run: IMAGE=emaigrator:dev sh scripts/tests/image.sh
 
   docs-words:
     runs-on: ubuntu-24.04

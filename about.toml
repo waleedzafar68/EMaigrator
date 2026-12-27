@@ -1,0 +1,20 @@
+# Makes THIRD-PARTY-LICENSES, the licences of everything that is inside the program: the crates that are linked for
+# Linux, the npm packages of the web app, the fonts. With cargo-about 0.9.3 (cargo install --locked cargo-about
+# --version 0.9.3 --features cli) and after "npm ci" in web/, from the top folder, after a change of a dependency:
+#
+# cargo about generate -c about.toml -m crates/emaigrator/Cargo.toml about.hbs -o THIRD-PARTY-LICENSES
+# (cd web && npm query ':root *.prod, #tailwindcss, #tw-animate-css') | node -e '
+#   for (const p of JSON.parse(fs.readFileSync(0)).sort((a, b) => (a.location < b.location ? -1 : 1))) {
+#     console.log(`\n${"-".repeat(78)}\n${p.name} ${p.version} (npm, ${p.license})\n`);
+#     for (const file of fs.readdirSync(p.path).filter((name) => /^(licen[cs]e|notice|copying)/i.test(name)))
+#       console.log(fs.readFileSync(`${p.path}/${file}`, "utf8"));
+#   }' >> THIRD-PARTY-LICENSES
+#
+# When task 06.4 has brought the fonts, also:
+# cat crates/server/assets/fonts/LICENCES.md >> THIRD-PARTY-LICENSES
+
+# The same list as licenses.allow in deny.toml.
+accepted = ["Apache-2.0", "MIT", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Zlib", "Unicode-3.0", "CDLA-Permissive-2.0", "0BSD"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
