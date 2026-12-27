@@ -1,3 +1,5 @@
 -- prepare open_rows(uuid, bigint, bigint)
-select id, identity_key, occurrence, source_ref, message_id, size_bytes, message_date, subject
-from ledger where mailbox_id = $1 and folder_id = $2 and status in ('Pending','Writing') and id > $3 order by id limit 1000
+-- The messages that the source has in the folder $2. `first_path`: the folder that the key is made with.
+select l.id, l.identity_key, l.occurrence, l.source_ref, l.message_id, l.size_bytes, l.message_date, l.subject, f.source_path as first_path
+from ledger l join folders f on f.id = l.folder_id
+where l.mailbox_id = $1 and coalesce(l.moved_to, l.folder_id) = $2 and l.status in ('Pending','Writing') and l.id > $3 order by l.id limit 1000

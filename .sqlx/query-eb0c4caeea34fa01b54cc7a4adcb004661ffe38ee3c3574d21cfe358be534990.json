@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare open_rows(uuid, bigint, bigint)\nselect id, identity_key, occurrence, source_ref, message_id, size_bytes, message_date, subject\nfrom ledger where mailbox_id = $1 and folder_id = $2 and status in ('Pending','Writing') and id > $3 order by id limit 1000\n",
+  "query": "-- prepare open_rows(uuid, bigint, bigint)\n-- The messages that the source has in the folder $2. `first_path`: the folder that the key is made with.\nselect l.id, l.identity_key, l.occurrence, l.source_ref, l.message_id, l.size_bytes, l.message_date, l.subject, f.source_path as first_path\nfrom ledger l join folders f on f.id = l.folder_id\nwhere l.mailbox_id = $1 and coalesce(l.moved_to, l.folder_id) = $2 and l.status in ('Pending','Writing') and l.id > $3 order by l.id limit 1000\n",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "subject"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "first_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "source_path"
+          }
+        }
       }
     ],
     "parameters": {
@@ -107,8 +118,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "3b96254dfcfe3b4a68f37f6f8d170353a6a185a3056dd1c7fc6620947b9e6f69"
+  "hash": "eb0c4caeea34fa01b54cc7a4adcb004661ffe38ee3c3574d21cfe358be534990"
 }

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare moved_refs(uuid, text[])\n-- $1 mailbox, $2 references that a folder shows and no row of it has. Those of copied or failed messages that this run listed in another folder. `drafts` as in `moved_here`.\nselect l.source_ref from ledger l join folders f on f.id = l.folder_id\nwhere l.mailbox_id = $1 and l.source_ref = any($2) and l.status in ('Migrated','Failed') and f.role <> 'drafts'\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "source_ref"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5467338a0b580205cd3db14152ed7f2b1ad96c6fbfafe5cc7a8dbfc7909afd22"
+}

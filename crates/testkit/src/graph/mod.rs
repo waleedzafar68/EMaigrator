@@ -247,6 +247,12 @@ impl FakeGraph {
         sure(renamed.then_some(()), "no folder has this fixed name");
     }
 
+    /// The folder keeps its id and its mail.
+    pub fn rename_folder(&self, address: &str, path: &[&str], name: &str) {
+        let renamed = self.mailbox(address, |mailbox| mailbox.rename_at(path, name));
+        sure(renamed.then_some(()), "no such folder");
+    }
+
     pub fn folders(&self, address: &str) -> Vec<Vec<String>> {
         self.mailbox(address, |mailbox| mailbox.paths())
     }

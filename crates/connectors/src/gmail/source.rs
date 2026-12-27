@@ -924,6 +924,7 @@ impl MailSource for GmailSource {
             counts: true,
             attachments: true,
             cheap_listing: false,
+            ids_survive_moves: true,
         }
     }
 

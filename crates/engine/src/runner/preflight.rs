@@ -436,6 +436,7 @@ fn missing(caps: SourceCaps, sized: bool) -> BTreeSet<&'static str> {
         counts,
         attachments,
         cheap_listing: _,
+        ids_survive_moves: _,
     } = caps;
     [
         (flags, "flags"),

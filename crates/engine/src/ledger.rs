@@ -8,7 +8,8 @@ use std::{
 };
 
 use emaigrator_core::{
-    Attempt, DestId, ErrorCode, Folder, FolderPath, FolderRole, IdentityKey, SourceRef,
+    Attempt, DestId, ErrorCode, Folder, FolderPath, FolderRole, IdentityKey, MigrationKey,
+    SourceRef,
 };
 use serde::Serialize;
 use sqlx::{PgConnection, types::JsonValue};
@@ -54,10 +55,14 @@ pub struct KnownRow {
     pub size: Option<u64>,
     /// Ended with `engine:source-gone`.
     pub gone: bool,
+    /// The source has the message in another folder now.
+    pub moved: bool,
 }
 
+/// `key`: that of the copy. It is made with the first folder of the message, wherever the message is now.
 pub struct OpenRow {
     pub id: i64,
+    pub key: MigrationKey,
     pub identity: IdentityKey,
     pub occurrence: u32,
     pub at: SourceRef,
@@ -69,18 +74,22 @@ pub struct OpenRow {
 
 /// The one way to build it from a row of a query.
 macro_rules! open_row {
-    ($row:expr) => {
+    ($row:expr) => {{
+        let identity = IdentityKey::stored($row.identity_key);
+        let occurrence = $crate::ledger::occurrence($row.occurrence)?;
+        let first = $crate::store::decode($row.first_path)?;
         $crate::ledger::OpenRow {
             id: $row.id,
-            identity: IdentityKey::stored($row.identity_key),
-            occurrence: $crate::ledger::occurrence($row.occurrence)?,
+            key: MigrationKey::new(&identity, &first, occurrence),
+            identity,
+            occurrence,
             at: SourceRef($row.source_ref),
             message_id: $row.message_id,
             size: $crate::ledger::size($row.size_bytes),
             date: $row.message_date,
             subject: $row.subject,
         }
-    };
+    }};
 }
 pub(crate) use open_row;
 
@@ -147,7 +156,8 @@ impl Numbers {
         for row in rows {
             let (highest, free) = known.entry(row.identity.clone()).or_default();
             *highest = row.occurrence.max(*highest);
-            if !self.listed.contains(&row.at) && !self.unreadable.contains(&row.at) {
+            let is_listed = self.listed.contains(&row.at) || self.unreadable.contains(&row.at);
+            if !is_listed && !row.moved {
                 free.push(row);
             }
         }
@@ -254,6 +264,35 @@ pub async fn folders(c: &mut PgConnection, mailbox: Uuid) -> sqlx::Result<Vec<Fo
         .collect()
 }
 
+/// Before `seed_chunk` and `seed_failed`, and only for a source with `ids_survive_moves`. Takes the messages out that have a
+/// row in another folder already. That row says now that its message is in this one.
+pub async fn moved_here(
+    c: &mut PgConnection,
+    mailbox: Uuid,
+    folder: i64,
+    run: i32,
+    chunk: &mut Vec<NewRow>,
+    unreadable: &mut Vec<(SourceRef, ErrorCode)>,
+) -> sqlx::Result<()> {
+    let read = chunk.iter().map(|m| (&*m.at.0, Some(m.identity.as_str())));
+    let all = read.chain(unreadable.iter().map(|(at, _)| (&*at.0, None)));
+    let (at, identities): (Vec<_>, Vec<_>) = all.unzip();
+    let rows = sqlx::query_file!(
+        "src/sql/moved_here.sql",
+        mailbox,
+        folder,
+        run,
+        &at as &[&str],
+        &identities as &[Option<&str>]
+    );
+    let rows = rows.fetch_all(c).await?.into_iter();
+    let rows = rows.filter(|row| row.is_elsewhere == Some(true));
+    let elsewhere: HashSet<_> = rows.map(|row| SourceRef(row.source_ref)).collect();
+    chunk.retain(|message| !elsewhere.contains(&message.at));
+    unreadable.retain(|(at, _)| !elsewhere.contains(at));
+    Ok(())
+}
+
 /// `rows_of`, `Numbers::take`, `seed`, `readable_again`. At most 1,000 messages.
 /// After an error `numbers` is of no use any more: list the folder again.
 pub async fn seed_chunk(
@@ -306,6 +345,7 @@ pub async fn rows_of(
                 at: SourceRef(row.source_ref),
                 size: size(row.size_bytes),
                 gone: row.gone.unwrap_or_default(),
+                moved: row.moved.unwrap_or_default(),
             })
         })
         .collect()
@@ -468,7 +508,7 @@ pub async fn verify_result(c: &mut PgConnection, mailbox: Uuid) -> sqlx::Result<
     })
 }
 
-/// 1,000 at a time, after the row `after`.
+/// The messages that the source has in the folder, 1,000 at a time, after the row `after`.
 pub async fn open_rows(
     c: &mut PgConnection,
     mailbox: Uuid,

@@ -7,15 +7,19 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use common::{Db, FAST, db, finished, scope};
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, Waits};
 use emaigrator_core::{
-    AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, JobStatus, LimitSettings,
-    ProviderId, RemediationAction, RetentionSettings, Side,
+    AuthMethod, EngineSettings, ErrorCode, FolderPath, GraphSettings, ImapSettings, JobStatus,
+    LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
 };
-use emaigrator_engine::{Engine, NewConnection, Resolution, Scope};
+use emaigrator_engine::{AuditFilter, Engine, NewConnection, Page, Resolution, Scope};
 use emaigrator_testkit::{FakeGmail, FakeGraph, Fault, message};
 use tokio::{
     sync::mpsc,
@@ -573,4 +577,500 @@ async fn a_folder_that_is_never_listed_ends_the_job_after_a_day() {
     let list = format!("GET /mailFolders/{id}/messages");
     world.graph.fault(&list, ALWAYS, Fault::Status(500));
     is_given_up_after_a_day(&world, job).await;
+}
+
+// ---------- mail that moves, against the truth ----------
+
+/// The same numbers for the same seed.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        usize::try_from((mixed ^ (mixed >> 27)) >> 33).unwrap() % sides
+    }
+}
+
+const PLACES: [&str; 5] = ["Inbox", "Work", "Old", "Kept", "Misc"];
+
+/// An old mailbox, and what a person knows about it.
+#[derive(Clone)]
+struct Person {
+    from: ProviderId,
+    google: FakeGmail,
+    graph: FakeGraph,
+    old: String,
+    new: String,
+    truth: Arc<Mutex<Truth>>,
+}
+
+#[derive(Default)]
+struct Truth {
+    /// Folder and id of each message that the old mailbox has.
+    live: BTreeMap<usize, (String, String)>,
+    /// The label of Gmail for each folder.
+    labels: BTreeMap<String, String>,
+    next: usize,
+    /// The copies that the person has moved in the new mailbox.
+    sorted: BTreeSet<usize>,
+}
+
+/// Message n. Every fourth has no Message-ID, and every third has one of two that others have too. All have other
+/// text and another size.
+fn numbered(n: usize) -> Vec<u8> {
+    let id = match n % 12 {
+        0 | 4 | 8 => None,
+        3 | 9 => Some(format!("<twin{}@x.example>", n / 3 % 2)),
+        _ => Some(format!("<n{n}@x.example>")),
+    };
+    message(id.as_deref(), &format!("s{n}."), &"x".repeat(n), &[])
+}
+
+fn number_of(mime: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(mime);
+    let rest = text.split_once("Subject: s").unwrap().1;
+    rest.split_once('.').unwrap().0.parse().unwrap()
+}
+
+impl Person {
+    fn label(&self, truth: &mut Truth, folder: &str) -> String {
+        if folder == PLACES[0] {
+            return "INBOX".into();
+        }
+        let next = format!("L{}", truth.next);
+        if let Some(label) = truth.labels.get(folder) {
+            return label.clone();
+        }
+        truth.next += 1;
+        self.google.add_label(&next, folder);
+        truth.labels.insert(folder.into(), next.clone());
+        next
+    }
+
+    fn arrives(&self, folder: &str) {
+        let mut truth = self.truth.lock().unwrap();
+        truth.next += 1;
+        let n = truth.next;
+        let id = if self.from == ProviderId::Gmail {
+            let label = self.label(&mut truth, folder);
+            let at = MS + i64::try_from(n).unwrap() * 60_000;
+            self.google.add_message(&[&label], at, &numbered(n))
+        } else {
+            let at = format!("2026-05-01T{:02}:{:02}:00Z", n / 60, n % 60);
+            let (raw, size) = (numbered(n), i32::try_from(500 + n).unwrap());
+            self.graph
+                .add_message(&self.old, &[folder], &raw, &at, size)
+        };
+        truth.live.insert(n, (folder.into(), id));
+    }
+
+    fn moves(&self, at: usize, folder: &str) {
+        let mut truth = self.truth.lock().unwrap();
+        let label = (self.from == ProviderId::Gmail).then(|| self.label(&mut truth, folder));
+        let Some(n) = truth.live.keys().nth(at).copied() else {
+            return;
+        };
+        let (now, id) = truth.live.get_mut(&n).unwrap();
+        folder.clone_into(now);
+        match label {
+            Some(label) => self.google.relabel(id, &[&label]),
+            None => self.graph.move_message(&self.old, id, &[folder]),
+        }
+    }
+
+    fn deletes(&self, at: usize) {
+        let mut truth = self.truth.lock().unwrap();
+        let Some(n) = truth.live.keys().nth(at).copied() else {
+            return;
+        };
+        let (folder, id) = truth.live.remove(&n).unwrap();
+        if self.from == ProviderId::Gmail {
+            self.google.remove_message(&id);
+        } else {
+            self.graph.remove(&self.old, &[&folder], &id);
+        }
+    }
+
+    /// Not the inbox, and not to a name that is there.
+    fn renames(&self, from: &str, to: &str) {
+        let mut truth = self.truth.lock().unwrap();
+        if from == PLACES[0] || to == PLACES[0] {
+            return;
+        }
+        if self.from == ProviderId::Gmail {
+            if truth.labels.contains_key(to) {
+                return;
+            }
+            let Some(label) = truth.labels.remove(from) else {
+                return;
+            };
+            self.google.rename_label(&label, to);
+            truth.labels.insert(to.into(), label);
+        } else {
+            let there = self.graph.folders(&self.old);
+            let has = |name: &str| there.iter().any(|path| path[..] == [name]);
+            if has(to) || !has(from) {
+                return;
+            }
+            self.graph.rename_folder(&self.old, &[from], to);
+        }
+        for (folder, _) in truth.live.values_mut() {
+            if folder == from {
+                to.clone_into(folder);
+            }
+        }
+    }
+
+    /// One thing that a person does in the old mailbox.
+    fn act(&self, [what, at, one, two]: [usize; 4]) {
+        let count = self.truth.lock().unwrap().live.len().max(1);
+        match what {
+            0 | 1 => self.arrives(PLACES[one]),
+            2 => self.deletes(at % count),
+            3 | 4 => self.renames(PLACES[one], PLACES[two]),
+            _ => self.moves(at % count, PLACES[one]),
+        }
+    }
+
+    /// Folder, number and id of each copy. A half one that a lost answer left in the drafts is none.
+    fn copies(&self) -> Vec<(String, usize, String)> {
+        let mut all = Vec::new();
+        for path in self.graph.folders(&self.new) {
+            if path[..] == ["Drafts"] {
+                continue;
+            }
+            let names: Vec<_> = path.iter().map(String::as_str).collect();
+            let messages = self.graph.folder(&self.new, &names).into_iter();
+            all.extend(messages.map(|copy| (path.join("/"), number_of(&copy.mime), copy.id)));
+        }
+        all
+    }
+
+    /// The person deletes or sorts a copy.
+    fn tidies(&self, deletes: bool, at: usize, folder: &str) {
+        let mut copies = self.copies();
+        if copies.is_empty() {
+            return;
+        }
+        let (from, n, id) = copies.swap_remove(at % copies.len());
+        if deletes {
+            self.graph.remove(&self.new, &[&from], &id);
+        } else {
+            self.graph.move_message(&self.new, &id, &[folder]);
+            self.truth.lock().unwrap().sorted.insert(n);
+        }
+    }
+}
+
+impl World {
+    /// Runs the job to its end. `stop`: whoever takes it ends the engine, and a new one goes on.
+    async fn end_after_stops(&self, job: Uuid, stop: &Mutex<Option<CancellationToken>>) {
+        let wait = async {
+            while self.status(job).await == JobStatus::Running {
+                let (token, run) = self.start();
+                *stop.lock().unwrap() = Some(token.clone());
+                while self.status(job).await == JobStatus::Running && !token.is_cancelled() {
+                    sleep(ms(5)).await;
+                }
+                token.cancel();
+                run.await.unwrap();
+            }
+        };
+        let ended = timeout(Duration::from_secs(40), wait).await;
+        assert!(ended.is_ok(), "the job never ended");
+    }
+
+    async fn run_again(&self, job: Uuid, repairs: bool) {
+        let mode = "update jobs set mode = 'migrate' where id = $1";
+        let mode = sqlx::query(mode).bind(job).execute(&self.db.pool);
+        mode.await.unwrap();
+        let (store, me) = (&self.db.store, self.db.me);
+        let started = if repairs {
+            store.reconcile(me, job).await
+        } else {
+            store.rerun(me, job).await
+        };
+        started.unwrap();
+    }
+
+    /// After a run in which nobody touched anything: the new mailbox, the results and the CSV say all the same, and
+    /// it is the truth.
+    async fn is_true(&self, person: &Person, job: Uuid, repaired: bool, what: &str) {
+        let (store, me) = (&self.db.store, self.db.me);
+        let copies = person.copies();
+        let (live, sorted) = {
+            let truth = person.truth.lock().unwrap();
+            (truth.live.clone(), truth.sorted.clone())
+        };
+        let place: BTreeMap<_, _> = copies.iter().map(|(at, n, _)| (*n, at.clone())).collect();
+        assert_eq!(
+            place.len(),
+            copies.len(),
+            "{what}: a message is there twice: {copies:?}"
+        );
+        let is_missing = |n: &usize| !place.contains_key(n);
+        let missing = live.keys().filter(|n| is_missing(n)).count();
+        assert!(
+            !repaired || missing == 0,
+            "{what}: {missing} messages are missing"
+        );
+
+        // Gmail has a name of its own for one folder.
+        let name = |source: &FolderPath| source.to_string().replace("INBOX", PLACES[0]);
+
+        // The CSV has one line for each message.
+        let page = Page {
+            limit: Some(500),
+            ..Page::default()
+        };
+        let mut rows = store
+            .audit(me, job, AuditFilter::default(), page)
+            .await
+            .unwrap();
+        rows.retain(|row| {
+            let code = row.error_code.as_ref().map(ErrorCode::as_str);
+            code != Some("engine:source-gone")
+        });
+        let mut lines = BTreeMap::new();
+        for row in &rows {
+            assert_eq!(row.status, "Migrated", "{what}");
+            let minutes = (row.date.unwrap().unix_timestamp() - person.begin()) / 60;
+            let n = usize::try_from(minutes).unwrap();
+            assert!(lines.insert(n, row).is_none(), "{what}: {n} has two lines");
+            if let Some(at) = place.get(&n).filter(|_| !sorted.contains(&n)) {
+                assert_eq!(name(&row.dest), *at, "{what}: the copy of {n}");
+                assert_eq!(name(&row.source), *at, "{what}: {n}");
+            }
+        }
+        for n in live.keys().chain(place.keys()) {
+            assert!(lines.contains_key(n), "{what}: {n} has no line");
+        }
+
+        // The results, folder by folder and as a sum.
+        let (_, mailboxes, results) = store.results(me, job).await.unwrap();
+        let (mut total, mut found, mut shown) = (0, 0, 0);
+        for folder in &results.folders {
+            let name = name(&folder.source);
+            let own = live.iter().filter(|(_, (at, _))| *at == name);
+            let own: Vec<_> = own.map(|(n, _)| n).collect();
+            let gone = own.iter().filter(|n| is_missing(n)).count();
+            let number = |n: Option<i32>| usize::try_from(n.unwrap()).unwrap();
+            assert_eq!(number(folder.source_count), own.len(), "{what}: {name}");
+            assert_eq!(number(folder.dest_missing), gone, "{what}: {name}");
+            let count = usize::try_from(folder.counts.total).unwrap();
+            assert!(count >= own.len(), "{what}: {name}");
+            assert_eq!(folder.counts.failed, 0, "{what}: {name}");
+            (total, found, shown) = (
+                total + count,
+                found + number(folder.dest_found),
+                shown + own.len(),
+            );
+        }
+        assert_eq!(shown, live.len(), "{what}: a folder is not in the results");
+        assert_eq!(total, rows.len(), "{what}");
+        assert_eq!(
+            usize::try_from(results.counts.total).unwrap(),
+            total,
+            "{what}"
+        );
+        assert_eq!(found, place.len(), "{what}");
+        assert_eq!(results.matched, Some(missing == 0), "{what}");
+        let code = mailboxes[0].error_code.as_ref().map(ErrorCode::as_str);
+        let told = (missing > 0).then_some("engine:missing-at-destination");
+        assert_eq!(code, told, "{what}");
+    }
+}
+
+impl Person {
+    /// The time of message 0.
+    fn begin(&self) -> i64 {
+        match self.from {
+            ProviderId::Gmail => MS / 1000,
+            _ => 1_777_593_600,
+        }
+    }
+}
+
+/// Each seed: a first copy, then twice a run in which much goes wrong, and one in which nothing does.
+async fn moved_mail(from: ProviderId, part: u64) {
+    const SEEDS: u64 = 125;
+    let world = world().await;
+    let (mut done, mut labels) = ([0; 3], Vec::<String>::new());
+    for seed in part * SEEDS..(part + 1) * SEEDS {
+        let mut dice = Dice(seed);
+        let person = Person {
+            from,
+            google: world.google.clone(),
+            graph: world.graph.clone(),
+            old: if from == ProviderId::Gmail {
+                OLD.into()
+            } else {
+                format!("a{seed}@old.example.com")
+            },
+            new: format!("x{seed}@new.example.com"),
+            truth: Arc::default(),
+        };
+        // Google has one mailbox, so it is made empty.
+        for mail in world.google.messages() {
+            world.google.remove_message(&mail.id);
+        }
+        for label in labels.drain(..) {
+            world.google.remove_label(&label);
+        }
+        world.graph.add_mailbox(&person.old);
+        world.graph.add_mailbox(&person.new);
+        for _ in 0..4 + dice.roll(6) {
+            person.arrives(PLACES[dice.roll(3)]);
+        }
+        let job = world.job(from, &[(&person.old, &person.new)]).await;
+        world.approved(job).await;
+        for round in 0..5 {
+            let what = format!("{from:?}, seed {seed}, round {round}");
+            let is_quiet = round % 2 == 0;
+            let repairs = round > 0 && dice.roll(2) == 0;
+            if round > 0 {
+                for _ in 0..dice.roll(5) {
+                    person.act([dice.roll(10), dice.roll(99), dice.roll(5), dice.roll(5)]);
+                }
+                for _ in 0..dice.roll(3) {
+                    let deletes = dice.roll(2) == 0;
+                    person.tidies(deletes, dice.roll(99), PLACES[dice.roll(5)]);
+                }
+                world.run_again(job, repairs).await;
+            }
+            let stop = Arc::new(Mutex::new(None::<CancellationToken>));
+            let is_over = Arc::new(Mutex::new(is_quiet));
+            if !is_quiet {
+                world.trouble(&person, &mut dice, &stop, &is_over);
+            }
+            let before: BTreeSet<_> = person.copies().into_iter().map(|copy| copy.2).collect();
+            world.end_after_stops(job, &stop).await;
+            *is_over.lock().unwrap() = true;
+            world.graph.heal();
+            world.google.heal();
+            let copies = person.copies();
+            let numbers: BTreeSet<_> = copies.iter().map(|copy| copy.1).collect();
+            assert_eq!(numbers.len(), copies.len(), "{what}: twice: {copies:?}");
+            let after: BTreeSet<_> = copies.into_iter().map(|copy| copy.2).collect();
+            assert!(before.is_subset(&after), "{what}: a copy is gone");
+            if is_quiet {
+                world
+                    .is_true(&person, job, repairs || round == 0, &what)
+                    .await;
+            }
+            done[round % 2] += 1;
+        }
+        let truth = person.truth.lock().unwrap();
+        done[2] += truth.live.len();
+        labels.extend(truth.labels.values().cloned());
+    }
+    // Else it would be the truth about mail that stays where it is.
+    let marks = "select array[count(moved_to), count(copied_to)] from ledger";
+    let marks: Vec<i64> = sqlx::query_scalar(marks)
+        .fetch_one(&world.db.pool)
+        .await
+        .unwrap();
+    println!("runs, runs with trouble, messages: {done:?}, moved, copied after a move: {marks:?}");
+    assert!(marks[0] > 100 && marks[1] > 10, "{marks:?}");
+}
+
+impl World {
+    /// The person goes on in the old mailbox during the run, requests fail, and the engine is stopped.
+    fn trouble(
+        &self,
+        person: &Person,
+        dice: &mut Dice,
+        stop: &Arc<Mutex<Option<CancellationToken>>>,
+        is_over: &Arc<Mutex<bool>>,
+    ) {
+        let person_is_at_google = person.from == ProviderId::Gmail;
+        for _ in 0..dice.roll(4) {
+            let (person, stop, is_over) = (person.clone(), stop.clone(), is_over.clone());
+            let stops = dice.roll(3) == 0;
+            let what = [dice.roll(10), dice.roll(99), dice.roll(5), dice.roll(5)];
+            let act = move || {
+                if *is_over.lock().unwrap() {
+                    return;
+                }
+                if stops {
+                    let token = stop.lock().unwrap().take();
+                    token.inspect(CancellationToken::cancel);
+                } else {
+                    person.act(what);
+                }
+            };
+            let after = dice.roll(60);
+            if person_is_at_google && dice.roll(2) == 0 {
+                self.google.before("*", after, move |_| act());
+            } else {
+                self.graph.before("*", after, move |_| act());
+            }
+        }
+        let new = &person.new;
+        for _ in 0..dice.roll(3) {
+            let times = [1, 1, 2, 20][dice.roll(4)];
+            let (call, fault) = match dice.roll(7) {
+                0 => (format!("POST /users/{new}/messages"), Fault::ApplyThenDrop),
+                1 => (
+                    format!("POST /users/{new}/messages/*/move"),
+                    Fault::ApplyThenDrop,
+                ),
+                2 => (
+                    format!("POST /users/{new}/messages/*/move"),
+                    Fault::Status(503),
+                ),
+                3 => (format!("POST /users/{new}/messages"), Fault::Status(400)),
+                4 => ("GET /messages/*/$value".into(), Fault::Status(500)),
+                5 => ("GET /mailFolders/*/messages".into(), Fault::Status(503)),
+                _ => (format!("PATCH /users/{new}/messages/*"), Fault::Status(503)),
+            };
+            self.graph.fault(&call, times, fault);
+            match dice.roll(if person_is_at_google { 4 } else { 1 }) {
+                1 => (self.google).fault("GET /messages/*", times, Fault::Status(500)),
+                2 => (self.google).fault("GET /messages", times, Fault::Status(503)),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_microsoft_365_ends_as_the_truth_says_1() {
+    moved_mail(ProviderId::Graph, 0).await;
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_microsoft_365_ends_as_the_truth_says_2() {
+    moved_mail(ProviderId::Graph, 1).await;
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_microsoft_365_ends_as_the_truth_says_3() {
+    moved_mail(ProviderId::Graph, 2).await;
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_microsoft_365_ends_as_the_truth_says_4() {
+    moved_mail(ProviderId::Graph, 3).await;
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_gmail_ends_as_the_truth_says_1() {
+    moved_mail(ProviderId::Gmail, 0).await;
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_gmail_ends_as_the_truth_says_2() {
+    moved_mail(ProviderId::Gmail, 1).await;
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_gmail_ends_as_the_truth_says_3() {
+    moved_mail(ProviderId::Gmail, 2).await;
+}
+
+#[tokio::test]
+async fn mail_that_moves_in_gmail_ends_as_the_truth_says_4() {
+    moved_mail(ProviderId::Gmail, 3).await;
 }

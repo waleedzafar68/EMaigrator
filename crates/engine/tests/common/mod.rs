@@ -458,6 +458,7 @@ struct World {
     stores_attachments_as: Option<Change>,
     pace: std::time::Duration,
     after_writes: Vec<(usize, Act)>,
+    keeps_ids: bool,
 }
 
 type Act = Box<dyn FnOnce(&Fake) + Send>;
@@ -654,6 +655,17 @@ impl Fake {
         let held = &mut world.place(account, folder).held;
         let at = held.iter().position(|held| held.msg.n == n).unwrap();
         held.remove(at)
+    }
+
+    /// The source is one of Microsoft 365 or Gmail: a message keeps its reference in every folder.
+    pub fn keep_ids(&self) {
+        self.world().keeps_ids = true;
+    }
+
+    pub fn rename_folder(&self, account: &str, from: &str, to: &str) {
+        let place = &mut self.world();
+        let place = place.place(account, &[from]);
+        (place.path, place.native) = (FolderPath(vec![to.to_owned()]), to.to_owned());
     }
 
     /// Keeps id and key, makes the folder.
@@ -990,6 +1002,7 @@ impl MailSource for Open {
             counts: true,
             attachments: false,
             cheap_listing: true,
+            ids_survive_moves: self.fake.world().keeps_ids,
         }
     }
 
@@ -1025,9 +1038,11 @@ impl MailSource for Open {
     async fn open(&self, folder: &Folder, at: &SourceRef) -> Result<Opened, MailError> {
         let name = format!("open {} {}", folder.path, at.0);
         self.fake.call(name).await?;
-        let mut world = self.fake.world();
-        let place = world.native(&self.account, &folder.native);
-        let mut held = place.iter().flat_map(|place| &place.held);
+        let world = self.fake.world();
+        let keeps_ids = world.keeps_ids;
+        let places = world.accounts.get(&self.account).into_iter().flatten();
+        let places = places.filter(|place| keeps_ids || place.native == folder.native);
+        let mut held = places.flat_map(|place| &place.held);
         let found = held.find(|held| held.msg.n.to_string() == at.0);
         let msg = &found
             .ok_or_else(|| MailError {

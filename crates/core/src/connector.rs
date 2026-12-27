@@ -21,6 +21,8 @@ pub struct SourceCaps {
     pub attachments: bool,
     /// `false`: a listing costs too much for pre-flight. It then takes `Folder::count`.
     pub cheap_listing: bool,
+    /// A message keeps its `SourceRef` when it moves to another folder of the mailbox. Then it is one message with one copy.
+    pub ids_survive_moves: bool,
 }
 
 /// `since` is included, `before` is not. Compared with the received date in UTC.

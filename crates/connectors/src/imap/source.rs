@@ -639,6 +639,7 @@ impl MailSource for ImapSource {
             counts: true,
             attachments: true,
             cheap_listing: true,
+            ids_survive_moves: false,
         }
     }
 

@@ -679,6 +679,7 @@ impl MailSource for GraphMailbox {
             counts: true,
             attachments: true,
             cheap_listing: true,
+            ids_survive_moves: true,
         }
     }
 

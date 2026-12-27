@@ -560,6 +560,7 @@ async fn a_message_that_comes_back_gets_its_old_row() {
             at: at("9:1"),
             size: stored,
             gone: false,
+            moved: false,
         }];
         let mut numbers = Numbers::default();
         let chunk = vec![sized("9:9", listed)];
@@ -683,6 +684,7 @@ async fn numbers_go_on_across_chunks() {
         at: at("1:1"),
         size: Some(10),
         gone: false,
+        moved: false,
     }];
     let mut numbers = Numbers::default();
     numbers.take(all.into_iter().map(mail).collect(), &known);

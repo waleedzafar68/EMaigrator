@@ -140,6 +140,7 @@ impl MailSource for Mailbox {
             counts: false,
             attachments: false,
             cheap_listing: true,
+            ids_survive_moves: false,
         }
     }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare folder_rows(bigint)\nselect id, identity_key, occurrence, source_ref, message_id, size_bytes, message_date, subject, status, dest_id, attempts from ledger where folder_id = $1 order by id\n",
+  "query": "-- prepare folder_rows(bigint)\n-- The messages that the source has in the folder. `first_path`: the folder that the key is made with.\nselect l.id, l.identity_key, l.occurrence, l.source_ref, l.message_id, l.size_bytes, l.message_date, l.subject, l.status, l.dest_id, l.attempts, f.source_path as first_path\nfrom ledger l join folders f on f.id = l.folder_id\nwhere l.folder_id = $1 and l.moved_to is null or l.moved_to = $1 order by l.id\n",
   "describe": {
     "columns": [
       {
@@ -123,6 +123,17 @@
             "name": "attempts"
           }
         }
+      },
+      {
+        "ordinal": 11,
+        "name": "first_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "source_path"
+          }
+        }
       }
     ],
     "parameters": {
@@ -141,8 +152,9 @@
       true,
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "4a218fa4c63baeba3767c471b23354d1674c8beb731a889ea423740276786be3"
+  "hash": "fefa373b81fb04517b6365de6179510fb58fd9195af2f49b72f5737becf91079"
 }

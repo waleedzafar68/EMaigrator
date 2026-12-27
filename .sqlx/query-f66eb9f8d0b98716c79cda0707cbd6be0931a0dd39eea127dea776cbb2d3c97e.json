@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare rows_of(bigint, text[])\nselect identity_key, occurrence, source_ref, size_bytes, coalesce(error_code = 'engine:source-gone', false) as gone\nfrom ledger where folder_id = $1 and identity_key = any($2) order by identity_key, occurrence\n",
+  "query": "-- prepare rows_of(bigint, text[])\nselect identity_key, occurrence, source_ref, size_bytes, coalesce(error_code = 'engine:source-gone', false) as gone, moved_to is not null as moved\nfrom ledger where folder_id = $1 and identity_key = any($2) order by identity_key, occurrence\n",
   "describe": {
     "columns": [
       {
@@ -52,6 +52,12 @@
         "name": "gone",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "moved",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -65,8 +71,9 @@
       false,
       false,
       true,
+      null,
       null
     ]
   },
-  "hash": "a1771b1c69434eb3c291407b839ecb6b8e1bedade8327051d56718dd658d044b"
+  "hash": "f66eb9f8d0b98716c79cda0707cbd6be0931a0dd39eea127dea776cbb2d3c97e"
 }

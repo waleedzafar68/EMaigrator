@@ -211,6 +211,12 @@ impl Mailbox {
         folder.map(|f| name.clone_into(&mut f.name)).is_some()
     }
 
+    pub fn rename_at(&mut self, path: &[&str], name: &str) -> bool {
+        let id = self.find(path).map(|f| f.id.clone());
+        let folder = self.folders.iter_mut().find(|f| Some(&f.id) == id.as_ref());
+        folder.map(|f| name.clone_into(&mut f.name)).is_some()
+    }
+
     /// Every path but the root, hidden folders too.
     pub fn paths(&self) -> Vec<Vec<String>> {
         let mut paths = Vec::new();

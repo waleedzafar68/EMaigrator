@@ -10,8 +10,8 @@ use emaigrator_core::{
 use futures_util::{StreamExt, TryStreamExt};
 use time::OffsetDateTime;
 
-use super::mailbox::{Entries, Unit, entries, lock, may_hold_moved, wanted};
-use crate::ledger::{self, FolderRow};
+use super::mailbox::{CHUNK, Entries, Unit, entries, lock, may_hold_moved, wanted};
+use crate::ledger::{FolderRow, OpenRow, open_row};
 
 type R<T> = Result<T, MailError>;
 
@@ -19,6 +19,7 @@ type R<T> = Result<T, MailError>;
 struct Lost {
     key: MigrationKey,
     id: Option<DestId>,
+    at: SourceRef,
     is_live: bool,
 }
 
@@ -75,11 +76,16 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
     let mut source: HashMap<_, _> = source.map(|f| (f.path.clone(), f)).collect();
 
     let mut tree = None;
-    let mut incomplete = Vec::new();
+    let (mut incomplete, mut counted) = (Vec::new(), Vec::new());
+    let mut moved = HashSet::new();
     for row in unit.folders().await? {
         let now = source.remove(&row.source);
         // The source refused a folder with an error, so nobody can count it.
-        if row.verified_run == Some(hold.run_no()) || row.error.is_some() {
+        if row.error.is_some() {
+            continue;
+        }
+        if row.verified_run == Some(hold.run_no()) {
+            counted.extend(now.map(|folder| (row.id, folder)));
             continue;
         }
         lock(&hold.progress).folder = Some(row.source.clone());
@@ -97,7 +103,7 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
             live => live?,
         };
         let vanished = live.is_none();
-        let mut checked = compare(unit, &row, since, &live.unwrap_or_default()).await?;
+        let mut checked = compare(unit, &row, since, &live.unwrap_or_default(), &mut moved).await?;
         checked.has_new |= vanished;
         if !checked.lost.is_empty() {
             let mut dest = dests.get(&row.id);
@@ -127,23 +133,11 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
     }
 
     // What is left has no row: a folder that came after the listing.
-    for folder in source.into_values().filter(|f| f.count != Some(0)) {
-        let has_mail = match hold.call(|| live_refs(unit, &folder)).await {
-            // Nobody knows, and the next run will say why.
-            Err(error) if error.class == ErrorClass::Rejected => true,
-            // Its mail may be under another name now.
-            live => live?.is_none_or(|live| !live.is_empty()),
-        };
-        if has_mail {
-            let mut tx = hold.fenced().await?;
-            note_source_changed(unit, &mut tx).await?;
-            hold.db(tx.commit()).await?;
-        }
-    }
-
+    note_new_folders(unit, source.into_values(), &mut moved).await?;
     if incomplete.is_empty() {
         return Ok(());
     }
+    find_live(unit, &mut incomplete, counted, moved).await?;
     // The user may have moved the rest. After every other read, so that a message moved during the
     // check is found too. Opened again, because a connector keeps the folders that it has read.
     let connectors = &hold.engine.connectors;
@@ -177,6 +171,58 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
         if checked.lost.is_empty() || (all_read && own.is_none()) {
             save(unit, checked).await?;
         }
+    }
+    Ok(())
+}
+
+/// The source has something new when one of these folders holds mail that this run did not list.
+async fn note_new_folders(
+    unit: &Unit<'_>,
+    folders: impl Iterator<Item = Folder>,
+    moved: &mut HashSet<SourceRef>,
+) -> R<()> {
+    let hold = unit.hold;
+    for folder in folders.filter(|f| f.count != Some(0)) {
+        let has_mail = match hold.call(|| live_refs(unit, &folder)).await {
+            // Nobody knows, and the next run will say why.
+            Err(error) if error.class == ErrorClass::Rejected => true,
+            // Its mail may be under another name now.
+            live => match live? {
+                None => true,
+                Some(live) => has_new(unit, &live.iter().collect::<Vec<_>>(), moved).await?,
+            },
+        };
+        if has_mail {
+            let mut tx = hold.fenced().await?;
+            note_source_changed(unit, &mut tx).await?;
+            hold.db(tx.commit()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A message that is gone from its folder is still missing when the source has it in another one. `moved`: what the folders
+/// of this claim showed. `counted`: the folders of an earlier claim, which are read again only when they can say more.
+async fn find_live(
+    unit: &Unit<'_>,
+    incomplete: &mut [Checked],
+    counted: Vec<(i64, Folder)>,
+    mut moved: HashSet<SourceRef>,
+) -> R<()> {
+    let may_be_there = |row: &Lost| !row.is_live && !moved.contains(&row.at);
+    let ids_survive = unit.from.caps().ids_survive_moves;
+    if ids_survive && incomplete.iter().any(|it| it.lost.iter().any(may_be_there)) {
+        for (id, folder) in counted {
+            match unit.hold.call(|| live_refs(unit, &folder)).await {
+                Err(error) if error.class == ErrorClass::Rejected => {
+                    unit.leave_out(id, &error.code).await?;
+                }
+                live => moved.extend(live?.unwrap_or_default()),
+            }
+        }
+    }
+    for row in incomplete.iter_mut().flat_map(|it| &mut it.lost) {
+        row.is_live |= moved.contains(&row.at);
     }
     Ok(())
 }
@@ -232,12 +278,31 @@ async fn live_refs(unit: &Unit<'_>, folder: &Folder) -> R<Option<HashSet<SourceR
     Ok(Some(live))
 }
 
+/// Whether one of these references is new. `moved` gets the others: this run listed them in another folder.
+async fn has_new(unit: &Unit<'_>, refs: &[&SourceRef], moved: &mut HashSet<SourceRef>) -> R<bool> {
+    let hold = unit.hold;
+    if !unit.from.caps().ids_survive_moves {
+        return Ok(!refs.is_empty());
+    }
+    let mut known = HashSet::new();
+    for refs in refs.chunks(CHUNK) {
+        let refs: Vec<_> = refs.iter().map(|at| &*at.0).collect();
+        let rows =
+            sqlx::query_file_scalar!("src/sql/moved_refs.sql", hold.mailbox, &refs as &[&str]);
+        known.extend(hold.db(rows.fetch_all(hold.pool())).await?);
+    }
+    let has_new = known.len() < refs.len();
+    moved.extend(known.into_iter().map(SourceRef));
+    Ok(has_new)
+}
+
 /// The rows of the folder against what the source holds. Every copy counts as lost until it is found.
 async fn compare(
     unit: &Unit<'_>,
     folder: &FolderRow,
     since: OffsetDateTime,
     live: &HashSet<SourceRef>,
+    moved: &mut HashSet<SourceRef>,
 ) -> R<Checked> {
     let hold = unit.hold;
     let (mut known, mut lost) = (HashSet::new(), Vec::new());
@@ -249,27 +314,28 @@ async fn compare(
             if !is_migrated && row.status != "Failed" {
                 continue;
             }
-            let at = live.get(&SourceRef(row.source_ref));
-            known.extend(at);
+            let id = row.dest_id.map(DestId);
+            let OpenRow { key, at, .. } = open_row!(row);
+            let is_live = live.get(&at).map(|at| known.insert(at)).is_some();
             if is_migrated {
-                let identity = IdentityKey::stored(row.identity_key);
-                let occurrence = ledger::occurrence(row.occurrence)?;
                 lost.push(Lost {
-                    key: MigrationKey::new(&identity, &folder.source, occurrence),
-                    id: row.dest_id.map(DestId),
-                    is_live: at.is_some(),
+                    key,
+                    id,
+                    at,
+                    is_live,
                 });
             }
         }
         Ok::<_, sqlx::Error>(())
     };
     hold.db(read).await?;
+    // By reference: equal totals would hide one that came and one that went.
+    let new: Vec<_> = live.iter().filter(|at| !known.contains(at)).collect();
     Ok(Checked {
         folder: folder.id,
         since,
         source_count: live.len(),
-        // By reference: equal totals would hide one that came and one that went.
-        has_new: known.len() < live.len(),
+        has_new: has_new(unit, &new, moved).await?,
         migrated: lost.len(),
         lost,
         refused: None,

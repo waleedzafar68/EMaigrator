@@ -13,6 +13,9 @@
 //! messages with one Message-ID are paired by the same second and the same files. An entry with the second of a
 //! message for another folder, for which the ledger knows no copy of a tool, is the copy of that message.
 //!
+//! A message that moved at a source that keeps its id is one of the folder where it is now, with the key of its first
+//! folder (`ledger::moved_here`). Its copy is looked for in every folder, and stays where it is.
+//!
 //! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
 //!
 //! A message is missing, and counts as copied:
@@ -40,8 +43,8 @@
 //!   reconcile, or was moved there while `note_copies` ran, or before the turn of its folder, when the other message
 //!   is possible: the same Message-ID in another folder can be another message of the source. The copy of another tool
 //!   is also lost when its repair failed after we wrote the row once, and the user moved it.
-//! - Its folder was renamed at the source. A retention rule moved its copy to the online archive. The user moved it
-//!   to Drafts.
+//! - It moved at a source that gives it a new id then (IMAP), or its folder was renamed there. A retention rule moved
+//!   its copy to the online archive. The user moved it to Drafts.
 //! - A tool stored the time of the Date field, and the other message came in just that second. When that one goes to
 //!   another folder, only if the ledger does not hold a copy there that a tool made: it has another name, there are
 //!   several, or we wrote or tried to write it.
@@ -90,7 +93,6 @@ type R<T> = Result<T, MailError>;
 /// A message whose copy the destination should have, or gets now.
 struct Row {
     message: OpenRow,
-    key: MigrationKey,
     /// Migrated by this run or an earlier one.
     done: bool,
     /// The id of its copy, as the last run knew it.
@@ -105,7 +107,7 @@ impl Row {
 
     /// The row had a copy, and none with its key is in its folder. `keys`: those that are there.
     fn lost(&self, keys: &HashSet<MigrationKey>) -> bool {
-        self.copy.is_some() && !keys.contains(&self.key)
+        self.copy.is_some() && !keys.contains(&self.message.key)
     }
 }
 
@@ -312,10 +314,8 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
             if is_draft {
                 foreign.extend(copy.take());
             }
-            let message = open_row!(row);
             here.push(Row {
-                key: MigrationKey::new(&message.identity, &folder.source, message.occurrence),
-                message,
+                message: open_row!(row),
                 done,
                 copy,
             });
@@ -494,7 +494,7 @@ impl<'a> Found<'a> {
         let others: HashMap<_, _> = others.map(|entry| (&entry.id, entry)).collect();
         for (row, place) in self.rows.here.iter().zip(&mut self.places) {
             let held = row.copy.as_ref();
-            let entry = match keys.get(&Some(row.key)) {
+            let entry = match keys.get(&Some(row.message.key)) {
                 // The user can have made a second one.
                 Some(ours) => ours
                     .iter()
@@ -588,9 +588,9 @@ impl<'a> Found<'a> {
         for (row, place) in self.rows.here.iter().zip(&mut self.places) {
             if place.is_none() && which(row) {
                 let held = row.copy.as_ref().filter(|&id| !self.taken.contains(id));
-                let ours = find_moved(unit, row.key, None).await?;
+                let ours = find_moved(unit, row.message.key, None).await?;
                 let (is_ours, there) = match ours {
-                    None => (false, find_moved(unit, row.key, held).await?),
+                    None => (false, find_moved(unit, row.message.key, held).await?),
                     ours => (true, ours),
                 };
                 if let Some((folder, id)) = there {
@@ -1499,9 +1499,11 @@ mod tests {
 
     /// Two messages of the same size are equal when their second is.
     fn message(n: u32, second: i64, size: u64) -> OpenRow {
+        let identity = IdentityKey::from_message_id(SAME).unwrap();
         OpenRow {
             id: n.into(),
-            identity: IdentityKey::from_message_id(SAME).unwrap(),
+            key: MigrationKey::new(&identity, &FolderPath(vec!["Inbox".into()]), n),
+            identity,
             occurrence: n,
             at: SourceRef(n.to_string()),
             message_id: Some(SAME.into()),
@@ -1777,7 +1779,6 @@ mod tests {
                 ..message(1, 1, 1)
             };
             let row = Row {
-                key: MigrationKey::new(&message.identity, &FolderPath(vec!["Inbox".into()]), 1),
                 message,
                 done: false,
                 copy: None,
@@ -1839,9 +1840,8 @@ mod tests {
             has_copy,
             is_other: false,
         });
-        let key = MigrationKey::new(&first.identity, &FolderPath(vec!["Inbox".into()]), 1);
         let ours = DestEntry {
-            key: Some(key),
+            key: Some(first.key),
             ..entry(0, 1)
         };
         let entries = [ours, entry(1, 1)];

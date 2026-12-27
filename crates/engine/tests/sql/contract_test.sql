@@ -107,6 +107,23 @@ select pg_temp.ok((select status = 'Pending' from ledger where id = :l2), 'faile
 execute seed(:'d_mailbox_id', :fid, 3, '{mid:2}', '{1}', '{9:7}', '{<2>}', '{20}', '{now}', '{null}');
 select pg_temp.ok((select status = 'Pending' and run_no = 3 from ledger where id = :l3), 'a vanished message that comes back is copied');
 
+-- a message that moved, at a source that keeps its id: 9:1 is copied, 9:2 was never written
+begin; insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["New"]', 'New', '["New"]') returning id as nid \gset
+execute moved_here(:'d_mailbox_id', :nid, 4, '{9:1,9:2}', '{mid:other,mid:1}');
+select pg_temp.ok(:ROW_COUNT = 0 and (select moved_to is null from ledger where id = :l1), 'an id with another identity is another message');
+execute moved_here(:'d_mailbox_id', :nid, 4, '{9:1,9:2}', '{mid:1,mid:1}') \gset v_
+select pg_temp.ok(:'v_source_ref' = '9:1' and :'v_is_elsewhere' and (select folder_id = :fid and moved_to = :nid and status = 'Migrated' and run_no = 1 from ledger where id = :l1), 'a copied message keeps its row and its copy');
+select pg_temp.ok((select status = 'Skipped' and error_code = 'engine:source-gone' and moved_to is null from ledger where id = :l2), 'one that nobody wrote is gone from its first folder, and new in the other one');
+execute moved_refs(:'d_mailbox_id', '{9:1,9:2,9:8}') \gset v_
+select pg_temp.ok(:'v_source_ref' = '9:1', 'the check knows what this run listed in another folder');
+execute reopen_row(:l1, 4); execute begin_write(:l1);
+select pg_temp.ok((select copied_to = :nid from ledger where id = :l1), 'the new copy goes where the message is now');
+execute moved_here(:'d_mailbox_id', :fid, 5, '{9:1}', '{mid:1}') \gset v_
+select pg_temp.ok(not :'v_is_elsewhere' and (select moved_to is null and copied_to = :nid from ledger where id = :l1), 'a message that comes back has no mark');
+update folders set role = 'drafts' where id = :fid;
+execute moved_here(:'d_mailbox_id', :nid, 6, '{9:1}', '{mid:1}');
+select pg_temp.ok(:ROW_COUNT = 0 and (select moved_to is null from ledger where id = :l1), 'a draft that was sent is another message'); rollback;
+
 -- numbers of equal messages (CONTRACTS section 3): 9:4 and 9:5 are copied, 9:4 leaves the source, 9:6 is new
 insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["Twins"]', 'Twins', '["Twins"]');
 select id as tid from folders where native = 'Twins' \gset

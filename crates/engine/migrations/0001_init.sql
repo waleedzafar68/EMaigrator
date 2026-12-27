@@ -159,7 +159,9 @@ create table folder_fixes (                            -- what the user approved
 create table ledger (
     id           bigint generated always as identity primary key,
     mailbox_id   uuid   not null references mailboxes on delete cascade,
-    folder_id    bigint not null references folders on delete cascade,
+    folder_id    bigint not null references folders on delete cascade, -- the first folder: the key on the copy is made with it
+    moved_to     bigint references folders,            -- the folder in which the source has the message now, when it is not folder_id
+    copied_to    bigint references folders,            -- the folder with which the copy was written, when it is not folder_id
     identity_key text   not null check (octet_length(identity_key) <= 520),
     occurrence   int    not null default 1 check (occurrence >= 1),
     source_ref   text   not null check (octet_length(source_ref) <= 1024),
@@ -178,6 +180,9 @@ create table ledger (
 create index ledger_open   on ledger (mailbox_id, id) where status in ('Pending','Writing');
 create index ledger_failed on ledger (mailbox_id, id) where status = 'Failed';
 create index ledger_page   on ledger (mailbox_id, id);
+create index ledger_source on ledger (mailbox_id, source_ref);
+create index ledger_moved  on ledger (moved_to) where moved_to is not null;
+create index ledger_copied on ledger (copied_to) where copied_to is not null;   -- for the cascade from folders
 
 create table work (
     id           uuid primary key,

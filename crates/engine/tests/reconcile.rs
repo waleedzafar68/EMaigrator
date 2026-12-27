@@ -3310,6 +3310,8 @@ struct Random<'a> {
     copies: usize,
     /// Something goes wrong in each run.
     faults: bool,
+    /// The source keeps the reference of a message that moves, and the user moves some.
+    moves: bool,
     /// Our copies that the user took files out of.
     cut: HashSet<String>,
     /// Rows, and those of them that failed, over all runs.
@@ -3427,6 +3429,8 @@ impl Random<'_> {
             5 => format!("list_entries {to}"),
             6 => format!("open {from} {n}"),
             7 => format!("list_messages {from}"),
+            // A limit of the module comment: one of two with one second is not readable.
+            8 if self.moves && !self.is_alone_or_away(n) => return,
             8 => format!("list_messages {from} {n}"),
             _ => return self.fake.stop_adding_after(self.dice.roll(3)),
         };
@@ -3499,12 +3503,18 @@ impl Random<'_> {
             if !self.cut.contains(id) {
                 assert_eq!(copy.bytes.len(), files_of(msg).len(), "{what}: {n}");
             }
-            // The row had a copy, and it is still there.
+            // The row had a copy, and it is still there. When the message moved, an equal one that came to its folder
+            // can have it: then each lies in the right folder.
             let had = held
                 .get(n)
                 .map(|(_, _, id)| id)
                 .filter(|id| before.contains_key(*id));
-            assert!(had.is_none_or(|had| had == id), "{what}: {n}");
+            let is_equal = |n| content(&self.known[n]) == content(msg);
+            let has_equal = |had: &String| rows.iter().any(|(n, row)| row.2 == *had && is_equal(n));
+            assert!(
+                had.is_none_or(|had| had == id || self.moves && has_equal(had)),
+                "{what}: {n}"
+            );
         }
         let writes = after.keys().filter(|id| !before.contains_key(*id)).count();
         let new = after
@@ -3574,6 +3584,10 @@ impl Random<'_> {
             .map(|row| &row.2)
             .collect();
         for _ in 0..self.dice.roll(9) {
+            if self.moves && self.dice.roll(3) == 0 {
+                self.move_one(&rows);
+                continue;
+            }
             if self.dice.roll(3) == 0 {
                 if self.arrives {
                     self.arrive();
@@ -3615,17 +3629,38 @@ impl Random<'_> {
         }
     }
 
+    /// The user moves a message at the source. Its copy stays where it is. One of several different ones with one
+    /// Message-ID only when the ledger knows its copy: else it is a limit, as in `leave`.
+    fn move_one(&mut self, rows: &BTreeMap<u32, Ended>) {
+        let (at, to) = (self.dice.roll(12), self.dice.roll(PLACES.len()));
+        let Some((&n, (from, msg))) = self.source.iter().nth(at) else {
+            return;
+        };
+        let is_known = rows.get(&n).is_some_and(|row| row.0 == "Migrated");
+        if *from != to && (is_known || self.is_alone(msg)) {
+            self.fake
+                .move_to(OLD, &[PLACES[*from].0], n, &[PLACES[to].0]);
+            self.source.entry(n).and_modify(|it| it.0 = to);
+        }
+    }
+
+    fn is_alone_or_away(&self, n: usize) -> bool {
+        let found = u32::try_from(n).ok().and_then(|n| self.source.get(&n));
+        found.is_none_or(|(_, msg)| self.is_alone(msg))
+    }
+
+    /// No different message has its Message-ID.
+    fn is_alone(&self, msg: &Msg) -> bool {
+        let mut known = self.known.values();
+        let is_equal = |other| content(other) == content(msg);
+        msg.message_id.is_none()
+            || known.all(|other| other.message_id != msg.message_id || is_equal(other))
+    }
+
     /// A message leaves the source. Not one of several different ones with one Message-ID: its copy stays, and
     /// one message and one entry are a match.
     fn leave(&mut self) {
-        let alone = |msg: &Msg| {
-            let mut twins = self
-                .known
-                .values()
-                .filter(|other| other.message_id == msg.message_id);
-            msg.message_id.is_none() || twins.all(|other| content(other) == content(msg))
-        };
-        let found = self.source.iter().find(|(_, (_, msg))| alone(msg));
+        let found = self.source.iter().find(|(_, (_, msg))| self.is_alone(msg));
         if let Some((&n, &(folder, _))) = found {
             self.source.remove(&n);
             self.fake.remove(OLD, &[PLACES[folder].0], n);
@@ -3644,11 +3679,14 @@ fn files_of(msg: &Msg) -> Vec<Vec<u8>> {
 const SEEDS: u64 = 150;
 
 /// `ours`: the first copy was made by this job, else by another tool that finished only a part.
-async fn random_mailboxes(ours: bool, faults: bool) {
+async fn random_mailboxes(ours: bool, faults: bool, moves: bool) {
     let db = db().await;
     let mut ended = [0, 0];
     for seed in 0..SEEDS {
         let fake = Fake::new();
+        if moves {
+            fake.keep_ids();
+        }
         let job = if ours {
             approved(&db, &[A]).await
         } else {
@@ -3665,6 +3703,7 @@ async fn random_mailboxes(ours: bool, faults: bool) {
             arrives: seed % 2 == 0,
             copies: if seed % 4 < 2 { 1 } else { 4 },
             faults,
+            moves,
             cut: HashSet::new(),
             ended: [0, 0],
         };
@@ -3696,22 +3735,42 @@ async fn random_mailboxes(ours: bool, faults: bool) {
 
 #[tokio::test]
 async fn random_mailboxes_of_our_own_end_as_the_model_says() {
-    random_mailboxes(true, false).await;
+    random_mailboxes(true, false, false).await;
 }
 
 #[tokio::test]
 async fn random_mailboxes_of_our_own_end_so_after_faults_too() {
-    random_mailboxes(true, true).await;
+    random_mailboxes(true, true, false).await;
 }
 
 #[tokio::test]
 async fn random_mailboxes_of_another_tool_end_as_the_model_says() {
-    random_mailboxes(false, false).await;
+    random_mailboxes(false, false, false).await;
 }
 
 #[tokio::test]
 async fn random_mailboxes_of_another_tool_end_so_after_faults_too() {
-    random_mailboxes(false, true).await;
+    random_mailboxes(false, true, false).await;
+}
+
+#[tokio::test]
+async fn random_mailboxes_of_our_own_in_which_mail_moves_end_so_too() {
+    random_mailboxes(true, false, true).await;
+}
+
+#[tokio::test]
+async fn random_mailboxes_of_our_own_in_which_mail_moves_end_so_after_faults_too() {
+    random_mailboxes(true, true, true).await;
+}
+
+#[tokio::test]
+async fn random_mailboxes_of_another_tool_in_which_mail_moves_end_so_too() {
+    random_mailboxes(false, false, true).await;
+}
+
+#[tokio::test]
+async fn random_mailboxes_of_another_tool_in_which_mail_moves_end_so_after_faults_too() {
+    random_mailboxes(false, true, true).await;
 }
 
 // ---------- messages with one Message-ID, against the truth ----------

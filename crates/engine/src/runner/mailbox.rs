@@ -839,11 +839,16 @@ impl Unit<'_> {
         &self,
         id: i64,
         numbers: &mut Numbers,
-        chunk: Vec<NewRow>,
-        unreadable: Vec<(SourceRef, ErrorCode)>,
+        mut chunk: Vec<NewRow>,
+        mut unreadable: Vec<(SourceRef, ErrorCode)>,
     ) -> R<()> {
         let (hold, run) = (self.hold, self.hold.run_no());
         let mut tx = hold.fenced().await?;
+        if self.from.caps().ids_survive_moves {
+            let moved =
+                ledger::moved_here(&mut tx, hold.mailbox, id, run, &mut chunk, &mut unreadable);
+            hold.db(moved).await?;
+        }
         let seeded = ledger::seed_chunk(&mut tx, hold.mailbox, id, run, numbers, chunk);
         hold.db(seeded).await?;
         for (at, code) in &unreadable {
@@ -951,10 +956,9 @@ impl Unit<'_> {
         let hold = self.hold;
         let (mut found, mut missing) = (Vec::new(), Vec::new());
         for row in rows {
-            let key = MigrationKey::new(&row.identity, &route.source.path, row.occurrence);
-            let there = match here.keys.get(&key) {
+            let there = match here.keys.get(&row.key) {
                 Some(there) => Some(there.clone()),
-                None => find_moved(self, key, None).await?.map(|(_, id)| id),
+                None => find_moved(self, row.key, None).await?.map(|(_, id)| id),
             };
             if let Some(there) = there {
                 found.push((row.id, there));
@@ -1174,7 +1178,7 @@ async fn try_row(
         let request = WriteRequest {
             meta: &meta,
             raw: message.raw.clone(),
-            key: MigrationKey::new(&row.identity, &route.source.path, row.occurrence),
+            key: row.key,
             attempt,
         };
         let journal = Journal { hold, row: row.id };
