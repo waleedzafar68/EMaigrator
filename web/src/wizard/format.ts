@@ -41,14 +41,24 @@ export const nameOf = ({ isBatch, mailboxCount, connections: { from } }: Migrati
 
 export const doneOf = ({ migrated, skipped, failed }: Counts) => migrated + skipped + failed;
 
-/** A copy goes by its messages, a check and repair by its folders. 100 percent: nothing is open any more. */
-export function howFar({ status, progress }: Migration) {
+/**
+ * A copy goes by its messages, a check and repair by its folders. 100 percent: nothing is open any more. `share`: the percentage in
+ * words, or null when there is none to show. The server counts a mailbox when its copy starts, so the total of a batch grows.
+ */
+export function howFar({ status, isBatch, progress }: Migration): { percent: number; share: string | null; text: string } | null {
   if (!progress || isOpen({ status }) || status === "PreFlight") return null; // nothing has begun
-  const { reconcile, total: messages } = progress;
+  const { reconcile, total: messages, failed } = progress;
   const [done, total, thing] = reconcile ? [reconcile.foldersDone, reconcile.folderTotal, "folder"] : [doneOf(progress), messages, "message"];
-  if (total === 0 && isLive({ status })) return { percent: 0, text: `Counting the ${thing}s` };
-  const percent = total === 0 ? (status === "Completed" ? 100 : 0) : Math.floor((done * 100) / total);
-  return { percent: Math.min(percent, isLive({ status }) ? 99 : 100), text: `${done.toLocaleString()} of ${count(total, thing)}` };
+  if (total === 0 && isLive({ status })) return { percent: 0, share: null, text: status === "Paused" ? "Not counted yet" : `Counting the ${thing}s` };
+  const all = total === 0 ? (status === "Completed" ? 100 : 0) : Math.floor((done * 100) / total);
+  const percent = Math.min(all, isLive({ status }) ? 99 : 100);
+  const many = `${done.toLocaleString()} of ${count(total, thing)}`;
+  return {
+    percent,
+    share: status === "Partial" ? null : `${percent}%${isBatch && total && status !== "Completed" ? ` of the ${thing}s counted so far` : ""}`,
+    text: failed ? (reconcile ? `${many} checked, ${count(failed, "message")} failed` : `${many} tried, ${failed.toLocaleString()} failed`)
+      : status === "Partial" ? "Some mail may be missing" : many,
+  };
 }
 
 /** "About 3 minutes left", "About 2 h 5 min left". `null` when nobody can know it. */

@@ -22,10 +22,13 @@ interface Shown { status: Status; mode?: MigrationMode; cancelling?: boolean }
 export const statusText = ({ status, mode, cancelling }: Shown) =>
   cancelling ? "Cancelling" : status === "Running" && mode === "reconcile" ? "Checking" : MAP[status].text;
 
-export const statusBar = (status: Status) => MAP[status].bar;
+/** The look of what it is, or of what it will be. */
+const lookOf = ({ status, cancelling }: Shown) => MAP[cancelling ? "Cancelled" : status];
+
+export const statusBar = (shown: Shown) => lookOf(shown).bar;
 
 export function StatusChip(shown: Shown) {
-  const { Icon, cls } = MAP[shown.status];
+  const { Icon, cls } = lookOf(shown);
   return (
     <span className={`inline-flex items-center gap-1.5 text-sm whitespace-nowrap ${cls}`}>
       <Icon size={14} aria-hidden />

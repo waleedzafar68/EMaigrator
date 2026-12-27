@@ -118,7 +118,7 @@ describe("StepScope", () => {
     watch.observe(document.body, { childList: true, subtree: true });
     await userEvent.click(screen.getByRole("button", { name: "Start check and repair" }));
     await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Checking and repairing your mail"));
-    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveFocus());
     watch.disconnect();
     document.removeEventListener("focusin", note);
     expect(page.step()).toBe("run");

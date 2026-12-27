@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import type { Explained } from "../api/types";
 
 export interface ErrorAlertProps {
-  message: string;
+  message: ReactNode;
   /** What is wrong with each field that the page does not mark itself, by its name in the request. */
   fields?: Record<string, string[]>;
   technicalDetail?: string | null;

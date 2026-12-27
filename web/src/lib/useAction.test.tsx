@@ -25,13 +25,16 @@ describe("useAction", () => {
     expect(work).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the error until the next try or clear()", async () => {
+  it("keeps the error until the next try, or until the server is reached again", async () => {
     const refused = new ApiError(409, "This job is Completed.");
     const { result } = renderHook(() => useAction());
-    await act(() => result.current.run(() => Promise.reject(refused)));
-    expect(result.current).toMatchObject({ busy: false, error: refused });
-    act(() => result.current.clear());
+    await act(() => result.current.run(() => Promise.reject(new ApiError(0, "The server cannot be reached."))));
+    act(() => result.current.reached());
     expect(result.current.error).toBeNull();
+
+    await act(() => result.current.run(() => Promise.reject(refused)));
+    act(() => result.current.reached());
+    expect(result.current).toMatchObject({ busy: false, error: refused });
 
     await act(() => result.current.run(() => Promise.reject(refused)));
     await act(() => result.current.run(() => Promise.resolve()));

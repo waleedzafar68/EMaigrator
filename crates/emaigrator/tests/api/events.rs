@@ -802,6 +802,34 @@ async fn many_changed_mailboxes_are_one_event() {
     assert_eq!(of_mailbox(&event), (ids[20], [2, 10]));
 }
 
+/// A page that took the answer to the first press would else stay on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_opposite_presses_between_two_looks_are_told() {
+    let app = TestApp::start().await;
+    let client = app.admin().await;
+    let (job, a, _) = app.two(&client).await;
+    let mut stream = app.stream(&client, &only(job)).await;
+    stream.data("snapshot").await;
+    let turn = |status: &str| {
+        format!("update jobs set status = '{status}', version = version + 1 where id = '{job}';")
+    };
+    app.change(&(turn("Paused") + &turn("Running") + RING))
+        .await;
+    let event = stream.data("status").await;
+    assert_eq!(event, json!({ "migrationId": job, "status": "Running" }));
+    // A copy that only goes on sends no more events than its counts.
+    for migrated in [6, 7, 8] {
+        app.change(&(copied(a, migrated) + RING)).await;
+        let event = stream.data("progress").await;
+        assert_eq!(of_mailbox(&event), (a, [migrated.into(), 10]));
+    }
+    app.change(&(turn("Paused") + RING)).await;
+    assert_eq!(stream.data("status").await["status"], "Paused");
+    app.change(&(turn("Running") + &turn("Paused") + RING))
+        .await;
+    assert_eq!(stream.data("status").await["status"], "Paused");
+}
+
 /// Mail that was under way at the pause still arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_counts_of_a_paused_job_go_on() {

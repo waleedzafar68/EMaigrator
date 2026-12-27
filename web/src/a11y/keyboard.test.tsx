@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -35,7 +35,7 @@ describe("the run page by keyboard and by ear", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
   const { id } = aMigration();
-  const SURE = "Really cancel? Copied mail stays.";
+  const QUESTION = "Cancel this run? Mail already copied stays. The rest is not copied.";
 
   async function openRun(job: Partial<Migration> = {}) {
     const [stream] = [fakeEventSource()];
@@ -75,7 +75,7 @@ describe("the run page by keyboard and by ear", () => {
     page.progress({ total: 1000, migrated: 399 });
     expect(await heard()).toEqual([]);
     act(() => page.stream.fail(FakeEventSource.CONNECTING));
-    expect(await heard()).toEqual(["Connection lost. Showing the last known numbers."]);
+    expect(await heard()).toEqual(["This page lost its connection to EMaigrator and is trying again. The numbers may be out of date."]);
     act(() => page.stream.fail(FakeEventSource.CONNECTING));
     expect(await heard()).toEqual([]);
     page.snapshot();
@@ -91,7 +91,8 @@ describe("the run page by keyboard and by ear", () => {
     await openRun();
     const bar = screen.getByRole("progressbar", { name: "Progress" });
     expect(bar).toHaveAttribute("aria-valuenow", "25");
-    expect(bar).toHaveAttribute("aria-valuetext", "5 of 20 messages, 25 percent");
+    expect(bar).toHaveAttribute("aria-valuetext", "5 of 20 messages, 25%");
+    expect(bar).toHaveClass("border", "border-input"); // its end can be seen, see tokens.test.ts
   });
 
   it("keeps the focus on the one button for pause and resume", async () => {
@@ -116,44 +117,63 @@ describe("the run page by keyboard and by ear", () => {
     expect(heading()).toHaveTextContent("Copy complete");
     page.unmount();
 
-    const other = await openRun();
-    const table = screen.getByRole("region", { name: "Mailboxes" });
-    button("Pause").focus();
-    table.focus();
-    other.status("Completed");
-    expect(table).toHaveFocus();
+    for (const elsewhere of [() => screen.getByRole("region", { name: "Mailboxes" }), () => screen.getByRole("link", { name: "New migration" })]) {
+      const other = await openRun();
+      button("Pause").focus();
+      elsewhere().focus();
+      other.status("Completed");
+      expect(elsewhere()).toHaveFocus();
+      other.unmount();
+    }
   });
 
-  it.each(["Enter", "Space"])("cancels in two steps with %s, and says so", async (key) => {
+  it("moves the focus to the heading when a new run takes the link to the results away", async () => {
+    const page = await openRun({ status: "Completed" });
+    screen.getByRole("link", { name: "See the results" }).focus();
+    page.status("Running");
+    expect(heading()).toHaveFocus();
+  });
+
+  it.each(["Enter", "Space"])("asks before it cancels with %s, and a second press cancels nothing", async (key) => {
     const page = await openRun();
-    const cancel = button("Cancel");
-    cancel.focus();
+    button("Cancel").focus();
     await userEvent.keyboard(`[${key}]`);
-    expect(cancel).toHaveTextContent(SURE);
-    expect(screen.getByRole("status")).toHaveTextContent(SURE);
+    expect(button("Go back")).toHaveFocus();
+    expect(button("Go back")).toHaveAccessibleDescription(QUESTION);
+    await userEvent.keyboard(`[${key}]`);
+    expect(button("Cancel")).toHaveFocus();
+
+    await userEvent.keyboard(`[${key}]{Escape}`);
+    expect(button("Cancel")).toHaveFocus();
+    await userEvent.keyboard(`[${key}]`);
+    await userEvent.tab({ shift: true });
+    expect(button("Yes, cancel")).toHaveFocus(); // to look around takes nothing back
     await userEvent.keyboard("{Escape}");
-    expect(cancel).toHaveTextContent(/^Cancel$/);
-    expect(screen.getByRole("status")).not.toHaveTextContent(SURE);
-    expect(cancel).toHaveFocus();
+    expect(button("Cancel")).toHaveFocus();
+    expect(page.sent()).toEqual([]);
 
     await userEvent.keyboard(`[${key}]`);
-    await userEvent.tab();
-    expect(cancel).toHaveTextContent(/^Cancel$/);
-
-    cancel.focus();
-    await userEvent.keyboard(`[${key}][${key}]`);
+    await userEvent.tab({ shift: true });
+    await userEvent.keyboard(`[${key}]`);
     expect(page.sent().map(([call]) => call)).toEqual(["POST /cancel"]);
     await waitFor(() => expect(heading()).toHaveFocus());
-    expect(screen.getByRole("status")).toHaveTextContent("Cancelling. Mail in progress ends first.");
+    expect(screen.getByRole("status")).toHaveTextContent("Messages being copied now are finished first. Then the run stops.");
   });
 
-  it("takes the first press back also where a click gives no focus", async () => {
+  it("keeps the focus in the question when the rest of a double click lands on its text", async () => {
     await openRun();
-    const cancel = button("Cancel");
-    act(() => cancel.click());
-    expect(cancel).toHaveFocus();
-    await userEvent.keyboard("{Escape}");
-    expect(cancel).toHaveTextContent(/^Cancel$/);
+    await userEvent.click(button("Cancel"));
+    expect(fireEvent.mouseDown(screen.getByText(QUESTION), { detail: 2 })).toBe(false);
+    expect(fireEvent.mouseDown(screen.getByText(QUESTION), { detail: 1 })).toBe(true); // the text can be selected
+  });
+
+  it("moves the focus also where a click gives none", async () => {
+    await openRun();
+    act(() => button("Cancel").click());
+    expect(button("Go back")).toHaveFocus();
+    act(() => (document.activeElement as HTMLElement).blur());
+    act(() => button("Go back").click());
+    expect(button("Cancel")).toHaveFocus();
   });
 
   it("has a table that can be read and scrolled without a mouse", async () => {
@@ -163,10 +183,10 @@ describe("the run page by keyboard and by ear", () => {
     expect(region).toHaveClass("overflow-x-auto");
     const table = within(region).getByRole("table", { name: "Mailboxes" });
     const heads = within(table).getAllByRole("columnheader");
-    expect(heads.map((head) => head.textContent)).toEqual(["Source", "Status", "Messages", "Failed", "Folder", "Destination"]);
+    expect(heads.map((head) => head.textContent)).toEqual(["Source", "Status", "Messages", "Failed messages", "Folder", "Destination"]);
     for (const head of heads) expect(head).toHaveAttribute("scope", "col");
     expect(within(table).getAllByRole("rowheader").map((head) => [head.textContent, head.getAttribute("scope")]))
-      .toEqual([["a@old.com", "row"], ["b@old.com", "row"]]);
+      .toEqual([["b@old.com", "row"], ["a@old.com", "row"]]);
     expect(within(table).getByText("Failed", { selector: "td *" })).toBeInTheDocument();
   });
 

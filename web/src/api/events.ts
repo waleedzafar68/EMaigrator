@@ -76,7 +76,7 @@ export function openEvents(ids: string[] | null, on: Handlers): () => void {
     });
   }
 
-  /** Asking keeps the session alive. On a 401 the client goes to sign-in, and nothing is left to do here. */
+  /** Asking keeps the session alive, and tells `onMe` who has it. On a 401 the client goes to sign-in, and nothing is left to do here. */
   async function keepSession() {
     try {
       // With a limit: the next try waits for the answer, and a dead connection never gives one.

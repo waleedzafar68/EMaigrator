@@ -33,6 +33,11 @@ async function openDashboard(list: () => Response | Promise<Response>, more: Par
 }
 
 const jobs = () => screen.getAllByRole("listitem");
+/** The groups in their order, with the jobs of each. */
+const groups = () => screen.getAllByRole("heading", { level: 2 }).map((head) => [
+  head.textContent, ...within(head.parentElement!).getAllByRole("link").map((link) => link.id.replace("open-", "")),
+]);
+const theLink = (id: string) => document.getElementById(`open-${id}`)!;
 const voice = () => screen.getByRole("status").textContent;
 
 describe("Dashboard", () => {
@@ -45,10 +50,24 @@ describe("Dashboard", () => {
   });
 
   it("g60_a_failed_list_shows_an_error_with_retry", async () => {
-    let answer = () => refusal(500, "INTERNAL", "Something went wrong on the server. Quote the trace id when you report it.");
-    await openDashboard(() => answer());
-    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server. Quote the trace id when you report it.");
+    const text = "Something went wrong on the server. If it happens again, report it with the trace id under Technical details.";
+    const broken = () => refusal(500, "INTERNAL", text);
+    let answer: () => Response | Promise<Response> = broken;
+    const { asked } = await openDashboard(() => answer());
+    expect(await screen.findByRole("alert")).toHaveTextContent(`The list of migrations could not be loaded. ${text}`);
     expect(screen.queryByText("Start your first migration")).not.toBeInTheDocument();
+
+    let finish: (response: Response) => void = () => {};
+    answer = () => new Promise((resolve) => { finish = resolve; });
+    const again = screen.getByRole("button", { name: "Try again" });
+    for (let i = 0; i < 3; i++) await userEvent.click(again);
+    expect(asked()).toBe(2);
+    expect(again).toHaveAttribute("aria-disabled", "true");
+    expect(again).toHaveTextContent("Loading…");
+    await act(async () => finish(broken()));
+    expect(again).toHaveAttribute("aria-disabled", "false");
+    expect(again).toHaveFocus();
+
     answer = () => page([running]);
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("218 mailboxes")).toBeInTheDocument();
@@ -57,32 +76,91 @@ describe("Dashboard", () => {
   });
 
   it("api_new_8_a_job_waiting_for_approval_opens_its_review", async () => {
-    const cases: [JobStatus, string, string][] = [
-      ["AwaitingApproval", "Review", "/review"], ["PreFlight", "Review", "/review"], ["Running", "View", "/run"], ["Paused", "View", "/run"],
-      ["Draft", "Resume", ""], ["Completed", "Results", "/results"], ["Partial", "Results", "/results"], ["Failed", "Results", "/results"],
-      ["Cancelled", "Results", "/results"],
+    const cases: [JobStatus, string, string, isFilled?: true][] = [
+      ["AwaitingApproval", "Review and approve", "/review", true], ["PreFlight", "View", "/review"], ["Running", "View", "/run"],
+      ["Paused", "View", "/run"], ["Draft", "Continue setup", ""], ["Completed", "See the results", "/results"],
+      ["Partial", "See the results", "/results", true], ["Failed", "See the results", "/results", true], ["Cancelled", "See the results", "/results"],
     ];
     await openDashboard(() => page(cases.map(([status], i) => aMigration({ id: `m${9 - i}`, status, ...ends }))));
     await screen.findAllByRole("listitem");
-    cases.forEach(([status, name, path], i) => {
-      const link = within(jobs()[i]).getByRole("link", { name });
-      expect(link, status).toHaveAttribute("href", `/migrations/m${9 - i}${path}`);
-      expect(link).toHaveAccessibleDescription("alice@example.com"); // or a list of links is nine times the same
-    });
+    for (const layout of ["Cards view", "List view"]) {
+      await userEvent.click(screen.getByRole("button", { name: layout }));
+      cases.forEach(([status, name, path, isFilled], i) => {
+        const link = theLink(`m${9 - i}`);
+        expect(link, status).toHaveTextContent(new RegExp(`^${name}$`));
+        expect(link, status).toHaveAttribute("href", `/migrations/m${9 - i}${path}`);
+        expect(link, status).toHaveClass(isFilled ? "bg-primary" : "border-input");
+        // Or a list of links is nine times the same.
+        expect(link).toHaveAccessibleDescription("alice@example.com WorkMail or IMAP → Microsoft 365, created 4 January 2027");
+      });
+    }
+  });
+
+  it("shows first what waits for the person, and keeps the focus on a job that changes its group", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const statuses: JobStatus[] = ["Completed", "Draft", "Paused", "Failed", "Cancelled", "Running", "Partial", "PreFlight", "AwaitingApproval"];
+    const items = statuses.map((status, i) => aMigration({ id: `m${9 - i}`, ...ends, status }));
+    let list = page(items);
+    const view = await openDashboard(() => list);
+    await screen.findAllByRole("listitem");
+    expect(groups()).toEqual([
+      ["Needs you (3)", "m6", "m3", "m1"], ["In progress (3)", "m7", "m4", "m2"], ["Drafts (1)", "m8"], ["Ended (2)", "m9", "m5"],
+    ]);
+    view.progress("m4", { cancelling: true });
+    expect(groups()[1]).toEqual(["In progress (3)", "m7", "m4", "m2"]);
+
+    act(() => theLink("m4").focus());
+    view.status("m4", "Cancelled");
+    expect(groups()).toEqual([
+      ["Needs you (3)", "m6", "m3", "m1"], ["In progress (2)", "m7", "m2"], ["Drafts (1)", "m8"], ["Ended (3)", "m9", "m5", "m4"],
+    ]);
+    expect(theLink("m4")).toHaveFocus();
+    act(() => theLink("m4").blur());
+    view.status("m7", "Completed");
+    expect(document.body).toHaveFocus(); // nothing takes the focus that did not have it
+
+    act(() => theLink("m8").focus());
+    list = page(items.filter(({ id }) => id !== "m8"), "m1"); // discarded in another window
+    view.status("mb", "Draft");
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(groups().map(([name]) => name)).toEqual(["Needs you", "In progress", "Ended"]); // not all jobs are here
+    expect(document.body).not.toHaveFocus();
   });
 
   it("says which job it is, how far it is and what it needs", async () => {
     const one = aMigration({ id: "m2", ...ends, status: "Paused", progress: aProgress({ total: 1000, migrated: 999, percent: 99.9 }) });
-    await openDashboard(() => page([running, one, draft]));
+    await openDashboard(() => page([running, one, draft, aMigration({ id: "d0" })]));
     await screen.findByText("218 mailboxes");
-    expect(within(jobs()[0]).getByText("57%")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText("57% of the messages counted so far")).toBeInTheDocument();
     expect(within(jobs()[0]).getByText("1,402 messages a minute")).toBeInTheDocument();
-    expect(within(jobs()[0]).getByRole("progressbar")).toHaveAttribute("aria-valuetext", "126 of 218 messages, 57 percent");
+    expect(within(jobs()[0]).getByRole("progressbar")).toHaveAttribute("aria-valuetext", "126 of 218 messages, 57% of the messages counted so far");
     expect(within(jobs()[1]).getByText("alice@example.com")).toBeInTheDocument();
     expect(within(jobs()[1]).getByText("99%")).toBeInTheDocument();
     expect(within(jobs()[2]).getByText("No mailbox yet")).toBeInTheDocument();
-    expect(screen.getByText("3 migrations")).toBeInTheDocument();
-    expect(voice()).toBe("Copying: 1, Paused: 1, Draft: 1.");
+    expect(within(jobs()[2]).getByText("WorkMail or IMAP → Microsoft 365, created 4 January 2027")).toBeInTheDocument();
+    expect(within(jobs()[3]).getByText("Providers not chosen yet, created 4 January 2027")).toBeInTheDocument();
+    expect(screen.getByText("4 migrations")).toBeInTheDocument();
+    expect(voice()).toBe("Copying: 1, Paused: 1, Draft: 2.");
+  });
+
+  it.each(["cards", "list"])("does not say 100 percent of a job that may miss mail, and has no bar for a scan: %s", async (layout) => {
+    localStorage.setItem("em-dash-layout", layout);
+    const ended = aProgress({ total: 3200, migrated: 3197, failed: 3 });
+    const items = [
+      aMigration({ id: "m4", ...ends, status: "Partial", progress: ended }),
+      aMigration({ id: "m3", ...ends, status: "Partial", progress: aProgress({ migrated: 20 }) }),
+      aMigration({ id: "m2", ...ends, status: "Completed", progress: aProgress({ migrated: 20 }) }),
+      aMigration({ id: "m1", ...ends, status: "PreFlight", progress: aProgress({ total: 0, migrated: 0 }) }),
+    ];
+    await openDashboard(() => page(items));
+    await screen.findAllByRole("listitem");
+    const job = (id: string) => within(theLink(id).closest("li")!);
+    for (const id of ["m4", "m3", "m1"]) expect(job(id).queryByText(/%/)).not.toBeInTheDocument();
+    expect(job("m2").getByText("100%")).toBeInTheDocument();
+    expect(job("m1").queryByRole("progressbar")).not.toBeInTheDocument();
+    if (layout === "list") return;
+    expect(job("m4").getByText("3,200 of 3,200 messages tried, 3 failed")).toBeInTheDocument();
+    expect(job("m3").getByText("Some mail may be missing")).toBeInTheDocument();
   });
 
   it("toggles cards and list, and keeps the choice", async () => {
@@ -90,7 +168,7 @@ describe("Dashboard", () => {
     await screen.findByText("218 mailboxes");
     await userEvent.click(screen.getByRole("button", { name: /list view/i }));
     expect(localStorage.getItem("em-dash-layout")).toBe("list");
-    expect(within(jobs()[0]).getByText("57%")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText("57% of the messages counted so far")).toBeInTheDocument();
   });
 
   it("follows every job over one stream", async () => {
@@ -103,19 +181,23 @@ describe("Dashboard", () => {
       { id: "r1", status: "Running", mode: "migrate", cancelling: false, progress: aProgress({ migrated: 12 }) },
       { id: "r0", status: "Paused", mode: "migrate", cancelling: false, progress: aProgress({ migrated: 2 }) },
     ] });
-    expect(within(jobs()[0]).getByText("60%")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText(/^60%/)).toBeInTheDocument();
     progress("r1", { progress: aProgress({ migrated: 14 }), mode: "reconcile" });
-    expect(within(jobs()[0]).getByText("70%")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText(/^70%/)).toBeInTheDocument();
     expect(within(jobs()[0]).getByText("Checking")).toBeInTheDocument();
     progress("r1", { cancelling: true });
     expect(within(jobs()[0]).getByText("Cancelling")).toBeInTheDocument();
+    // A new run right after the cancelled one, both between two looks of the server.
+    progress("r1", { cancelling: false });
+    status("r1", "Running");
+    expect(within(jobs()[0]).getByText("Copying")).toBeInTheDocument();
     const before = voice();
     status("r1", "Cancelled");
-    expect(within(jobs()[0]).getByText("Cancelled")).toBeInTheDocument();
-    expect(within(jobs()[0]).getByRole("link", { name: "Results" })).toBeInTheDocument();
+    expect(within(jobs()[1]).getByText("Cancelled")).toBeInTheDocument();
+    expect(within(jobs()[1]).getByRole("link", { name: "See the results" })).toBeInTheDocument();
     expect(voice()).not.toBe(before);
     expect(voice()).toBe("Cancelled: 1, Paused: 1.");
-    expect(within(jobs()[1]).getByText("10%")).toBeInTheDocument();
+    expect(within(jobs()[0]).getByText(/^10%/)).toBeInTheDocument();
     expect(streams).toHaveLength(1);
     expect(asked()).toBe(1);
 
@@ -155,13 +237,32 @@ describe("Dashboard", () => {
     await userEvent.dblClick(screen.getByRole("button", { name: "Show more" }));
     expect(view.asked("GET /migrations?after=m9&limit=100")).toBe(1);
     view.status("m5", "Completed"); // told while the page is under way, and never again
+    expect(groups()).toEqual([["In progress", "r1", "m9"]]);
     await act(async () => answer(page([old("m5"), old("m4")])));
-    expect(jobs()).toHaveLength(4);
-    expect(within(jobs()[2]).getByText("Complete")).toBeInTheDocument();
-    expect(within(jobs()[2]).getByRole("link", { name: "Results" })).toHaveFocus();
+    expect(groups()).toEqual([["In progress (3)", "r1", "m9", "m4"], ["Ended (1)", "m5"]]);
+    expect(within(jobs()[3]).getByText("Complete")).toBeInTheDocument();
+    expect(theLink("m5")).toHaveFocus(); // the newest of the new ones, though it stands last
     expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
     view.progress("m4", { progress: aProgress({ migrated: 20 }) });
-    expect(within(jobs()[3]).getByText("99%")).toBeInTheDocument();
+    expect(within(jobs()[2]).getByText("99%")).toBeInTheDocument();
+  });
+
+  it("shows no job twice, and reads as many again as it shows", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const some = (from: number, to: number) =>
+      Array.from({ length: from - to + 1 }, (_, i) => aMigration({ id: `m${from - i}`, ...ends, status: "Completed" }));
+    const view = await openDashboard(() => page(some(400, 301), "m301"), {
+      // m301 has come along again: a job before it was discarded in the meantime.
+      "GET /migrations?after=m301&limit=100": () => page(some(301, 252), "m252"),
+      "GET /migrations?limit=149": () => page(some(400, 252), "m252"),
+      "GET /migrations?limit=150": () => page(some(400, 251), "m251"),
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Show more" }));
+    expect(jobs()).toHaveLength(149);
+    view.status("m999", "PreFlight");
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(view.asked("GET /migrations?limit=149")).toBe(1);
+    expect(view.asked()).toBe(1);
   });
 
   it("keeps the older pages when the first one is read again, and drops what is gone", async () => {
@@ -174,7 +275,7 @@ describe("Dashboard", () => {
     first = page([job("ma"), job("m8")], "m8"); // m9 was discarded
     status("ma", "Draft");
     await act(() => vi.advanceTimersByTimeAsync(5000));
-    expect(within(screen.getByRole("main")).getAllByRole("link", { name: "Resume" }).map((link) => link.getAttribute("href")))
+    expect(within(screen.getByRole("main")).getAllByRole("link", { name: "Continue setup" }).map((link) => link.getAttribute("href")))
       .toEqual(["/migrations/ma", "/migrations/m8", "/migrations/m5"]);
     expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
   });
@@ -194,10 +295,11 @@ describe("Dashboard", () => {
     let job = running;
     const { streams, send } = await openDashboard(() => page([job]));
     await screen.findByText("218 mailboxes");
-    const TEXT = "Connection lost. Showing the last known numbers.";
+    const TEXT = "This page lost its connection to EMaigrator and is trying again. The numbers may be out of date.";
     act(() => streams[0].fail(FakeEventSource.CONNECTING));
     expect(screen.getByText(TEXT, { selector: ":not([role])" })).toBeInTheDocument();
     expect(voice()).toBe(TEXT);
+    expect(screen.queryByText(/messages a minute/)).not.toBeInTheDocument();
     job = { ...running, status: "Completed" };
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(within(jobs()[0]).getByText("Complete")).toBeInTheDocument();

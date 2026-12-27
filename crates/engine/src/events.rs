@@ -360,7 +360,9 @@ fn news(before: Option<&Seen>, now: &Seen) -> Vec<Event> {
             events.push(Event::Preflight { job: id, error });
         }
     }
-    if turned {
+    // Two opposite presses between two looks leave the same status. A page can still show the answer to the first.
+    let is_pressed = runs(status) && was.version != job.version;
+    if turned || is_pressed {
         events.push(Event::Status { job: id, status });
     }
     events

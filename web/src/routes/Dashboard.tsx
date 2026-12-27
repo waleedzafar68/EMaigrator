@@ -4,17 +4,18 @@ import { Link } from "react-router-dom";
 import { ArrowRight, LayoutGrid, List } from "lucide-react";
 import { type Link as StreamLink, openEvents } from "../api/events";
 import { listMigrations } from "../api/migrations";
-import type { Migration } from "../api/types";
+import type { JobStatus, Migration } from "../api/types";
 import { Announcer } from "../components/Announcer";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { ProgressBar } from "../components/ProgressBar";
-import { ProviderRoute } from "../components/ProviderRoute";
+import { providerName } from "../components/ProviderRoute";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { ReconnectingIndicator } from "../components/states/ReconnectingIndicator";
 import { Skeleton } from "../components/states/Skeleton";
 import { statusBar, StatusChip, statusText } from "../components/StatusChip";
 import { Button, buttonVariants } from "../components/ui/button";
 import { useAction } from "../lib/useAction";
+import { useKeepFocus } from "../lib/useKeepFocus";
 import { useReturn } from "../lib/useReturn";
 import { useRows } from "../lib/useRows";
 import { count, howFar, nameOf } from "../wizard/format";
@@ -23,11 +24,24 @@ import { byProgress, byStatus } from "../wizard/useRun";
 
 type Layout = "cards" | "list";
 
-const LABEL: Partial<Record<ReturnType<typeof stepFor>, string>> = { review: "Review", run: "View", results: "Results" };
+const GROUPS: [name: string, JobStatus[]][] = [
+  ["Needs you", ["AwaitingApproval", "Partial", "Failed"]],
+  ["In progress", ["PreFlight", "Running", "Paused"]],
+  ["Drafts", ["Draft"]],
+  ["Ended", ["Completed", "Cancelled"]],
+];
 
-function actionFor(m: Migration): { to: string; label: string } {
-  if (m.status === "Draft") return { to: `/migrations/${m.id}`, label: "Resume" };
-  return { to: `/migrations/${m.id}/${stepFor(m)}`, label: LABEL[stepFor(m)]! };
+function actionFor(m: Migration): { to: string; label: string; variant: "default" | "outline" } {
+  const to = `/migrations/${m.id}/${stepFor(m)}`;
+  switch (m.status) {
+    case "AwaitingApproval": return { to, label: "Review and approve", variant: "default" };
+    case "Partial":
+    case "Failed": return { to, label: "See the results", variant: "default" };
+    case "Completed":
+    case "Cancelled": return { to, label: "See the results", variant: "outline" };
+    case "Draft": return { to: `/migrations/${m.id}`, label: "Continue setup", variant: "outline" };
+    default: return { to, label: "View", variant: "outline" };
+  }
 }
 
 /** "Copying: 2, Complete: 5." It changes with the status of a job, and with nothing else. */
@@ -59,7 +73,9 @@ export function Dashboard() {
   const { page, error, tell, watch, read, readSoon, append } = useRows<Migration>(ask);
   const [link, setLink] = useState<StreamLink>("connecting");
   const more = useAction();
+  const again = useAction();
   const frame = useRef<HTMLDivElement>(null);
+  const keepFocus = useKeepFocus(frame);
   const [layout, setLayout] = useState<Layout>(
     (localStorage.getItem("em-dash-layout") as Layout) ?? "cards",
   );
@@ -101,17 +117,14 @@ export function Dashboard() {
     });
   }
 
-  function retry() {
-    frame.current?.focus(); // the button goes away
-    void read();
-  }
-
   const items = page?.items ?? [];
   return (
-    <div ref={frame} tabIndex={-1} className="space-y-6 outline-none!">
+    <div ref={frame} tabIndex={-1} className="space-y-6 outline-none!" {...keepFocus}>
       {page ? null : error ? (
-        <ErrorAlert {...errorAlertProps(error)}>
-          <Button type="button" variant="outline" size="sm" onClick={retry}>Try again</Button>
+        <ErrorAlert {...errorAlertProps(error)} message={`The list of migrations could not be loaded. ${error.message}`}>
+          <Button type="button" variant="outline" size="sm" aria-disabled={again.busy} onClick={() => void again.run(read)}>
+            {again.busy ? "Loading…" : "Try again"}
+          </Button>
         </ErrorAlert>
       ) : <Skeleton label="Loading migrations" />}
       {page && !hasRows ? <Welcome /> : null}
@@ -136,13 +149,21 @@ export function Dashboard() {
               ))}
             </div>
           </div>
-          <ul
-            className={layout === "cards"
-              ? "grid gap-[var(--grid-gap)] md:grid-cols-2"
-              : "divide-y divide-border rounded-[var(--radius)] border border-border"}
-          >
-            {items.map((m) => <Job key={m.id} m={m} layout={layout} />)}
-          </ul>
+          {GROUPS.map(([name, statuses]) => {
+            const jobs = items.filter((m) => statuses.includes(m.status));
+            return jobs.length ? (
+              <section key={name}>
+                <h2 className="mb-2 font-semibold">{page.nextAfter ? name : `${name} (${jobs.length.toLocaleString()})`}</h2>
+                <ul
+                  className={layout === "cards"
+                    ? "grid gap-[var(--grid-gap)] md:grid-cols-2"
+                    : "divide-y divide-border rounded-[var(--radius)] border border-border"}
+                >
+                  {jobs.map((m) => <Job key={m.id} m={m} layout={layout} isLost={link === "reconnecting"} />)}
+                </ul>
+              </section>
+            ) : null;
+          })}
           {more.error ? <ErrorAlert {...errorAlertProps(more.error)} /> : null}
           {page.nextAfter ? (
             <Button type="button" variant="outline" aria-disabled={more.busy} onClick={() => showMore(page.nextAfter!)}>
@@ -155,46 +176,50 @@ export function Dashboard() {
   );
 }
 
-function Job({ m, layout }: { m: Migration; layout: Layout }) {
-  const { to, label } = actionFor(m);
+function Job({ m, layout, isLost }: { m: Migration; layout: Layout; isLost: boolean }) {
+  const { to, label, variant } = actionFor(m);
   const far = howFar(m);
+  const created = new Date(m.createdAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
   const who = (
-    <div className="min-w-0 [overflow-wrap:anywhere]">
-      <ProviderRoute from={m.from} to={m.to} />
-      <p id={`job-${m.id}`} className="mt-1 text-sm text-fg-muted">{nameOf(m)}</p>
+    <div id={`job-${m.id}`} className="min-w-0 [overflow-wrap:anywhere]">
+      <p className="font-medium">{nameOf(m)}</p>
+      <p className="mt-0.5 text-xs text-fg-muted">
+        {m.from && m.to ? `${providerName(m.from)} → ${providerName(m.to)}` : "Providers not chosen yet"}, created {created}
+      </p>
     </div>
   );
   const chip = <StatusChip status={m.status} mode={m.mode} cancelling={m.cancelling} />;
-  const open = (variant: "default" | "outline" | "ghost") => (
+  const open = (
     <Link id={`open-${m.id}`} to={to} aria-describedby={`job-${m.id}`} className={buttonVariants({ variant, size: "sm" })}>{label}</Link>
   );
   if (layout === "list") {
     return (
-      <li className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">
-        <div className="basis-full md:flex-1 md:basis-0">{who}</div>
-        {far ? <span className="mono w-12 text-right text-sm text-fg-muted">{far.percent}%</span> : null}
+      <li className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3 md:grid md:grid-cols-[1fr_9rem_11rem_10rem]">
+        <div className="basis-full">{who}</div>
+        <span className="text-sm text-fg-muted empty:max-md:hidden">{far?.share}</span>
         {chip}
-        {open("ghost")}
+        <div className="md:justify-self-end">{open}</div>
       </li>
     );
   }
   return (
     <li className="relative flex flex-col gap-3 overflow-hidden rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm transition-colors hover:border-border-strong">
-      <span aria-hidden className={`absolute inset-y-0 left-0 w-1 ${statusBar(m.status)}`} />
+      <span aria-hidden className={`absolute inset-y-0 left-0 w-1 ${statusBar(m)}`} />
       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
         {who}
         {chip}
       </div>
       {far ? (
         <div className="space-y-1.5">
-          <ProgressBar value={far.percent} text={far.text} />
+          <ProgressBar {...far} />
           <div className="flex flex-wrap justify-between gap-x-3 text-xs text-fg-muted">
-            <span className="mono">{far.percent}%</span>
-            {m.progress?.msgPerMin ? <span>{count(m.progress.msgPerMin, "message")} a minute</span> : null}
+            {far.share ? <span>{far.share}</span> : null}
+            {!far.share || m.progress?.failed ? <span>{far.text}</span> : null}
+            {m.progress?.msgPerMin && !isLost ? <span>{count(m.progress.msgPerMin, "message")} a minute</span> : null}
           </div>
         </div>
       ) : null}
-      <div className="mt-auto flex justify-end pt-1">{open(label === "Resume" ? "default" : "outline")}</div>
+      <div className="mt-auto flex justify-end pt-1">{open}</div>
     </li>
   );
 }

@@ -20,7 +20,11 @@ describe("status is never color alone", () => {
     fakeServer({ "GET /auth/me": () => json(200, admin), "GET /migrations?limit=100": () => json(200, { items, nextAfter: null }) });
     await open("/");
     const jobs = await screen.findAllByRole("listitem");
-    Object.values(WORDS).forEach((text, i) => expect(within(jobs[i]).getByText(text)).toBeInTheDocument());
+    expect(jobs).toHaveLength(9);
+    for (const [i, text] of Object.values(WORDS).entries()) {
+      const job = document.getElementById(`open-m${9 - i}`)!.closest("li")!;
+      expect(within(job).getByText(text)).toBeInTheDocument();
+    }
     // Twenty jobs would talk without end.
     expect(screen.getAllByRole("status")).toHaveLength(1);
   });

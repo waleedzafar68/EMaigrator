@@ -68,7 +68,7 @@ describe("Login", () => {
     expect(await screen.findByRole("heading", { level: 2 })).toHaveFocus();
   });
 
-  it.each(["https://evil.example/", "//evil.example/", "/\\evil.example/", "javascript:alert(1)", "", 7])("leads only to a page of this app, not to %s", async (from) => {
+  it.each(["https://evil.example/", "//evil.example/", "/\\evil.example/", "/\t/evil.example/", "/\n/evil.example/", "//", "javascript:alert(1)", "", 7])("leads only to a page of this app, not to %s", async (from) => {
     fakeServer({ "POST /auth/login": () => json(200, admin) });
     await act(() => router.navigate("/login", { state: { from } }));
     render(<RouterProvider router={router} />);
@@ -125,7 +125,7 @@ describe("Login", () => {
   });
 
   it("shows the trace id of an error of the server", async () => {
-    const text = "Something went wrong on the server. Quote the trace id when you report it.";
+    const text = "Something went wrong on the server. If it happens again, report it with the trace id under Technical details.";
     fakeServer({ "POST /auth/login": () => refusal(500, "INTERNAL", text) });
     await open("/login");
     await fill();

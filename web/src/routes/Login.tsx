@@ -4,11 +4,14 @@ import { login } from "../api/auth";
 import { Field, Form } from "../components/Field";
 import { OpenPage } from "../components/OpenPage";
 
+/** A path of this app, read as a browser reads it: "//", "/\" and a "/" with a tab and one more "/" lead to another host. */
+const isOurs = (path: unknown): path is string =>
+  typeof path === "string" && path.startsWith("/") && URL.canParse(path, location.origin) && new URL(path, location.origin).origin === location.origin;
+
 export function Login() {
   const navigate = useNavigate();
   const state = useLocation().state as { notice?: string; from?: unknown } | null;
-  // Where the session ended. Only a path of this app: a browser takes "//" and "/\" for another host.
-  const from = typeof state?.from === "string" && /^\/(?![/\\])/.test(state.from) ? state.from : "/";
+  const from = isOurs(state?.from) ? state.from : "/"; // where the session ended
   const [tried, setTried] = useState(false);
   return (
     <OpenPage title="Sign in">

@@ -26,15 +26,30 @@ describe("format", () => {
     expect(formatElapsed(-5)).toBe("0:00");
   });
   it("says how far a job is, with 100 percent for a finished one alone", () => {
-    const far = (status: Migration["status"], total: number, migrated: number) =>
-      Object.values(howFar(aMigration({ status, progress: aProgress({ total, migrated }) })) ?? {});
-    expect(far("Draft", 0, 0)).toEqual([]);
+    const far = (status: Migration["status"], total: number, migrated: number) => {
+      const { percent, text } = howFar(aMigration({ status, progress: aProgress({ total, migrated }) })) ?? {};
+      return [percent, text];
+    };
+    for (const status of ["Draft", "PreFlight", "AwaitingApproval"] as const) expect(far(status, 0, 0)).toEqual([undefined, undefined]);
     expect(far("Running", 0, 0)).toEqual([0, "Counting the messages"]);
+    expect(far("Paused", 0, 0)).toEqual([0, "Not counted yet"]);
+    for (const status of ["Failed", "Cancelled"] as const) expect(far(status, 0, 0)).toEqual([0, "0 of 0 messages"]);
     expect(far("Completed", 0, 0)).toEqual([100, "0 of 0 messages"]);
     expect(far("Running", 1, 1)).toEqual([99, "1 of 1 message"]);
     expect(far("Completed", 1, 1)).toEqual([100, "1 of 1 message"]);
-    expect(far("Partial", 1000, 999)).toEqual([99, "999 of 1,000 messages"]);
+    expect(far("Cancelled", 1000, 999)).toEqual([99, "999 of 1,000 messages"]);
     expect(far("Running", 2_147_483, 1_234_567)).toEqual([57, "1,234,567 of 2,147,483 messages"]);
+  });
+  it("says of what a percentage is, and gives none when some mail may be missing", () => {
+    const share = (change: Partial<Migration>) => howFar(aMigration({ status: "Running", progress: aProgress(), ...change }))!.share;
+    const reconcile = { foldersDone: 1, folderTotal: 2, copied: 0, backfilled: 0, skipped: 0 };
+    expect([
+      share({}), share({ isBatch: true }), share({ isBatch: true, status: "Cancelled" }), share({ isBatch: true, status: "Completed" }),
+      share({ isBatch: true, mode: "reconcile", progress: aProgress({ reconcile }) }), share({ status: "Partial" }),
+      share({ progress: aProgress({ total: 0, migrated: 0 }) }), share({ isBatch: true, status: "Failed", progress: aProgress({ total: 0, migrated: 0 }) }),
+    ]).toEqual([
+      "25%", "25% of the messages counted so far", "25% of the messages counted so far", "25%", "50% of the folders counted so far", null, null, "0%",
+    ]);
   });
   it("says how long a copy still takes, rounded up", () => {
     const left = (open: number, msgPerMin: number, more?: Partial<Migration>) =>

@@ -38,6 +38,7 @@ export function useAction() {
     }
   }, []);
 
-  const clear = useCallback(() => setError(null), []);
-  return { run, busy, error, clear };
+  /** Takes back that the server cannot be reached. What it refused stays until the next try. */
+  const reached = useCallback(() => setError((last) => (last?.status ? last : null)), []);
+  return { run, busy, error, reached };
 }

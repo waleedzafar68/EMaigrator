@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { router } from "../app/router";
 import { useMe } from "../lib/useMe";
 import { admin, fakeServer, json, open, refusal } from "../test/app";
+import { fakeEventSource } from "../test/fakeEventSource";
+import { aMigration } from "../test/fixtures";
 
 const signOut = () => userEvent.click(screen.getByRole("button", { name: /sign out/i }));
 
@@ -40,6 +42,45 @@ describe("AppShell", () => {
     expect(screen.getByText("second@example.org")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Invite" })).not.toBeInTheDocument();
     expect(lists()).toBeGreaterThan(before); // the list of the first person is gone at once
+  });
+
+  const second = { ...admin, id: "u2", tenantId: "t2", email: "second@example.org", isAdmin: false };
+
+  it("starts anew when the stream finds another person signed in", async () => {
+    const streams = fakeEventSource();
+    let isSecond = false;
+    const mine = (who: string) => [aMigration({ id: `m-${who}`, from: "imap", to: "graph" })];
+    fakeServer({
+      "GET /auth/me": () => json(200, isSecond ? second : admin),
+      "GET /migrations?limit=100": () => json(200, { items: mine(isSecond ? "second" : "first"), nextAfter: null }),
+    });
+    await open("/");
+    await waitFor(() => expect(streams).toHaveLength(1));
+    expect(document.getElementById("open-m-first")).toBeInTheDocument();
+    isSecond = true;
+    act(() => streams[0].sendText("session-expired", ""));
+    expect(await screen.findByText("second@example.org")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Invite" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.getElementById("open-m-second")).toBeInTheDocument());
+    expect(document.getElementById("open-m-first")).not.toBeInTheDocument();
+  });
+
+  it("drops an answer that a later one has overtaken, also one of the page before", async () => {
+    const answers: ((response: Response) => void)[] = [];
+    fakeServer({ "GET /auth/me": () => new Promise((resolve) => { answers.push(resolve); }) });
+    const { unmount } = await open("/");
+    const comeBack = () => act(async () => document.dispatchEvent(new Event("visibilitychange")));
+    await comeBack();
+    await act(async () => answers[1](json(200, second)));
+    await act(async () => answers[0](json(200, admin)));
+    expect(screen.getByText("second@example.org")).toBeInTheDocument();
+    await comeBack();
+    unmount();
+    await open("/");
+    await act(async () => answers[2](json(200, second)));
+    expect(screen.queryByText("second@example.org")).not.toBeInTheDocument();
+    await act(async () => answers[3](json(200, admin)));
+    expect(screen.getByText("admin@example.com")).toBeInTheDocument();
   });
 
   it.each(["/invite/", "/Invite"])("has the heading of the page for invites at %s", async (address) => {

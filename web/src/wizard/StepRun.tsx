@@ -1,100 +1,115 @@
 import { Component, lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { Link, Navigate } from "react-router-dom";
-import { Pause, Play, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, Pause, Play, RotateCcw, X } from "lucide-react";
 import { cancel, pause, resume } from "../api/migrations";
-import type { JobStatus, Migration } from "../api/types";
+import type { MailboxProgress, Migration } from "../api/types";
 import { Announcer } from "../components/Announcer";
-import { ErrorAlert } from "../components/ErrorAlert";
+import { ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
 import { ProgressBar } from "../components/ProgressBar";
 import { ProviderRoute } from "../components/ProviderRoute";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { ReconnectingIndicator } from "../components/states/ReconnectingIndicator";
 import { StatusChip, statusText } from "../components/StatusChip";
 import { buttonVariants, Button } from "../components/ui/button";
+import { useKeepFocus } from "../lib/useKeepFocus";
 import { useTitle } from "../lib/useTitle";
 import { count, doneOf, howFar, nameOf, timeLeft } from "./format";
-import { MailboxTable } from "./MailboxTable";
+import { MailboxTable, RowLink } from "./MailboxTable";
 import { isLive, stepFor } from "./ResumeStep";
 import { useRun } from "./useRun";
 import { useWizard } from "./useWizard";
 
 const ThroughputChart = lazy(() => import("./ThroughputChart"));
 
-const SURE = "Really cancel? Copied mail stays.";
-const CANCELLING = "Cancelling. Mail in progress ends first.";
+const CANCELLING = "Messages being copied now are finished first. Then the run stops.";
 
-const ENDS: Partial<Record<JobStatus, [heading: string, next: string]>> = {
-  Completed: ["complete", "The results show each folder and how many messages it has."],
-  Partial: ["ended: needs your decision", "Some mail was not copied. The results show what is missing and why."],
-  Failed: ["failed", "The mail that was copied stays. The results show what is missing and why."],
-  Cancelled: ["cancelled", "The mail that was copied stays. The rest was not copied."],
-};
+/** How a run ended, and what to do next. */
+function endOf({ status, startedAt }: Migration): [heading: string, next: string] | null {
+  switch (status) {
+    case "Completed": return ["complete", "Open the results and compare the number of messages in each folder before you stop using the old mailbox."];
+    case "Partial": return ["ended: some mail may be missing", "The results show what is missing and why. There you can run it again."];
+    case "Failed": return ["failed", "The mail that was copied stays. The results show what is missing."];
+    case "Cancelled": return ["cancelled", startedAt ? "The mail that was copied stays. The rest was not copied." : "Nothing was copied."];
+    default: return null;
+  }
+}
 
-function headingOf({ status, mode, cancelling }: Migration) {
-  const what = mode === "reconcile" ? "Check and repair" : "Copy";
-  if (cancelling) return `${what} is being cancelled`;
-  if (status === "Paused") return `${what} paused`;
-  return ENDS[status] ? `${what} ${ENDS[status][0]}` : `${mode === "reconcile" ? "Checking and repairing" : "Copying"} your mail`;
+function headingOf(job: Migration) {
+  const isRepair = job.mode === "reconcile";
+  const what = isRepair ? "Check and repair" : "Copy";
+  if (job.cancelling) return `${what} is being cancelled`;
+  if (job.status === "Paused") return `${what} paused`;
+  const end = endOf(job);
+  return end ? `${what} ${end[0]}` : `${isRepair ? "Checking and repairing" : "Copying"} your mail`;
+}
+
+/** What a person who wants to leave has to know. */
+function noteOf({ status, mode, cancelling }: Migration) {
+  if (cancelling) return "You can close this page. The run stops by itself.";
+  if (status === "Paused") return "Nothing more is copied until you press Resume. You can close this page.";
+  return `You can close this page. ${mode === "reconcile" ? "The check" : "Copying"} continues without it.`;
 }
 
 export function StepRun() {
   const { migration, setMigration } = useWizard();
   const { job, mailboxes, link, act, busy, error } = useRun(migration);
-  const { mode, progress, cancelling, connections: { from, to } } = job;
-  const [isSure, setIsSure] = useState(false);
+  const { status, mode, isBatch, progress, cancelling, connections: { from, to } } = job;
+  const [isAsking, setIsAsking] = useState(false);
   const title = useRef<HTMLHeadingElement>(null);
-  const hadFocus = useRef(false);
+  const keepFocus = useKeepFocus(title);
 
   // The steps above are those of the other mode when a new run has it.
   useEffect(() => { if (mode !== migration.mode) setMigration(job); }, [mode, migration.mode, job, setMigration]);
 
   const isRunning = isLive(job);
   const hasControls = isRunning && !cancelling;
-  if (isSure && !hasControls) setIsSure(false);
-  useEffect(() => {
-    if (hasControls || !hadFocus.current) return;
-    hadFocus.current = false;
-    title.current?.focus();
-  }, [hasControls]);
+  if (isAsking && !hasControls) setIsAsking(false);
+  const isLost = link === "reconnecting";
+  const goesOn = status === "Running" && !cancelling;
 
-  // The server counts a mailbox when its copy starts, so the total of a batch grows.
-  const uncounted = isRunning && progress?.total
-    ? mailboxes.filter(({ status, total }) => total === 0 && (status === "Pending" || status === "Running")).length
-    : 0;
+  const open = mailboxes.filter((box) => box.status === "Pending" || box.status === "Running");
+  const failed = mailboxes.filter((box) => box.status === "Failed");
+  const uncounted = isRunning && progress?.total ? open.filter((box) => box.total === 0).length : 0;
+  // Not only while it runs: a mailbox that failed or was cancelled before its count is in no percentage.
+  const isPart = isBatch && status !== "Completed" && !!progress?.total && mailboxes.some((box) => box.total === 0 && box.status !== "Completed");
+  const complete = `${mailboxes.filter((box) => box.status === "Completed").length.toLocaleString()} of ${count(mailboxes.length, "mailbox")} complete`;
+
   const heading = headingOf(job);
+  const end = endOf(job);
   const far = howFar(job);
   useTitle(`${statusText(job)}: ${nameOf(job)}`);
 
-  if (stepFor(job) !== "run" && !ENDS[job.status]) return <Navigate to={`/migrations/${job.id}/${stepFor(job)}`} replace />;
+  if (stepFor(job) !== "run" && !end) return <Navigate to={`/migrations/${job.id}/${stepFor(job)}`} replace />;
 
-  const tenth = far && isRunning ? ` ${Math.floor(far.percent / 10) * 10} percent.` : "";
+  const spoken = !far || !isRunning ? "" : isPart ? ` ${complete}.` : ` ${Math.floor(far.percent / 10) * 10} percent.`;
   const numbers = progress && [
     ["Copied", progress.migrated],
     ...(progress.reconcile ? [["Attachments added", progress.reconcile.backfilled]] : []),
-    ["Already there or skipped", progress.reconcile?.skipped ?? progress.skipped],
-    ["Failed", progress.failed],
-    ...(isRunning ? [["Messages a minute", progress.msgPerMin]] : []),
+    ["Already there", progress.reconcile?.skipped ?? progress.skipped],
+    ["Failed messages", progress.failed],
+    ...(isRunning && !isLost ? [["Messages a minute", progress.msgPerMin]] : []),
   ] as [string, number][];
 
   return (
-    <div className="space-y-5">
-      <Announcer link={link} text={isSure ? SURE : cancelling ? CANCELLING : `${heading}.${tenth}`} />
+    <div className="space-y-5" {...keepFocus}>
+      <Announcer link={link} text={cancelling ? CANCELLING : `${heading}.${spoken}`} />
       <div>
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h2 ref={title} tabIndex={-1} className="text-[length:var(--fs-h1)] font-semibold">{heading}</h2>
-          <StatusChip status={job.status} mode={mode} cancelling={cancelling} />
+          <StatusChip status={status} mode={mode} cancelling={cancelling} />
         </div>
         <div className="mt-1 text-sm text-fg-muted [overflow-wrap:anywhere]">
           <ProviderRoute from={job.from} to={job.to} />
-          <p>{job.isBatch || !from || !to ? count(job.mailboxCount, "mailbox") : `${from.settings.accountEmail} to ${to.settings.accountEmail}`}</p>
+          <p>{isBatch || !from || !to ? count(job.mailboxCount, "mailbox") : `${from.settings.accountEmail} to ${to.settings.accountEmail}`}</p>
         </div>
       </div>
 
       <ReconnectingIndicator state={link} />
       {cancelling ? <p className="text-sm">{CANCELLING}</p> : null}
-      {ENDS[job.status] ? (
+      {end ? (
         <div className="space-y-3">
-          <p className="text-sm">{ENDS[job.status]![1]}</p>
+          {status === "Failed" ? <Reason failed={failed} /> : null}
+          <p className="text-sm">{end[1]}</p>
           <Link to={`/migrations/${job.id}/results`} className={buttonVariants()}>See the results</Link>
         </div>
       ) : null}
@@ -102,17 +117,35 @@ export function StepRun() {
       {progress && far ? (
         <div className="space-y-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm">
           <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-1">
-            <span className="mono text-[length:var(--fs-display)] font-semibold leading-none">{far.percent}%</span>
-            <span className="text-sm text-fg-muted">{uncounted ? null : timeLeft(job)}</span>
+            {status === "Partial" ? <span className="text-[length:var(--fs-h2)] font-semibold">{far.text}</span>
+              : isPart ? <span className="text-[length:var(--fs-h2)] font-semibold">{complete}</span>
+              : <span className="mono text-[length:var(--fs-display)] font-semibold leading-none">{far.percent}%</span>}
+            <span className="text-sm text-fg-muted">{isPart ? far.share : isLost ? null : timeLeft(job)}</span>
           </div>
-          <ProgressBar value={far.percent} text={far.text} />
-          <div className="flex flex-wrap justify-between gap-x-3 text-sm text-fg-muted">
-            <span>{far.text}</span>
+          <ProgressBar {...far} />
+          <div className="flex flex-wrap justify-between gap-x-3 text-sm text-fg-muted empty:hidden">
+            {status === "Partial" ? null : <span>{far.text}</span>}
             {progress.reconcile ? <span>{doneOf(progress).toLocaleString()} of {count(progress.total, "message")}</span> : null}
           </div>
           {uncounted ? (
             <p className="text-sm">
               {uncounted.toLocaleString()} of {count(mailboxes.length, "mailbox")} {uncounted === 1 ? "is" : "are"} not counted yet. The total grows when their copy starts.
+            </p>
+          ) : null}
+          {isRunning && isBatch && failed.length ? (
+            <p className="flex items-start gap-2 text-sm">
+              <AlertTriangle size={16} aria-hidden className="mt-0.5 shrink-0 text-warning" />
+              <span>
+                {failed.length === 1 ? <>1 mailbox failed: <RowLink id={failed[0].id}>{failed[0].source}</RowLink>.</>
+                  : <><RowLink id={failed[0].id}>{count(failed.length, "mailbox")}</RowLink> failed.</>}
+                {goesOn && open.length ? " The other mailboxes go on." : ""} You can correct {failed.length === 1 ? "it" : "them"} when this run has ended.
+              </span>
+            </p>
+          ) : null}
+          {goesOn && progress.throttled ? (
+            <p className="flex items-start gap-2 text-sm">
+              <RotateCcw size={16} aria-hidden className="mt-0.5 shrink-0 text-throttled" />
+              The mail server told us to slow down{isBatch ? " for some mailboxes" : ""}. {mode === "reconcile" ? "The work" : "Copying"} continues by itself. You do not need to do anything.
             </p>
           ) : null}
         </div>
@@ -129,99 +162,96 @@ export function StepRun() {
         </dl>
       ) : null}
 
-      {hasControls ? (
-        <div
-          onFocus={() => { hadFocus.current = true; }}
-          // The button of a window in the background is still the focus of its page.
-          onBlur={(event) => { if (document.activeElement !== event.target) hadFocus.current = false; }}
-        >
-          <Controls status={job.status} act={act} busy={busy} isSure={isSure} setIsSure={setIsSure} />
+      {isRunning ? (
+        // The rest of a double click lands on a text and would take the focus from the button that got it.
+        <div className="space-y-2" onMouseDown={(event) => { if (event.detail > 1) event.preventDefault(); }}>
+          {hasControls ? <Controls isPaused={status === "Paused"} act={act} busy={busy} isAsking={isAsking} setIsAsking={setIsAsking} /> : null}
+          {isAsking ? null : <p className="text-sm text-fg-muted max-sm:min-h-10">{noteOf(job)}</p>}
         </div>
       ) : null}
 
       {error && (hasControls || error.status) ? <ErrorAlert {...errorAlertProps(error)} /> : null}
-      {progress?.throttled ? (
-        <p className="flex items-start gap-2 text-sm">
-          <RotateCcw size={16} aria-hidden className="mt-0.5 shrink-0 text-throttled" />
-          The mail server asks for a pause. The work goes on by itself.
-        </p>
-      ) : null}
 
-      {mailboxes.length ? <MailboxTable job={job} mailboxes={mailboxes} /> : (
+      {mailboxes.length ? <MailboxTable job={job} mailboxes={[...failed, ...mailboxes.filter((box) => box.status !== "Failed")]} /> : (
         <p className="text-sm text-fg-muted">The mailboxes are not here yet. This page goes on asking.</p>
       )}
 
       {/* Below the buttons, which would move away under the mouse. */}
-      {isRunning ? <RateChart progress={progress} /> : null}
-
-      {isRunning ? (
-        <p className="text-sm text-fg-muted">
-          {job.status === "Paused" ? "Nothing more is copied until you press Resume. You can close this page." : "You can close this page. The work goes on without it."}
-        </p>
-      ) : null}
+      {isRunning ? <RateChart progress={progress} isLost={isLost} /> : null}
     </div>
   );
 }
 
-function Controls({ status, act, busy, isSure, setIsSure }: {
-  status: JobStatus;
+/** Why a run has failed. The server has a reason for each mailbox, and none for the run. */
+function Reason({ failed }: { failed: MailboxProgress[] }) {
+  const reasons = failed.flatMap((box) => box.error ?? []);
+  if (!reasons.length) return null;
+  const isSame = reasons.every(({ code }) => code === reasons[0].code) || reasons.every(({ diagnosis }) => diagnosis === reasons[0].diagnosis);
+  if (isSame) return <ExplainedAlert error={reasons[0]} />;
+  return (
+    <ErrorAlert message={<>The mailboxes failed for different reasons. <RowLink id={failed[0].id}>The table</RowLink> shows the reason for each.</>} />
+  );
+}
+
+function Controls({ isPaused, act, busy, isAsking, setIsAsking }: {
+  isPaused: boolean;
   act: ReturnType<typeof useRun>["act"];
   busy: boolean;
-  isSure: boolean;
-  setIsSure: (isSure: boolean) => void;
+  isAsking: boolean;
+  setIsAsking: (isAsking: boolean) => void;
 }) {
-  const [pressed, setPressed] = useState<"Pausing…" | "Resuming…" | "Cancelling…">("Pausing…");
-  const isPaused = status === "Paused";
-  const send = (text: typeof pressed, call: typeof pause) => {
-    if (busy) return;
-    setPressed(text);
-    void act(call).then(() => setIsSure(false)); // not before, or the page would say that the copy goes on
-  };
-  const waiting = busy ? pressed : null;
-  // A held Enter clicks again and again.
-  const noRepeat = (event: React.KeyboardEvent) => { if (event.repeat && event.key === "Enter") event.preventDefault(); };
+  // Not read from `isPaused`: an event can change it before the answer is there.
+  const [pressed, setPressed] = useState("");
+  const button = (press: () => void) => ({
+    type: "button" as const,
+    "aria-disabled": busy,
+    // A held Enter clicks again and again.
+    onKeyDown: (event: React.KeyboardEvent) => { if (event.repeat && event.key === "Enter") event.preventDefault(); },
+    onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (event.detail > 1 || busy) return; // the rest of a double click would press what took the place of the button
+      event.currentTarget.focus(); // Safari gives a clicked button none, so the next one would not get it either
+      press();
+    },
+  });
+  if (isAsking) {
+    return (
+      <div className="space-y-2" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setIsAsking(false); }}>
+        {/* As high as the note that it replaces, so that nothing below moves. */}
+        <p id="cancel-question" className="text-sm max-sm:min-h-10">Cancel this run? Mail already copied stays. The rest is not copied.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button data-heir="cancel" variant="destructive" {...button(() => void act(cancel).then(() => setIsAsking(false)))}>
+            <X aria-hidden /> {busy ? "Cancelling…" : "Yes, cancel"}
+          </Button>
+          <Button id="go-back" data-heir="cancel" aria-describedby="cancel-question" variant="outline" {...button(() => setIsAsking(false))}>Go back</Button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-wrap gap-2">
       <Button
-        type="button" variant="outline" aria-disabled={busy} onKeyDown={noRepeat}
-        onClick={(event) => {
-          if (event.detail > 1) return; // the rest of a double click would take the first one back
-          if (isPaused) send("Resuming…", resume);
-          else send("Pausing…", pause);
-        }}
+        variant="outline"
+        {...button(() => {
+          setPressed(isPaused ? "Resuming…" : "Pausing…");
+          void act(isPaused ? resume : pause);
+        })}
       >
-        {isPaused ? <Play aria-hidden /> : <Pause aria-hidden />}
-        {waiting && waiting !== "Cancelling…" ? waiting : isPaused ? "Resume" : "Pause"}
+        {isPaused ? <Play aria-hidden /> : <Pause aria-hidden />} {busy ? pressed : isPaused ? "Resume" : "Pause"}
       </Button>
-      <Button
-        type="button" variant={isSure ? "destructive" : "outline"} aria-disabled={busy}
-        onKeyDown={(event) => {
-          noRepeat(event);
-          if (event.key === "Escape") setIsSure(false);
-        }}
-        onBlur={() => setIsSure(false)}
-        onClick={(event) => {
-          if (event.detail > 1 || busy) return;
-          event.currentTarget.focus(); // Safari gives a clicked button none, so nothing would take the first press back
-          if (isSure) send("Cancelling…", cancel);
-          else setIsSure(true);
-        }}
-      >
-        <X aria-hidden /> {waiting === "Cancelling…" ? waiting : isSure ? SURE : "Cancel"}
-      </Button>
+      <Button id="cancel" data-heir="go-back" variant="outline" {...button(() => setIsAsking(true))}><X aria-hidden /> Cancel</Button>
     </div>
   );
 }
 
 /** The last 30 rates. Without its file, as after an update of the server, the page goes on without it. */
-function RateChart({ progress }: { progress: Migration["progress"] }) {
+export function RateChart({ progress, isLost }: { progress: Migration["progress"]; isLost: boolean }) {
   const [samples, setSamples] = useState<{ t: number; rate: number }[]>([]);
   const [last, setLast] = useState(progress);
   if (progress !== last) {
     setLast(progress);
     if (progress) setSamples((all) => [...all, { t: (all.at(-1)?.t ?? 0) + 1, rate: progress.msgPerMin }].slice(-30));
   }
-  if (samples.length < 2) return null;
+  if (isLost || samples.length < 2) return null;
   return (
     <Optional>
       <figure className="rounded-[var(--radius)] border border-border bg-surface-raised p-3">

@@ -1,7 +1,7 @@
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { JobStatus, MailboxStatus } from "../api/types";
-import { StatusChip } from "./StatusChip";
+import { statusBar, StatusChip } from "./StatusChip";
 
 const WORDS: Record<JobStatus | MailboxStatus, string> = {
   Draft: "Draft", PreFlight: "Scanning", AwaitingApproval: "Needs your approval", Running: "Copying", Paused: "Paused",
@@ -22,6 +22,10 @@ describe("StatusChip", () => {
     for (const status of ["Running", "Paused"] as const) {
       rerender(<StatusChip status={status} mode="reconcile" cancelling />);
       expect(container).toHaveTextContent(/^Cancelling$/);
+      // Like "Cancelled", not like the work that it ends.
+      expect(container.querySelector(".lucide-ban")).toBeInTheDocument();
+      expect(container.firstElementChild).toHaveClass("text-idle");
+      expect(statusBar({ status, cancelling: true })).toBe(statusBar({ status: "Cancelled" }));
     }
     rerender(<StatusChip status="Paused" mode="reconcile" />);
     expect(container).toHaveTextContent(/^Paused$/);

@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JobStatus, MailboxProgress, Migration, Progress, StreamEvents } from "../api/types";
@@ -8,7 +8,8 @@ import { aMailbox, aMigration, aProgress } from "../test/fixtures";
 import { authFailed, openStep, ready } from "../test/wizard";
 
 const { id } = aMigration();
-const running: Partial<Migration> = { ...ready, status: "Running", progress: aProgress() };
+const running: Partial<Migration> = { ...ready, status: "Running", startedAt: "2027-01-04T10:00:00Z", progress: aProgress() };
+const batch: Partial<Migration> = { ...running, isBatch: true, mailboxCount: 2 };
 const repairing: Partial<Migration> = {
   ...running, mode: "reconcile",
   progress: aProgress({
@@ -40,10 +41,17 @@ async function openRun(job: Partial<Migration> = running, answers: Answers = {},
 
 const button = (name: string | RegExp) => screen.queryByRole("button", { name });
 const press = (name: string | RegExp) => userEvent.click(screen.getByRole("button", { name }));
+const follow = (name: string) => userEvent.click(screen.getByRole("link", { name }));
 const row = (address: string) => screen.getByRole("rowheader", { name: address }).closest("tr")!;
 const heading = () => screen.getByRole("heading", { level: 2 });
 /** The state of the job, which stands beside the heading. */
 const chip = (text: string) => within(heading().parentElement!).queryByText(text);
+const tiles = () => Object.fromEntries(screen.getAllByRole("term").map((term) => [term.textContent, term.nextElementSibling!.textContent]));
+/** The text of the smallest element that has it, also when a link is in it. */
+const says = (text: string) => screen.queryAllByText((_, element) => element?.textContent === text && !element.matches("[role=status]")).length > 0;
+const QUESTION = "Cancel this run? Mail already copied stays. The rest is not copied.";
+const LOST = "This page lost its connection to EMaigrator and is trying again. The numbers may be out of date.";
+const FINISHING = "Messages being copied now are finished first. Then the run stops.";
 
 /** An answer that comes when the test says so. */
 function later() {
@@ -84,23 +92,32 @@ describe("StepRun", () => {
   it("says that the total still grows while mailboxes of a batch are not counted", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const waiting = { ...b, status: "Pending" as const, total: 0 };
-    const page = await openRun({ ...running, isBatch: true, mailboxCount: 2, progress: aProgress({ total: 10, msgPerMin: 5 }) }, {}, [a, waiting]);
+    const done = { ...a, status: "Completed" as const, migrated: 10 };
+    const page = await openRun({ ...batch, progress: aProgress({ total: 11, migrated: 9, msgPerMin: 5 }) }, {}, [done, waiting]);
     const note = /^1 of 2 mailboxes is not counted yet\./;
     expect(screen.getByText(note)).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
+    expect(screen.getByText("81% of the messages counted so far")).toBeInTheDocument();
+    expect(screen.queryByText("81%")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Copying your mail. 1 of 2 mailboxes complete.");
     expect(row("b@old.com")).toHaveTextContent("Not counted yet");
     expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
     page.progress(aProgress({ msgPerMin: 5 }), { mailbox: { ...b, status: "Running" } });
     expect(screen.queryByText(note)).not.toBeInTheDocument();
+    expect(screen.getByText("25%")).toBeInTheDocument();
     expect(screen.getByText("About 3 minutes left")).toBeInTheDocument();
-    page.progress(aProgress({ msgPerMin: 5 }), { mailbox: waiting });
+    // All that was counted is copied, but one mailbox never was.
+    page.progress(aProgress({ migrated: 20 }), { mailbox: { ...waiting, status: "Cancelled" } });
     page.status("Cancelled");
     expect(screen.queryByText(note)).not.toBeInTheDocument();
+    expect(screen.queryByText("100%")).not.toBeInTheDocument();
+    expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
   });
 
   it("g58_the_run_screen_lists_every_mailbox", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let boxes = [a, b];
-    const page = await openRun({ ...running, isBatch: true, mailboxCount: 2 }, { "GET /mailboxes": () => json(200, boxes) });
+    const page = await openRun(batch, { "GET /mailboxes": () => json(200, boxes) });
     expect(screen.getAllByRole("rowheader")).toHaveLength(2);
     expect(row("a@old.com")).toHaveTextContent("5 of 10");
     expect(row("b@old.com")).toHaveTextContent("0 of 10");
@@ -188,23 +205,113 @@ describe("StepRun", () => {
     expect(row("b@old.com")).not.toHaveTextContent("Waiting for");
   });
 
-  it("says that the mail server asks for a pause", async () => {
-    const page = await openRun({ ...running, progress: aProgress({ throttled: true }) });
-    const text = "The mail server asks for a pause. The work goes on by itself.";
+  it.each<[string, Partial<Migration>, string]>([
+    ["one mailbox", running, "The mail server told us to slow down. Copying continues by itself. You do not need to do anything."],
+    ["a batch", batch, "The mail server told us to slow down for some mailboxes. Copying continues by itself. You do not need to do anything."],
+    ["a check and repair", repairing, "The mail server told us to slow down. The work continues by itself. You do not need to do anything."],
+  ])("says above the buttons that the mail server is slow, only while the work goes on: %s", async (_, job, text) => {
+    const until = new Date(Date.now() + 60_000).toISOString();
+    const page = await openRun({ ...job, progress: { ...job.progress!, throttled: true } }, {}, [{ ...a, throttledUntil: until }]);
+    const slow = { mode: job.mode ?? "migrate" };
+    expect(screen.getByText(text).compareDocumentPosition(button("Pause")!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(row("a@old.com")).toHaveTextContent("Waiting for the mail server");
+    const isSilent = () => {
+      expect(screen.queryByText(/slow down/)).not.toBeInTheDocument();
+      expect(row("a@old.com")).not.toHaveTextContent("Waiting for the mail server");
+    };
+    page.status("Paused"); // the worker has not let go yet
+    isSilent();
+    page.status("Running");
     expect(screen.getByText(text)).toBeInTheDocument();
-    page.progress(aProgress());
-    expect(screen.queryByText(text)).not.toBeInTheDocument();
+    page.progress({ ...job.progress!, throttled: true }, { ...slow, cancelling: true });
+    isSilent();
+    page.progress(job.progress!, slow);
+    expect(screen.queryByText(/slow down/)).not.toBeInTheDocument();
+  });
+
+  it("names the day of a wait that ends on another day, and shows a second wait in the same row", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date(2026, 11, 27, 23, 0) });
+    const wait = (...time: [number, number, number, number, number]) => ({ ...a, throttledUntil: new Date(...time).toISOString() });
+    const page = await openRun(running, {}, [wait(2026, 11, 28, 14, 5)]);
+    expect(row("a@old.com")).toHaveTextContent("Waiting for the mail server until 28 December, 14:05");
+    page.progress(aProgress(), { mailbox: wait(2026, 11, 27, 23, 5) });
+    expect(row("a@old.com")).toHaveTextContent(/until 23:05/);
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+    expect(row("a@old.com")).not.toHaveTextContent("Waiting for");
+    page.progress(aProgress(), { mailbox: wait(2026, 11, 27, 23, 10) });
+    expect(row("a@old.com")).toHaveTextContent(/until 23:10/);
+  });
+
+  it("shows a failed mailbox of a batch at the top, with the way to its row", async () => {
+    const bad = (box: MailboxProgress) => ({ ...box, status: "Failed" as const, error: authFailed });
+    const page = await openRun({ ...batch, mailboxCount: 3 }, {}, [a, b, bad({ ...a, id: "b3", source: "farid@old.com" })]);
+    const rows = () => screen.getAllByRole("rowheader").map((head) => head.textContent);
+    expect(rows()).toEqual(["farid@old.com", "a@old.com", "b@old.com"]);
+    expect(says("1 mailbox failed: farid@old.com. The other mailboxes go on. You can correct it when this run has ended.")).toBe(true);
+    await follow("farid@old.com");
+    expect(row("farid@old.com")).toHaveFocus();
+    expect(page.step()).toBe("run");
+
+    page.progress(aProgress(), { mailbox: bad(b) });
+    expect(rows()).toEqual(["b@old.com", "farid@old.com", "a@old.com"]);
+    expect(says("2 mailboxes failed. The other mailboxes go on. You can correct them when this run has ended.")).toBe(true);
+    await follow("2 mailboxes");
+    expect(row("b@old.com")).toHaveFocus();
+    page.status("Paused");
+    expect(says("2 mailboxes failed. You can correct them when this run has ended.")).toBe(true);
+    page.status("Running");
+    page.progress(aProgress(), { mailbox: { ...a, status: "Completed" } });
+    expect(says("2 mailboxes failed. You can correct them when this run has ended.")).toBe(true);
+    page.status("Failed");
+    expect(screen.queryByText(/You can correct/)).not.toBeInTheDocument();
+  });
+
+  it("says why a run has failed: one reason once, or where each stands", async () => {
+    const bad = (box: MailboxProgress, error = authFailed) => ({ ...box, status: "Failed" as const, error });
+    const page = await openRun({ ...batch, status: "Failed" }, {}, [bad(a), bad(b, { ...authFailed, code: "IMAP_LOGIN_LIMIT" })]);
+    const reason = screen.getByRole("alert");
+    expect(reason).toHaveTextContent(authFailed.diagnosis);
+    expect(reason).toHaveTextContent(authFailed.suggestion);
+    expect(within(reason).getByRole("link", { name: /^Read the guide/ })).toHaveAttribute("href", authFailed.helpUrl);
+    expect(reason.compareDocumentPosition(screen.getByRole("link", { name: "See the results" }))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.getByText("The mail that was copied stays. The results show what is missing.")).toBeInTheDocument();
+    page.unmount();
+
+    const other = { ...authFailed, code: "IMAP_UNREACHABLE", diagnosis: "The mail server did not answer." };
+    await openRun({ ...batch, status: "Failed" }, {}, [bad(a), bad(b, other)]);
+    expect(says("The mailboxes failed for different reasons. The table shows the reason for each.")).toBe(true);
+    await follow("The table");
+    expect(row("a@old.com")).toHaveFocus();
+  });
+
+  it("has a table for a phone, with the numbers under the status", async () => {
+    await openRun(running, {}, [{ ...a, migrated: 1809, total: 3200, failed: 3 }, { ...b, status: "Pending", total: 0 }]);
+    const heads = screen.getAllByRole("columnheader");
+    expect(heads.map((head) => [head.textContent, head.classList.contains("max-sm:hidden")])).toEqual([
+      ["Source", false], ["Status", false], ["Messages", true], ["Failed messages", true], ["Folder", true], ["Destination", true],
+    ]);
+    const cells = within(row("a@old.com")).getAllByRole("cell");
+    expect(cells.map((cell) => cell.classList.contains("max-sm:hidden"))).toEqual([false, true, true, true, true]);
+    expect(within(cells[0]).getByText("1,812 of 3,200 messages")).toHaveClass("sm:hidden");
+    expect(within(cells[0]).getByText("3 failed")).toHaveClass("sm:hidden");
+    const open = within(row("b@old.com")).getAllByRole("cell")[0];
+    expect(open).toHaveTextContent("Not counted yet");
+    expect(open).not.toHaveTextContent("failed");
   });
 
   it("g59_a_finished_run_links_to_its_results", async () => {
-    const ends: [JobStatus, string][] = [
-      ["Completed", "complete"], ["Partial", "ended: needs your decision"], ["Failed", "failed"], ["Cancelled", "cancelled"],
+    const ends: [JobStatus, string, string][] = [
+      ["Completed", "complete", "Open the results and compare the number of messages in each folder before you stop using the old mailbox."],
+      ["Partial", "ended: some mail may be missing", "The results show what is missing and why. There you can run it again."],
+      ["Failed", "failed", "The mail that was copied stays. The results show what is missing."],
+      ["Cancelled", "cancelled", "The mail that was copied stays. The rest was not copied."],
     ];
-    for (const [status, end] of ends) {
+    for (const [status, end, next] of ends) {
       for (const [job, what] of [[running, "Copy"], [repairing, "Check and repair"]] as const) {
         const page = await openRun(job);
         page.status(status);
         expect(heading()).toHaveTextContent(new RegExp(`^${what} ${end}$`));
+        expect(screen.getByText(next)).toBeInTheDocument();
         expect(screen.getByRole("link", { name: "See the results" })).toHaveAttribute("href", `/migrations/${id}/results`);
         expect(button(/Pause|Resume|Cancel/)).not.toBeInTheDocument();
         expect(screen.queryByText(/You can close this page/)).not.toBeInTheDocument();
@@ -213,25 +320,45 @@ describe("StepRun", () => {
     }
   });
 
+  it("says that nothing was copied by a run that never began", async () => {
+    await openRun({ ...running, status: "Cancelled", startedAt: null, progress: null });
+    expect(screen.getByText("Nothing was copied.")).toBeInTheDocument();
+    expect(screen.queryByText(/that was copied stays/)).not.toBeInTheDocument();
+  });
+
   it.each<[string, JobStatus, Progress, string, string]>([
     ["nothing counted yet", "Running", aProgress({ total: 0, migrated: 0 }), "0", "Counting the messages"],
+    ["paused before the first count", "Paused", aProgress({ total: 0, migrated: 0 }), "0", "Not counted yet"],
+    ["a failure before the first count", "Failed", aProgress({ total: 0, migrated: 0 }), "0", "0 of 0 messages"],
+    ["a cancel before the first count", "Cancelled", aProgress({ total: 0, migrated: 0 }), "0", "0 of 0 messages"],
     ["an empty mailbox", "Completed", aProgress({ total: 0, migrated: 0 }), "100", "0 of 0 messages"],
     ["one message", "Completed", aProgress({ total: 1, migrated: 1 }), "100", "1 of 1 message"],
-    ["one of a thousand is open", "Running", aProgress({ total: 1000, migrated: 990, skipped: 8, failed: 1 }), "99", "999 of 1,000 messages"],
+    ["one of a thousand is open", "Running", aProgress({ total: 1000, migrated: 990, skipped: 8, failed: 1 }), "99", "999 of 1,000 messages tried, 1 failed"],
     ["all that is known is done, but the run goes on", "Running", aProgress({ migrated: 20 }), "99", "20 of 20 messages"],
-    ["more than a million", "Partial", aProgress({ total: 1234567, migrated: 1234566 }), "99", "1,234,566 of 1,234,567 messages"],
+    ["more than a million", "Cancelled", aProgress({ total: 1234567, migrated: 1234566 }), "99", "1,234,566 of 1,234,567 messages"],
   ])("shows 100 percent only when nothing is open: %s", async (_, status, progress, percent, text) => {
-    await openRun({ ...running, status, progress });
+    await openRun({ ...running, status, progress }, {}, [{ ...a, status: "Completed" }]);
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", percent);
     expect(screen.getByText(`${percent}%`)).toBeInTheDocument();
     expect(screen.getByText(text)).toBeInTheDocument();
   });
 
+  it.each<[string, Partial<Migration>, string]>([
+    ["failures", { progress: aProgress({ total: 3200, migrated: 3197, failed: 3 }) }, "3,200 of 3,200 messages tried, 3 failed"],
+    ["a folder that could not be checked", { progress: aProgress({ migrated: 20 }) }, "Some mail may be missing"],
+    ["failures of a repair", { mode: "reconcile", progress: { ...repairing.progress!, reconcile: { ...repairing.progress!.reconcile!, foldersDone: 650 } } },
+      "650 of 650 folders checked, 1 message failed"],
+  ])("never says 100 percent when some mail may be missing: %s", async (_, job, text) => {
+    const page = await openRun({ ...running, ...job, status: "Partial" });
+    expect(screen.getAllByText(text)).toHaveLength(1);
+    expect(page.container).not.toHaveTextContent("100%");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuetext", text);
+  });
+
   it("shows what was copied, was there already and failed", async () => {
     await openRun({ ...running, progress: aProgress({ total: 5000, migrated: 1200, skipped: 34, failed: 5, msgPerMin: 1402 }) });
-    const tiles = Object.fromEntries(screen.getAllByRole("term").map((term) => [term.textContent, term.nextElementSibling!.textContent]));
-    expect(tiles).toEqual({ Copied: "1,200", "Already there or skipped": "34", Failed: "5", "Messages a minute": "1,402" });
-    expect(screen.getByText("1,239 of 5,000 messages")).toBeInTheDocument();
+    expect(tiles()).toEqual({ Copied: "1,200", "Already there": "34", "Failed messages": "5", "Messages a minute": "1,402" });
+    expect(screen.getByText("1,239 of 5,000 messages tried, 5 failed")).toBeInTheDocument();
   });
 
   it("follows a check and repair by its folders", async () => {
@@ -239,11 +366,10 @@ describe("StepRun", () => {
     expect(heading()).toHaveTextContent("Checking and repairing your mail");
     expect(chip("Checking")).toBeInTheDocument();
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "99");
-    expect(screen.getByText("649 of 650 folders")).toBeInTheDocument();
+    expect(screen.getByText("649 of 650 folders checked, 1 message failed")).toBeInTheDocument();
     expect(screen.getByText("3,171 of 4,000 messages")).toBeInTheDocument();
-    const tiles = Object.fromEntries(screen.getAllByRole("term").map((term) => [term.textContent, term.nextElementSibling!.textContent]));
-    expect(tiles).toEqual({
-      Copied: "318", "Attachments added": "12", "Already there or skipped": "2,840", Failed: "1", "Messages a minute": "0",
+    expect(tiles()).toEqual({
+      Copied: "318", "Attachments added": "12", "Already there": "2,840", "Failed messages": "1", "Messages a minute": "0",
     });
     expect(page.container).not.toHaveTextContent(/reconcil|backfill|throughput|migrat(e|ing)\b/i);
   });
@@ -269,9 +395,10 @@ describe("StepRun", () => {
 
     await press("Cancel");
     expect(page.sent().map(([call]) => call)).not.toContain("POST /cancel");
-    await press("Really cancel? Copied mail stays.");
+    await press("Yes, cancel");
     for (let isAgain = false; ; isAgain = true) {
-      expect(screen.getByText("Cancelling. Mail in progress ends first.", { selector: ":not([role])" })).toBeInTheDocument();
+      expect(screen.getByText(FINISHING, { selector: ":not([role])" })).toBeInTheDocument();
+      expect(screen.getByText("You can close this page. The run stops by itself.")).toBeInTheDocument();
       expect(chip("Cancelling")).toBeInTheDocument();
       expect(button(/Pause|Resume|cancel/i)).not.toBeInTheDocument();
       if (isAgain) break;
@@ -286,8 +413,7 @@ describe("StepRun", () => {
     expect(heading()).toHaveTextContent("Copy is being cancelled");
     expect(chip("Cancelling")).toBeInTheDocument();
     expect(button(/Pause|Cancel/)).not.toBeInTheDocument();
-    // A cancel is not taken back. This event was read before it.
-    page.progress(aProgress());
+    page.status("Running"); // told after each press, also after one that was before the cancel
     expect(chip("Cancelling")).toBeInTheDocument();
     page.status("Cancelled");
     expect(chip("Cancelled")).toBeInTheDocument();
@@ -295,6 +421,36 @@ describe("StepRun", () => {
     page.progress(aProgress({ migrated: 0 }));
     page.status("Running");
     expect(chip("Copying")).toBeInTheDocument();
+  });
+
+  it("shows the buttons of a new run that began right after a cancelled one", async () => {
+    const page = await openRun({ ...running, cancelling: true });
+    expect(chip("Cancelling")).toBeInTheDocument();
+    // Both between two looks of the server, so the end is never told.
+    page.progress(aProgress({ migrated: 0 }));
+    page.status("Running");
+    expect(chip("Copying")).toBeInTheDocument();
+    expect(button("Pause")).toBeInTheDocument();
+    expect(button("Cancel")).toBeInTheDocument();
+  });
+
+  it.each<[string, Partial<Migration>, string, string]>([
+    ["a copy", running, "Copying", "You can close this page. Copying continues without it."],
+    ["a check and repair", repairing, "Checking", "You can close this page. The check continues without it."],
+  ])("says of a job and of its rows what they do, and whether the page can be closed: %s", async (_, job, doing, note) => {
+    const page = await openRun(job, {}, [a, { ...b, status: "Completed" }]);
+    const isSo = (now: string, text: string) => {
+      expect(chip(now)).toBeInTheDocument();
+      expect(within(row("a@old.com")).getByText(now)).toBeInTheDocument();
+      expect(within(row("b@old.com")).getByText("Complete")).toBeInTheDocument();
+      expect(screen.getAllByText(/You can close this page/).map((line) => line.textContent)).toEqual([text]);
+    };
+    isSo(doing, note);
+    expect(button("Cancel")!.compareDocumentPosition(screen.getByText(note))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    page.status("Paused");
+    isSo("Paused", "Nothing more is copied until you press Resume. You can close this page.");
+    page.progress(job.progress!, { mode: job.mode ?? "migrate", cancelling: true });
+    isSo("Cancelling", "You can close this page. The run stops by itself.");
   });
 
   it("does not let a late answer replace what an event told during the call", async () => {
@@ -358,6 +514,14 @@ describe("StepRun", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("keeps a refusal until the next press, also when the connection comes back", async () => {
+    const page = await openRun(running, { "POST /pause": () => refusal(409, "INVALID_STATE", "This is not possible at this point of the migration.") });
+    await press("Pause");
+    await screen.findByRole("alert");
+    page.snapshot();
+    expect(screen.getByRole("alert")).toHaveTextContent("This is not possible at this point of the migration.");
+  });
+
   it("api_new_3_an_old_browser_cache_changes_nothing", async () => {
     sessionStorage.setItem(`em-run:${id}`, JSON.stringify({ status: "Completed", progress: aProgress({ migrated: 20, percent: 100 }), activity: [] }));
     await openRun();
@@ -370,17 +534,26 @@ describe("StepRun", () => {
   it("g65_a_lost_stream_is_shown_and_heals", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let migrated = 5;
-    const page = await openRun(running, { "GET ": () => json(200, aMigration({ ...running, progress: aProgress({ migrated }) })) });
-    const notice = () => screen.queryByText("Connection lost. Showing the last known numbers.", { selector: ":not([role])" });
-    page.snapshot();
+    const page = await openRun(running, {
+      "GET ": () => json(200, aMigration({ ...running, progress: aProgress({ migrated, msgPerMin: 5 }) })),
+      "GET /mailboxes": () => json(200, [{ ...a, migrated }]),
+    });
+    const notice = () => screen.queryByText(LOST, { selector: ":not([role])" });
+    page.snapshot({ progress: aProgress({ msgPerMin: 5 }) });
     expect(notice()).not.toBeInTheDocument();
+    expect(screen.getByText(/left$/)).toBeInTheDocument();
+    expect(tiles()).toHaveProperty("Messages a minute");
     act(() => page.streams[0].fail(FakeEventSource.CONNECTING));
     expect(notice()).toBeInTheDocument();
     expect(screen.getByText("5 of 20 messages")).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(6000)); // the read that the snapshot has planned is over
     migrated = 9;
-    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    await act(() => vi.advanceTimersByTimeAsync(4000));
     expect(screen.getByText("9 of 20 messages")).toBeInTheDocument();
+    expect(row("a@old.com")).toHaveTextContent("9 of 10");
     expect(notice()).toBeInTheDocument();
+    expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Messages a minute")).not.toBeInTheDocument();
     page.snapshot({ progress: aProgress({ migrated: 12 }) });
     expect(screen.getByText("12 of 20 messages")).toBeInTheDocument();
     expect(notice()).not.toBeInTheDocument();
@@ -408,6 +581,58 @@ describe("StepRun", () => {
     expect(page.streams).toHaveLength(2);
   });
 
+  it("reads nothing when the tab is hidden, and at most once in 5 s however often it comes back", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const page = await openRun();
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    const asked = () => [page.asked("GET "), page.asked("GET /mailboxes")];
+    const [job, boxes] = asked();
+    await hide(true);
+    expect(asked()).toEqual([job, boxes]);
+    for (let i = 0; i < 10; i++) await hide(false);
+    expect(asked()).toEqual([job + 1, boxes + 1]);
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(asked()).toEqual([job + 2, boxes + 2]);
+  });
+
+  it("reads the mailboxes after a snapshot, which does not have them", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let boxes = [a];
+    const page = await openRun(running, { "GET /mailboxes": () => json(200, boxes) });
+    boxes = [{ ...a, migrated: 9 }];
+    page.snapshot();
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(row("a@old.com")).toHaveTextContent("9 of 10");
+  });
+
+  it("asks for nothing more when the page is left", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const page = await openRun();
+    page.progress(aProgress()); // plans a read
+    const before = page.asked("GET /mailboxes");
+    page.unmount();
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(page.asked("GET /mailboxes")).toBe(before);
+  });
+
+  it("does not ask again because of a failure that a newer answer has overtaken", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const answers: ((response: Response) => void)[] = [];
+    let isSlow = false;
+    const page = await openRun(running, {
+      "GET /mailboxes": () => (isSlow ? new Promise((resolve) => { answers.push(resolve); }) : json(200, [a])),
+    });
+    isSlow = true;
+    for (let i = 0; i < 2; i++) {
+      page.progress(aProgress());
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+    }
+    await act(async () => answers[1](json(200, [a])));
+    await act(async () => answers[0](refusal(500, "INTERNAL", "Something went wrong on the server.")));
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(answers).toHaveLength(2);
+  });
+
   it("follows a new run after one that has ended, also in the other mode", async () => {
     const page = await openRun({ ...running, status: "Completed" });
     page.progress(repairing.progress!, { mode: "reconcile" });
@@ -431,6 +656,68 @@ describe("StepRun", () => {
     vi.doUnmock("./ThroughputChart");
   });
 
+  it("draws the last 30 rates", async () => {
+    const drawn = vi.fn<(props: { samples: { rate: number }[] }) => null>(() => null);
+    vi.doMock("./ThroughputChart", () => ({ default: drawn }));
+    vi.resetModules();
+    const { RateChart } = await import("./StepRun");
+    const { rerender } = render(<RateChart progress={null} isLost={false} />);
+    for (let i = 1; i <= 40; i++) rerender(<RateChart progress={aProgress({ msgPerMin: i })} isLost={false} />);
+    await waitFor(() => expect(drawn).toHaveBeenCalled());
+    expect(drawn.mock.lastCall![0].samples.map(({ rate }) => rate)).toEqual(Array.from({ length: 30 }, (_, i) => i + 11));
+    vi.doUnmock("./ThroughputChart");
+    vi.resetModules();
+  });
+
+  it("asks before it cancels, and closes the question when the run ends or the server refuses", async () => {
+    let cancel = () => refusal(500, "INTERNAL", "Something went wrong on the server.");
+    const pause = later();
+    const page = await openRun(running, { "POST /cancel": () => cancel(), "POST /pause": pause.answer });
+    const isAsking = () => [says(QUESTION), !!button("Yes, cancel"), !!button("Go back"), !button("Pause"), !button("Cancel")];
+    const [yes, no] = [Array(5).fill(true), Array(5).fill(false)];
+    await press("Cancel");
+    expect(isAsking()).toEqual(yes);
+    expect(screen.queryByText(/You can close this page/)).not.toBeInTheDocument();
+    await press("Go back");
+    expect(isAsking()).toEqual(no);
+
+    await press("Cancel");
+    page.status("Completed");
+    page.progress(aProgress({ migrated: 0 }));
+    page.status("Running"); // a new run
+    expect(isAsking()).toEqual(no);
+
+    await press("Cancel");
+    await press("Yes, cancel");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
+    expect(isAsking()).toEqual(no);
+    expect(button("Cancel")).toHaveFocus();
+
+    await press("Pause");
+    expect(button("Pausing…")).toHaveAttribute("aria-disabled", "true");
+    await press("Cancel"); // the answer to Pause is not there yet
+    expect(button("Yes, cancel")).not.toBeInTheDocument();
+    await pause.finish({ status: "Paused" });
+
+    cancel = () => json(200, aMigration({ ...running, cancelling: true }));
+    await press("Cancel");
+    await press("Yes, cancel");
+    expect(chip("Cancelling")).toBeInTheDocument();
+  });
+
+  it("does not close the question while the cancel is under way", async () => {
+    const cancel = later();
+    await openRun(running, { "POST /cancel": cancel.answer });
+    await press("Cancel");
+    await press("Yes, cancel");
+    expect(button("Cancelling…")).toHaveAttribute("aria-disabled", "true");
+    await press("Go back");
+    await userEvent.keyboard("{Escape}");
+    expect(says(QUESTION)).toBe(true);
+    await cancel.finish({ cancelling: true });
+    expect(chip("Cancelling")).toBeInTheDocument();
+  });
+
   it("sends one call for a double click and for a held Enter", async () => {
     const page = await openRun(running, { "POST /pause": (save) => save({ status: "Paused" }), "POST /cancel": (save) => save({ cancelling: true }) });
     const calls = () => page.sent().map(([call]) => call);
@@ -441,10 +728,10 @@ describe("StepRun", () => {
     expect(calls()).toEqual(["POST /pause"]);
     await userEvent.dblClick(screen.getByRole("button", { name: "Cancel" }));
     expect(calls()).toEqual(["POST /pause"]);
-    expect(button("Really cancel? Copied mail stays.")).toBeInTheDocument();
-    await userEvent.keyboard("{Escape}{Enter>9/}");
+    expect(button("Yes, cancel")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}{Enter>8/}");
     expect(calls()).toEqual(["POST /pause"]);
-    expect(button("Really cancel? Copied mail stays.")).toBeInTheDocument();
+    expect(button("Yes, cancel")).toBeInTheDocument(); // the rest of the held key did not go back
   });
 
   it("keeps its one stream, and closes it when the person leaves", async () => {

@@ -12,10 +12,7 @@ const all = <T>(items: T[]): PageOf<T> => ({ items, nextAfter: null });
 
 export const byStatus = (status: JobStatus): Partial<Migration> => ({ status, ...(isLive({ status }) ? {} : { cancelling: false }) });
 
-/** A cancel is not taken back, so "not cancelling" can only be older than what the page knows. The end of the run clears it. */
-export const byProgress = ({ mode, progress, cancelling }: StreamEvents["progress"]): Partial<Migration> => ({
-  mode, progress, ...(cancelling ? { cancelling } : {}),
-});
+export const byProgress = ({ mode, progress, cancelling }: StreamEvents["progress"]): Partial<Migration> => ({ mode, progress, cancelling });
 
 /** The one place that holds a job, its progress and its mailboxes. */
 export function useRun(first: Migration): {
@@ -27,17 +24,17 @@ export function useRun(first: Migration): {
   error: ApiError | null;
 } {
   const { id } = first;
-  const { page: jobs, read: readJob, tell: tellJob, watch, take } =
+  const { page: jobs, read: readJob, readSoon: readJobSoon, tell: tellJob, watch, take } =
     useRows<Migration>(useCallback(async () => all([await getMigration(id)]), [id]), all([first]));
   const { page: mailboxes, error: unread, read: readMailboxes, readSoon: readMailboxesSoon, tell: tellMailbox } =
     useRows<MailboxProgress>(useCallback(async () => all(await getMailboxes(id)), [id]));
   const [link, setLink] = useState<Link>("connecting");
-  const { run, busy, error, clear } = useAction();
+  const { run, busy, error, reached } = useAction();
 
   const look = useCallback(() => {
-    void readJob();
-    void readMailboxes();
-  }, [readJob, readMailboxes]);
+    readJobSoon();
+    readMailboxesSoon();
+  }, [readJobSoon, readMailboxesSoon]);
   useReturn(look);
   useEffect(() => { void readMailboxes(); }, [readMailboxes]);
   useEffect(() => { if (unread) readMailboxesSoon(); }, [unread, readMailboxesSoon]);
@@ -48,7 +45,7 @@ export function useRun(first: Migration): {
       snapshot: ({ migrations }) => {
         tellJob(migrations.map((job) => [job.id, job]));
         readMailboxesSoon(); // a snapshot does not have them
-        clear(); // "cannot be reached" is no longer true
+        reached();
       },
       progress: (news) => {
         tellJob([[id, byProgress(news)]]);
@@ -57,7 +54,7 @@ export function useRun(first: Migration): {
       },
       status: ({ status }) => tellJob([[id, byStatus(status)]]),
     }),
-    [id, look, tellJob, tellMailbox, readMailboxesSoon, clear],
+    [id, look, tellJob, tellMailbox, readMailboxesSoon, reached],
   );
 
   const act = useCallback(

@@ -42,7 +42,7 @@ describe("global states", () => {
     rerender(<ReconnectingIndicator state="live" />);
     expect(container).toBeEmptyDOMElement();
     rerender(<ReconnectingIndicator state="reconnecting" />);
-    expect(container).toHaveTextContent("Connection lost. Showing the last known numbers.");
+    expect(container).toHaveTextContent("This page lost its connection to EMaigrator and is trying again. The numbers may be out of date.");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 });

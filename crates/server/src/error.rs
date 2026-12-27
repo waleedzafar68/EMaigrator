@@ -114,7 +114,7 @@ impl Code {
             Self::TooLarge => "The request is too large.",
             Self::RateLimited => "Too many tries. Wait a moment, then try again.",
             Self::Internal => {
-                "Something went wrong on the server. Quote the trace id when you report it."
+                "Something went wrong on the server. If it happens again, report it with the trace id under Technical details."
             }
         }
     }
@@ -401,7 +401,7 @@ mod tests {
         assert!(!text.windows(7).any(|part| part == b"hunter2"));
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("hunter2"), "{log}");
-        // The caller is asked to quote the trace id, so there is something to find.
+        // The caller is asked to report the trace id, so there is something to find.
         let trace = parts.headers["x-trace-id"].to_str().unwrap();
         let errors = log.lines().filter(|line| line.contains("ERROR"));
         let own = errors
@@ -514,6 +514,10 @@ mod tests {
         let method = Method::from_bytes(b"hunter2").unwrap();
         let answer = ask(method, "/any", None, Body::empty()).await;
         has_the_shape(&answer, 500, "INTERNAL");
+        assert_eq!(
+            answer.2["message"],
+            "Something went wrong on the server. If it happens again, report it with the trace id under Technical details."
+        );
         for method in "GET HEAD OPTIONS POST PUT PATCH DELETE TRACE CONNECT".split(' ') {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
             assert_eq!(ask(method, "/any", None, Body::empty()).await.0, 500);
