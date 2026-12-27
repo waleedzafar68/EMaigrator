@@ -485,7 +485,9 @@ async fn a_server_that_refuses_the_check_interval_is_named_once() {
     drop(guard);
     assert_eq!(relay.met(), 3);
     let log = log.text();
-    assert_eq!(log.matches("WARN").count(), 1, "{log}");
+    // sqlx warns of each slow query of a busy computer.
+    let warned = |line: &&str| line.contains(" WARN ") && !line.contains(" sqlx::");
+    assert_eq!(log.lines().filter(warned).count(), 1, "{log}");
     assert_eq!(
         log.matches("does not take client_connection_check_interval")
             .count(),

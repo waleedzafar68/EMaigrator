@@ -234,11 +234,12 @@ fn sent(imap: &FakeImap, start: &str) -> usize {
         .count()
 }
 
-/// The lines of this level.
+/// The lines of this level, without those of sqlx: it warns of each slow query of a busy computer.
 fn lines(log: &Log, level: &str) -> Vec<String> {
     let mark = format!(" {level} ");
     let text = log.text();
-    let lines = text.lines().filter(|line| line.contains(&mark));
+    let ours = |line: &&str| line.contains(&mark) && !line.contains(" sqlx::");
+    let lines = text.lines().filter(ours);
     lines.map(str::to_owned).collect()
 }
 
