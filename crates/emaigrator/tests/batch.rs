@@ -105,6 +105,8 @@ async fn g15_each_destination_gets_only_its_own_mail() {
     assert_eq!(arrived(&fakes, "a"), ["a1", "a2", "a3"]);
     assert_eq!(arrived(&fakes, "b"), ["b1", "b2"]);
     assert_eq!(arrived(&fakes, "c"), ["c1"]);
+    // The profile does not say `isBatch`. The page and the report ask for it.
+    assert_eq!(fakes.sql("select is_batch::text from jobs").await, "true");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -303,13 +305,11 @@ async fn a_scan_names_the_pair_whose_new_mailbox_does_not_exist() {
     fakes.profile(&json!({ "pairs": list }));
     let refused = with(&fakes, &["preflight"], &names).exits(3);
     for name in names {
-        let named = refused.err.contains(&format!("{name}@old.example.com: "));
-        assert_eq!(named, name == "c", "{name}: {refused:?}");
+        let is_there = refused.err.contains(&format!("{name}@old.example.com: "));
+        assert_eq!(is_there, name == "c", "{name}: {refused:?}");
     }
 }
 
-/// One mailbox after the other: `a` has ended, and nobody has counted `b` in this run.
-#[tokio::test(flavor = "multi_thread")]
 /// Allowed, and said before the run. The addresses stay out of the log.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_mailboxes_may_go_into_one() {
@@ -339,6 +339,8 @@ async fn two_mailboxes_may_go_into_one() {
     assert_eq!(arrived(&fakes, "c"), ["c1"]);
 }
 
+/// One mailbox after the other: `a` has ended, and nobody has counted `b` in this run.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_batch_is_not_almost_done_before_every_mailbox_has_started() {
     let fakes = batch(&[("a", 3), ("b", 30)]).await;
     fakes.settings("[engine]\nmax_mailboxes = 1\n");

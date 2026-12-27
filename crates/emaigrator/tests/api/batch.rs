@@ -314,6 +314,11 @@ async fn a_finished_batch_takes_only_passwords_of_its_own_mailboxes() {
         let refused = refused.names(400, "VALIDATION_FAILED", &["pairs"]);
         assert_eq!(refused["fields"]["pairs"], json!([text]));
     }
+    // At most 100 are named.
+    let many: Vec<_> = (0..150).map(|n| of(&format!("x{n}"), Some("pw"))).collect();
+    let refused = scope(&desk, &typed(&source, &many)).await;
+    let refused = refused.names(400, "VALIDATION_FAILED", &["pairs"]);
+    assert_eq!(refused["fields"]["pairs"].as_array().unwrap().len(), 100);
     // Typed for another server, another account, or for nobody knows what.
     let mut elsewhere = typed(&source, &good);
     elsewhere["sourceConnection"]["settings"]["host"] = json!("imap.other.example.com");
