@@ -196,7 +196,7 @@ function Page({ first }: { first: Migration }) {
           <Details {...held} sources={sources} onRefused={look} onShowFailed={showFailed} />
         </div>
       ) : null}
-      {outcome && !isDeleted ? <Downloads id={job.id} deletesAt={outcome.results.logDeletesAt} /> : null}
+      {outcome && !isDeleted ? <Downloads id={job.id} {...outcome.results} /> : null}
       {hasRun && !isDeleted ? (
         <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
       ) : null}
@@ -204,6 +204,8 @@ function Page({ first }: { first: Migration }) {
   );
 }
 
+const isUnread = ({ error }: { error: Explained | null }) => error?.code === "NOT_CHECKED";
+const hasEnded = ({ status }: MailboxProgress) => status === "Completed" || status === "Partial";
 const isSource = (error: Explained | null) => error?.code === "SOURCE_CHANGED";
 /** The filters of the job fit no folder, so another run would copy nothing either. */
 const isEmpty = ({ job, results }: Outcome) => job.status === "Completed" && !job.dataDeletedAt && results.matched === null && !results.folders.length;
@@ -233,20 +235,26 @@ const isOnlyTooLarge = ({ mailboxes, results }: Outcome) =>
 const isClosed = ({ before, startedAt }: Migration) => before !== null && startedAt !== null && Date.parse(before) <= Date.parse(startedAt);
 const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissing }) => sum + (destMissing ?? 0), 0);
 
-/** Whether all mail arrived, in one sentence. */
-function verdictOf({ job, mailboxes, results }: Outcome): string {
-  const { matched, folders } = results;
+/** "a, b and c" */
+const joined = (parts: string[]) => [parts.slice(0, -1).join(", "), ...parts.slice(-1)].filter(Boolean).join(" and ");
+
+/** Whether all mail arrived, in one sentence with every fact that holds. The report has the same one. */
+function verdictOf(outcome: Outcome): string {
+  const { job, mailboxes, results } = outcome;
+  const { matched, folders, counts: { failed } } = results;
   if (job.dataDeletedAt) return `The records of this migration were deleted on ${localDay(job.dataDeletedAt)}.`;
   if (matched) return "Every message that this migration covers is at the destination.";
-  if (matched === false) return mailboxes.length > 1 ? "Not every mailbox matches yet." : "The two mailboxes do not match yet.";
-  const refused = folders.filter(({ error }) => error);
-  if (refused.length) {
-    const of = new Map(mailboxes.map(({ id, source }) => [id, source]));
-    const names = refused.map(({ mailboxId, source }) => pathText(source) + (of.size > 1 ? ` (${of.get(mailboxId)})` : ""));
-    return `Not complete: ${names.length === 1 ? `the folder ${names[0]} could not be read at the source` : `these folders could not be read at the source: ${some(names)}`}.`;
-  }
-  if (isEmpty({ job, mailboxes, results })) return "No folder was in the scope of this migration.";
-  return "Not checked: not every folder was compared.";
+  if (isEmpty(outcome)) return "No folder was in the scope of this migration.";
+  if (isOnlyTooLarge(outcome)) return `Not complete: ${count(failed, "message")} ${failed === 1 ? "was" : "were"} too large to copy.`;
+  const refused = folders.filter(({ error }) => error).length;
+  const missing = missingOf(results);
+  const facts: string[] = [];
+  if (refused) facts.push(`${count(refused, "folder")} could not be read at the source`);
+  if (failed) facts.push(`${count(failed, "message")} could not be copied`);
+  if (missing) facts.push(`${failed ? missing.toLocaleString() : count(missing, "message")} ${missing === 1 ? "is" : "are"} missing at the destination`);
+  if (matched === null && !refused) facts.push("not every folder was compared");
+  if (facts.length) return `${matched === null && !refused && facts.length === 1 ? "Not checked" : "Not complete"}: ${joined(facts)}.`;
+  return mailboxes.length > 1 ? "Not every mailbox matches yet." : "The two mailboxes do not match yet.";
 }
 
 /** In a batch: mailboxes that ended well because the folder lists fit none of their folders. The deletion leaves only the number of messages. */
@@ -274,6 +282,13 @@ function reasonsOf({ job, mailboxes, results }: Outcome) {
   return [...reasons.values()];
 }
 
+/** Whose copies are missing, and what brings them back. */
+function lostText(missing: number, owners: string | null, canRepair: boolean) {
+  const [messages, them] = missing === 1 ? ["message", "it"] : ["messages", "them"];
+  if (!owners) return canRepair ? `Check and repair copies the missing ${messages} again.` : null;
+  return `The missing ${messages} ${missing === 1 ? "is" : "are"} from ${owners}.${canRepair ? ` Check and repair copies ${them} again.` : ""}`;
+}
+
 type Sources = { sources: Map<string, string> | null };
 
 function Verdict({ sources, ...outcome }: Outcome & Sources) {
@@ -283,6 +298,8 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
   const missing = missingOf(results);
   const lossy = mailboxes.filter(({ id }) => folders.some(({ mailboxId, destMissing }) => mailboxId === id && destMissing));
   const changed = mailboxes.filter(({ error }) => isSource(error));
+  // One error for each mailbox: another one can hide this one.
+  const unread = mailboxes.filter((box) => isUnread(box) || (hasEnded(box) && folders.some(({ mailboxId, sourceCount, error }) => mailboxId === box.id && sourceCount === null && !error)));
   const waiting = mailboxes.filter(({ startedAt }) => !startedAt).map(({ source }) => source);
   const untouched = untouchedOf(outcome);
   const isOne = untouched.length === 1;
@@ -292,13 +309,17 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
   const [old, its] = sources ? ["old mailboxes", "their"] : ["old mailbox", "its"];
   /** Whose it is, when there is more than one. */
   const of = (names: string[]) => (sources ? `${some(names)}: ` : "");
-  const why = reasonsOf(outcome);
+  const why = reasonsOf(outcome).filter((reason) => !isUnread(reason));
+  const refused = folders.filter(({ error }) => error).map(({ mailboxId, source }) => pathText(source) + (sources ? ` (${sources.get(mailboxId)})` : ""));
   const [Icon, cls] = isDeleted ? [HelpCircle, "text-fg-muted"] as const : matched ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
+  // The headline has the numbers.
   const reasons: ReactNode[] = isDeleted || matched ? [] : [
+    refused.length ? `${refused.length === 1 ? "Folder" : "Folders"}: ${some(refused)}.` : null,
     ...why.slice(0, 3).map(({ error, sources: names }) => of(names) + error.diagnosis),
     why.length > 3 ? `and ${count(why.length - 3, "more reason")} below` : null,
-    counts.failed ? `${count(counts.failed, "message")} could not be copied${!areAllTooLarge(results) ? "" : counts.failed === 1 ? ", because it is too large" : ", because they are too large"}.` : null,
-    missing ? `${of(lossy.map(({ source }) => source))}${count(missing, "message")} ${missing === 1 ? "was copied and is" : "were copied and are"} not at the destination any more.${needsNewJob(job) ? "" : ` Check and repair copies ${missing === 1 ? "it" : "them"} again.`}` : null,
+    unread.length ? `${of(unread.map(({ source }) => source))}A folder of the new mailbox could not be read, so nobody knows whether every copy is there.` : null,
+    areAllTooLarge(results) && !isLarge ? `The ${counts.failed === 1 ? "message that could not be copied is" : "messages that could not be copied are"} too large.` : null,
+    missing ? lostText(missing, sources && some(lossy.map(({ source }) => source)), !needsNewJob(job)) : null,
     changed.length ? `${of(changed.map(({ source }) => source))}${changed[0].error!.diagnosis} ${missing && !needsNewJob(job) ? "Check and repair copies it too." : changed[0].error!.suggestion}`.trim() : null,
     waiting.length ? (
       <>
@@ -328,7 +349,7 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
         ) : null}
         {hasLimits(job) ? (
           <div>
-            <p>This migration was set to copy only a part of the mail:</p>
+            <p>Only a part of the mail is covered:</p>
             <ul className="list-disc pl-5">{scopeLines(job).map((line) => <li key={line}>{line}</li>)}</ul>
             {mayGo ? null : <p>This page says nothing about the rest.</p>}
           </div>
@@ -339,7 +360,7 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
             {/* What a person can only press is not on paper. */}
             <ol className="list-decimal space-y-1 pl-5">
               {isLarge ? <li>Save the messages that were too large to copy.<span className="print:hidden"> <JumpLink to={["why-failed"]}>See which ones</JumpLink></span></li> : null}
-              {hasLimits(job) ? <li>Check the rest of {its} mail. This page says nothing about it.</li> : null}
+              {hasLimits(job) ? <li>Check the rest yourself. This page says nothing about it.</li> : null}
               {/* The deletion takes the folder lists, and leaves the dates. */}
               {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
               {hasNewMailStep ? <li className={isDeleted ? undefined : "print:hidden"}>If new mail has arrived there since, {isDeleted || needsNewJob(job) ? "start a new migration for it" : "choose Run again"}.</li> : null}
@@ -363,7 +384,7 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
             <span className={hasNewMailStep ? "hidden print:inline" : undefined}> Mail that reached the {old} later is not in this result.</span>
           </p>
         ) : folders.some(({ sourceCount, error }) => sourceCount !== null && !error) ? (
-          <p className="text-sm text-fg-muted">The folders with numbers were compared on {timeOf(checkedAt)} or later.</p>
+          <p className="text-sm text-fg-muted">The folders with a number under &quot;In source&quot; were compared on {timeOf(checkedAt)} or later.</p>
         ) : null}
       </div>
     </div>
@@ -373,7 +394,7 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
 function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sources & Pick<RunAgainProps, "onRefused"> & { onShowFailed: () => void }) {
   const { job, mailboxes, results } = outcome;
   const { counts, folders, failures } = results;
-  const isDone = mailboxes.every(({ status }) => status === "Completed" || status === "Partial");
+  const isDone = mailboxes.every(hasEnded);
   const repairs = repaired(job);
   const missing = missingOf(results);
   const numbers: [string, number][] = [["Copied", counts.migrated], ["Already there", counts.skipped], ["Failed", counts.failed], ...(isDone ? [["Total", counts.total] as [string, number]] : [])];
@@ -391,7 +412,7 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
         </dl>
         {repairs ? <p className="text-sm">{repairs}</p> : null}
         {/* The server does not say which run it was, so the second sentence also stands after a first one. */}
-        {isDone ? null : <p className="text-sm">This run did not finish, so these numbers may not hold every message. They can also hold messages of an earlier run that this run did not look at.</p>}
+        {isDone ? null : <p className="text-sm">This run did not finish, so these numbers may not include every message. They can also include messages of an earlier run that this run did not look at.</p>}
         {missing ? <p className="text-sm">Copied and Already there also count the {count(missing, "message")} that {missing === 1 ? "is" : "are"} missing at the destination now.</p> : null}
       </section>
       <MailboxErrors {...outcome} />
@@ -545,16 +566,26 @@ function MailboxErrors(outcome: Outcome) {
   );
 }
 
-const Downloads = ({ id, deletesAt }: { id: string; deletesAt: string | null }) => (
-  <section className="space-y-2 print:hidden">
-    <h3 id="download" tabIndex={-1} className="font-semibold outline-none!">Download the report</h3>
-    <p className="flex flex-wrap gap-x-5 gap-y-1">
-      {([["csv", "Report as a table (CSV)"], ["pdf", "Report to print (PDF)"]] as const).map(([format, text]) => (
-        <a key={format} href={reportUrl(id, format)} className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
-          <Download size={14} aria-hidden /> {text}
-        </a>
-      ))}
-    </p>
-    {deletesAt ? <p className="text-sm text-fg-muted">The message log and the folder numbers are deleted on {localDay(deletesAt)}.</p> : null}
-  </section>
-);
+function Downloads({ id, matched, logDeletesAt }: { id: string } & Pick<ResultsData, "matched" | "logDeletesAt">) {
+  const [now] = useState(Date.now);
+  return (
+    <section className="space-y-2 print:hidden">
+      <h3 id="download" tabIndex={-1} className="font-semibold outline-none!">Download the report</h3>
+      <p>
+        {matched === null
+          ? "The report has the result of this run and the numbers of each folder that was compared. It does not list single messages."
+          : "Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages."}
+      </p>
+      {/* The server can come to it some time after that day. */}
+      {logDeletesAt && Date.parse(logDeletesAt) > now ? <p>Download it before {localDay(logDeletesAt)}. On that day the message log and the folder numbers are deleted here.</p> : null}
+      <p className="flex flex-wrap gap-x-5 gap-y-1">
+        {([["csv", "Report as a table (CSV)"], ["pdf", "Report to print (PDF)"]] as const).map(([format, text]) => (
+          // `download`: a refusal does not take the place of the page. The server gives the name of the file.
+          <a key={format} href={reportUrl(id, format)} download className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
+            <Download size={14} aria-hidden /> {text}
+          </a>
+        ))}
+      </p>
+    </section>
+  );
+}

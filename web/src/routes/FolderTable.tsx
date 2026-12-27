@@ -51,7 +51,7 @@ export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderR
           <thead>
             <tr className="border-b border-border text-xs text-fg-muted max-sm:sr-only [&>*]:px-3 [&>*]:py-2 [&>*]:font-medium">
               <th scope="col">Folder</th>
-              {["In source now", "Found at destination", "Missing at destination", "Failed"].map((head) => (
+              {["In source", "Found at destination", "Missing at destination", "Failed"].map((head) => (
                 <th key={head} scope="col" className="text-right max-sm:hidden">{head}</th>
               ))}
             </tr>
@@ -71,7 +71,7 @@ export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderR
                     <div className="font-normal sm:hidden">
                       {error ? <ExplainedAlert error={error} isQuiet />
                         : isChecked ? <>
-                            <span className="block">{sourceCount.toLocaleString()} in source now, {destFound.toLocaleString()} found at destination</span>
+                            <span className="block">{sourceCount.toLocaleString()} in source, {destFound.toLocaleString()} found at destination</span>
                             {destMissing ? <span className="block text-error">{destMissing.toLocaleString()} missing at destination</span> : null}
                           </>
                         : "Not checked"}
@@ -100,7 +100,7 @@ export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderR
       ) : null}
       {hasNewMail && folders.some(({ sourceCount }) => sourceCount !== null) ? (
         <p className="text-sm text-fg-muted">
-          In source now can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had listed the folder.
+          In source can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had read its list of messages.
         </p>
       ) : null}
     </section>

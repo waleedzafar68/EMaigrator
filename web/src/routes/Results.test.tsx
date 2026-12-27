@@ -63,7 +63,7 @@ const steps = () => {
 };
 const AGAIN = "If new mail has arrived there since, choose Run again.";
 const ANEW = "If new mail has arrived there since, start a new migration for it.";
-const REST = "Check the rest of its mail. This page says nothing about it.";
+const REST = "Check the rest yourself. This page says nothing about it.";
 const SAVE = "Save its contacts, calendars and mail rules. Only mail was copied.";
 const PROOF = "Download the report as your proof.";
 const LARGE = "Save the messages that were too large to copy. See which ones";
@@ -74,6 +74,7 @@ const KEEP = "Keep the old mailbox for now. See what to do next";
 const TRUE = "Every message that this migration covers is at the destination.";
 const FALSE = "The two mailboxes do not match yet.";
 const NULL = "Not checked: not every folder was compared.";
+const UNREAD = "A folder of the new mailbox could not be read, so nobody knows whether every copy is there.";
 const SHORT = "Copy ended: some mail may be missing";
 const changed = anExplained({ code: "SOURCE_CHANGED", detail: "engine:source-changed", diagnosis: "New mail arrived.", suggestion: "Run it again." });
 const lost = anExplained({ code: "MISSING_AT_DESTINATION", detail: "engine:missing-at-destination", diagnosis: "Not found.", suggestion: "Use Check and repair." });
@@ -112,8 +113,8 @@ describe("Results", () => {
       job: { status: "Partial" }, boxes: [{ ...done, status: "Partial", error: lost }],
       results: { matched: false, folders, counts: { total: 10, migrated: 9, skipped: 0, failed: 1 } },
     });
-    expect(says("1 message could not be copied.")).toBe(true);
-    expect(says("3 messages were copied and are not at the destination any more. Check and repair copies them again.")).toBe(true);
+    expect(says("Not complete: 1 message could not be copied and 3 are missing at the destination.")).toBe(true);
+    expect(points()).toEqual(["Check and repair copies the missing messages again."]);
     expect(page()).not.toContain("Not found.");
     expect(says("Copied and Already there also count the 3 messages that are missing at the destination now.")).toBe(true);
     expect(says("Every message and what became of it. This migration does not store subjects, so the log shows the ID of each message. 3 of the copied messages are not at the destination any more. The log cannot tell which. The table Folders shows in which folders they are missing.")).toBe(true);
@@ -131,7 +132,8 @@ describe("Results", () => {
       job: { status: "Partial" }, boxes: [{ ...done, status: "Partial", error: refused }],
       results: { matched: null, folders: [aFolder(), closed(["Shared", "Team"])] },
     });
-    expect(says("Not complete: the folder Shared › Team could not be read at the source.")).toBe(true);
+    expect(says("Not complete: 1 folder could not be read at the source.")).toBe(true);
+    expect(points()).toEqual(["Folder: Shared › Team."]);
     expect(tick()).toBeNull();
     // First, with the reason in the place of the three numbers. The mailbox does not say it once more.
     expect(within(screen.getByRole("region", { name: "Folders" })).getAllByRole("row")[1]).toBe(row("Shared › Team"));
@@ -144,13 +146,55 @@ describe("Results", () => {
 
   it("a_refused_folder_is_named_with_its_reason: many, and in a batch with their mailbox", async () => {
     const first = await openResults({ job: { status: "Partial" }, results: { matched: null, folders: ["A", "B", "C", "D", "E"].map((name) => closed([name])) } });
-    expect(says("Not complete: these folders could not be read at the source: A, B, C and 2 more.")).toBe(true);
+    expect(says("Not complete: 5 folders could not be read at the source.")).toBe(true);
+    expect(points()).toEqual(["Folders: A, B, C and 2 more."]);
     first.unmount();
     await openResults({
       job: { ...batch, status: "Partial" }, boxes: [done, other],
       results: { matched: null, folders: [closed(["INBOX"]), { ...closed(["INBOX"]), mailboxId: "b2" }] },
     });
-    expect(says("Not complete: these folders could not be read at the source: INBOX (a@old.com), INBOX (b@old.com).")).toBe(true);
+    expect(points()).toEqual(["Folders: INBOX (a@old.com), INBOX (b@old.com)."]);
+  });
+
+  it("the_answer_has_every_fact_that_holds", async () => {
+    const PART = "not every folder was compared";
+    const counts = (failed: number) => ({ total: 9, migrated: 9 - failed, skipped: 0, failed });
+    const lossy = (n: number) => aFolder({ destMissing: n });
+    const ways: [Partial<Results>, string][] = [
+      [{ matched: null, folders: [closed(["Team"]), lossy(1)], counts: counts(3) }, "1 folder could not be read at the source, 3 messages could not be copied and 1 is missing at the destination"],
+      [{ matched: null, folders: [lossy(2)], counts: counts(3) }, `3 messages could not be copied, 2 are missing at the destination and ${PART}`],
+      [{ matched: null, counts: counts(1) }, `1 message could not be copied and ${PART}`],
+      [{ matched: false, counts: counts(1200) }, "1,200 messages could not be copied"],
+      [{ matched: false, folders: [lossy(1)] }, "1 message is missing at the destination"],
+      [{ matched: false, folders: [lossy(2)] }, "2 messages are missing at the destination"],
+      [{ matched: false, counts: counts(1), failures: [tooLarge(1)] }, "1 message was too large to copy"],
+      [{ matched: false, counts: counts(3), failures: [tooLarge(3)] }, "3 messages were too large to copy"],
+      [{ matched: false, folders: [lossy(1)], counts: counts(3), failures: [tooLarge(3)] }, "3 messages could not be copied and 1 is missing at the destination"],
+    ];
+    for (const [results, text] of ways) {
+      await openResults({ job: { status: "Partial" }, results });
+      expect(says(`Not complete: ${text}.`), text).toBe(true);
+      expect(screen.getAllByRole("status")[0]).toHaveTextContent(text);
+      cleanup();
+    }
+  });
+
+  it("says that a folder of the new mailbox could not be read, also when another error comes first", async () => {
+    const without = { sourceCount: null, destFound: null, destMissing: null };
+    const unread = anExplained({ code: "NOT_CHECKED", detail: "engine:not-checked", diagnosis: UNREAD });
+    for (const error of [unread, lost, null]) {
+      await openResults({ job: { status: "Partial" }, boxes: [{ ...done, status: "Partial", error }], results: { matched: null, folders: [aFolder(without), aFolder({ source: ["Sent"], destMissing: 1 })] } });
+      expect(points(), error?.code).toEqual([UNREAD, "Check and repair copies the missing message again."]);
+      cleanup();
+    }
+    // A mailbox that did not end says it by its status, and a refused folder has its own reason.
+    for (const [box, folder] of [[{ ...done, status: "Cancelled" as const }, aFolder(without)], [done, closed(["Team"])]] as const) {
+      await openResults({ job: { status: "Partial" }, boxes: [box], results: { matched: null, folders: [folder] } });
+      expect(page()).not.toContain(UNREAD);
+      cleanup();
+    }
+    await openResults({ job: { ...batch, status: "Partial" }, boxes: [{ ...done, error: unread }, { ...other, error: lost }], results: { matched: null, folders: [aFolder(without), aFolder({ ...without, mailboxId: "b2" })] } });
+    expect(points().filter((text) => text.includes(UNREAD))).toEqual([`a@old.com, b@old.com: ${UNREAD}`]);
   });
 
   it("the_answer_says_when_it_was_checked", async () => {
@@ -172,7 +216,7 @@ describe("Results", () => {
 
   it("says when the folders with numbers were compared, although others were not", async () => {
     const checkedAt = new Date(2026, 11, 27, 10, 5).toISOString();
-    const compared = "The folders with numbers were compared on 27 December 2026 at 10:05 or later.";
+    const compared = 'The folders with a number under "In source" were compared on 27 December 2026 at 10:05 or later.';
     const without = { sourceCount: null, destFound: null, destMissing: null };
     const folders = [aFolder(), aFolder({ source: ["Sent"], dest: ["Sent"], ...without })];
     const some = await openResults({ job: { status: "Failed" }, results: { matched: null, checkedAt, folders } });
@@ -233,7 +277,7 @@ describe("Results", () => {
   });
 
   it("explains a higher number at the source only after new mail", async () => {
-    const NOTE = "In source now can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had listed the folder.";
+    const NOTE = "In source can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had read its list of messages.";
     for (const [error, folder, isThere] of [[changed, aFolder({ sourceCount: 12 }), true], [lost, aFolder({ destMissing: 1 }), false], [null, aFolder(), false], [changed, closed(["Team"]), false]] as const) {
       await openResults({ results: { matched: false, folders: [folder] }, boxes: [{ ...done, error }] });
       expect(says(NOTE), `${error?.code} ${folder.source[0]}`).toBe(isThere);
@@ -244,9 +288,9 @@ describe("Results", () => {
   it("shows the numbers of a folder under their names, also on a phone", async () => {
     await openResults({ job: { status: "Partial" }, results: { matched: false, folders: [aFolder({ sourceCount: 9, destFound: 6, destMissing: 2, failed: 1 })] } });
     const table = screen.getByRole("region", { name: "Folders" });
-    expect(within(table).getAllByRole("columnheader").map((head) => head.textContent)).toEqual(["Folder", "In source now", "Found at destination", "Missing at destination", "Failed"]);
+    expect(within(table).getAllByRole("columnheader").map((head) => head.textContent)).toEqual(["Folder", "In source", "Found at destination", "Missing at destination", "Failed"]);
     expect(cells("INBOX")).toEqual(["9", "6", "2", "1"]);
-    expect(phone("INBOX")).toBe("9 in source now, 6 found at destination2 missing at destination1 failed");
+    expect(phone("INBOX")).toBe("9 in source, 6 found at destination2 missing at destination1 failed");
     expect(says("Missing at destination: messages that were copied and are not there any more. Messages that could not be copied are under Failed.")).toBe(true);
   });
 
@@ -264,7 +308,7 @@ describe("Results", () => {
       results: { matched: null, counts: { total: 9, migrated: 4, skipped: 0, failed: 0 } },
     });
     expect(numbers()).toEqual({ Copied: "4", "Already there": "0", Failed: "0" });
-    expect(says("This run did not finish, so these numbers may not hold every message. They can also hold messages of an earlier run that this run did not look at.")).toBe(true);
+    expect(says("This run did not finish, so these numbers may not include every message. They can also include messages of an earlier run that this run did not look at.")).toBe(true);
     expect(points()).toEqual(["3 mailboxes were not started in this run: n1@old.com, n2@old.com, n3@old.com. See each mailbox"]);
     expect(within(box()).getByRole("link", { name: "See each mailbox" })).toHaveAttribute("href", `/migrations/${id}/run`);
     expect(says("Keep the old mailboxes for now. See what to do next")).toBe(true);
@@ -426,7 +470,7 @@ describe("Results", () => {
     const folders = [aFolder({ destMissing: 2 }), aFolder({ mailboxId: "b2" }), closed(["Team"])];
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes, results: { matched: false, folders, failures: [{ error: lost, count: 1 }] } });
     expect(says("a@old.com: New mail arrived.")).toBe(true);
-    expect(says("a@old.com: 2 messages were copied and are not at the destination any more.")).toBe(true);
+    expect(says("The missing messages are from a@old.com.")).toBe(true);
     expect(page()).not.toMatch(/New mail arrived\. Run|Ask for access|Use Check and repair|Check and repair copies/);
     expect(screen.getAllByText(/This migration cannot run again: it needs a password for each mailbox/)).toHaveLength(1);
   });
@@ -697,7 +741,7 @@ describe("Results", () => {
   });
 
   it("says that only a part of the mail was to be copied, after each end", async () => {
-    const PART = "This migration was set to copy only a part of the mail:";
+    const PART = "Only a part of the mail is covered:";
     const ALONE = "This page says nothing about the rest.";
     for (const matched of [true, false, null]) {
       await openResults({
@@ -1023,12 +1067,25 @@ describe("Results", () => {
     expect(screen.getByRole("link", { name: "Go to your migrations" })).toHaveAttribute("href", "/");
   });
 
-  it("offers both reports, and says when the records go", async () => {
+  it("offers both reports, and says what they prove and when the records go", async () => {
+    const DAY = "Download it before 27 March 2027. On that day the message log and the folder numbers are deleted here.";
     await openResults();
     expect(screen.getByRole("heading", { name: "Download the report" }).compareDocumentPosition(screen.getByRole("heading", { name: "Message log" }))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(screen.getByRole("link", { name: "Report as a table (CSV)" })).toHaveAttribute("href", `/api/v1/migrations/${id}/report?format=csv`);
     expect(screen.getByRole("link", { name: "Report to print (PDF)" })).toHaveAttribute("href", `/api/v1/migrations/${id}/report?format=pdf`);
-    expect(says("The message log and the folder numbers are deleted on 27 March 2027.")).toBe(true);
+    // Without it a refused download takes the place of the page.
+    for (const link of within(section("Download the report")).getAllByRole("link")) expect(link).toHaveAttribute("download", "");
+    expect(says("Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages.")).toBe(true);
+    expect(says(DAY)).toBe(true);
+    cleanup();
+    for (const logDeletesAt of [null, "2026-01-01T12:00:00Z"]) { // the day is over, and the server has not come to it yet
+      await openResults({ results: { logDeletesAt } });
+      expect(page()).not.toContain("Download it before");
+      cleanup();
+    }
+    await openResults({ job: { status: "Failed" }, results: { matched: null } });
+    expect(says("The report has the result of this run and the numbers of each folder that was compared. It does not list single messages.")).toBe(true);
+    expect(says(DAY)).toBe(true);
   });
 
   it("says what to do before the old mailbox goes, one step for each line", async () => {
@@ -1051,7 +1108,7 @@ describe("Results", () => {
     expect(screen.queryByRole("button", { name: "Run again" })).not.toBeInTheDocument();
     cleanup();
     await openResults({ job: { ...batch, since: "2024-01-01T00:00:00Z" }, boxes: [done, other] });
-    expect(steps()).toEqual([REST.replace("its", "their"), AGAIN, THEIRS, PROOF]);
+    expect(steps()).toEqual([REST, AGAIN, THEIRS, PROOF]);
     cleanup();
     // New mail is not older than the limit, so no run copies it.
     await openResults({ job: { before: "2026-07-01T00:00:00Z" } });
@@ -1099,7 +1156,8 @@ describe("Results", () => {
     const filled = () => screen.queryAllByRole("button").filter(isFilled).map(({ textContent }) => textContent);
     await openResults({ job: { status: "Partial" }, results: failed(4, { failures: large }) });
     expect(steps()).toEqual([LARGE, AGAIN, SAVE, PROOF]);
-    expect(points()).toEqual(["4 messages could not be copied, because they are too large."]);
+    expect(says("Not complete: 4 messages were too large to copy.")).toBe(true);
+    expect(points()).toEqual([]);
     expect(page()).not.toMatch(/Keep the old mailbox|See what to do next|Recommended now/);
     expect(filled()).toEqual([]);
     expect(screen.getAllByText(/^Run again does not help here/).map((text) => text.textContent)).toEqual([RAISED, NEVER, NEVER, NEVER]);
@@ -1108,7 +1166,7 @@ describe("Results", () => {
     cleanup();
     await openResults({ job: { status: "Partial", before: "2026-07-01T00:00:00Z" }, results: failed(1, { failures: [tooLarge(1)] }) });
     expect(steps()).toEqual([LARGE, REST, SAVE, PROOF]);
-    expect(points()[0]).toBe("1 message could not be copied, because it is too large.");
+    expect(points()).toEqual(["Only mail before 1 July 2026"]);
     cleanup();
     // Something else is open too, or the reasons do not cover every failure.
     const more: [Partial<Results>, MailboxProgress][] = [
@@ -1124,7 +1182,7 @@ describe("Results", () => {
       expect(filled()).toHaveLength(1);
       expect(page()).toContain(NEVER);
       expect(steps()).toBeNull();
-      expect(page().includes("because they are too large")).toBe(results.counts!.failed === 4);
+      expect(points().includes("The messages that could not be copied are too large.")).toBe(results.counts!.failed === 4);
       cleanup();
     }
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes: [done, other], results: failed(1, { failures: [tooLarge(1)] }) });
@@ -1239,7 +1297,7 @@ describe("Results", () => {
   it("names the mailboxes whose copies are missing", async () => {
     const folders = [aFolder({ destMissing: 2 }), aFolder({ source: ["Sent"], dest: ["Sent"], destMissing: 1 }), aFolder({ mailboxId: "b2" })];
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, other], results: { matched: false, folders } });
-    expect(points()).toEqual(["a@old.com: 3 messages were copied and are not at the destination any more. Check and repair copies them again."]);
+    expect(points()).toEqual(["The missing messages are from a@old.com. Check and repair copies them again."]);
   });
 
   it("names the first reasons in the box, and says that there are more", async () => {

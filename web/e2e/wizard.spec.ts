@@ -20,6 +20,19 @@ test("g100_the_shipped_build_scans_and_copies_in_a_browser", async ({ page }, { 
   await expect(page).toHaveURL(`/migrations/${id}/results`);
   await expect(page.getByText("Every message that this migration covers is at the destination.", { exact: true })).toBeVisible();
   for (const [name, value] of [["Copied", "12"], ["Failed", "0"]]) await expect(page.locator(`dt:text-is("${name}") + dd`)).toHaveText(value);
+
+  // The server names the file.
+  const report = (format: string) => page.getByRole("link", { name: format });
+  for (const [format, name] of [["CSV", `emaigrator-report-${id}.csv`], ["PDF", `emaigrator-report-${id}.pdf`]]) {
+    const [file] = await Promise.all([page.waitForEvent("download"), report(format).click()]);
+    expect([await file.failure(), file.suggestedFilename()]).toEqual([null, name]);
+  }
+  // A refusal leaves the page where it is.
+  await page.context().clearCookies();
+  const [refused] = await Promise.all([page.waitForEvent("download"), report("PDF").click()]);
+  expect(await refused.failure()).not.toBeNull();
+  await expect(page).toHaveURL(`/migrations/${id}/results`);
+  await expect(heading(page, "Download the report")).toBeVisible();
 });
 
 test("a_reload_on_every_step_keeps_the_values", async ({ page }, { repeatEachIndex }) => {
