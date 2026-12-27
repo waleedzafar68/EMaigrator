@@ -268,6 +268,12 @@ where
     answer.unwrap()
 }
 
+/// As their time would.
+async fn end_leases(db: &Db) {
+    let end = "update work set lease_until = now() where state = 'leased'";
+    sqlx::query(end).execute(&db.pool).await.unwrap();
+}
+
 /// An approved job with one mailbox, and the empty destination.
 async fn one_job() -> (Db, Uuid) {
     let db = db().await;
@@ -440,18 +446,25 @@ async fn crash_and_finish(point: &str, crash: Crash) {
         let trigger = sqlx::raw_sql(WAITS_FOR_PARENT).execute(&db.pool);
         trigger.await.unwrap();
     }
+    // The next claim uses an attempt, and `STATE` shows it: a busy computer must not end this lease.
+    let mut more = vec![(LEASE, "60000"), (GUARD, "15000")];
     let mut worker;
     let mut held = None;
     if let Some(lock) = crash.lock {
         let mut session = db.pool.acquire().await.unwrap();
         sqlx::raw_sql(lock).execute(&mut *session).await.unwrap();
+        let pid = sqlx::query_scalar::<_, i32>("select pg_backend_pid()");
+        let pid = pid.fetch_one(&mut *session).await.unwrap();
         held = Some(session);
-        worker = Worker::start(&db, 0, 20, &[]);
-        // Of this database only: the other tests use the same server.
-        let waits = "select (select count(*) from ledger where status = 'Migrated') = 20
-            and exists (select 1 from pg_locks join pg_stat_activity using (pid)
-                        where not granted and pg_stat_activity.datname = current_database())";
-        until(point, async || ask(&db, waits).await).await;
+        worker = Worker::start(&db, 0, 20, &more);
+        // For this lock: a heartbeat and a save wait for each other too, for a moment.
+        let waits =
+            "select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))";
+        until(point, async || {
+            let waits = sqlx::query_scalar::<_, bool>(waits).bind(pid);
+            waits.fetch_one(&db.pool).await.unwrap()
+        })
+        .await;
         if crash.at == "lock_job" {
             // The job comes before the item (CONTRACTS section 5, lock order). A heartbeat holds the item
             // for a moment, so this asks again.
@@ -460,7 +473,8 @@ async fn crash_and_finish(point: &str, crash: Crash) {
             until("a free item", async || ask(&db, free).await).await;
         }
     } else {
-        worker = Worker::start(&db, 0, 20, &[(STOP_AT, crash.at)]);
+        more.push((STOP_AT, crash.at));
+        worker = Worker::start(&db, 0, 20, &more);
         worker.says(&format!("at {}", crash.at)).await;
     }
     assert!(worker.is_alive(), "{point}");
@@ -473,6 +487,7 @@ async fn crash_and_finish(point: &str, crash: Crash) {
         // Closed, not given back: the lock ends with its session.
         session.close().await.unwrap();
     }
+    end_leases(&db).await;
 
     if crash.at == "end" {
         // Ten looks at the queue: the next worker finds nothing to do.
@@ -583,8 +598,7 @@ async fn freeze(
         sleep(ms(10)).await;
     }
     if end_lease {
-        let end = sqlx::query("update work set lease_until = now()").execute(&db.pool);
-        end.await.unwrap();
+        end_leases(&db).await;
     }
     go(&db.pool).await;
 
