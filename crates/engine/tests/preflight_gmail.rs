@@ -9,7 +9,7 @@ mod common;
 
 use std::{sync::Arc, time::Duration};
 
-use common::{Db, FAST, db, finished, scope};
+use common::{Db, FAST, Log, db, finished, scope};
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors};
 use emaigrator_core::{
     AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, Issue, IssueType,
@@ -53,8 +53,9 @@ async fn world_with(timing: Timing) -> World {
         google_token: google.urls().google_token,
         ..graph.urls()
     };
-    // No test waits for the unit budget.
+    // No test waits for a budget.
     let limits = LimitSettings {
+        graph_requests_per_10_min: 1_000_000,
         gmail_imports_per_second: 1_000_000,
         ..LimitSettings::default()
     };
@@ -184,26 +185,26 @@ impl World {
     }
 
     /// Runs the engine until the job or `is_enough` ends it. The minutes that a listing waits pass
-    /// at once.
+    /// at once, and only while it waits: a jump of the clock ends every request and every query
+    /// that has a limit and is on its way just then.
     async fn run_without_waits(&self, job: Uuid, is_enough: impl Fn() -> bool) {
+        let log = Log::default();
+        let _guard = log.catch();
         let stop = CancellationToken::new();
         let run = tokio::spawn(Arc::clone(&self.engine).run(stop.clone()));
         let mut jumps = 0;
         while !is_enough()
             && self.db.store.job(self.db.me, job).await.unwrap().status == JobStatus::Running
         {
-            let before = self.google.requests();
-            sleep(Duration::from_millis(100)).await;
-            let after = self.google.requests();
-            let listing =
-                |line: &String| ["=metadata", "/profile"].iter().any(|p| line.contains(p));
-            if before.len() == after.len() && after.last().is_some_and(listing) {
+            // The line and the wait come in one step, and one thread does all the work.
+            if log.text().matches("a listing waits").count() > jumps {
                 jumps += 1;
                 assert!(jumps < 200, "the listing never ends");
                 pause();
                 advance(Duration::from_mins(2)).await;
                 resume();
             }
+            sleep(Duration::from_millis(5)).await;
         }
         stop.cancel();
         run.await.unwrap().unwrap();
@@ -561,12 +562,18 @@ async fn refused_messages_do_not_hold_back_their_folder() {
     assert_eq!(world.arrived(), arrived(&[("Inbox", 8)]));
 }
 
-/// A jump of the clock costs no lease.
+/// While a listing waits, the engine asks the database nothing: a jump of the clock would end the
+/// query, and with it the work on the mailbox.
 async fn quiet_world() -> World {
+    let day = Duration::from_hours(24);
     world_with(Timing {
-        lease: Duration::from_mins(1),
-        heartbeat_timeout: Duration::from_hours(24),
-        give_up: Duration::from_hours(24),
+        lease: day,
+        heartbeat: day,
+        give_up: day,
+        poll: day,
+        progress: day,
+        // Nobody looks at the queue later, so a mailbox that is given back is claimed at once.
+        unit_waits: [Duration::ZERO; 4],
         ..FAST
     })
     .await

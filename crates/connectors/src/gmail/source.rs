@@ -59,7 +59,7 @@ const WAITS: [Duration; 3] = [
 ];
 /// Without a good answer for this long, or for three waits that the server names, a listing ends.
 const AWAY: Duration = Duration::from_mins(15);
-/// A longer wait is worth a line in the log.
+/// A longer wait is worth a line in every log.
 const LONG: Duration = Duration::from_mins(1);
 /// After so many messages in a row that Google cannot give, another one shows whose fault it is.
 const IN_A_ROW: usize = 5;
@@ -290,7 +290,7 @@ impl GmailSource {
                 ErrorClass::Throttled { retry_after } => {
                     // Google is there. The pacer holds the next request back for as long as it wants.
                     failing = None;
-                    note_long(&error, retry_after.unwrap_or_default());
+                    note_wait(&error, retry_after.unwrap_or_default());
                     continue;
                 }
                 ErrorClass::Transient { retry_after } => retry_after.unwrap_or_default(),
@@ -311,7 +311,7 @@ impl GmailSource {
                 None => WAITS[2],
             };
             let wait = wait.max(least);
-            note_long(&error, wait);
+            note_wait(&error, wait);
             sleep(wait).await;
         }
     }
@@ -604,9 +604,12 @@ impl GmailSource {
     }
 }
 
-fn note_long(error: &MailError, wait: Duration) {
+fn note_wait(error: &MailError, wait: Duration) {
+    let (code, seconds) = (&error.code, wait.as_secs());
     if wait > LONG {
-        tracing::warn!(code = %error.code, seconds = wait.as_secs(), "a listing waits");
+        tracing::warn!(%code, seconds, "a listing waits");
+    } else {
+        tracing::debug!(%code, seconds, "a listing waits");
     }
 }
 
