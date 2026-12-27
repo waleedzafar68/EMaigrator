@@ -52,9 +52,12 @@ try {
     }
 } catch {
     if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path -Force).Length -gt 0) {
-        # A file that this user cannot read is not called old.
+        # As in setup.sh: every form of the line that Compose reads. What this user cannot read is not called old.
+        $line = '^[^#A-Za-z0-9_]*(export\s+)?EMAIGRATOR_VERSION\s*[=:]'
         $old = $false
-        try { $old = -not (Select-String -LiteralPath $path -Pattern '^EMAIGRATOR_VERSION=' -CaseSensitive -Quiet) } catch { }
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            try { $old = -not (Select-String -LiteralPath $path -Pattern $line -CaseSensitive -Quiet) } catch { }
+        }
         if ($old) {
             Stop-Setup 1 'deploy/.env is from an older version. Move it away, keep it, and run this again.'
         }
@@ -65,6 +68,7 @@ try {
         } else {
             $text += 'For an update, change EMAIGRATOR_VERSION in it.'
         }
+        $text += 'Then run: docker compose -f deploy/docker-compose.yml up -d --wait'
         $text += 'Move it away only for a new, empty installation, and keep it.'
         Stop-Setup 1 ($text -join "`n")
     }
@@ -75,6 +79,7 @@ try {
 if ($env:OS -eq 'Windows_NT') {
     'Other accounts of this computer may be able to read deploy/.env: it has the rights of its folder.'
 }
+'In the folder of EMaigrator:'
 'Start:  docker compose -f deploy/docker-compose.yml up -d --wait'
 'Then:   docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or the reason why it does not start)'
 if ($Domain -ceq 'localhost') {

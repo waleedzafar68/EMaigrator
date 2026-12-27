@@ -2,6 +2,8 @@
 # Writes deploy/.env with new secrets, for "docker compose -f deploy/docker-compose.yml up -d". Never changes a file
 # that is there. With a domain, the stack answers on https with a certificate for it.
 # Usage: sh scripts/setup.sh [--domain mail.example.com]
+# A trace ("sh -x") would show the secrets.
+set +x
 set -eu
 umask 077
 # In every language only the letters of a host name count as letters.
@@ -15,9 +17,10 @@ usage() {
 # For a file that is there. It never changes and never moves it.
 refuse() {
   version_line=0
-  grep -q '^EMAIGRATOR_VERSION=' deploy/.env 2>/dev/null || version_line=$?
+  # As Compose reads it: also with blanks, "export" or a byte order mark in front, and with ":" for "=".
+  grep -qE '^[^#A-Za-z0-9_]*(export[[:space:]]+)?EMAIGRATOR_VERSION[[:space:]]*[=:]' deploy/.env 2>/dev/null || version_line=$?
   # 1: no such line. 2: this user cannot read the file, so nobody knows.
-  if [ "$version_line" -eq 1 ]; then
+  if [ "$version_line" -eq 1 ] && [ ! -d deploy/.env ]; then
     echo "deploy/.env is from an older version. Move it away, keep it, and run this again." >&2
     exit 1
   fi
@@ -27,6 +30,7 @@ refuse() {
   else
     printf '%s\n' "For an update, change EMAIGRATOR_VERSION in it. For https, add these lines to it:" "$https" >&2
   fi
+  echo "Then run: docker compose -f deploy/docker-compose.yml up -d --wait" >&2
   echo "Move it away only for a new, empty installation, and keep it." >&2
   exit 1
 }
@@ -75,6 +79,7 @@ fi
 
 cat <<'TEXT'
 deploy/.env is written. Keep a copy of it somewhere else, because without the key stored passwords cannot be read.
+In the folder of EMaigrator:
 Start:  docker compose -f deploy/docker-compose.yml up -d --wait
 Then:   docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or the reason why it does not start)
 TEXT

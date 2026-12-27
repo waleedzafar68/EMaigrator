@@ -32,11 +32,22 @@ setup() {
 option() { if [ "$kind" = sh ]; then echo --domain; else echo -Domain; fi; }
 
 says_not() {
-  case $said in *"$1"*) echo "$kind says: $1"; return 1 ;; esac
+  case $said in *"$1"*) echo "said: $1"; return 1 ;; esac
 }
 
 # value <name> <clone>
 value() { sed -n "s/^$1=//p" "$2/deploy/.env"; }
+
+# run <code> <kind> <clone> [<argument>...]: setup ends with this code, and shows no secret that is in the file then.
+run() {
+  ends_with=$1
+  shift
+  exits "$ends_with" setup "$@"
+  for secret_name in SECRET_MASTER_KEY POSTGRES_PASSWORD; do
+    secret=$(value "$secret_name" "$2" 2>/dev/null) || continue
+    [ -z "$secret" ] || case $said in *"$secret"*) echo "$1: $secret_name is in the output"; return 1 ;; esac
+  done
+}
 
 g80_setup_writes_strong_secrets_and_keeps_an_existing_file() {
   for kind in $kinds; do
@@ -44,24 +55,23 @@ g80_setup_writes_strong_secrets_and_keeps_an_existing_file() {
     two=$work/$kind-two
     copy_to "$one"
     copy_to "$two"
-    exits 0 setup "$kind" "$one"
+    run 0 "$kind" "$one"
     key=$(value SECRET_MASTER_KEY "$one")
     password=$(value POSTGRES_PASSWORD "$one")
     [ "$(printf %s "$key" | base64 -d | wc -c)" -eq 32 ] || { echo "$kind: the key has not 32 bytes"; return 1; }
     echo "$password" | grep -qEx '[0-9a-f]{64}' || { echo "$kind: not 64 hex characters"; return 1; }
     grep -qxF "version = \"$(value EMAIGRATOR_VERSION "$one")\"" Cargo.toml || { echo "$kind: another version"; return 1; }
-    case $said in *"$key"* | *"$password"*) echo "$kind: a secret is in the output"; return 1 ;; esac
     case $(uname) in
       MINGW* | MSYS*) ;;
       *) [ -n "$(find "$one/deploy/.env" -perm 600)" ] || { echo "$kind: others can read the file"; return 1; } ;;
     esac
 
     before=$(cksum "$one/deploy/.env")
-    exits 1 setup "$kind" "$one"
+    run 1 "$kind" "$one"
     says 'already exists and was not changed. It holds the key and the password'
     [ "$(cksum "$one/deploy/.env")" = "$before" ] || { echo "$kind: the file is another one"; return 1; }
 
-    exits 0 setup "$kind" "$two"
+    run 0 "$kind" "$two"
     [ "$key" != "$(value SECRET_MASTER_KEY "$two")" ] || { echo "$kind: the same key twice"; return 1; }
     [ "$password" != "$(value POSTGRES_PASSWORD "$two")" ] || { echo "$kind: the same password twice"; return 1; }
   done
@@ -72,17 +82,17 @@ f11_setup_with_a_domain_writes_the_https_settings() {
     clone=$work/$kind-domain
     copy_to "$clone"
     option=$(option)
-    exits 2 setup "$kind" "$clone" "$option-name" mail.example.com
-    exits 2 setup "$kind" "$clone" "$option" mail.example.com more
+    run 2 "$kind" "$clone" "$option-name" mail.example.com
+    run 2 "$kind" "$clone" "$option" mail.example.com more
     for name in '' https://mail.example.com mail.example.com:443 .example.com example.com. example.com- -a.example.com \
       a..example.com a.-example.com a-.example.com server 192.0.2.7 'b\303\274cher.example' 'a.example
 X=1'; do
       name=$(printf %b "$name")
-      exits 2 setup "$kind" "$clone" "$option" "$name"
+      run 2 "$kind" "$clone" "$option" "$name"
     done
     [ ! -e "$clone/deploy/.env" ] || { echo "$kind: a wrong option wrote the file"; return 1; }
 
-    exits 0 setup "$kind" "$clone" "$option" mail.example.com
+    run 0 "$kind" "$clone" "$option" mail.example.com
     for line in COMPOSE_PROFILES=https DOMAIN=mail.example.com WEB_ORIGIN=https://mail.example.com \
       TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16; do
       grep -qxF "$line" "$clone/deploy/.env" || { echo "$kind: no line $line"; return 1; }
@@ -97,25 +107,43 @@ a_refusal_never_advises_what_stops_an_installation() {
   for kind in $kinds; do
     clone=$work/$kind-refusal
     copy_to "$clone"
-    exits 0 setup "$kind" "$clone"
-    exits 1 setup "$kind" "$clone"
-    says 'For an update, change EMAIGRATOR_VERSION in it.'
+    run 0 "$kind" "$clone"
+    run 1 "$kind" "$clone"
+    says 'For an update, change EMAIGRATOR_VERSION in it.
+Then run: docker compose -f deploy/docker-compose.yml up -d --wait
+Move it away only'
     says 'Move it away only for a new, empty installation, and keep it.'
     says_not https
     says_not 'older version'
-    exits 1 setup "$kind" "$clone" "$(option)" mail.example.com
+    run 1 "$kind" "$clone" "$(option)" mail.example.com
     says 'For https, add these lines to it:
 COMPOSE_PROFILES=https
 DOMAIN=mail.example.com
 WEB_ORIGIN=https://mail.example.com
 TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16
+Then run: docker compose -f deploy/docker-compose.yml up -d --wait
 Move it away only'
     [ -z "$(value DOMAIN "$clone")" ] || { echo "$kind: the file has changed"; return 1; }
+    # Who follows the advice.
+    version=$(value EMAIGRATOR_VERSION "$clone")
+    echo "$said" | sed -n '/^COMPOSE_PROFILES=/,/^TRUSTED_PROXIES=/p' >>"$clone/deploy/.env"
+    [ "$(value EMAIGRATOR_VERSION "$clone")" = "$version" ] || { echo "$kind: the new lines spoil the version"; return 1; }
+    [ "$(value DOMAIN "$clone")" = mail.example.com ] || { echo "$kind: the domain does not arrive"; return 1; }
+
+    # Compose reads the version in all of these.
+    for line in '  EMAIGRATOR_VERSION=1' 'export EMAIGRATOR_VERSION=1' 'EMAIGRATOR_VERSION =1' 'EMAIGRATOR_VERSION: 1' \
+      '\0357\0273\0277EMAIGRATOR_VERSION=1'; do
+      printf '%b\n' "$line" POSTGRES_PASSWORD=a-password >"$clone/deploy/.env"
+      before=$(cksum "$clone/deploy/.env")
+      run 1 "$kind" "$clone"
+      says 'already exists and was not changed'
+      [ "$(cksum "$clone/deploy/.env")" = "$before" ] || { echo "$kind: the file has changed"; return 1; }
+    done
 
     # As v0.1.0 had it. Here a new file is right.
     printf '%s\n' POSTGRES_PASSWORD=change-me '# EMAIGRATOR_VERSION=' >"$clone/deploy/.env"
     before=$(cksum "$clone/deploy/.env")
-    exits 1 setup "$kind" "$clone"
+    run 1 "$kind" "$clone"
     says 'deploy/.env is from an older version. Move it away, keep it, and run this again.'
     says_not 'already exists'
     [ "$(cksum "$clone/deploy/.env")" = "$before" ] || { echo "$kind: the old file has changed"; return 1; }
@@ -123,9 +151,13 @@ Move it away only'
     # Nobody may call a file old that cannot be read. Root reads every file.
     if [ "$(id -u)" -ne 0 ]; then
       chmod 000 "$clone/deploy/.env"
-      exits 1 setup "$kind" "$clone"
+      run 1 "$kind" "$clone"
       says 'already exists and was not changed'
     fi
+    rm -f "$clone/deploy/.env"
+    mkdir "$clone/deploy/.env"
+    run 1 "$kind" "$clone"
+    says 'already exists and was not changed'
   done
 }
 
@@ -136,35 +168,41 @@ a_file_that_cannot_be_written_is_no_success() {
   for kind in $kinds; do
     clone=$work/$kind-full
     copy_to "$clone"
-    if [ "$kind" = sh ]; then
-      exits 1 on_a_full_disk setup sh "$clone"
-      says 'could not be written'
-      says_not 'is written'
-      # The shell of macOS prints later what it could not write.
-      says_not POSTGRES_PASSWORD
-      exits 1 on_a_full_disk setup sh "$clone" --domain mail.example.com
-      rm "$clone/deploy/.env"
-    fi
+    exits 1 on_a_full_disk setup "$kind" "$clone"
+    says 'could not be written'
+    says_not 'is written'
+    # The shell of macOS prints later what it could not write.
+    says_not POSTGRES_PASSWORD
+    rm "$clone/deploy/.env"
+    exits 1 on_a_full_disk setup "$kind" "$clone" "$(option)" mail.example.com
+    says 'could not be written'
     : >"$clone/deploy/.env"
-    exits 1 setup "$kind" "$clone"
+    run 1 "$kind" "$clone"
     says 'could not be written'
     says_not 'was not changed'
     rm -r "$clone/deploy"
-    exits 1 setup "$kind" "$clone"
+    run 1 "$kind" "$clone"
     says 'could not be written'
     [ "$kind" = sh ] || says 'Could not find a part of the path'
+    # Only our own text, and not the one of the shell.
+    says_not setup.sh
   done
 
-  # A command that is broken on this system.
-  clone=$work/broken
-  copy_to "$clone"
-  mkdir "$work/bin"
-  printf '#!/bin/sh\nexit 1\n' >"$work/bin/base64"
-  chmod +x "$work/bin/base64"
-  PATH=$work/bin:$PATH
-  exits 1 setup sh "$clone"
-  says 'The secrets could not be made.'
-  [ ! -e "$clone/deploy/.env" ] || { echo "a file without a key"; return 1; }
+  # A command that is broken on this system, and a folder without a version.
+  for broken in base64 od version; do
+    clone=$work/broken-$broken
+    copy_to "$clone"
+    mkdir "$clone/bin"
+    if [ "$broken" = version ]; then
+      echo '[workspace]' >"$clone/Cargo.toml"
+    else
+      printf '#!/bin/sh\nexit 1\n' >"$clone/bin/$broken"
+      chmod +x "$clone/bin/$broken"
+    fi
+    exits 1 env "PATH=$clone/bin:$PATH" sh "$clone/scripts/setup.sh"
+    says 'The secrets could not be made.'
+    [ ! -e "$clone/deploy/.env" ] || { echo "a file, although $broken is broken"; return 1; }
+  done
 }
 
 setup_says_what_to_do_next() {
@@ -172,9 +210,10 @@ setup_says_what_to_do_next() {
     for domain in '' mail.example.com localhost; do
       clone=$work/$kind-next$domain
       copy_to "$clone"
-      if [ -z "$domain" ]; then exits 0 setup "$kind" "$clone"; else exits 0 setup "$kind" "$clone" "$(option)" "$domain"; fi
+      if [ -z "$domain" ]; then run 0 "$kind" "$clone"; else run 0 "$kind" "$clone" "$(option)" "$domain"; fi
       says 'is written. Keep a copy of it somewhere else'
-      says 'docker compose -f deploy/docker-compose.yml up -d --wait'
+      says 'In the folder of EMaigrator:
+Start:  docker compose -f deploy/docker-compose.yml up -d --wait'
       says 'docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or'
       says_not 'Other accounts'
       if [ "$domain" = mail.example.com ]; then
@@ -183,6 +222,7 @@ setup_says_what_to_do_next() {
       else
         says_not 'DNS record'
       fi
+      if [ "$domain" = localhost ]; then says 'The browser warns about https://localhost'; fi
     done
   done
   case $kinds in *ps1*) ;; *) return 0 ;; esac
@@ -190,7 +230,7 @@ setup_says_what_to_do_next() {
   clone=$work/windows
   copy_to "$clone"
   export OS=Windows_NT
-  exits 0 setup ps1 "$clone"
+  run 0 ps1 "$clone"
   says 'Other accounts of this computer may be able to read'
 }
 
@@ -203,10 +243,20 @@ an_exported_cdpath_changes_nothing() {
   [ -e "$clone/deploy/.env" ] && [ ! -e "$work/other/deploy/.env" ] || { echo "the secrets are in another folder"; return 1; }
 }
 
+a_trace_shows_no_secret() {
+  clone=$work/trace
+  copy_to "$clone"
+  exits 0 sh -x "$clone/scripts/setup.sh"
+  for name in SECRET_MASTER_KEY POSTGRES_PASSWORD; do
+    says_not "$(value $name "$clone")"
+  done
+}
+
 run_tests \
   g80_setup_writes_strong_secrets_and_keeps_an_existing_file \
   f11_setup_with_a_domain_writes_the_https_settings \
   a_refusal_never_advises_what_stops_an_installation \
   a_file_that_cannot_be_written_is_no_success \
   setup_says_what_to_do_next \
-  an_exported_cdpath_changes_nothing
+  an_exported_cdpath_changes_nothing \
+  a_trace_shows_no_secret

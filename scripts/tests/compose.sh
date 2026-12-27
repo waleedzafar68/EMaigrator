@@ -150,7 +150,7 @@ o20_images_are_pinned_and_match_ci() {
 }
 
 the_stack_keeps_its_data_and_its_limits() {
-  settings WEB_BIND=127.0.0.2 TRUSTED_PROXIES=10.0.0.0/8
+  settings WEB_BIND=127.0.0.2 TRUSTED_PROXIES=10.0.0.0/8 DOMAIN=mail.example.com
   compose --profile https config --format json >../config.json
   wrong=$(jq -r --arg project "$COMPOSE_PROJECT_NAME" '
     def volumes: [.volumes[]? | [.type, .source, .target]];
@@ -164,6 +164,8 @@ the_stack_keeps_its_data_and_its_limits() {
       "stop_grace_period": (.emaigrator.stop_grace_period == "40s"),
       "restart": ([.[].restart] == ["unless-stopped", "unless-stopped", "unless-stopped"]),
       "logging": ([.[].logging | [.driver, .options["max-size"], .options["max-file"]]] | unique == [["json-file", "10m", "3"]]),
+      "command of caddy": (.caddy.command == ["caddy", "reverse-proxy", "--from", "mail.example.com", "--to", "emaigrator:8080"]),
+      "user of emaigrator, which the image sets": (.emaigrator.user == null),
       "caddy waits for emaigrator": (.caddy.depends_on.emaigrator.condition == "service_healthy"),
       "emaigrator waits for postgres": (.emaigrator.depends_on.postgres.condition == "service_healthy"),
       "TRUSTED_PROXIES": (.emaigrator.environment.EMAIGRATOR_TRUSTED_PROXIES == "10.0.0.0/8"),
