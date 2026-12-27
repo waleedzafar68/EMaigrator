@@ -27,9 +27,10 @@ test("g100_the_shipped_build_scans_and_copies_in_a_browser", async ({ page }, { 
     const [file] = await Promise.all([page.waitForEvent("download"), report(format).click()]);
     expect([await file.failure(), file.suggestedFilename()]).toEqual([null, name]);
   }
-  // A refusal leaves the page where it is.
-  await page.context().clearCookies();
-  const [refused] = await Promise.all([page.waitForEvent("download"), report("PDF").click()]);
+  // A refusal leaves the page where it is. Not by the end of the session: the page reads again by itself, and a 401 leads it to the sign-in.
+  // In one step, because the page can draw its links again.
+  const refuse = (link: HTMLAnchorElement) => { link.href = link.href.replace("pdf", "none"); link.click(); };
+  const [refused] = await Promise.all([page.waitForEvent("download"), report("PDF").evaluate(refuse)]);
   expect(await refused.failure()).not.toBeNull();
   await expect(page).toHaveURL(`/migrations/${id}/results`);
   await expect(heading(page, "Download the report")).toBeVisible();
