@@ -36,6 +36,8 @@
   --chart-grid: #eef2f7;
 }
 
+/* Paper is white, so a print has the light colours. */
+@media not print {
 [data-theme="dark"] {
   color-scheme: dark;
   --accent: #2dd4bf; --accent-hover: #5eead4; --accent-fg: #042f2e;
@@ -51,6 +53,7 @@
   --shadow-sm: 0 1px 2px rgba(0,0,0,0.4);
   --shadow-md: 0 12px 32px -8px rgba(0,0,0,0.6), 0 2px 8px rgba(0,0,0,0.4);
   --chart-grid: #1b2536;
+}
 }
 
 [data-density="comfortable"] {

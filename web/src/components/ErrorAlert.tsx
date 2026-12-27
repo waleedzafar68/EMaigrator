@@ -14,8 +14,26 @@ export interface ErrorAlertProps {
   isQuiet?: boolean;
 }
 
-export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, children, isQuiet }: ErrorAlertProps) {
+/** A part that is closed at first. */
+export function Disclosure({ label, children }: { label: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="inline-flex min-h-6 items-center gap-1 text-fg-muted hover:text-fg"
+        aria-expanded={open}
+      >
+        <ChevronRight size={13} aria-hidden className={`transition-transform ${open ? "rotate-90" : ""}`} />
+        {label}
+      </button>
+      {open ? children : null}
+    </div>
+  );
+}
+
+export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, children, isQuiet }: ErrorAlertProps) {
   const reasons = Object.entries(fields).flatMap(([name, texts]) => {
     if (name === "pairs") return texts; // each says itself which row it is about
     const words = name.replace(/^.*\./, "").replace(/[A-Z]/g, " $&").toLowerCase();
@@ -35,23 +53,12 @@ export function ErrorAlert({ message, fields = {}, technicalDetail, traceId, chi
           ) : null}
           {children}
           {hasTech ? (
-            <div>
-              <button
-                type="button"
-                onClick={() => setOpen((o) => !o)}
-                className="inline-flex min-h-6 items-center gap-1 text-fg-muted hover:text-fg"
-                aria-expanded={open}
-              >
-                <ChevronRight size={13} aria-hidden className={`transition-transform ${open ? "rotate-90" : ""}`} />
-                Technical details
-              </button>
-              {open ? (
-                <pre className="mono mt-1 whitespace-pre-wrap rounded bg-surface-2 p-2 text-fg">
-                  {technicalDetail}
-                  {traceId ? `\ntrace: ${traceId}` : ""}
-                </pre>
-              ) : null}
-            </div>
+            <Disclosure label="Technical details">
+              <pre className="mono mt-1 whitespace-pre-wrap rounded bg-surface-2 p-2 text-fg">
+                {technicalDetail}
+                {traceId ? `\ntrace: ${traceId}` : ""}
+              </pre>
+            </Disclosure>
           ) : null}
         </div>
       </div>

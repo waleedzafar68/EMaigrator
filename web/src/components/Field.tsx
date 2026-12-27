@@ -161,6 +161,8 @@ export interface FormProps<T> {
   /** The button starts a copy. Enter in a field does not press it, and the form leaves the focus alone when it appears. */
   isStart?: boolean;
   button?: ComponentProps<typeof Button>;
+  /** Puts a button "Cancel" beside the other. It does nothing while the form works. */
+  onCancel?: () => void;
   children: ReactNode;
 }
 
@@ -170,7 +172,7 @@ const focus = (element: HTMLElement | null) => element?.focus();
 const reveal = (element: Element) => element.closest("details")?.setAttribute("open", "");
 
 /** Sends its fields. After a refusal the focus goes to the first wrong field, else to the message; and to a `notice`. */
-export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, button, children }: FormProps<T>) {
+export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, button, onCancel, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
   const form = useRef<HTMLFormElement>(null);
   const send = useRef<HTMLButtonElement>(null);
@@ -198,6 +200,11 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
   const elsewhere = Object.entries(wrong).filter(([name]) => !sent.includes(name));
   const isMarked = Object.keys(wrong).length > 0 && elsewhere.length === 0;
   const text = error && ownText(error, texts);
+  const main = (
+    <Button ref={send} type="submit" size="lg" aria-disabled={busy} {...button} className={cn("w-full aria-disabled:opacity-50", button?.className)}>
+      {busy ? waiting : submit}
+    </Button>
+  );
   return (
     <form
       ref={form} onSubmit={onSubmit} className="space-y-4"
@@ -218,9 +225,12 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
         </p>
       ) : null}
       <fieldset disabled={busy} className="min-w-0 space-y-4"><Wrong value={wrong}>{children}</Wrong></fieldset>
-      <Button ref={send} type="submit" size="lg" aria-disabled={busy} {...button} className={cn("w-full aria-disabled:opacity-50", button?.className)}>
-        {busy ? waiting : submit}
-      </Button>
+      {onCancel ? (
+        <div className="flex flex-wrap gap-3">
+          {main}
+          <Button type="button" variant="outline" size="lg" aria-disabled={busy} className="aria-disabled:opacity-50" onClick={() => { if (!busy) onCancel(); }}>Cancel</Button>
+        </div>
+      ) : main}
     </form>
   );
 }

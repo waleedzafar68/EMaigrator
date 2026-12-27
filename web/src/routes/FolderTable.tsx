@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { FolderPath, FolderResult } from "../api/types";
 import { ExplainedAlert } from "../components/ErrorAlert";
@@ -6,25 +6,31 @@ import { Button } from "../components/ui/button";
 import { count } from "../wizard/format";
 
 const PAGE = 100;
+/** Nobody has to look for something when all is well. */
+const FEW = 10;
 
 export const pathText = (path: FolderPath) => path.join(" › ");
 
+/** The same on the page. Each level by itself, or a name in Arabic changes the order of the others. */
+export const PathName = ({ path }: { path: FolderPath }) => <span>{path.map((name, i) => <Fragment key={i}>{i ? " › " : ""}<bdi>{name}</bdi></Fragment>)}</span>;
+
 /** `null` when the copy has the name of its source. */
-export const newName = (source: FolderPath, dest: FolderPath) =>
-  source.length === dest.length && source.every((name, i) => name === dest[i]) ? null : pathText(dest);
+export const newPath = (source: FolderPath, dest: FolderPath) =>
+  source.length === dest.length && source.every((name, i) => name === dest[i]) ? null : dest;
 
 const hasProblem = ({ error, sourceCount, destMissing, failed }: FolderResult) => Boolean(error || sourceCount === null || destMissing || failed);
 
-/** `sources`: the address of each mailbox, when there is more than one. */
-export function FolderTable({ folders, sources }: { folders: FolderResult[]; sources: Map<string, string> | null }) {
-  const [shown, setShown] = useState(PAGE);
+/** `sources`: the address of each mailbox, when there is more than one. `hasNewMail`: some arrived after a run had listed it. */
+export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderResult[]; sources: Map<string, string> | null; hasNewMail: boolean }) {
+  const [more, setMore] = useState(0);
   const body = useRef<HTMLTableSectionElement>(null);
   if (!folders.length) return null;
   const isMixed = folders.some(hasProblem) && !folders.every(hasProblem);
+  const shown = (folders.some(hasProblem) ? PAGE : FEW) + more;
   const rows = [...folders.filter(hasProblem), ...folders.filter((folder) => !hasProblem(folder))];
 
   function showMore() {
-    flushSync(() => setShown(shown + PAGE));
+    flushSync(() => setMore(more + PAGE));
     (body.current?.rows[shown] as HTMLElement | undefined)?.focus(); // the button is far below now, or gone
   }
 
@@ -50,14 +56,14 @@ export function FolderTable({ folders, sources }: { folders: FolderResult[]; sou
           <tbody ref={body}>
             {rows.slice(0, shown).map((folder) => {
               const { mailboxId, source, dest, migrated, skipped, sourceCount, destFound, destMissing, failed, error } = folder;
-              const name = migrated + skipped ? newName(source, dest) : null;
+              const path = migrated + skipped ? newPath(source, dest) : null;
               const isChecked = sourceCount !== null && destFound !== null && destMissing !== null;
               const cell = "mono text-right max-sm:hidden";
               return (
                 <tr key={`${mailboxId} ${JSON.stringify(source)}`} tabIndex={-1} className="border-b border-border align-top last:border-0 [&>*]:px-3 [&>*]:py-2">
                   <th scope="row" className="font-medium sm:min-w-40 [overflow-wrap:anywhere]">
-                    <span dir="auto">{pathText(source)}</span>
-                    {name ? <span className="block text-xs font-normal text-fg-muted">copied to <span dir="auto">{name}</span></span> : null}
+                    <PathName path={source} />
+                    {path ? <span className="block text-xs font-normal text-fg-muted">copied to <PathName path={path} /></span> : null}
                     {sources ? <span className="block text-xs font-normal text-fg-muted">{sources.get(mailboxId)}</span> : null}
                     <div className="font-normal sm:hidden">
                       {error ? <ExplainedAlert error={error} isQuiet />
@@ -83,10 +89,17 @@ export function FolderTable({ folders, sources }: { folders: FolderResult[]; sou
           </tbody>
         </table>
       </div>
-      {rows.length > shown ? <Button type="button" variant="outline" size="sm" onClick={showMore}>Show more folders</Button> : null}
-      <p className="text-sm text-fg-muted">
-        Missing at destination: messages that were copied and are not there any more. Messages that could not be copied are under Failed.
-      </p>
+      {rows.length > shown ? <Button type="button" variant="outline" size="sm" className="print:hidden" onClick={showMore}>Show more folders</Button> : null}
+      {folders.some(({ destMissing, failed }) => destMissing || failed) ? (
+        <p className="text-sm text-fg-muted">
+          Missing at destination: messages that were copied and are not there any more. Messages that could not be copied are under Failed.
+        </p>
+      ) : null}
+      {hasNewMail && folders.some(({ sourceCount }) => sourceCount !== null) ? (
+        <p className="text-sm text-fg-muted">
+          In source now can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had listed the folder.
+        </p>
+      ) : null}
     </section>
   );
 }

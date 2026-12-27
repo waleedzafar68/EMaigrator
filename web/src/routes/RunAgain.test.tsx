@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionView, Migration } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
+import { HELP } from "../lib/help";
 import { aMailbox, someResults } from "../test/fixtures";
 import { m365, openStep, ready, workmail } from "../test/wizard";
 
@@ -38,7 +39,7 @@ async function openEnded(job: Partial<Migration>, answers: Answers = {}) {
     "POST /reconcile": start,
     ...answers,
   });
-  await screen.findByRole("heading", { name: "Run it again" });
+  await screen.findByRole("heading", { name: /^(Run it again|Start a new migration)$/ });
   return page;
 }
 
@@ -99,8 +100,10 @@ describe("RunAgain", () => {
       await userEvent.type(field(DEST)!, "cs-1");
       expect(start).not.toHaveAttribute("aria-disabled", "true");
       expect(start).toHaveAccessibleDescription(name);
-      expect(field(SOURCE)).toHaveAccessibleDescription("For the source");
-      expect(field(DEST)).toHaveAccessibleDescription("For the destination");
+      expect(field(SOURCE)).toHaveAccessibleDescription("For the old mailbox");
+      expect(screen.getByText("The password and the client secret were deleted when the run ended. Enter them again to start.")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "How to get a client secret (new tab)" })).toHaveAttribute("href", HELP.graph);
+      expect(field(DEST)).toHaveAccessibleDescription("For the new mailbox. This is the secret that you entered when you set up the connection.");
       for (const label of [SOURCE, DEST]) {
         expect(field(label)).toHaveAttribute("type", "password");
         expect(field(label)).toHaveAttribute("autocomplete", "new-password");
@@ -121,7 +124,8 @@ describe("RunAgain", () => {
     const { sent, step } = await openEnded({ ...ended, connections: { from: workmail, to } });
     await press("Run again");
     expect(field(SOURCE)).not.toBeInTheDocument();
-    expect(button("Start")).toHaveAccessibleDescription("Run again Fill in the field to start.");
+    expect(button("Start")).toHaveAccessibleDescription(/Fill in the field to start\.$/);
+    expect(screen.getByText("The client secret was deleted when the run ended. Enter it again to start.")).toBeInTheDocument();
     await userEvent.type(field(DEST)!, "cs-1{Enter}");
     await waitFor(() => expect(step()).toBe("run"));
     expect(sent()).toEqual([["PUT /connection/to", bodyOf(to, "cs-1")], ["POST /rerun", undefined]]);
@@ -131,6 +135,9 @@ describe("RunAgain", () => {
     const key: ConnectionView = { ...to, provider: "gmail", auth: "GmailServiceAccountDwd", settings: { accountEmail: "alice@example.org" } };
     const { sent } = await openEnded({ ...ended, connections: { from: { ...from, settings: { preset: "workmail" } }, to: key } });
     await press("Run again");
+    expect(screen.getByText("The password and the service account key were deleted when the run ended. Enter them again to start.")).toBeInTheDocument();
+    expect(field("Service account JSON")).toHaveAccessibleDescription("For the new mailbox");
+    expect(screen.queryByRole("link", { name: /client secret/ })).not.toBeInTheDocument();
     await userEvent.type(field("Password")!, "pw-1");
     fireEvent.input(field("Service account JSON")!, { target: { value: "{}" } });
     expect(field("Service account JSON")).toHaveAttribute("autocomplete", "off");
@@ -189,8 +196,46 @@ describe("RunAgain", () => {
 
   it("says at each button what it does", async () => {
     await openEnded(ended);
-    expect(button("Run again")).toHaveAccessibleDescription(/^Copies /);
-    expect(button("Check and repair")).toHaveAccessibleDescription(/destination/);
+    expect(button("Run again")).toHaveAccessibleDescription(/It copies mail that is new/);
+    expect(button("Check and repair")).toHaveAccessibleDescription(/compares both mailboxes/);
+  });
+
+  it("closes its fields with Cancel, and is not the strongest button while they are open", async () => {
+    const { sent } = await openEnded(deleted);
+    expect(button("Run again")).toHaveClass("bg-primary");
+    await press("Run again");
+    expect(button("Run again")).not.toHaveClass("bg-primary");
+    await userEvent.type(field(SOURCE)!, "pw-1");
+    expect(button("Cancel")).not.toHaveClass("bg-primary");
+    await press("Cancel");
+    expect(field(SOURCE)).not.toBeInTheDocument();
+    expect(button("Run again")).toHaveFocus();
+    expect(button("Run again")).toHaveClass("bg-primary");
+    await press("Run again");
+    expect(field(SOURCE)).toHaveValue("");
+    expect(sent()).toEqual([]);
+  });
+
+  it("does not cancel what has begun", async () => {
+    await openEnded(deleted, { "PUT /connection/from": () => new Promise(() => {}) });
+    await press("Run again");
+    await userEvent.type(field(SOURCE)!, "pw-1");
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    expect(button("Cancel")).toHaveAttribute("aria-disabled", "true");
+    await press("Cancel");
+    expect(field(SOURCE)).toBeInTheDocument();
+  });
+
+  it("speaks of two passwords when both are gone, and of all mailboxes in a batch", async () => {
+    const imap = { ...from, settings: { ...from.settings, accountEmail: "alice@example.org" } };
+    const first = await openEnded({ ...ended, connections: { from, to: imap } });
+    await press("Run again");
+    expect(screen.getByText("The two passwords were deleted when the run ended. Enter them again to start.")).toBeInTheDocument();
+    first.unmount();
+    await openEnded({ ...deleted, mailboxCount: 3, connections: { from: m365, to } });
+    await press("Run again");
+    expect(field(DEST)).toHaveAccessibleDescription(/^For the new mailboxes\. /);
   });
 
   it("asks anew after its fields were closed", async () => {
@@ -273,8 +318,8 @@ describe("RunAgain", () => {
   it.each<[string, Partial<Migration>]>([["three mailboxes", { mailboxCount: 3 }], ["a batch of one", { isBatch: true }]])(
     "has no button when each mailbox needs its own password: %s", async (_, job) => {
       await openEnded({ ...deleted, ...job });
-      const text = screen.getByText(/This migration needs one password for each mailbox/);
-      expect(text).toHaveTextContent("This migration needs one password for each mailbox, and they were deleted when the run ended. Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.");
+      const text = screen.getByRole("heading", { name: "Start a new migration" }).closest("section")!;
+      expect(text).toHaveTextContent("This one needs a password for each mailbox, and they were deleted when the run ended.");
       expect(within(text).getByRole("link")).toHaveAttribute("href", "/migrations/new");
       expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
     },

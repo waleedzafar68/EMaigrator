@@ -11,13 +11,14 @@ import { Input } from "../components/ui/input";
 import { useAction } from "../lib/useAction";
 import { count, localDay } from "../wizard/format";
 import { isLive } from "../wizard/ResumeStep";
-import { newName, pathText } from "./FolderTable";
+import { newPath, PathName } from "./FolderTable";
 
 /** What became of a message. "Copied" can be the work of an earlier run, and says nothing about where the message is now. */
 function fateOf({ status, error }: AuditEntry, isRunning: boolean, isProven: boolean): [text: string, Icon: LucideIcon, cls: string] {
   switch (status) {
-    case "Migrated": return [isProven ? "At the destination" : "Copied", Check, "text-success"];
-    case "Skipped": return error ? [error.diagnosis, MinusCircle, "text-fg-muted"] : ["Already there", Check, "text-success"];
+    // A tick only for what the check has found.
+    case "Migrated": return isProven ? ["At the destination", Check, "text-success"] : ["Copied", Circle, "text-fg-muted"];
+    case "Skipped": return error ? [error.diagnosis, MinusCircle, "text-fg-muted"] : ["Already there", ...(isProven ? [Check, "text-success"] as const : [Circle, "text-fg-muted"] as const)];
     case "Failed": return ["Failed", X, "text-error"];
     case "Pending": return [isRunning ? "Not copied yet" : "Not reached", Circle, "text-fg-muted"];
     case "Writing": return [isRunning ? "Copying" : "Not reached", Circle, "text-fg-muted"];
@@ -53,7 +54,7 @@ export const AuditTable = memo(function AuditTable({ entries, isRunning = false,
           {entries.map((entry) => {
             const { id, mailboxId, subject, messageId, date, sourceFolder, destFolder, status, error } = entry;
             const [text, Icon, cls] = fateOf(entry, isRunning, isProven);
-            const name = status === "Migrated" ? newName(sourceFolder, destFolder) : null;
+            const path = status === "Migrated" ? newPath(sourceFolder, destFolder) : null;
             return (
               <tr key={id} tabIndex={-1} className="border-b border-border align-top last:border-0 max-sm:block max-sm:py-2 [&>*]:px-3 max-sm:[&>*]:block max-sm:[&>*]:py-0.5 sm:[&>*]:py-2">
                 <th scope="row" className="font-medium sm:min-w-40 [overflow-wrap:anywhere]">
@@ -65,8 +66,8 @@ export const AuditTable = memo(function AuditTable({ entries, isRunning = false,
                   {error && status !== "Skipped" ? <p>{error.diagnosis}</p> : null}
                 </td>
                 <td className="sm:min-w-32 [overflow-wrap:anywhere]">
-                  <span dir="auto">{pathText(sourceFolder)}</span>
-                  {name ? <span className="block text-xs text-fg-muted">copied to <span dir="auto">{name}</span></span> : null}
+                  <PathName path={sourceFolder} />
+                  {path ? <span className="block text-xs text-fg-muted">copied to <PathName path={path} /></span> : null}
                   {sources ? <span className="block text-xs text-fg-muted">{sources.get(mailboxId)}</span> : null}
                 </td>
                 <td className="whitespace-nowrap text-fg-muted">{date ? localDay(date) : "No date"}</td>
@@ -85,14 +86,22 @@ export interface MessageLogProps {
   /** Copied messages that the last check did not find. */
   missing: number;
   isProven?: boolean;
+  /** Counts how often the page asked for the failed messages. */
+  asked?: number;
 }
 
 /** Every message of a job. It is read again from its start when a run begins or ends, because rows can appear behind a page that was read. */
-export function MessageLog({ job, sources, missing, isProven = false }: MessageLogProps) {
+export function MessageLog({ job, sources, missing, isProven = false, asked = 0 }: MessageLogProps) {
   const { id, finishedAt, storeSubjects } = job;
   const isRunning = isLive(job);
   const [text, setText] = useState("");
   const [failuresOnly, setFailuresOnly] = useState(false);
+  const [answered, setAnswered] = useState(asked);
+  if (asked !== answered) {
+    setAnswered(asked);
+    setFailuresOnly(true);
+    setText("");
+  }
   const [attempt, setAttempt] = useState(0);
   // The page shows folder levels as "A › B", and the server knows them as "A/B". A name or subject with " › " in itself is not found.
   const q = text.trim().replaceAll(" › ", "/");
@@ -157,18 +166,18 @@ export function MessageLog({ job, sources, missing, isProven = false }: MessageL
   return (
     <section className="space-y-3">
       <div>
-        <h3 className="font-semibold">Message log</h3>
+        <h3 id="message-log" tabIndex={-1} className="font-semibold outline-none!">Message log</h3>
         <p className="text-sm text-fg-muted">
           Every message and what became of it.
           {storeSubjects ? "" : " This migration does not store subjects, so the log shows the ID of each message."}
           {isRunning ? " Messages that are copied from now on appear here when the run ends." : ""}
-          {missing ? ` ${missing.toLocaleString()} of the copied messages ${missing === 1 ? "is" : "are"} not at the destination any more. The log cannot tell which.` : ""}
+          {missing ? ` ${missing.toLocaleString()} of the copied messages ${missing === 1 ? "is" : "are"} not at the destination any more. The log cannot tell which. The table Folders shows in which ${missing === 1 ? "folder it is" : "folders they are"} missing.` : ""}
         </p>
         {isRunning || isProven || missing || !copied ? null : (
           <p className="text-sm text-fg-muted">Copied: by this run or an earlier one. It does not say that the message is still there.</p>
         )}
       </div>
-      <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
+      <div className="flex flex-wrap items-end gap-x-4 gap-y-2 print:hidden">
         <div className="w-full space-y-1.5 sm:w-80">
           <label htmlFor="log-search" className="text-sm font-medium">Search by {storeSubjects ? "subject, " : ""}folder or message ID</label>
           <Input ref={search} id="log-search" type="search" autoComplete="off" spellCheck={false} maxLength={500} value={text} onChange={(event) => setText(event.target.value)} />
@@ -179,7 +188,7 @@ export function MessageLog({ job, sources, missing, isProven = false }: MessageL
         </label>
       </div>
       {storeSubjects && noSubject ? (
-        <p className="text-sm text-fg-muted">Subjects are deleted before the rest of the log. A search by subject finds only messages that still have one.</p>
+        <p className="text-sm text-fg-muted print:hidden">Subjects are deleted before the rest of the log. A search by subject finds only messages that still have one.</p>
       ) : null}
       <p role="status" className="text-sm text-fg-muted empty:hidden">{says}</p>
       {error ? (
@@ -202,7 +211,7 @@ export function MessageLog({ job, sources, missing, isProven = false }: MessageL
       ) : null}
       {moreError ? <ErrorAlert {...errorAlertProps(moreError)} /> : null}
       {nextAfter && !isOld && !error ? (
-        <Button type="button" variant="outline" size="sm" aria-disabled={isLoading} onClick={loadMore}>{isLoading ? "Loading…" : "Load more"}</Button>
+        <Button type="button" variant="outline" size="sm" className="print:hidden" aria-disabled={isLoading} onClick={loadMore}>{isLoading ? "Loading…" : "Load more"}</Button>
       ) : null}
     </section>
   );

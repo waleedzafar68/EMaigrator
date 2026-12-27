@@ -31,8 +31,13 @@ describe("AuditTable", () => {
   });
 
   it("does not say of a message that it is there when nobody has checked", () => {
-    render(<AuditTable entries={[entry]} />);
-    expect(results()).toEqual(["Copied"]);
+    const both = [entry, { ...entry, id: "2", status: "Skipped" as const }];
+    const looks = () => rows().map((row) => [row.querySelector("svg.lucide-check") !== null, row.querySelector(".text-success") !== null]);
+    const { rerender } = render(<AuditTable entries={both} />);
+    expect(results()).toEqual(["Copied", "Already there"]);
+    expect(looks()).toEqual([[false, false], [false, false]]);
+    rerender(<AuditTable entries={both} isProven />);
+    expect(looks()).toEqual([[true, true], [true, true]]);
   });
 
   it("shows the day in the time zone of the person, as the rest of the page", () => {
@@ -156,7 +161,7 @@ describe("MessageLog", () => {
     proven.unmount();
     const some = await open({}, { missing: 2 });
     expect(results()).toEqual(["Copied", "Copied"]);
-    expect(screen.getByText(/2 of the copied messages are not at the destination any more\. The log cannot tell which\./)).toBeInTheDocument();
+    expect(screen.getByText(/2 of the copied messages are not at the destination any more\. The log cannot tell which\. The table Folders shows in which folders they are missing\./)).toBeInTheDocument();
     expect(screen.queryByText(NOT_PROVEN)).not.toBeInTheDocument(); // the sentence above says more
     some.unmount();
     getAudit.mockResolvedValue({ items: [{ ...entry, status: "Pending" }, { ...entry, id: "2" }], nextAfter: null });

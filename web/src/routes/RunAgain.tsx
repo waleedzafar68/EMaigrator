@@ -1,12 +1,13 @@
 import { useId, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { getMigration, putConnection, reconcile, rerun } from "../api/migrations";
-import type { ConnectionSide, ConnectionView, Migration } from "../api/types";
-import { ErrorAlert } from "../components/ErrorAlert";
+import type { ConnectionSide, ConnectionView, Migration, ProviderId } from "../api/types";
+import { ErrorAlert, HelpLink } from "../components/ErrorAlert";
 import { AreaField, Field, Form } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { Button } from "../components/ui/button";
+import { HELP } from "../lib/help";
 import { useAction } from "../lib/useAction";
 import { count } from "../wizard/format";
 import { wayOut } from "../wizard/wayOut";
@@ -14,18 +15,19 @@ import { wayOut } from "../wizard/wayOut";
 const SIDES: ConnectionSide[] = ["from", "to"];
 
 /** The sides whose secret is gone. The server starts no run without it. */
-const missing = ({ connections }: Migration) => SIDES.filter((side) => connections[side] && !connections[side].hasSecret);
+export const missing = ({ connections }: Migration) => SIDES.filter((side) => connections[side] && !connections[side].hasSecret);
 
 /** Each mailbox had a password of its own, and this page can ask for one only. */
 export const needsNewJob = (job: Migration) =>
   (job.isBatch || job.mailboxCount > 1) && job.connections.from?.auth === "ImapBasic" && !job.connections.from.hasSecret;
 
-export const NewJobInstead = () => (
-  <p className="text-sm">
-    This migration needs one password for each mailbox, and they were deleted when the run ended. Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.{" "}
-    <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link>
-  </p>
-);
+const SECRETS: Partial<Record<ProviderId, string>> = { graph: "client secret", gmail: "service account key" };
+
+/** "The password and the client secret were" */
+function secretsOf(connections: ConnectionView[]): string {
+  const [first, second] = connections.map(({ provider }) => SECRETS[provider] ?? "password");
+  return !second ? `The ${first} was` : first === second ? `The two ${first}s were` : `The ${first} and the ${second} were`;
+}
 
 const isUntested = (refused: unknown) => refused instanceof ApiError && refused.code === "CONNECTION_NOT_TESTED";
 
@@ -108,7 +110,7 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
         type="button"
         id={button}
         aria-describedby={describedBy}
-        variant={isMain ? "default" : "outline"}
+        variant={isMain && !isAsking ? "default" : "outline"}
         aria-disabled={busy}
         aria-expanded={open.length || isAsking ? isAsking : undefined}
         // A held Enter clicks again and again.
@@ -143,13 +145,18 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
             }}
             done={opens}
             wayOut={out}
+            onCancel={() => {
+              setIsAsking(false);
+              setFilled({});
+              document.getElementById(button)?.focus();
+            }}
           >
             {open.length ? (
               <p className="text-sm">
-                {open.length === 1 ? "This was" : "These were"} deleted when the run ended. Enter {open.length === 1 ? "it" : "them"} again to start.
+                {secretsOf(open.map((side) => job.connections[side]!))} deleted when the run ended. Enter {open.length === 1 ? "it" : "them"} again to start.
               </p>
             ) : null}
-            {open.map((side) => <SecretField key={side} side={side} connection={job.connections[side]!} />)}
+            {open.map((side) => <SecretField key={side} side={side} isMany={job.mailboxCount > 1} connection={job.connections[side]!} />)}
             {isFilled ? null : <p id={why} className="text-sm text-fg-muted">Fill in {open.length === 1 ? "the field" : `the ${count(open.length, "field")}`} to start.</p>}
           </Form>
         </div>
@@ -158,14 +165,16 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
   );
 }
 
-function SecretField({ side, connection: { provider, settings } }: { side: ConnectionSide; connection: ConnectionView }) {
-  const hint = side === "from" ? "For the source" : "For the destination";
+function SecretField({ side, isMany, connection: { provider, settings } }: { side: ConnectionSide; isMany: boolean; connection: ConnectionView }) {
+  const hint = `For the ${side === "from" ? "old" : "new"} ${isMany ? "mailboxes" : "mailbox"}`;
   if (provider === "gmail") return <AreaField name={side} label="Service account JSON" hint={hint} rows={6} required autoComplete="off" />;
   const { accountEmail } = settings;
+  const field = { name: side, type: "password", autoComplete: "new-password" };
+  if (provider !== "graph") return <Field {...field} hint={hint} label={accountEmail ? `Password for ${accountEmail}` : "Password"} />;
   return (
-    <Field
-      name={side} type="password" autoComplete="new-password" hint={hint}
-      label={provider === "graph" ? "Client secret of the Microsoft 365 app" : accountEmail ? `Password for ${accountEmail}` : "Password"}
-    />
+    <div>
+      <Field {...field} hint={`${hint}. This is the secret that you entered when you set up the connection.`} label="Client secret of the Microsoft 365 app" />
+      <HelpLink href={HELP.graph}>How to get a client secret</HelpLink>
+    </div>
   );
 }
