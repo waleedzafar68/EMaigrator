@@ -457,7 +457,7 @@ async fn crash_and_finish(point: &str, crash: Crash) {
         let pid = pid.fetch_one(&mut *session).await.unwrap();
         held = Some(session);
         worker = Worker::start(&db, 0, 20, &more);
-        // For this lock: a heartbeat and a save wait for each other too, for a moment.
+        // For this lock, not for any: its own queries can wait for each other too, for a moment.
         let waits =
             "select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))";
         until(point, async || {
@@ -466,8 +466,8 @@ async fn crash_and_finish(point: &str, crash: Crash) {
         })
         .await;
         if crash.at == "lock_job" {
-            // The job comes before the item (CONTRACTS section 5, lock order). A heartbeat holds the item
-            // for a moment, so this asks again.
+            // The job comes before the item (CONTRACTS section 5, lock order). Each save holds the item for
+            // a moment, so this asks again.
             let free = "select exists (select 1 from work where kind = 'mailbox'
                                        for update skip locked)";
             until("a free item", async || ask(&db, free).await).await;

@@ -304,7 +304,9 @@ const fn ms(n: u64) -> std::time::Duration {
 }
 
 /// Short waits, and a lease that a busy computer keeps: a process that stands still for longer than
-/// `give_up` loses its work, and the next claim begins again.
+/// `give_up` loses its work, and the next claim begins again. So only two tests see a mailbox whose lease
+/// is not renewed: `a_progress_that_is_not_saved_stops_nothing` in `relay.rs` and
+/// `a_throttle_in_the_check_costs_neither_the_lease_nor_an_attempt` in `verify.rs`.
 pub const FAST: Timing = Timing {
     lease: ms(60_000),
     heartbeat: ms(250),

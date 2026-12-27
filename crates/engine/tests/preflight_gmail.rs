@@ -193,9 +193,13 @@ impl World {
         let stop = CancellationToken::new();
         let run = tokio::spawn(Arc::clone(&self.engine).run(stop.clone()));
         let mut jumps = 0;
+        // Of `std`: the clock of `tokio` jumps here.
+        let begun = std::time::Instant::now();
         while !is_enough()
             && self.db.store.job(self.db.me, job).await.unwrap().status == JobStatus::Running
         {
+            let lasts = begun.elapsed();
+            assert!(lasts.as_secs() < 60, "no end after {jumps} jumps of 2 min");
             // The line and the wait come in one step, and one thread does all the work.
             if log.text().matches("a listing waits").count() > jumps {
                 jumps += 1;

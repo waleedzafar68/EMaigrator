@@ -719,7 +719,7 @@ async fn a_sweep_takes_ended_sessions_old_tries_and_old_codes() {
     };
     let round = async || {
         let round = sweep(&app.state.store, RetentionSettings::default());
-        timeout(Duration::from_secs(5), round).await.unwrap()
+        timeout(Duration::from_secs(30), round).await.unwrap()
     };
     // Waits for no row that somebody holds.
     let mut held = app.pool.begin().await.unwrap();

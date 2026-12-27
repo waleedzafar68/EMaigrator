@@ -10,9 +10,9 @@ database = { max-threads = 8 }
 filter = "package(emaigrator-engine) | package(emaigrator-testkit) | package(emaigrator)"
 test-group = "database"
 
-# These open up to twice as many connections as the others: eight of them at once held 99 of the 100.
+# Some tests of these two hold 17 to 31 connections, most others about 6: eight at once came to 99 of the 100.
 [[profile.default.overrides]]
-filter = "package(emaigrator-engine) & (binary(relay) | test(=a_throttle_in_the_check_costs_neither_the_lease_nor_an_attempt))"
+filter = "package(emaigrator-engine) & (binary(relay) | binary(verify))"
 threads-required = 2
 
 # A person starts it, with `--run-ignored only`. Real servers need longer than 5 minutes.
