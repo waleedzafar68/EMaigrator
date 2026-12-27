@@ -1,6 +1,8 @@
 //! Mail provider connectors.
 
+mod content_key;
 mod factory;
+pub mod gmail;
 pub mod graph;
 mod hostguard;
 pub mod http;

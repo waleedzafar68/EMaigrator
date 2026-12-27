@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use emaigrator_core::{
     DestId, ErrorClass, ErrorCode, Folder, FolderPath, IdentityKey, ListItem, ListQuery, MailError,
-    MigrationKey, SourceRef, in_scope, standard_folder,
+    MigrationKey, SourceRef, Window, in_scope, standard_folder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 use time::OffsetDateTime;
@@ -208,13 +208,23 @@ async fn live_refs(unit: &Unit<'_>, folder: &Folder) -> R<Option<HashSet<SourceR
         window,
         attachments: false,
     };
+    let mut refs = if window == Window::default() {
+        unit.from.list_refs(folder)
+    } else {
+        // A reference says nothing about its date.
+        let items = unit.from.list_messages(folder, query);
+        Box::pin(items.filter_map(|item| async move {
+            match item {
+                Ok(ListItem::Message(meta)) => wanted(&meta, window).then_some(Ok(meta.at)),
+                Ok(ListItem::Unreadable { at, .. }) => Some(Ok(at)),
+                Err(error) => Some(Err(error)),
+            }
+        }))
+    };
     let mut live = HashSet::new();
-    let mut items = unit.from.list_messages(folder, query);
-    while let Some(item) = items.next().await {
-        match item {
-            Ok(ListItem::Message(meta)) if !wanted(&meta, window) => {}
-            Ok(ListItem::Message(meta)) => _ = live.insert(meta.at),
-            Ok(ListItem::Unreadable { at, .. }) => _ = live.insert(at),
+    while let Some(at) = refs.next().await {
+        match at {
+            Ok(at) => _ = live.insert(at),
             Err(error) if error.class == ErrorClass::Gone => return Ok(None),
             Err(error) => return Err(error),
         }

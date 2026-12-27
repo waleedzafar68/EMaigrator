@@ -1556,7 +1556,7 @@ async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
             .map(|path| scanned_folder(path))
             .into(),
     };
-    let plan = analyze(ProviderId::Graph, &[scan]);
+    let plan = analyze(ProviderId::Imap, ProviderId::Graph, &[scan]);
     db.store.start_preflight(db.me, job).await.unwrap();
     assert!(scanned(&db, job, 1, Ok(&plan)).await);
 
@@ -1600,7 +1600,7 @@ fn a_merge_of_the_folder_above_leaves_the_name_free() {
             .into(),
     };
     let folders: Vec<_> = scan.folders.iter().map(|it| it.folder.clone()).collect();
-    let plan = analyze(ProviderId::Graph, &[scan]);
+    let plan = analyze(ProviderId::Imap, ProviderId::Graph, &[scan]);
     // The bad character is in the folder's own name, the reserved name is the one of its parent.
     let answers = |name: &str| -> Vec<_> {
         plan.issues

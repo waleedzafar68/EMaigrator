@@ -10,8 +10,6 @@ use crate::{
     fixes::{collision, folder_issues, planned_owners},
 };
 
-/// 08.5 replaces it with a measured rate.
-const MESSAGES_PER_MINUTE: u64 = 600;
 /// 150 MB in 5 minutes, and base64 adds a third on the wire (O-04).
 const GRAPH_BYTES_PER_SECOND: u64 = 500_000 * 3 / 4;
 const SLOW_RUN_SECONDS: u64 = 86_400;
@@ -125,17 +123,30 @@ pub struct Plan {
     pub folders: BTreeMap<Uuid, Vec<FolderPath>>,
 }
 
-pub fn analyze(to: ProviderId, mailboxes: &[ScannedMailbox]) -> Plan {
-    analyze_with(&destination_limits(to), to, mailboxes)
+/// The slower side decides. Gmail as a source: 75, as a destination: 240.
+pub fn messages_per_minute(from: ProviderId, to: ProviderId) -> u32 {
+    // 08.5 replaces 600 with a measured rate. A message costs Gmail 80 units, and a mailbox has 6,000 a minute.
+    let source = if from == ProviderId::Gmail { 75 } else { 600 };
+    let destination = if to == ProviderId::Gmail { 240 } else { 600 };
+    source.min(destination)
 }
 
-/// `to` decides the speed only.
-pub(crate) fn analyze_with(limits: &Limits, to: ProviderId, mailboxes: &[ScannedMailbox]) -> Plan {
+pub fn analyze(from: ProviderId, to: ProviderId, mailboxes: &[ScannedMailbox]) -> Plan {
+    analyze_with(&destination_limits(to), from, to, mailboxes)
+}
+
+/// `from` and `to` decide the speed only.
+pub(crate) fn analyze_with(
+    limits: &Limits,
+    from: ProviderId,
+    to: ProviderId,
+    mailboxes: &[ScannedMailbox],
+) -> Plan {
     let mut plan = Plan::default();
     for (index, mailbox) in mailboxes.iter().enumerate() {
         let messages = mailbox.folders.iter().map(|folder| folder.messages).sum();
         let bytes = mailbox.folders.iter().map(|folder| folder.bytes).sum();
-        let seconds = duration(to, messages, bytes);
+        let seconds = duration(from, to, messages, bytes);
         let estimate = &mut plan.estimate;
         estimate.mailbox_count += 1;
         let with_mail = mailbox
@@ -169,8 +180,8 @@ pub(crate) fn analyze_with(limits: &Limits, to: ProviderId, mailboxes: &[Scanned
     plan
 }
 
-fn duration(to: ProviderId, messages: u64, bytes: u64) -> u64 {
-    let by_count = (messages * 60).div_ceil(MESSAGES_PER_MINUTE);
+fn duration(from: ProviderId, to: ProviderId, messages: u64, bytes: u64) -> u64 {
+    let by_count = (messages * 60).div_ceil(messages_per_minute(from, to).into());
     if to == ProviderId::Graph {
         by_count.max(bytes / GRAPH_BYTES_PER_SECOND)
     } else {

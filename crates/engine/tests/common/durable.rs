@@ -139,6 +139,7 @@ impl MailSource for Mailbox {
             date_filter: false,
             counts: false,
             attachments: false,
+            cheap_listing: true,
         }
     }
 

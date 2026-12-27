@@ -5,7 +5,8 @@ use std::{collections::BTreeSet, slice::from_ref};
 
 use emaigrator_core::{
     Access, ErrorClass, Folder, Limits, ListItem, ListQuery, MailError, MailSource, Plan,
-    ScannedFolder, ScannedMailbox, Side, SourceCaps, Window, analyze, destination_limits, in_scope,
+    ProviderId, ScannedFolder, ScannedMailbox, Side, SourceCaps, Window, analyze,
+    destination_limits, in_scope,
 };
 use futures_util::StreamExt;
 use tokio::time::{Instant, sleep};
@@ -161,9 +162,10 @@ pub(crate) async fn scan(engine: &Engine, lease: &Leased) -> Result<Plan, MailEr
     let store = &engine.store;
     let job = engine.in_lease(store.job(Access::System, lease.job)).await;
     let job = job.map_err(database)?;
-    let to = job
-        .to
-        .ok_or_else(|| database(sqlx::Error::Decode("no provider".into())))?;
+    let known = |side: Option<ProviderId>| {
+        side.ok_or_else(|| database(sqlx::Error::Decode("no provider".into())))
+    };
+    let (from, to) = (known(job.from)?, known(job.to)?);
     let mailboxes = store.mailboxes(Access::System, lease.job);
     let mailboxes = engine.in_lease(mailboxes).await;
     let limits = destination_limits(to);
@@ -178,7 +180,7 @@ pub(crate) async fn scan(engine: &Engine, lease: &Leased) -> Result<Plan, MailEr
         });
         scanned.push(found?);
     }
-    Ok(analyze(to, &scanned))
+    Ok(analyze(from, to, &scanned))
 }
 
 /// Runs a call again after a throttle or a passing fault: neither costs the scan an attempt
@@ -229,15 +231,21 @@ async fn scan_mailbox(
         since: job.since,
         before: job.before,
     };
+    // Without a date range the numbers of the folder list say enough, and a listing may cost hours.
+    let sized = source.caps().cheap_listing || window != Window::default();
     let mut folders = Vec::new();
     for folder in listed {
         if !in_scope(&folder.path, &job.include, &job.exclude) {
             continue;
         }
-        let counted = if folder.selectable {
-            again(timing, || count(&*source, &folder, window, limits)).await
-        } else {
-            Ok(empty(folder.clone()))
+        let counted = match folder.count {
+            _ if !folder.selectable => Ok(empty(folder.clone())),
+            Some(messages) if !sized => Ok(ScannedFolder {
+                messages,
+                bytes: messages * ESTIMATED_SIZE,
+                ..empty(folder.clone())
+            }),
+            _ => again(timing, || count(&*source, &folder, window, limits)).await,
         };
         let found = match counted {
             Ok(found) => found,
@@ -259,7 +267,7 @@ async fn scan_mailbox(
     }
     Ok(ScannedMailbox {
         mailbox_id: mailbox.id,
-        caps_missing: missing(source.caps()),
+        caps_missing: missing(source.caps(), sized),
         scope_missing,
         folders,
     })
@@ -308,8 +316,8 @@ async fn count(
     Ok(found)
 }
 
-/// The names of what the source cannot supply.
-fn missing(caps: SourceCaps) -> BTreeSet<&'static str> {
+/// The names of what the source cannot supply. `sized`: this scan saw the size of each message.
+fn missing(caps: SourceCaps, sized: bool) -> BTreeSet<&'static str> {
     // Taken apart, so that a new capability does not compile until it is here.
     let SourceCaps {
         flags,
@@ -317,6 +325,7 @@ fn missing(caps: SourceCaps) -> BTreeSet<&'static str> {
         date_filter,
         counts,
         attachments,
+        cheap_listing: _,
     } = caps;
     [
         (flags, "flags"),
@@ -324,6 +333,7 @@ fn missing(caps: SourceCaps) -> BTreeSet<&'static str> {
         (date_filter, "date_filter"),
         (counts, "counts"),
         (attachments, "attachments"),
+        (sized, "message_sizes_before_the_copy"),
     ]
     .into_iter()
     .filter_map(|(has, name)| (!has).then_some(name))

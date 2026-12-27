@@ -11,6 +11,7 @@ use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(crate) use client::{Server, trust};
+pub(crate) use parse::path_from;
 
 use self::{
     client::{dialer, error},

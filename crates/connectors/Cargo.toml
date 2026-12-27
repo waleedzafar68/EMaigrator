@@ -19,6 +19,7 @@ futures-core = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 httpdate = "1.0.4"
 io-imap = { version = "=0.12.0", default-features = false, features = ["std"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 mail-parser = "1.0.6"
 percent-encoding = "2"
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls"] }

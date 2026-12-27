@@ -752,6 +752,7 @@ impl MailSource for Open {
             date_filter: false,
             counts: true,
             attachments: false,
+            cheap_listing: true,
         }
     }
 

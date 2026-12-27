@@ -346,7 +346,7 @@ impl FakeGraph {
     }
 }
 
-fn matches(pattern: &str, method: &str, path: &str) -> bool {
+pub(crate) fn matches(pattern: &str, method: &str, path: &str) -> bool {
     let Some((wanted, suffix)) = pattern.split_once(' ') else {
         return pattern == "*";
     };

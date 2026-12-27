@@ -32,7 +32,9 @@ pub use message::{
     AttachmentMeta, Attachments, DestId, Flags, ItemKind, MessageMeta, Opened, Part, RawMessage,
     SourceRef, missing_attachments,
 };
-pub use preflight::{Estimate, Issue, IssueType, Plan, ScannedFolder, ScannedMailbox, analyze};
+pub use preflight::{
+    Estimate, Issue, IssueType, Plan, ScannedFolder, ScannedMailbox, analyze, messages_per_minute,
+};
 pub use settings::{
     DatabaseSettings, EngineSettings, GraphImport, GraphSettings, ImapSettings, LimitSettings,
     RetentionSettings, SecretMode, SecretSettings, Settings, SettingsError, SmtpSettings, SmtpTls,

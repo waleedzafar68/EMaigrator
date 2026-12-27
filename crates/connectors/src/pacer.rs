@@ -43,6 +43,18 @@ impl Rates {
         }
     }
 
+    /// Counted in quota units: an import costs 25. At most one second of them is saved up.
+    pub fn gmail(limits: &LimitSettings) -> Self {
+        let units = f64::from(limits.gmail_imports_per_second) * 25.0;
+        Self {
+            requests_per_second: units,
+            burst: units,
+            bytes_per_second: f64::INFINITY,
+            byte_burst: f64::INFINITY,
+            open: 4,
+        }
+    }
+
     /// Only the number of open sessions is limited.
     pub fn imap(limits: &LimitSettings) -> Self {
         Self {

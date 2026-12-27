@@ -1,0 +1,756 @@
+//! The mailbox as folders. Gmail has labels, and a message can have many or none, so each message
+//! gets one place (G-27).
+
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+};
+use emaigrator_core::{
+    Attachments, ErrorClass, Flags, Folder, FolderPath, FolderRole, IdentityKey, ItemKind,
+    ListItem, ListQuery, MailError, MailSource, MessageMeta, Opened, Probe, RawMessage, Side,
+    SourceCaps, SourceRef, Window,
+};
+use futures_core::stream::BoxStream;
+use futures_util::{StreamExt as _, stream};
+use serde::{Deserialize, de::DeserializeOwned};
+use time::OffsetDateTime;
+use tokio::{sync::Mutex, time::sleep};
+
+use super::{Call, Client, mail_error, no_answer};
+use crate::{
+    BaseUrls, Endpoint, Pacer,
+    content_key::{content_key, files_of, head, is_outside, one_line},
+    graph::encode,
+    http::{Http, NoAnswer, Reply},
+    imap::path_from,
+};
+
+/// The system labels that hold mail. The first one that a message has is its place (D-9).
+const SYSTEM: [(&str, FolderRole); 5] = [
+    ("TRASH", FolderRole::Trash),
+    ("SPAM", FolderRole::Junk),
+    ("DRAFT", FolderRole::Drafts),
+    ("SENT", FolderRole::Sent),
+    ("INBOX", FolderRole::Inbox),
+];
+/// Not mail: an old conversation.
+const CHAT: &str = "CHAT";
+/// Not a label: the place of mail without one. No label of a user has such an id.
+const ARCHIVE: &str = "ARCHIVE";
+/// Lists of ids that are read at the same time. The pacer lets no more through.
+const LISTS: usize = 4;
+/// How often a listing asks again after a fault that passes. The runner repeats nothing in it.
+const REPEATS: u32 = 3;
+
+#[derive(Deserialize)]
+struct Labels {
+    /// No default: an answer without them would move all mail to `Archive`.
+    labels: Vec<Label>,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl Label {
+    fn is_of_the_user(&self) -> bool {
+        let id = self.id.as_str();
+        self.kind.as_deref() != Some("system")
+            && !SYSTEM.iter().any(|(system, _)| *system == id)
+            && !["IMPORTANT", "STARRED", "UNREAD", CHAT].contains(&id)
+            && !id.starts_with("CATEGORY_")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    /// Google leaves it out when the page is empty, also when more pages follow.
+    #[serde(default)]
+    messages: Vec<Named>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Profile {
+    messages_total: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Answer<'a> {
+    id: String,
+    /// Google leaves it out when there is none.
+    #[serde(default)]
+    label_ids: Vec<String>,
+    /// Milliseconds since 1970.
+    internal_date: Option<String>,
+    size_estimate: Option<u64>,
+    #[serde(default)]
+    payload: Payload,
+    /// Not `Option`: that one would copy the text, and a message can have 50 MB.
+    #[serde(borrow, default)]
+    raw: Cow<'a, str>,
+}
+
+#[derive(Deserialize, Default)]
+struct Payload {
+    #[serde(default)]
+    headers: Vec<Header>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    name: String,
+    value: String,
+}
+
+/// One message as one request gave it.
+struct Read {
+    labels: Vec<String>,
+    received_at: Option<OffsetDateTime>,
+    size: Option<u64>,
+    /// The header block, or the whole message when it was asked for.
+    text: RawMessage,
+}
+
+fn lost() -> MailError {
+    no_answer(NoAnswer::Lost)
+}
+
+/// An answer that cannot be read is as good as a lost one.
+fn parse<'a, T: Deserialize<'a>>(reply: &'a Reply) -> Result<T, MailError> {
+    serde_json::from_slice(&reply.body).map_err(|_| lost())
+}
+
+/// Base64url, with or without `=`. `+` and `/` are accepted too (MAIL-G27).
+fn decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let bytes = URL_SAFE_NO_PAD.decode(text);
+    let bytes = bytes.or_else(|_| STANDARD_NO_PAD.decode(text)).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// A header block that the shared parser reads. Folded values become one line.
+fn block(headers: &[Header]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for Header { name, value } in headers {
+        out.extend(one_line(name.as_bytes()));
+        out.extend_from_slice(b": ");
+        out.extend(one_line(value.replace(['\r', '\n'], "").as_bytes()));
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// `/` parts the names. PostgreSQL refuses U+0000.
+fn path_of(name: &str) -> FolderPath {
+    let decoded = |part: &str| part.replace('\0', "\u{fffd}");
+    path_from(name.as_bytes(), Some('/'), decoded)
+}
+
+/// Id, path and role of a label that can hold mail.
+type Place = (String, FolderPath, FolderRole);
+
+/// Where each message is. Made by [`GmailSource::place`].
+struct Placement {
+    /// Sorted, each once.
+    ids: Vec<Box<str>>,
+    /// For each id the index of its label in `labels`. The smallest one of all that it has.
+    ranks: Vec<u32>,
+    /// The ids of the labels that can hold mail, in the order that decides. The last two are `CHAT`
+    /// and `ARCHIVE`.
+    labels: Vec<String>,
+    /// Those with mail.
+    folders: Vec<Folder>,
+    /// What the last window holds, by index in `ids`. One search serves all folders.
+    inside: Mutex<Option<(Window, Arc<HashSet<usize>>)>>,
+}
+
+impl Placement {
+    fn is_chat(&self, rank: u32) -> bool {
+        self.labels[rank as usize] == CHAT
+    }
+
+    /// Which labels the folder stands for. An unknown one is an error: without it the list of the
+    /// folder would be the list of the whole mailbox (MAIL-NEW-2).
+    fn ranks_of(&self, folder: &Folder) -> Result<HashSet<u32>, MailError> {
+        let mut ranks = HashSet::new();
+        for label in folder.native.split(',') {
+            let before = ranks.len();
+            let same = (0..).zip(&self.labels).filter(|(_, known)| *known == label);
+            ranks.extend(same.map(|(rank, _)| rank));
+            if ranks.len() == before {
+                // Not `Gone`: the mail of a deleted label is still in the mailbox.
+                return Err(mail_error(ErrorClass::Rejected, "gmail:label-not-found"));
+            }
+        }
+        Ok(ranks)
+    }
+}
+
+/// One open mailbox. Never changes it.
+pub(crate) struct GmailSource {
+    client: Client,
+    /// Id and name, `None` for a label of Google. Empty before the first request.
+    names: std::sync::Mutex<HashMap<String, Option<String>>>,
+    placement: Mutex<Option<Arc<Placement>>>,
+}
+
+impl GmailSource {
+    /// Signs in, so that a wrong key or a missing right is known now.
+    pub async fn open(
+        http: Arc<Http>,
+        pacer: Arc<Pacer>,
+        urls: &BaseUrls,
+        at: &Endpoint,
+    ) -> Result<Self, MailError> {
+        let client = Client::new(http, pacer, urls, at, Side::From)?;
+        client.sign_in.token(None).await?;
+        Ok(Self {
+            client,
+            names: std::sync::Mutex::default(),
+            placement: Mutex::default(),
+        })
+    }
+
+    /// Two requests, however large the mailbox is.
+    pub async fn probe(&self) -> Result<Probe, MailError> {
+        let labels = self.labels().await?;
+        let folders = labels.iter().filter(|label| label.is_of_the_user());
+        let profile: Profile = parse(&self.client.get(Call::Profile, "/profile").await?)?;
+        Ok(Probe {
+            folders: (SYSTEM.len() + folders.count()) as u64,
+            messages: Some(profile.messages_total),
+        })
+    }
+
+    async fn json<T: DeserializeOwned>(&self, call: Call, path: &str) -> Result<T, MailError> {
+        parse(&self.client.get(call, path).await?)
+    }
+
+    async fn labels(&self) -> Result<Vec<Label>, MailError> {
+        let answer: Labels = self.json(Call::Labels, "/labels").await?;
+        let names = answer.labels.iter().map(|label| {
+            let name = label.is_of_the_user().then(|| label.name.clone());
+            (label.id.clone(), name)
+        });
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) = names.collect();
+        Ok(answer.labels)
+    }
+
+    /// The names of those that a user made.
+    async fn names_of(&self, ids: &[String]) -> Result<Vec<String>, MailError> {
+        let find = || -> (Vec<String>, bool) {
+            let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = ids.iter().all(|id| names.contains_key(id));
+            // A label that even a fresh list lacks is its own name (MAIL-G24).
+            let name = |id| names.get(id).map_or(Some(id), Option::as_ref);
+            (ids.iter().filter_map(name).cloned().collect(), all)
+        };
+        let (found, all) = find();
+        if all {
+            return Ok(found);
+        }
+        self.labels().await?;
+        Ok(find().0)
+    }
+
+    /// Reads all pages of ids. `query` begins with `&` or is empty.
+    async fn ids(&self, query: &str, mut take: impl FnMut(Vec<Named>)) -> Result<(), MailError> {
+        let first = format!("/messages?includeSpamTrash=true&maxResults=500{query}");
+        let mut path = first.clone();
+        let mut seen = HashSet::new();
+        loop {
+            let page: Page = patient(|| self.json(Call::List, &path)).await?;
+            // It becomes the reference of a message and a part of an address.
+            let usable = |id: &str| {
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+                (1..=128).contains(&id.len()) && id.bytes().all(plain)
+            };
+            if !page.messages.iter().all(|message| usable(&message.id)) {
+                return Err(lost());
+            }
+            take(page.messages);
+            // Only the end of the tokens ends the list, not an empty page (MAIL-NEW-11).
+            let Some(token) = page.next_page_token.filter(|token| !token.is_empty()) else {
+                return Ok(());
+            };
+            path = format!("{first}&pageToken={}", encode(&token));
+            if !seen.insert(token) {
+                return Err(lost());
+            }
+        }
+    }
+
+    /// Where in `ids` the messages with this label are.
+    async fn with_label(&self, label: &str, ids: &[Box<str>]) -> Result<Vec<usize>, MailError> {
+        let mut found = Vec::new();
+        let query = format!("&labelIds={}", encode(label));
+        // Mail that came after the list of all is left for the next run.
+        let read = self.ids(&query, |page| {
+            found.extend(page.iter().filter_map(|m| position(ids, &m.id)));
+        });
+        match read.await {
+            Ok(()) => Ok(found),
+            // The user has just deleted it. Its mail has other labels or none.
+            Err(error)
+                if error.class == ErrorClass::Rejected
+                    && !patient(|| self.labels())
+                        .await?
+                        .iter()
+                        .any(|l| l.id == label) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reads the labels, then all ids, then the ids of each label. In this order mail that arrives
+    /// meanwhile is in no folder, and never in `Archive` by mistake.
+    async fn place(&self) -> Result<Placement, MailError> {
+        let labels = patient(|| self.labels()).await?;
+        let mut of_the_user: Vec<Label> =
+            labels.into_iter().filter(Label::is_of_the_user).collect();
+        of_the_user.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+
+        let mut ids: Vec<Box<str>> = Vec::new();
+        self.ids("", |page| {
+            ids.extend(page.into_iter().map(|m| m.id.into_boxed_str()));
+        })
+        .await?;
+        ids.sort_unstable();
+        ids.dedup();
+
+        let system = SYSTEM.map(|(id, role)| (id.to_owned(), FolderPath(vec![id.into()]), role));
+        let made = of_the_user
+            .into_iter()
+            .map(|label| (label.id, path_of(&label.name), FolderRole::None));
+        // Chat items without another label stand beside the mail without one, and do not count.
+        let rest = [CHAT, ARCHIVE].map(|id| {
+            let path = FolderPath(vec!["Archive".into()]);
+            (id.to_owned(), path, FolderRole::Archive)
+        });
+        let places: Vec<Place> = system.into_iter().chain(made).chain(rest).collect();
+
+        let none = places.len() - 1;
+        let mut ranks = vec![u32::try_from(none).map_err(|_| lost())?; ids.len()];
+        let lists = (0_u32..).zip(&places).take(none).map(|(rank, place)| {
+            let list = self.with_label(&place.0, &ids);
+            async move { (rank, list.await) }
+        });
+        // Collected first, or the compiler cannot tell how long the borrows live.
+        let mut lists = stream::iter(lists.collect::<Vec<_>>()).buffer_unordered(LISTS);
+        while let Some((rank, found)) = lists.next().await {
+            for at in found? {
+                ranks[at] = ranks[at].min(rank);
+            }
+        }
+        drop(lists);
+
+        let mut counts = vec![0_u64; places.len()];
+        for rank in &ranks {
+            counts[*rank as usize] += 1;
+        }
+        let chats = std::mem::take(&mut counts[none - 1]);
+        if chats > 0 {
+            tracing::info!(chats, "chat items are not mail and are left out");
+        }
+        Ok(Placement {
+            folders: folders(&places, &counts),
+            labels: places.into_iter().map(|(id, ..)| encode(&id)).collect(),
+            ids,
+            ranks,
+            inside: Mutex::default(),
+        })
+    }
+
+    /// The one of the last `list_folders`. A new one when this session has none, after a restart.
+    async fn placement(&self) -> Result<Arc<Placement>, MailError> {
+        let mut kept = self.placement.lock().await;
+        if let Some(placement) = &*kept {
+            return Ok(Arc::clone(placement));
+        }
+        let made = Arc::new(self.place().await?);
+        Ok(Arc::clone(kept.insert(made)))
+    }
+
+    /// The messages that the server puts into the window. It gets a second more at each end, so
+    /// the exact dates still decide. `None`: no window.
+    async fn inside(
+        &self,
+        placement: &Placement,
+        window: Window,
+    ) -> Result<Option<Arc<HashSet<usize>>>, MailError> {
+        // A second before 1970 has no form in a search. Without it the search is wider.
+        let word = |name: &str, second: i64| (second > 0).then(|| format!("{name}:{second}"));
+        let since = window.since.map(|date| date.unix_timestamp() - 1);
+        let before = window.before.map(|date| date.unix_timestamp() + 1);
+        let since = since.and_then(|second| word("after", second));
+        let words: Vec<String> = since
+            .into_iter()
+            .chain(before.and_then(|second| word("before", second)))
+            .collect();
+        if words.is_empty() {
+            return Ok(None);
+        }
+        let mut kept = placement.inside.lock().await;
+        if let Some((of, inside)) = &*kept
+            && *of == window
+        {
+            return Ok(Some(Arc::clone(inside)));
+        }
+        let mut inside = HashSet::new();
+        let query = format!("&q={}", encode(&words.join(" ")));
+        self.ids(&query, |page| {
+            inside.extend(page.iter().filter_map(|m| position(&placement.ids, &m.id)));
+        })
+        .await?;
+        let inside = Arc::new(inside);
+        *kept = Some((window, Arc::clone(&inside)));
+        Ok(Some(inside))
+    }
+
+    /// One request: `Call::Metadata` or `Call::Raw`. `Gone` only when Google says so.
+    async fn read(&self, call: Call, id: &str) -> Result<Read, MailError> {
+        let is_raw = call == Call::Raw;
+        let format = if is_raw { "raw" } else { "metadata" };
+        let path = format!("/messages/{}?format={format}", encode(id));
+        let reply = self.client.get(call, &path).await.map_err(|mut error| {
+            if error.code.as_str() == "gmail:404:notFound" {
+                error.class = ErrorClass::Gone;
+            }
+            error
+        })?;
+        let answer: Answer<'_> = parse(&reply)?;
+        if answer.id != id {
+            return Err(lost());
+        }
+        let text = if is_raw {
+            decode(&answer.raw).ok_or_else(lost)?
+        } else {
+            block(&answer.payload.headers)
+        };
+        let date = answer.internal_date.and_then(|ms| ms.parse::<i64>().ok());
+        let date = date.map(|ms| i128::from(ms) * 1_000_000);
+        Ok(Read {
+            labels: answer.label_ids,
+            received_at: date.and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(ns).ok()),
+            size: answer.size_estimate,
+            text: RawMessage(text.into()),
+        })
+    }
+
+    /// `None`: outside the window.
+    async fn message(&self, id: &str, query: ListQuery) -> Result<Option<MessageMeta>, MailError> {
+        // The names of the files stand only in the whole message, and that one has all the rest.
+        let mut call = if query.attachments {
+            Call::Raw
+        } else {
+            Call::Metadata
+        };
+        let mut read = patient(|| self.read(call, id)).await?;
+        if is_outside(query.window, read.received_at) {
+            return Ok(None);
+        }
+        let mut head = head(&read.text.0);
+        let of = |id: &Option<String>| id.as_deref().and_then(IdentityKey::from_message_id);
+        let mut identity = of(&head.message_id);
+        if identity.is_none() && call == Call::Metadata {
+            call = Call::Raw;
+            read = patient(|| self.read(call, id)).await?;
+            head = self::head(&read.text.0);
+            identity = of(&head.message_id);
+        }
+        let received_at = read.received_at.or(head.date);
+        Ok(Some(MessageMeta {
+            at: SourceRef(id.to_owned()),
+            identity: identity.unwrap_or_else(|| content_key(&read.text, received_at)),
+            message_id: head.message_id,
+            received_at,
+            subject: head.subject,
+            flags: flags(&read.labels),
+            labels: patient(|| self.names_of(&read.labels)).await?,
+            size: read.size,
+            attachments: if query.attachments {
+                files_of(&read.text)
+            } else {
+                Attachments::Unknown
+            },
+            kind: ItemKind::Mail,
+        }))
+    }
+}
+
+/// Asks again inside a listing, because the runner would begin it anew.
+async fn patient<T, F>(ask: impl Fn() -> F) -> Result<T, MailError>
+where
+    F: Future<Output = Result<T, MailError>>,
+{
+    let mut repeats = 0;
+    loop {
+        let error = match ask().await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        match error.class {
+            // The pacer holds the next request back for as long as Google wants.
+            ErrorClass::Throttled { .. } => {}
+            ErrorClass::Transient { .. } | ErrorClass::Unavailable if repeats < REPEATS => {
+                let wait = match error.class {
+                    ErrorClass::Transient { retry_after } => retry_after,
+                    _ => None,
+                };
+                sleep(wait.unwrap_or(Duration::from_secs(1 << repeats))).await;
+                repeats += 1;
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
+fn position(ids: &[Box<str>], id: &str) -> Option<usize> {
+    ids.binary_search_by(|known| (**known).cmp(id)).ok()
+}
+
+fn flags(labels: &[String]) -> Flags {
+    let has = |label: &str| labels.iter().any(|l| l == label);
+    Flags {
+        seen: !has("UNREAD"),
+        flagged: has("STARRED"),
+        draft: has("DRAFT"),
+        ..Flags::default()
+    }
+}
+
+/// One folder for each path that has mail, INBOX first. `A//B` and `A/B` are one path, and mail
+/// without a label shares the folder of a label `Archive`.
+fn folders(places: &[Place], counts: &[u64]) -> Vec<Folder> {
+    let mut folders: Vec<Folder> = Vec::new();
+    let mut known: HashMap<&FolderPath, usize> = HashMap::new();
+    for ((id, path, role), count) in places.iter().zip(counts) {
+        let native = encode(id);
+        if let Some(folder) = known.get(path).and_then(|at| folders.get_mut(*at)) {
+            folder.native = format!("{},{native}", folder.native);
+            folder.count = folder.count.map(|sum| sum + count);
+            if folder.role == FolderRole::None {
+                folder.role = *role;
+            }
+            continue;
+        }
+        known.insert(path, folders.len());
+        folders.push(Folder {
+            path: path.clone(),
+            native,
+            role: *role,
+            selectable: true,
+            hidden: false,
+            count: Some(*count),
+        });
+    }
+    folders.retain(|folder| folder.count != Some(0));
+    folders.sort_by_key(|folder| folder.role != FolderRole::Inbox);
+    folders
+}
+
+/// The messages of one folder, from the first.
+struct Listing<'a> {
+    source: &'a GmailSource,
+    placement: Arc<Placement>,
+    ranks: HashSet<u32>,
+    inside: Option<Arc<HashSet<usize>>>,
+    query: ListQuery,
+    next: usize,
+    /// Messages that were deleted since the ids were read.
+    gone: usize,
+}
+
+impl<'a> Listing<'a> {
+    async fn start(
+        source: &'a GmailSource,
+        folder: &Folder,
+        query: ListQuery,
+    ) -> Result<Self, MailError> {
+        let placement = source.placement().await?;
+        Ok(Self {
+            source,
+            ranks: placement.ranks_of(folder)?,
+            inside: source.inside(&placement, query.window).await?,
+            placement,
+            query,
+            next: 0,
+            gone: 0,
+        })
+    }
+
+    async fn next(&mut self) -> Result<Option<ListItem>, MailError> {
+        let placement = Arc::clone(&self.placement);
+        while let Some((id, rank)) = placement
+            .ids
+            .get(self.next)
+            .zip(placement.ranks.get(self.next))
+        {
+            let at = self.next;
+            self.next += 1;
+            let inside = self.inside.as_ref().is_none_or(|all| all.contains(&at));
+            if !inside || !self.ranks.contains(rank) {
+                continue;
+            }
+            if placement.is_chat(*rank) {
+                return Ok(Some(chat(id)));
+            }
+            match self.source.message(id, self.query).await {
+                Ok(Some(meta)) => return Ok(Some(ListItem::Message(Box::new(meta)))),
+                Ok(None) => {}
+                Err(error) => match error.class {
+                    ErrorClass::Gone => self.gone += 1,
+                    _ if self.is_about_one(&error).await => {
+                        let at = SourceRef(id.to_string());
+                        return Ok(Some(ListItem::Unreadable { at, error }));
+                    }
+                    _ => return Err(error),
+                },
+            }
+        }
+        if self.gone > 0 {
+            tracing::info!(gone = self.gone, "messages were deleted during the listing");
+        }
+        Ok(None)
+    }
+
+    /// A message that Google cannot give must not hold back all the others. When it still answers
+    /// the smallest question, the fault is in the message.
+    async fn is_about_one(&self, error: &MailError) -> bool {
+        match error.class {
+            ErrorClass::Rejected => true,
+            ErrorClass::Transient { .. } => {
+                let client = &self.source.client;
+                client.get(Call::Profile, "/profile").await.is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Not read: nobody copies it, and a look costs as much as a look at a message.
+fn chat(id: &str) -> ListItem {
+    let at = SourceRef(id.to_owned());
+    ListItem::Message(Box::new(MessageMeta {
+        identity: IdentityKey::unreadable(&at),
+        at,
+        message_id: None,
+        received_at: None,
+        subject: None,
+        flags: Flags::default(),
+        labels: Vec::new(),
+        size: None,
+        attachments: Attachments::Unknown,
+        kind: ItemKind::Other,
+    }))
+}
+
+#[async_trait]
+impl MailSource for GmailSource {
+    fn caps(&self) -> SourceCaps {
+        SourceCaps {
+            flags: true,
+            received_date: true,
+            date_filter: true,
+            counts: true,
+            attachments: true,
+            cheap_listing: false,
+        }
+    }
+
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
+        let made = Arc::new(self.place().await?);
+        *self.placement.lock().await = Some(Arc::clone(&made));
+        Ok(made.folders.clone())
+    }
+
+    fn list_messages<'a>(
+        &'a self,
+        folder: &'a Folder,
+        query: ListQuery,
+    ) -> BoxStream<'a, Result<ListItem, MailError>> {
+        Box::pin(stream::try_unfold(None, move |listing| async move {
+            let mut listing = match listing {
+                Some(listing) => listing,
+                None => Listing::start(self, folder, query).await?,
+            };
+            let item = listing.next().await?;
+            Ok(item.map(|item| (item, Some(listing))))
+        }))
+    }
+
+    fn list_refs<'a>(&'a self, folder: &'a Folder) -> BoxStream<'a, Result<SourceRef, MailError>> {
+        let refs = async move {
+            let placement = self.placement().await?;
+            let ranks = placement.ranks_of(folder)?;
+            let mut refs = Vec::new();
+            for (id, rank) in placement.ids.iter().zip(&placement.ranks) {
+                if ranks.contains(rank) && !placement.is_chat(*rank) {
+                    refs.push(Ok(SourceRef(id.to_string())));
+                }
+            }
+            Ok(refs)
+        };
+        let all = |refs: Result<Vec<_>, MailError>| refs.unwrap_or_else(|error| vec![Err(error)]);
+        Box::pin(stream::once(refs).flat_map(move |refs| stream::iter(all(refs))))
+    }
+
+    async fn open(&self, _folder: &Folder, at: &SourceRef) -> Result<Opened, MailError> {
+        let read = self.read(Call::Raw, &at.0).await?;
+        Ok(Opened {
+            flags: flags(&read.labels),
+            labels: self.names_of(&read.labels).await?,
+            raw: read.text,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_is_read_in_every_form_of_base64() {
+        // Bytes that need `-` and `_`, at every length of the last group.
+        for text in [
+            &b"\xfb\xff\xfe\xfb"[..],
+            b"\xfb\xff\xfe\xfb\xff",
+            b"\xfb\xff\xfe",
+        ] {
+            let bare = URL_SAFE_NO_PAD.encode(text);
+            let padded = format!("{bare}{}", "=".repeat((4 - bare.len() % 4) % 4));
+            for form in [&bare, &padded, &bare.replace('-', "+").replace('_', "/")] {
+                assert_eq!(decode(form).as_deref(), Some(text), "{form}");
+            }
+        }
+        assert_eq!(decode("SGk").as_deref(), Some(&b"Hi"[..]));
+        for broken in ["", "=", "S", "SGk$", "SG k"] {
+            assert_eq!(decode(broken), None, "{broken}");
+        }
+    }
+}

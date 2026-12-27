@@ -2,6 +2,7 @@
 
 mod db;
 mod fault;
+mod gmail;
 mod graph;
 mod imap;
 mod message;
@@ -10,6 +11,7 @@ mod smtp;
 
 pub use db::database;
 pub use fault::Fault;
+pub use gmail::{FakeGmail, GmailMessage};
 pub use graph::{FakeGraph, StoredFile, StoredMessage};
 pub use imap::FakeImap;
 pub use message::message;

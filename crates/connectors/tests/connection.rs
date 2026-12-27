@@ -895,7 +895,6 @@ async fn a_side_the_provider_cannot_serve_is_refused() {
     gmail.credential.auth = AuthMethod::GmailServiceAccountDwd;
     for (side, at, code) in [
         (Side::From, &graph, "graph:config"),
-        (Side::From, &gmail, "gmail:config"),
         (Side::To, &imap, "imap:config"),
         (Side::To, &gmail, "gmail:config"),
     ] {

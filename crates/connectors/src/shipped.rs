@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::{
     BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError,
+    gmail::GmailSource,
     graph::{GraphMailbox, Tokens},
     http::Http,
     imap,
@@ -92,6 +93,10 @@ impl Connectors {
     async fn test(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {
         // `all`: no folder can be missing from the list.
         let (folders, all) = match side {
+            // It counts without a look at the messages.
+            Side::From if at.spec.provider() == ProviderId::Gmail => {
+                return self.gmail(at).await?.probe().await;
+            }
             Side::From => {
                 let limits = imap::Limits {
                     counting: Some(COUNTING),
@@ -113,6 +118,11 @@ impl Connectors {
             folders: folders.len() as u64,
             messages: messages.filter(|_| all),
         })
+    }
+
+    async fn gmail(&self, at: &Endpoint) -> Result<GmailSource, MailError> {
+        let pacer = self.pacer(at, Rates::gmail(&self.limits));
+        GmailSource::open(Arc::clone(&self.http), pacer, &self.urls, at).await
     }
 
     fn graph(&self, at: &Endpoint) -> Result<GraphMailbox, MailError> {
@@ -165,7 +175,10 @@ fn unfit(at: &Endpoint) -> MailError {
 #[async_trait]
 impl ConnectorFactory for Connectors {
     async fn source(&self, at: &Endpoint) -> Result<Box<dyn MailSource>, MailError> {
-        self.open(at, imap::Limits::default()).await
+        match at.spec.provider() {
+            ProviderId::Gmail => Ok(Box::new(self.gmail(at).await?)),
+            _ => self.open(at, imap::Limits::default()).await,
+        }
     }
 
     async fn destination(&self, at: &Endpoint) -> Result<Box<dyn MailDestination>, MailError> {

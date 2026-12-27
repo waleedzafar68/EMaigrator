@@ -292,7 +292,7 @@ fn config() -> MailError {
 }
 
 /// One segment of a path or one value of a query.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     const SPECIAL: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'.')

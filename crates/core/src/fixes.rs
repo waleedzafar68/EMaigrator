@@ -481,7 +481,7 @@ mod tests {
         RemediationAction::{
             self, FlattenFolder, MergeFolder, RenameFolder, SanitizeFolderName, SkipMessage,
         },
-        ScannedFolder, ScannedMailbox, Severity, analyze, destination_limits,
+        ScannedFolder, ScannedMailbox, Severity, analyze, destination_limits, messages_per_minute,
         preflight::analyze_with,
     };
 
@@ -604,7 +604,11 @@ mod tests {
             large: 1,
             ..scanned("Archive", 2, 0)
         };
-        let plan = analyze(ProviderId::Graph, &[mailbox(1, vec![archive])]);
+        let plan = analyze(
+            ProviderId::Imap,
+            ProviderId::Graph,
+            &[mailbox(1, vec![archive])],
+        );
         assert_eq!(
             types(&plan.issues),
             [
@@ -648,7 +652,11 @@ mod tests {
 
     #[test]
     fn core_new_7_two_folders_that_become_one_are_an_issue() {
-        let plan = analyze(ProviderId::Graph, &[named(&["a:b", "a?b"])]);
+        let plan = analyze(
+            ProviderId::Imap,
+            ProviderId::Graph,
+            &[named(&["a:b", "a?b"])],
+        );
         assert_eq!(plan.issues.len(), 3);
         assert_eq!(
             plan.issues[2],
@@ -681,7 +689,7 @@ mod tests {
         // Its only question is about the size of messages.
         let mut large = mailbox(2, vec![scanned("Inbox", 1, 0)]);
         large.folders[0].too_large = 1;
-        let plan = analyze(ProviderId::Graph, &[asked, large]);
+        let plan = analyze(ProviderId::Imap, ProviderId::Graph, &[asked, large]);
         let all = ["Projects", "a:b", "Shared"].map(path).to_vec();
         assert_eq!(plan.folders, [(Uuid::from_u128(1), all)].into());
 
@@ -740,7 +748,7 @@ mod tests {
         one.folders.push(scanned("Shared", 0, 0));
         one.folders[2].folder.selectable = false;
         let two = mailbox(2, vec![scanned("Inbox", 650, 48_750_000)]);
-        let estimate = analyze(ProviderId::Graph, &[one, two]).estimate;
+        let estimate = analyze(ProviderId::Imap, ProviderId::Graph, &[one, two]).estimate;
         assert_eq!(estimate.mailbox_count, 2);
         assert_eq!(estimate.folder_count, 3);
         assert_eq!(estimate.message_count, 800);
@@ -769,7 +777,10 @@ mod tests {
             "Deleted Items",
             "Junk Email",
         ];
-        assert_eq!(analyze(ProviderId::Graph, &[named(&names)]).issues, []);
+        assert_eq!(
+            analyze(ProviderId::Imap, ProviderId::Graph, &[named(&names)]).issues,
+            []
+        );
         assert_eq!(resolved(&graph(), &names, &[]), Ok(paths(&names)));
     }
 
@@ -800,7 +811,11 @@ mod tests {
         let mut closed = scanned("Inbox", 0, 0);
         closed.folder.selectable = false;
         closed.refused = true;
-        let plan = analyze(ProviderId::Graph, &[mailbox(1, vec![closed])]);
+        let plan = analyze(
+            ProviderId::Imap,
+            ProviderId::Graph,
+            &[mailbox(1, vec![closed])],
+        );
         assert_eq!(types(&plan.issues), [IssueType::FolderNotRead]);
         let issue = &plan.issues[0];
         assert_eq!(issue.severity, Severity::Warning);
@@ -818,7 +833,12 @@ mod tests {
             too_large: 1,
             ..scanned("Inbox", 1, 0)
         };
-        let issues = analyze(ProviderId::Graph, &[mailbox(1, vec![inbox])]).issues;
+        let issues = analyze(
+            ProviderId::Imap,
+            ProviderId::Graph,
+            &[mailbox(1, vec![inbox])],
+        )
+        .issues;
         assert_eq!(types(&issues), [IssueType::MessageTooLarge]);
         assert_eq!(issues[0].severity, Severity::Blocker);
         assert_eq!(issues[0].count, Some(1));
@@ -932,7 +952,7 @@ mod tests {
 
     /// Type, folder and options of every issue in the plan.
     fn planned(to: ProviderId, names: &[&str]) -> Vec<(IssueType, String, Vec<RemediationAction>)> {
-        let issues = analyze(to, &[named(names)]).issues;
+        let issues = analyze(ProviderId::Imap, to, &[named(names)]).issues;
         issues
             .into_iter()
             .map(|issue| (issue.issue_type, issue.path.to_string(), issue.options))
@@ -1040,7 +1060,8 @@ mod tests {
                 )]
             );
             assert_eq!(
-                analyze(ProviderId::Gmail, &[named(&names)]).issues[0].description,
+                analyze(ProviderId::Imap, ProviderId::Gmail, &[named(&names)]).issues[0]
+                    .description,
                 "The folders below have no room: the destination allows 225 characters for a path. \
                  Give this folder a shorter name."
             );
@@ -1230,13 +1251,13 @@ mod tests {
                 "The folder name contains characters that the destination does not allow: \\ : ?",
             ),
         ] {
-            let issues = analyze(ProviderId::Graph, &[named(&[name])]).issues;
+            let issues = analyze(ProviderId::Imap, ProviderId::Graph, &[named(&[name])]).issues;
             assert_eq!(issues[0].description, text, "{name:?}");
         }
         // One that nobody can see is written as its code, and `/` stands here inside of one name.
         let mut unseen = named(&["x"]);
         unseen.folders[0].folder.path = FolderPath(vec!["a/b\t".to_owned()]);
-        let issues = analyze(ProviderId::Imap, &[unseen]).issues;
+        let issues = analyze(ProviderId::Imap, ProviderId::Imap, &[unseen]).issues;
         assert_eq!(
             issues[0].description,
             "The folder name contains characters that the destination does not allow: / U+0009"
@@ -1245,6 +1266,8 @@ mod tests {
 
     #[test]
     fn plan_vectors() {
+        use ProviderId::{Graph, Imap};
+
         let tight = Limits {
             max_path: Some(9),
             ..small()
@@ -1273,7 +1296,7 @@ mod tests {
                 "Folder path length 10 exceeds destination maximum of 9.",
             ),
         ] {
-            let issues = analyze_with(&limits, ProviderId::Graph, &[named(&[name])]).issues;
+            let issues = analyze_with(&limits, Imap, Graph, &[named(&[name])]).issues;
             let issue = &issues[0];
             assert_eq!(issue.issue_type, issue_type, "{name}");
             assert_eq!(issue.recommended_action, options[0], "{name}");
@@ -1284,7 +1307,7 @@ mod tests {
         }
 
         let alone = named(&["AAAAAAAAAA/BBBBBBBBBB"]);
-        let issues = analyze_with(&small(), ProviderId::Graph, &[alone]).issues;
+        let issues = analyze_with(&small(), Imap, Graph, &[alone]).issues;
         assert_eq!(types(&issues), [IssueType::FolderPathTooLong]);
         assert_eq!(issues[0].path, path("AAAAAAAAAA"));
         assert_eq!(issues[0].options, [RenameFolder]);
@@ -1297,12 +1320,16 @@ mod tests {
         rename_is_offered_only_where_it_helps();
 
         let run = |to, messages, bytes| {
-            analyze(to, &[mailbox(1, vec![scanned("Inbox", messages, bytes)])])
+            analyze(
+                Imap,
+                to,
+                &[mailbox(1, vec![scanned("Inbox", messages, bytes)])],
+            )
         };
-        let small_run = run(ProviderId::Imap, 650, 48_750_000);
+        let small_run = run(Imap, 650, 48_750_000);
         assert_eq!(small_run.estimate.estimated_duration_seconds, 65);
         assert_eq!(small_run.issues, []);
-        let slow = run(ProviderId::Graph, 1_000, 50_000_000_000);
+        let slow = run(Graph, 1_000, 50_000_000_000);
         assert_eq!(slow.estimate.estimated_duration_seconds, 133_333);
         let only = |plan: &Plan, issue_type, severity, at: FolderPath, text: &str| {
             assert_eq!(types(&plan.issues), [issue_type]);
@@ -1325,7 +1352,7 @@ mod tests {
         let mut no_date = named(&["Inbox"]);
         no_date.caps_missing.insert("received_date");
         only(
-            &analyze(ProviderId::Graph, &[no_date]),
+            &analyze(Imap, Graph, &[no_date]),
             IssueType::MissingCapability,
             Severity::Info,
             FolderPath::default(),
@@ -1337,12 +1364,36 @@ mod tests {
         let mut two = mailbox(2, vec![scanned("Tmp", 0, 0)]);
         two.scope_missing = [path("Old")].into();
         only(
-            &analyze(ProviderId::Graph, &[one, two]),
+            &analyze(Imap, Graph, &[one, two]),
             IssueType::ScopeNotFound,
             Severity::Warning,
             path("Old"),
             "No folder has the name \"Old\". Check the folder list: mail may be left out or copied by mistake.",
         );
+    }
+
+    #[test]
+    fn o09_estimate_follows_the_slower_side() {
+        use ProviderId::{Gmail, Graph, Imap};
+        for (from, to, rate) in [
+            (Gmail, Graph, 75),
+            (Gmail, Gmail, 75),
+            (Gmail, Imap, 75),
+            (Imap, Gmail, 240),
+            (Graph, Gmail, 240),
+            (Imap, Graph, 600),
+            (Imap, Imap, 600),
+        ] {
+            assert_eq!(messages_per_minute(from, to), rate, "{from:?} to {to:?}");
+        }
+        let seconds = |from, to, bytes| {
+            let mail = [mailbox(1, vec![scanned("Inbox", 7_500, bytes)])];
+            analyze(from, to, &mail).estimate.estimated_duration_seconds
+        };
+        assert_eq!(seconds(Gmail, Graph, 7_500 * 75_000), 6_000);
+        assert_eq!(seconds(Imap, Gmail, 7_500 * 75_000), 1_875);
+        // Large mail: the bytes decide, whatever the source allows.
+        assert_eq!(seconds(Gmail, Graph, 50_000_000_000), 133_333);
     }
 
     #[test]
@@ -1621,7 +1672,7 @@ mod tests {
                 }
             }
             let mut names: Vec<_> = names.iter().map(String::as_str).collect();
-            let plan = analyze(ProviderId::Graph, &[named(&names)]);
+            let plan = analyze(ProviderId::Imap, ProviderId::Graph, &[named(&names)]);
             let sorted = folders(&names);
             for at in (1..names.len()).rev() {
                 names.swap(at, pick(at + 1));
@@ -1701,7 +1752,12 @@ mod tests {
                     }
                     cases += 1;
                     let names = [a, b, c];
-                    let plan = analyze_with(&limits, ProviderId::Graph, &[named(&names)]);
+                    let plan = analyze_with(
+                        &limits,
+                        ProviderId::Imap,
+                        ProviderId::Graph,
+                        &[named(&names)],
+                    );
                     for (index, issue) in plan.issues.iter().enumerate() {
                         assert_eq!(issue.id, format!("i{}", index + 1));
                     }

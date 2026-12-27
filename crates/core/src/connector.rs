@@ -2,12 +2,13 @@
 
 use async_trait::async_trait;
 use futures_core::stream::BoxStream;
+use futures_util::{StreamExt as _, future::ready};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::{
-    Attachments, DestId, Folder, FolderPath, MailError, MessageMeta, MigrationKey, Opened, Part,
-    RawMessage, SourceRef,
+    Attachments, DestId, Folder, FolderPath, ItemKind, MailError, MessageMeta, MigrationKey,
+    Opened, Part, RawMessage, SourceRef,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,6 +19,8 @@ pub struct SourceCaps {
     pub date_filter: bool,
     pub counts: bool,
     pub attachments: bool,
+    /// `false`: a listing costs too much for pre-flight. It then takes `Folder::count`.
+    pub cheap_listing: bool,
 }
 
 /// `since` is included, `before` is not. Compared with the received date in UTC.
@@ -57,6 +60,17 @@ pub trait MailSource: Send + Sync {
         folder: &'a Folder,
         query: ListQuery,
     ) -> BoxStream<'a, Result<ListItem, MailError>>;
+    /// Only the references of mail, for the verify pass of a job without a date range. A source whose listing costs too much answers from ids alone.
+    fn list_refs<'a>(&'a self, folder: &'a Folder) -> BoxStream<'a, Result<SourceRef, MailError>> {
+        let items = self.list_messages(folder, ListQuery::default());
+        Box::pin(items.filter_map(|item| {
+            ready(match item {
+                Ok(ListItem::Message(meta)) => (meta.kind == ItemKind::Mail).then_some(Ok(meta.at)),
+                Ok(ListItem::Unreadable { at, .. }) => Some(Ok(at)),
+                Err(error) => Some(Err(error)),
+            })
+        }))
+    }
     /// Body, flags and labels as they are now. `Gone` only when the server says that the message is not there.
     async fn open(&self, folder: &Folder, at: &SourceRef) -> Result<Opened, MailError>;
 }

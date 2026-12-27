@@ -124,7 +124,6 @@ fn setting_names(source: &str) -> Vec<&str> {
 fn g46_every_setting_has_a_reader_or_a_task() {
     // The task that first reads a setting deletes its name here.
     let not_read_yet: Vec<&str> = "
-        gmail_imports_per_second
         key_url
     "
     .split_whitespace()

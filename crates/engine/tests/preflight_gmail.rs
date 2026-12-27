@@ -1,0 +1,400 @@
+//! A whole job from Gmail, through the shipped connectors: the scan, the copy and the check must
+//! count the same mailbox.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers, not reached by allow-unwrap-in-tests"
+)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{Db, FAST, db, finished, scope};
+use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors};
+use emaigrator_core::{
+    AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, Issue, IssueType,
+    JobStatus, LimitSettings, Plan, ProviderId, RemediationAction, RetentionSettings, Severity,
+    Side,
+};
+use emaigrator_engine::{Engine, NewConnection, Resolution, Scope};
+use emaigrator_testkit::{FakeGmail, FakeGraph, message};
+use sqlx::AssertSqlSafe;
+use time::macros::datetime;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const OLD: &str = "a@old.example.com";
+const NEW: &str = "x@new.example.com";
+/// 10 January 2026, 00:00 UTC.
+const MS: i64 = 1_768_003_200_000;
+const HOUR: i64 = 3_600_000;
+
+struct World {
+    db: Db,
+    google: FakeGmail,
+    graph: FakeGraph,
+    engine: Arc<Engine>,
+}
+
+async fn world() -> World {
+    let (db, google, graph) = (
+        db().await,
+        FakeGmail::start(OLD).await,
+        FakeGraph::start().await,
+    );
+    graph.add_mailbox(NEW);
+    let urls = BaseUrls {
+        google: google.urls().google,
+        google_token: google.urls().google_token,
+        ..graph.urls()
+    };
+    // No test waits for the unit budget.
+    let limits = LimitSettings {
+        gmail_imports_per_second: 1_000_000,
+        ..LimitSettings::default()
+    };
+    let (imap, settings) = (ImapSettings::default(), GraphSettings::default());
+    let engine = Engine::with_timing(
+        db.store.clone(),
+        Connectors::new(imap, settings, limits, urls).unwrap(),
+        None,
+        EngineSettings::default(),
+        RetentionSettings::default(),
+        "http://localhost:8080".into(),
+        FAST,
+    );
+    World {
+        db,
+        google,
+        graph,
+        engine,
+    }
+}
+
+impl World {
+    /// The five messages of vector V-9, one each hour.
+    fn put_v9(&self) -> Vec<String> {
+        self.google.add_label("Label_10", "Work");
+        self.google.add_label("Label_12", "alpha");
+        let labels: [&[&str]; 5] = [
+            &["INBOX", "IMPORTANT", "CATEGORY_UPDATES", "Label_10"],
+            &["Label_12", "Label_10", "STARRED", "UNREAD"],
+            &["SENT"],
+            &[],
+            &["TRASH", "INBOX"],
+        ];
+        (0..).zip(labels).map(|(n, l)| self.put(l, n)).collect()
+    }
+
+    /// Received `n` hours after `MS`.
+    fn put(&self, labels: &[&str], n: i64) -> String {
+        let id = format!("<m{}@x.example>", Uuid::now_v7().simple());
+        let mail = message(Some(&id), "s", "text", &[]);
+        self.google.add_message(labels, MS + n * HOUR, &mail)
+    }
+
+    /// Both sides are tested through the public functions.
+    async fn job(&self, change: impl FnOnce(Scope) -> Scope) -> Uuid {
+        let (store, me) = (&self.db.store, self.db.me);
+        let job = store.create_job(self.db.tenant, None).await.unwrap().id;
+        let (from, to) = (ProviderId::Gmail, ProviderId::Graph);
+        store.set_providers(me, job, from, to).await.unwrap();
+        let spec = ConnectionSpec::Gmail { account: None };
+        let source = NewConnection {
+            side: Side::From,
+            auth: AuthMethod::GmailServiceAccountDwd,
+            spec: spec.clone(),
+            secret: Some(self.google.key_file().to_string().into()),
+        };
+        let dest = NewConnection {
+            side: Side::To,
+            auth: AuthMethod::GraphAppOAuth,
+            spec: ConnectionSpec::Graph {
+                tenant_id: FakeGraph::TENANT.into(),
+                client_id: FakeGraph::CLIENT.into(),
+                account: None,
+            },
+            secret: Some(FakeGraph::SECRET.into()),
+        };
+        store.set_connection(me, job, source).await.unwrap();
+        store.set_connection(me, job, dest).await.unwrap();
+        let wanted = Scope {
+            typed_for: Some((spec, AuthMethod::GmailServiceAccountDwd)),
+            ..scope(&[(OLD, NEW)])
+        };
+        store.set_scope(me, job, change(wanted)).await.unwrap();
+        for side in [Side::From, Side::To] {
+            let tested = self.engine.test_connection(me, job, side).await;
+            tested.unwrap().unwrap();
+        }
+        job
+    }
+
+    async fn scan(&self, job: Uuid) -> Plan {
+        self.db
+            .store
+            .start_preflight(self.db.me, job)
+            .await
+            .unwrap();
+        self.until_not(job, JobStatus::PreFlight).await;
+        let job = self.db.store.job(self.db.me, job).await.unwrap();
+        assert_eq!(
+            job.status,
+            JobStatus::AwaitingApproval,
+            "{:?}",
+            job.error_code
+        );
+        job.plan.unwrap()
+    }
+
+    /// Runs the engine until the job has another status than this.
+    async fn until_not(&self, job: Uuid, status: JobStatus) {
+        let stop = CancellationToken::new();
+        let run = tokio::spawn(Arc::clone(&self.engine).run(stop.clone()));
+        let wait = async {
+            while self.db.store.job(self.db.me, job).await.unwrap().status == status {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), wait).await;
+        assert!(ended.is_ok(), "still {status:?}");
+        stop.cancel();
+        run.await.unwrap().unwrap();
+    }
+
+    /// Status of the job and the code of its mailbox.
+    async fn copy(&self, job: Uuid) -> (JobStatus, Option<String>) {
+        self.until_not(job, JobStatus::Running).await;
+        let status = finished(&self.db, job).await;
+        let mailbox = self.db.store.mailboxes(self.db.me, job).await.unwrap();
+        let code = mailbox[0].error_code.as_ref().map(ErrorCode::as_str);
+        (status, code.map(str::to_owned))
+    }
+
+    /// Mail without a label goes into the archive that Microsoft 365 has already.
+    async fn approve(&self, job: Uuid) {
+        let (store, me) = (&self.db.store, self.db.me);
+        let plan = store.job(me, job).await.unwrap().plan.unwrap();
+        let open = plan.issues.iter().filter(|i| !i.options.is_empty());
+        let answers = open.map(|issue| Resolution {
+            issue_id: issue.id.clone(),
+            action: RemediationAction::MergeFolder,
+            new_name: None,
+        });
+        let approved = store.approve(me, job, 1, answers.collect()).await;
+        approved.unwrap();
+    }
+
+    async fn number(&self, job: Uuid, query: &str) -> u64 {
+        let query = format!("{query} join mailboxes m on m.id = t.mailbox_id where m.job_id = $1");
+        let number = sqlx::query_scalar::<_, i64>(AssertSqlSafe(query)).bind(job);
+        u64::try_from(number.fetch_one(&self.db.pool).await.unwrap()).unwrap()
+    }
+
+    /// Messages with a row in the ledger, and messages that the check found at the source.
+    async fn counted(&self, job: Uuid) -> (u64, u64) {
+        let ledger = "select count(*) from ledger t";
+        let folders = "select coalesce(sum(t.source_count), 0)::bigint from folders t";
+        (
+            self.number(job, ledger).await,
+            self.number(job, folders).await,
+        )
+    }
+
+    /// Folder and number of messages at the destination, without the empty ones.
+    fn arrived(&self) -> Vec<(String, usize)> {
+        let folders = self.graph.folders(NEW).into_iter();
+        let mut all: Vec<_> = folders
+            .map(|path| {
+                let names: Vec<&str> = path.iter().map(String::as_str).collect();
+                (path.join("/"), self.graph.folder(NEW, &names).len())
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn asked(&self, part: &str) -> usize {
+        let requests = self.google.requests();
+        requests.iter().filter(|line| line.contains(part)).count()
+    }
+}
+
+fn arrived(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
+    let own = |&(path, count): &(&str, usize)| (path.to_owned(), count);
+    expected.iter().map(own).collect()
+}
+
+#[tokio::test]
+async fn mail_new_14_preflight_counts_every_message_once() {
+    let world = world().await;
+    world.put_v9();
+    let job = world.job(|scope| scope).await;
+    let plan = world.scan(job).await;
+    assert_eq!(plan.estimate.message_count, 5);
+    assert_eq!(plan.estimate.total_bytes, 5 * 75_000);
+    // 5 messages at 75 a minute.
+    assert_eq!(plan.estimate.estimated_duration_seconds, 4);
+    assert_eq!(world.asked("/messages/"), 0);
+    let issues = plan.issues.iter();
+    let issues: Vec<_> = issues.map(|i| (i.issue_type, i.path.to_string())).collect();
+    assert_eq!(
+        issues,
+        [
+            (IssueType::MissingCapability, String::new()),
+            (IssueType::ReservedFolderName, "Archive".into()),
+        ]
+    );
+    let first = &plan.issues[0];
+    assert_eq!(
+        (first.severity, first.description.as_str()),
+        (
+            Severity::Info,
+            "The source cannot supply: message sizes before the copy."
+        )
+    );
+
+    world.approve(job).await;
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    // The check of the run asks for ids, not for messages.
+    assert_eq!(world.asked("format=metadata"), 5);
+    assert_eq!(world.asked("format=raw"), 5);
+    assert_eq!(world.asked("/messages/"), 10);
+    assert_eq!(world.counted(job).await, (5, 5));
+    assert_eq!(
+        world.arrived(),
+        arrived(&[
+            ("Archive", 1),
+            ("Deleted Items", 1),
+            ("Inbox", 1),
+            ("Sent Items", 1),
+            ("Work", 1),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn mail_new_14_a_date_range_counts_only_what_is_inside() {
+    let world = world().await;
+    world.put_v9();
+    let since = datetime!(2026-01-10 01:00 UTC);
+    let before = datetime!(2026-01-10 03:00 UTC);
+    let job = world.job(|scope| Scope {
+        since: Some(since),
+        before: Some(before),
+        ..scope
+    });
+    let job = job.await;
+    let plan = world.scan(job).await;
+    assert_eq!(plan.estimate.message_count, 2);
+    let missing = |issue: &Issue| issue.issue_type == IssueType::MissingCapability;
+    assert!(!plan.issues.iter().any(missing), "{:?}", plan.issues);
+    // The real sizes, because each message inside was looked at.
+    let kept = world.google.messages();
+    let sizes = kept
+        .iter()
+        .filter(|m| (MS + HOUR..MS + 3 * HOUR).contains(&m.internal_ms));
+    let bytes: usize = sizes.map(|m| m.raw.len()).sum();
+    assert_eq!(plan.estimate.total_bytes, bytes as u64);
+    world.approve(job).await;
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    assert_eq!(world.counted(job).await, (2, 2));
+    assert_eq!(world.arrived(), arrived(&[("Sent Items", 1), ("Work", 1)]));
+    assert_eq!(world.asked("format=raw"), 2);
+}
+
+/// Chats, drafts, spam, nested and merged labels: the scan promises what the run copies and what
+/// the check finds, and a second run writes nothing.
+#[tokio::test]
+async fn scan_copy_and_check_count_the_same_mailbox() {
+    let world = world().await;
+    world.put_v9();
+    for (id, name) in [
+        ("Label_1", "A//B"),
+        ("Label_2", "A/B"),
+        ("Label_3", "Archive"),
+    ] {
+        world.google.add_label(id, name);
+    }
+    let more: [&[&str]; 9] = [
+        &["CHAT"],
+        &["CHAT", "UNREAD"],
+        &["CHAT", "Label_1"],
+        &["SPAM", "Label_1"],
+        &["DRAFT"],
+        &["Label_1"],
+        &["Label_2", "Label_1"],
+        &["Label_3"],
+        &["CATEGORY_PROMOTIONS"],
+    ];
+    for (n, labels) in (5..).zip(more) {
+        world.put(labels, n);
+    }
+    let job = world.job(|scope| scope).await;
+    let plan = world.scan(job).await;
+    // 14 items, and two of them are nothing but chats.
+    assert_eq!(plan.estimate.message_count, 12);
+    world.approve(job).await;
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    assert_eq!(world.counted(job).await, (12, 12));
+    let expected = arrived(&[
+        ("A/B", 3),
+        ("Archive", 3),
+        ("Deleted Items", 1),
+        ("Drafts", 1),
+        ("Inbox", 1),
+        ("Junk Email", 1),
+        ("Sent Items", 1),
+        ("Work", 1),
+    ]);
+    assert_eq!(world.arrived(), expected);
+
+    let raw = world.asked("format=raw");
+    world.db.store.rerun(world.db.me, job).await.unwrap();
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    assert_eq!(world.arrived(), expected);
+    assert_eq!(world.asked("format=raw"), raw);
+}
+
+/// The label goes between the approval and the run. Its mail is in the mailbox, so it is copied.
+#[tokio::test]
+async fn mail_of_a_label_that_goes_before_the_run_is_copied() {
+    let world = world().await;
+    world.put_v9();
+    let job = world.job(|scope| scope).await;
+    world.scan(job).await;
+    world.approve(job).await;
+    world.google.remove_label("Label_10");
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    assert_eq!(world.counted(job).await, (5, 5));
+    assert_eq!(
+        world.arrived(),
+        arrived(&[
+            ("Archive", 1),
+            ("Deleted Items", 1),
+            ("Inbox", 1),
+            ("Sent Items", 1),
+            ("alpha", 1),
+        ])
+    );
+}
+
+/// Mail that comes while the run copies is left for the next one, and the user is told.
+#[tokio::test]
+async fn mail_that_arrives_during_the_run_is_reported() {
+    let world = world().await;
+    world.put_v9();
+    let job = world.job(|scope| scope).await;
+    world.scan(job).await;
+    world.approve(job).await;
+    let mail = message(Some("<late@x.example>"), "s", "text", &[]);
+    world.google.before("GET /messages/*", 5, move |google| {
+        google.add_message(&["INBOX"], MS, &mail);
+    });
+    let changed = Some("engine:source-changed".to_owned());
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, changed));
+    world.db.store.rerun(world.db.me, job).await.unwrap();
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    assert_eq!(world.counted(job).await, (6, 6));
+}

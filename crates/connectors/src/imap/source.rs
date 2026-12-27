@@ -36,12 +36,12 @@ use tokio::{
 use super::{
     Dialer, Limits,
     client::{Selected, Session, Stage, TRANSIENT, error},
-    parse::{
-        Record, Records, content_key, files_of, folders, head, is_unreadable, lost_a_search,
-        records,
-    },
+    parse::{Record, Records, folders, is_unreadable, lost_a_search, records},
 };
-use crate::Pacer;
+use crate::{
+    Pacer,
+    content_key::{content_key, files_of, head, is_outside},
+};
 
 /// Messages per `FETCH` of the listing.
 const SET: usize = 200;
@@ -302,14 +302,6 @@ fn keys(window: Window) -> Vec<SearchKey<'static>> {
     let since = since.and_then(imap).map(SearchKey::Since);
     let before = before.and_then(imap).map(SearchKey::Before);
     since.into_iter().chain(before).collect()
-}
-
-/// A message whose date nobody knows is inside: it must not vanish.
-fn is_outside(window: Window, date: Option<OffsetDateTime>) -> bool {
-    date.is_some_and(|date| {
-        window.since.is_some_and(|since| date < since)
-            || window.before.is_some_and(|before| date >= before)
-    })
 }
 
 /// A new session may help.
@@ -646,6 +638,7 @@ impl MailSource for ImapSource {
             date_filter: true,
             counts: true,
             attachments: true,
+            cheap_listing: true,
         }
     }
 

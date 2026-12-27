@@ -79,12 +79,22 @@ impl Http {
 
     /// Sends the request once, when the pacer allows it, and only to a host in `BaseUrls`.
     pub async fn send(&self, pacer: &Pacer, request: Request) -> Result<Reply, NoAnswer> {
+        self.send_units(pacer, 1, request).await
+    }
+
+    /// [`Self::send`] for a provider that counts more than one unit for a request.
+    pub async fn send_units(
+        &self,
+        pacer: &Pacer,
+        units: u32,
+        request: Request,
+    ) -> Result<Reply, NoAnswer> {
         // `request.url()` looks like a read of the setting `database.url` to tests/settings.rs.
         let origin = Request::url(&request).origin();
         if !self.allowed.iter().any(|url| url.origin() == origin) {
             return Err(NoAnswer::HostRefused);
         }
-        self.send_once(pacer, request).await
+        self.send_once(pacer, units, request).await
     }
 
     /// `None` when Graph gave an address that must not be used: https only, or the origin of
@@ -112,13 +122,18 @@ impl Http {
             .body(part)
             .build()
             .map_err(|_| NoAnswer::HostRefused)?;
-        self.send_once(pacer, request).await
+        self.send_once(pacer, 1, request).await
     }
 
-    async fn send_once(&self, pacer: &Pacer, request: Request) -> Result<Reply, NoAnswer> {
+    async fn send_once(
+        &self,
+        pacer: &Pacer,
+        units: u32,
+        request: Request,
+    ) -> Result<Reply, NoAnswer> {
         let body = request.body().and_then(|body| body.as_bytes());
         let _permit = pacer
-            .acquire(1, body.map_or(0, |body| body.len() as u64))
+            .acquire(units, body.map_or(0, |body| body.len() as u64))
             .await;
         let response = self.client.execute(request).await.map_err(no_answer)?;
         let (status, success) = (response.status().as_u16(), response.status().is_success());

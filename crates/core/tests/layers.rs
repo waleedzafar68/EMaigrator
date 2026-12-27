@@ -34,10 +34,11 @@ const LAYERS: [(&str, &[&str]); 6] = [
 ];
 
 /// The only external crates `core` may use outside its tests, so that it stays free of I/O.
-const CORE_CRATES: [&str; 12] = [
+const CORE_CRATES: [&str; 13] = [
     "async-trait",
     "bytes",
     "futures-core",
+    "futures-util",
     "mail-parser",
     "regex",
     "secrecy",
