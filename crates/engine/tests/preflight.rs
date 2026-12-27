@@ -248,15 +248,17 @@ async fn g10_a_queued_scan_ends_in_awaiting_approval() {
         world.put(OLD, "INBOX", DATE, 1_000);
     }
     let job = world.job(&[A], |scope| scope).await;
-    let requests = world.graph.requests();
+    let asked = world.graph.requests().len();
     let before = world.imap.commands().len();
 
     let found = world.scan(job).await;
     assert_eq!(found.status, JobStatus::AwaitingApproval);
     assert_eq!(found.plan.unwrap().estimate.message_count, 3);
     assert_eq!(items(&world.db, job).await, "done 1");
-    // Nothing is written: the destination is not asked at all, the source only reads.
-    assert_eq!(world.graph.requests(), requests);
+    // Nothing is written: both sides only read.
+    for request in &world.graph.requests()[asked..] {
+        assert!(request.starts_with("GET "), "not a read: {request}");
+    }
     let reads = [
         "CAPABILITY",
         "AUTHENTICATE",
@@ -1038,6 +1040,148 @@ async fn a_pair_whose_server_is_away_is_named_at_the_last_try() {
     assert_eq!(items(&db, job).await, "dead 3");
     let away = Some("imap:unavailable".to_owned());
     assert_eq!(errors(&db, job).await, [None, away]);
+}
+
+const E: (&str, &str) = ("e@old.example.com", "v@new.example.com");
+
+/// Each pair with a password of its own.
+fn own(mut scope: Scope) -> Scope {
+    for pair in &mut scope.pairs {
+        pair.source_secret = Some(format!("pw-{}", pair.source.as_str()).into());
+    }
+    scope
+}
+
+/// Opening a mailbox of Microsoft 365 asks nothing, so the scan reads its folders.
+#[tokio::test]
+async fn a_destination_that_does_not_exist_is_named_by_the_scan() {
+    let world = world(&[A, B, D, E]).await;
+    world.imap.add_user(C.0, &format!("pw-{}", C.0));
+    let pairs = [A, B, C, D, E];
+    let job = world.job(&pairs, own).await;
+    let before = world.graph.requests().len();
+    let found = world.scan(job).await;
+    assert_eq!(found.status, JobStatus::Draft);
+    let lost = Some("graph:404:ErrorInvalidUser".to_owned());
+    assert_eq!(code(&found), lost.as_deref());
+    let named = errors(&world.db, job).await;
+    assert_eq!(named, [None, None, lost, None, None]);
+    // What a good pair costs at the destination: its seven standard folders by name, and the list of all.
+    let requests = world.graph.requests();
+    let of_a = requests[before..].iter().filter(|line| line.contains(A.1));
+    assert_eq!(of_a.count(), 8, "{requests:?}");
+}
+
+/// The limit of one mailbox says nothing about the others.
+#[tokio::test]
+async fn a_mailbox_that_is_away_does_not_hide_the_wrong_passwords() {
+    let pairs = [A, B, C, D];
+    let world = world(&pairs).await;
+    let job = world.job(&pairs, own).await;
+    for (user, _) in [C, D] {
+        world.imap.add_user(user, "changed");
+    }
+    // The first mailbox gets it in each of the three tries.
+    let full = "NO [LIMIT] too many connections";
+    let settings = EngineSettings {
+        max_mailboxes: 1,
+        ..EngineSettings::default()
+    };
+    let engine = Engine::with_timing(
+        world.db.store.clone(),
+        world.connectors.clone(),
+        None,
+        settings,
+        RetentionSettings::default(),
+        "http://localhost:8080".into(),
+        FAST,
+    );
+    let db = &world.db;
+    world.imap.answer("AUTHENTICATE", 1, full);
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine);
+    for attempt in 1..3 {
+        until("the next try", async || {
+            items(db, job).await == format!("ready {attempt}")
+        })
+        .await;
+        world.imap.answer("AUTHENTICATE", 1, full);
+    }
+    let found = ended(db, job).await;
+    running.stop().await;
+    let [limit, wrong] = ["imap:limit", "imap:auth-failed"].map(|code| Some(code.to_owned()));
+    assert_eq!(code(&found), limit.as_deref());
+    assert_eq!(items(db, job).await, "dead 3");
+    assert_eq!(errors(db, job).await, [limit, None, wrong.clone(), wrong]);
+}
+
+fn many(count: usize) -> Vec<(String, String)> {
+    let name = |n, side| format!("u{n:03}@{side}.example.com");
+    (0..count)
+        .map(|n| (name(n, "old"), name(n, "new")))
+        .collect()
+}
+
+/// A dead server does not cost four tries for each of 500 mailboxes. None of them counts as good.
+#[tokio::test]
+async fn a_dead_server_ends_a_long_scan_early() {
+    let (db, fake) = (db().await, Fake::new());
+    let all = many(500);
+    let pairs: Vec<_> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let dead = failing(
+        ErrorClass::Transient { retry_after: None },
+        "imap:connect-failed",
+    );
+    for (source, _) in &all {
+        fake.fail(&format!("source {source}"), 1000, dead.clone());
+    }
+    let job = ready(&db, &pairs).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+    assert_eq!(code(&found), Some("imap:connect-failed"));
+    let errors = errors(&db, job).await;
+    let is_dead = |code: &Option<String>| code.as_deref() == Some("imap:connect-failed");
+    assert!(errors.iter().all(is_dead), "{errors:?}");
+    // Three tries of at most 5 pairs that end and 7 beside them, each asked four times.
+    let asked = fake.sign_ins().len();
+    assert!((60..=144).contains(&asked), "{asked}");
+}
+
+/// Five that are away are a dead server only when nothing else comes between them.
+#[tokio::test]
+async fn mailboxes_that_are_away_here_and_there_do_not_end_the_scan() {
+    let (db, fake) = (db().await, Fake::new());
+    let all = many(12);
+    let pairs: Vec<_> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    for (n, (source, _)) in all.iter().enumerate() {
+        fake.put(source, &["Inbox"], vec![msg(1)]);
+        let code = if n < 8 {
+            "imap:limit"
+        } else {
+            "imap:unavailable"
+        };
+        if n != 4 && n != 11 {
+            let away = failing(ErrorClass::Unavailable, code);
+            fake.fail(&format!("source {source}"), 1000, away);
+        }
+    }
+    let job = ready(&db, &pairs).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let settings = EngineSettings {
+        max_mailboxes: 1,
+        ..EngineSettings::default()
+    };
+    let running = start(engine_on(&db.store, &fake, settings, FAST));
+    ended(&db, job).await;
+    running.stop().await;
+    let good = errors(&db, job).await.into_iter().enumerate();
+    let good: Vec<_> = good
+        .filter(|(_, code)| code.is_none())
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(good, [4, 11]);
 }
 
 /// Another scan began meanwhile, or the job was cancelled: the errors of the old one name nobody.

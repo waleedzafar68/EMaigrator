@@ -31,6 +31,10 @@ use crate::{
 /// that one is the guess of the memory budget of a run.
 const ESTIMATED_SIZE: u64 = 75_000;
 
+/// So many pairs that end one after the other with the same `Unavailable` mean that the server is away, and not
+/// only some mailboxes of it. Each one waits minutes, so a scan of hundreds stops there.
+const AWAY: usize = 5;
+
 /// Any database error: the scan is tried again.
 fn database(error: impl Into<StoreError>) -> MailError {
     let error = error.into();
@@ -168,7 +172,7 @@ impl Engine {
 
 /// What a scan found.
 pub(super) struct Scanned {
-    /// The error is that of the first failed pair, or of a server that is away.
+    /// The error is that of the first pair that was away, because then the scan is tried again. Else of the first failed one.
     plan: Result<Plan, MailError>,
     /// The code of each mailbox of the job. `None`: nothing is known against it.
     errors: Vec<(Uuid, Option<String>)>,
@@ -201,10 +205,13 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
         .map(|(at, mailbox)| async move { (at, scan_mailbox(engine, job, limits, mailbox).await) });
     let mut pairs = stream::iter(pairs).buffer_unordered(engine.settings.max_mailboxes);
     let (mut scanned, mut failed) = (BTreeMap::new(), BTreeMap::new());
+    // The last code of `Unavailable`, and how many pairs in a row ended with it.
+    let mut away = (None, 0);
     while let Some((at, found)) = pairs.next().await {
         let error = match found {
             Ok(found) => {
                 scanned.insert(at, found);
+                away = (None, 0);
                 continue;
             }
             Err(error) => error,
@@ -214,17 +221,27 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
         let (job, code) = (lease.job, &error.code);
         tracing::warn!(%job, mailbox = %id, %code, "the scan of a mailbox failed");
         *note = Some(code.as_str().to_owned());
-        if matches!(error.class, ErrorClass::Unavailable) {
-            // The whole scan is tried again, so the other pairs are not waited for.
-            return Ok(Scanned {
-                plan: Err(error),
-                errors,
-            });
-        }
+        let last = matches!(error.class, ErrorClass::Unavailable).then(|| error.code.clone());
+        away = match last {
+            Some(code) if away.0.as_ref() == Some(&code) => (Some(code), away.1 + 1),
+            last => (last, 1),
+        };
         failed.insert(at, error);
+        if let (Some(code), AWAY) = &away {
+            tracing::warn!(%job, %code, "a scan stops: the server is away");
+            // Nobody looked at the others, so none of them counts as good.
+            for (at, (_, note)) in errors.iter_mut().enumerate() {
+                if !scanned.contains_key(&at) && note.is_none() {
+                    *note = Some(code.as_str().to_owned());
+                }
+            }
+            break;
+        }
     }
-    let plan = match failed.pop_first() {
-        Some((_, first)) => Err(first),
+    let is_away = |error: &MailError| matches!(error.class, ErrorClass::Unavailable);
+    let first = failed.values().find(|error| is_away(error));
+    let plan = match first.or_else(|| failed.values().next()) {
+        Some(first) => Err(first.clone()),
         None => Ok(analyze(
             from,
             to,
@@ -269,9 +286,11 @@ async fn scan_mailbox(
     let to = at(Side::To, &mailbox.dest).await?;
     let timing = &engine.timing;
     let source = again(timing, || engine.connectors.source(&from)).await?;
-    // Only opened: what is wrong with it is known before the run.
-    drop(again(timing, || engine.connectors.destination(&to)).await?);
+    let dest = again(timing, || engine.connectors.destination(&to)).await?;
     let listed = again(timing, || source.list_folders()).await?;
+    // Opening can cost no request: only a read shows that the mailbox is there and that this sign-in may see it.
+    again(timing, || dest.list_folders()).await?;
+    drop(dest);
 
     let scope_missing = job
         .include

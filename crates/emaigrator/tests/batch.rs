@@ -293,6 +293,21 @@ async fn a_scan_that_fails_names_each_mailbox_that_failed() {
     assert_eq!(fakes.sql(JOBS).await, "0");
 }
 
+/// A typing error in the new address of one pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_names_the_pair_whose_new_mailbox_does_not_exist() {
+    let names = ["a", "b", "c", "d", "e"];
+    let fakes = batch(&names.map(|name| (name, 1))).await;
+    let mut list = pairs(&names);
+    list[2]["destMailbox"] = json!("typo@new.example.com");
+    fakes.profile(&json!({ "pairs": list }));
+    let refused = with(&fakes, &["preflight"], &names).exits(3);
+    for name in names {
+        let named = refused.err.contains(&format!("{name}@old.example.com: "));
+        assert_eq!(named, name == "c", "{name}: {refused:?}");
+    }
+}
+
 /// One mailbox after the other: `a` has ended, and nobody has counted `b` in this run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_is_not_almost_done_before_every_mailbox_has_started() {
