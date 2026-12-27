@@ -13,8 +13,8 @@ use std::{
 };
 
 use common::{
-    Db, FAST, Fake, Log, TEST_KEY, approved, db, engine_on, finished, imap, keys, msg, ready,
-    settings,
+    Db, FAST, Fake, Log, SHORT_LEASE, TEST_KEY, approved, db, engine_on, finished, imap, keys, msg,
+    ready, settings,
 };
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{EngineSettings, JobStatus, Side};
@@ -169,7 +169,7 @@ async fn copied(statement: &str, times: usize, then: Fate) -> String {
     let log = Log::default();
     let guard = log.catch();
     let stop = CancellationToken::new();
-    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let engine = engine_on(&store, &fake, EngineSettings::default(), SHORT_LEASE);
     let run = tokio::spawn(engine.run(stop.clone()));
     assert_eq!(
         finished(&db, job).await,
@@ -219,10 +219,16 @@ async fn a_progress_that_is_not_saved_stops_nothing() {
     let (relay, store) = Relay::store(&db).await;
     relay.set("save_progress", 1, Fate::Lost);
     let block = fake.block("write 2");
+    // The lost query ends with the lease, and a computer that stands still for a moment keeps it.
+    let timing = Timing {
+        lease: ms(5_000),
+        give_up: ms(4_500),
+        ..FAST
+    };
     let log = Log::default();
     let guard = log.catch();
     let stop = CancellationToken::new();
-    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let engine = engine_on(&store, &fake, EngineSettings::default(), timing);
     let run = tokio::spawn(engine.run(stop.clone()));
     block.reached().await;
     let saved = "select total from mailboxes where job_id = $1";
@@ -274,7 +280,7 @@ async fn a_silent_connection_does_not_hold_a_scan() {
         let (relay, store) = Relay::store(&db).await;
         relay.set(statement, times, Fate::Lost);
         let stop = CancellationToken::new();
-        let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+        let engine = engine_on(&store, &fake, EngineSettings::default(), SHORT_LEASE);
         let run = tokio::spawn(engine.run(stop.clone()));
         let done = "select state = 'done' from work where job_id = $1 and kind = 'preflight'";
         let wait = async {
@@ -316,7 +322,7 @@ async fn run_job_returns_in_time_without_a_database() {
     let (relay, store) = Relay::store(&db).await;
     let block = fake.block("write 2");
     let stop = CancellationToken::new();
-    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let engine = engine_on(&store, &fake, EngineSettings::default(), SHORT_LEASE);
     let run = tokio::spawn(engine.run_job(job, stop.clone()));
     block.reached().await;
     relay.away.cancel();
@@ -327,7 +333,7 @@ async fn run_job_returns_in_time_without_a_database() {
     let ended = timeout(ms(20_000), run).await.unwrap().unwrap();
     assert!(ended.is_err());
     let took = stopped.elapsed();
-    assert!(took < FAST.shutdown + ms(5_500), "{took:?}");
+    assert!(took < SHORT_LEASE.shutdown + ms(5_500), "{took:?}");
 }
 
 #[tokio::test]
@@ -424,7 +430,7 @@ async fn run_job_ends_when_its_first_query_gets_no_answer() {
     let job = approved(&db, &[A]).await;
     let (relay, store) = Relay::store(&db).await;
     relay.set("job_get", 1, Fate::Lost);
-    let engine = engine_on(&store, &fake, EngineSettings::default(), FAST);
+    let engine = engine_on(&store, &fake, EngineSettings::default(), SHORT_LEASE);
     let run = engine.run_job(job, CancellationToken::new());
     let ended = timeout(ms(10_000), run).await.unwrap();
     assert!(matches!(ended, Err(StoreError::Database(_))), "{ended:?}");

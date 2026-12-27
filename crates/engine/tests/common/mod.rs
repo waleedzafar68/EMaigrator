@@ -303,17 +303,26 @@ const fn ms(n: u64) -> std::time::Duration {
     std::time::Duration::from_millis(n)
 }
 
+/// Short waits, and a lease that a busy computer keeps: a process that stands still for longer than
+/// `give_up` loses its work, and the next claim begins again.
 pub const FAST: Timing = Timing {
-    lease: ms(1000),
+    lease: ms(60_000),
     heartbeat: ms(250),
     heartbeat_timeout: ms(150),
-    give_up: ms(700),
+    give_up: ms(45_000),
     poll: ms(50),
     unit_waits: [ms(50); 4],
     message_waits: [ms(20); 3],
     throttle: ms(50),
     progress: ms(50),
     shutdown: ms(1000),
+};
+
+/// Only for a test that waits for the end of a lease, or of a query that gets no answer.
+pub const SHORT_LEASE: Timing = Timing {
+    lease: ms(1000),
+    give_up: ms(700),
+    ..FAST
 };
 
 /// `size` is what the listing reports. `raw` is what `open` gives.

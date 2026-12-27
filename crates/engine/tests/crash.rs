@@ -24,7 +24,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use common::{Db, FAST, approved, db, finished, settings, store};
+use common::{Db, FAST, SHORT_LEASE, approved, db, finished, settings, store};
 use durable::{Durable, create, go, totals};
 use emaigrator_connectors::{ConnectorFactory, Endpoint};
 use emaigrator_core::{
@@ -51,19 +51,10 @@ const DELAY: &str = "CRASH_DELAY_MS";
 const MESSAGES: &str = "CRASH_MESSAGES";
 /// `copies_per_mailbox`.
 const COPIES: &str = "CRASH_COPIES";
-/// `Timing::lease`, else that of `FAST`.
+/// `Timing::lease`, else that of `SHORT_LEASE`.
 const LEASE: &str = "CRASH_LEASE_MS";
-/// `Timing::heartbeat` and `Timing::give_up`, else those of `FAST`.
+/// `Timing::heartbeat` and `Timing::give_up`, else those of `SHORT_LEASE`.
 const GUARD: &str = "CRASH_GUARD_MS";
-
-/// For every engine of the test process: on a busy machine it could else lose its lease, and the next
-/// claim may then leave a draft behind (CONTRACTS section 6). The child processes keep `FAST`, so the
-/// lease of a dead one ends after 1 s.
-const PATIENT: Timing = Timing {
-    lease: Duration::from_secs(60),
-    give_up: Duration::from_secs(45),
-    ..FAST
-};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -90,11 +81,12 @@ async fn child_worker() {
         delay: time(DELAY).unwrap(),
         ..durable(&pool, number(MESSAGES).unwrap())
     };
+    // The lease of a dead process ends after 1 s.
     let timing = Timing {
-        lease: time(LEASE).unwrap_or(FAST.lease),
-        heartbeat: time(GUARD).unwrap_or(FAST.heartbeat),
-        give_up: time(GUARD).unwrap_or(FAST.give_up),
-        ..FAST
+        lease: time(LEASE).unwrap_or(SHORT_LEASE.lease),
+        heartbeat: time(GUARD).unwrap_or(SHORT_LEASE.heartbeat),
+        give_up: time(GUARD).unwrap_or(SHORT_LEASE.give_up),
+        ..SHORT_LEASE
     };
     let mut settings = EngineSettings::default();
     if let Some(copies) = number(COPIES) {
@@ -195,8 +187,10 @@ fn durable(pool: &PgPool, messages: usize) -> Durable {
     }
 }
 
+/// With the long lease of `FAST`: after a lost one the next claim may leave a draft behind (CONTRACTS
+/// section 6).
 fn engine(db: &Db, ends: impl ConnectorFactory + 'static) -> Arc<Engine> {
-    engine_with(db.store.clone(), ends, EngineSettings::default(), PATIENT)
+    engine_with(db.store.clone(), ends, EngineSettings::default(), FAST)
 }
 
 fn engine_with(
@@ -485,7 +479,7 @@ async fn crash_and_finish(point: &str, crash: Crash) {
         let rows = "select to_jsonb(j)::text || to_jsonb(m)::text from jobs j, mailboxes m";
         let before: String = ask(&db, rows).await;
         let idle = start(engine(&db, durable(&db.pool, 20)));
-        sleep(10 * PATIENT.poll).await;
+        sleep(10 * FAST.poll).await;
         idle.stop().await;
         assert_eq!(ask::<String>(&db, rows).await, before);
     }
@@ -524,7 +518,7 @@ async fn killed_at_random_moments_every_message_arrives_once() {
     println!("CRASH_SEED={seed}");
     let (db, job) = one_job().await;
     // The first child waits for an old lease too, as all the others do.
-    let old = queue::claim(db.store.pool(), "old", FAST.lease, Some(job)).await;
+    let old = queue::claim(db.store.pool(), "old", SHORT_LEASE.lease, Some(job)).await;
     assert!(old.unwrap().is_some());
     // Five kills are certain, unless a kill itself comes late. A child copies four messages at once and
     // each takes 96 ms, so it files 76 at most in the 1.8 s after `up`, and five of them 380 of the 400.
@@ -782,8 +776,12 @@ async fn g136_a_mailbox_claimed_without_the_ledger_is_copied_when_it_is_back() {
     let rename = async |sql| sqlx::query(sql).execute(&db.pool).await.unwrap();
     rename("alter table ledger rename to away").await;
     let (store, ends) = (db.store.clone(), durable(&db.pool, 20));
-    // `FAST`: with a lease of 60 s this would take minutes.
-    let run = start(engine_with(store, ends, EngineSettings::default(), FAST));
+    let run = start(engine_with(
+        store,
+        ends,
+        EngineSettings::default(),
+        SHORT_LEASE,
+    ));
     let third = "select attempt >= 3 from work where kind = 'mailbox'";
     until("a third claim", async || ask(&db, third).await).await;
     rename("alter table away rename to ledger").await;

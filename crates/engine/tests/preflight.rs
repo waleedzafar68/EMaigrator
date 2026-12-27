@@ -8,7 +8,8 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{
-    Db, FAST, Fake, Log, Msg, account, db, engine, engine_on, msg, ready, run_to_end, scope,
+    Db, FAST, Fake, Log, Msg, SHORT_LEASE, account, db, engine, engine_on, msg, ready, run_to_end,
+    scope,
 };
 use emaigrator_connectors::{ConnectionSpec, ConnectorFactory, Connectors, ImapTls};
 use emaigrator_core::{
@@ -806,13 +807,7 @@ async fn a_scan_that_was_started_anew_stops_for_the_next_one() {
 async fn a_look_at_the_job_that_fails_does_not_end_the_scan() {
     let world = world(&[A]).await;
     let job = world.job(&[A], |scope| scope).await;
-    // The heartbeats fail too, and on a busy computer the table can be away for longer than the lease of `FAST`.
-    let patient = Timing {
-        lease: Duration::from_secs(60),
-        give_up: Duration::from_secs(45),
-        ..FAST
-    };
-    let running = held(&world, patient, job, ms(1_000)).await;
+    let running = held(&world, FAST, job, ms(1_000)).await;
     let rename = async |from: &str, to: &str| {
         let query = format!("alter table {from} rename to {to}");
         let query = sqlx::query(AssertSqlSafe(query));
@@ -1504,7 +1499,8 @@ async fn an_end_that_never_passes_uses_the_attempts_up() {
     // Only the write of a plan: the job can still go back to `Draft`.
     refuse_writes(&db, "jobs", "new.status = 'AwaitingApproval'").await;
     db.store.start_preflight(db.me, job).await.unwrap();
-    let running = start(engine(&db, &fake));
+    let settings = EngineSettings::default();
+    let running = start(engine_on(&db.store, &fake, settings, SHORT_LEASE));
     let found = ended(&db, job).await;
     running.stop().await;
     assert_eq!(found.status, JobStatus::Draft);
@@ -1523,7 +1519,8 @@ async fn a_refused_end_of_a_scan_logs_one_warning_and_one_error() {
     db.store.start_preflight(db.me, job).await.unwrap();
     let log = Log::default();
     let guard = log.catch();
-    let running = start(engine(&db, &fake));
+    let settings = EngineSettings::default();
+    let running = start(engine_on(&db.store, &fake, settings, SHORT_LEASE));
     assert_eq!(ended(&db, job).await.status, JobStatus::Draft);
     running.stop().await;
     drop(guard);
@@ -1549,7 +1546,7 @@ async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
     let guard = log.catch();
     // A long lease: only the lost one can end the tries here.
     let timing = Timing {
-        lease: Duration::from_secs(60),
+        give_up: ms(2_500),
         ..FAST
     };
     let settings = EngineSettings::default();
@@ -1565,7 +1562,7 @@ async fn the_end_of_a_scan_is_not_tried_again_without_the_lease() {
     refuse_writes(&db, "work", "new.state <> 'done'").await;
     drop(block);
     // Longer than `give_up`.
-    sleep(ms(1_500)).await;
+    sleep(ms(4_000)).await;
     let before = counted(&db, "ends").await;
     sleep(ms(500)).await;
     assert!(before > 0, "the end was never tried");
