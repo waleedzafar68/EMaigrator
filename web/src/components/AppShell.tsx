@@ -17,6 +17,8 @@ const navClass = ({ isActive }: { isActive: boolean }) =>
 
 export function AppShell() {
   const isInvite = useMatch("/invite") !== null;
+  // That page has its own next step, and only one button may be filled.
+  const isResults = useMatch("/migrations/:id/results") !== null;
   const title = isInvite ? "Invite a colleague" : "Migrations";
   const navigate = useNavigate();
   const account = useMe();
@@ -63,7 +65,7 @@ export function AppShell() {
         <header className="z-10 print:hidden flex min-h-[58px] flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border bg-bg/80 px-4 py-2 backdrop-blur md:sticky md:top-0 md:px-6">
           <h1 ref={heading} tabIndex={-1} className="text-[length:var(--fs-h2)] font-semibold outline-none!">{title}</h1>
           <div className="flex flex-wrap items-center gap-3">
-            <Link to="/migrations/new" className={buttonVariants({ size: "sm" })}>
+            <Link to="/migrations/new" className={buttonVariants({ size: "sm", variant: isResults ? "outline" : "default" })}>
               <Plus size={16} aria-hidden /> New migration
             </Link>
             <ThemeToggle />

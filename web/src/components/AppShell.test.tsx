@@ -33,6 +33,8 @@ describe("AppShell", () => {
       expect(link, address).toHaveAttribute("aria-current", "page");
       expect(link, address).toHaveClass("bg-accent-subtle");
       expect(screen.queryAllByRole("link", { current: "page" }), address).toEqual([link]);
+      // The results page has a next step of its own.
+      expect(screen.getByRole("link", { name: "New migration" }).classList.contains("bg-primary"), address).toBe(!address.endsWith("/results"));
       unmount();
     }
   });
