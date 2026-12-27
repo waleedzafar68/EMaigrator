@@ -112,11 +112,17 @@ pub(super) fn has_new_mail(mailbox: &Mailbox) -> bool {
     code.is_some_and(|code| code.as_str() == SOURCE_CHANGED)
 }
 
+/// The folder that the new mailbox refused. The run ended there.
+fn refused_at(mailbox: &Mailbox) -> Option<&FolderPath> {
+    let folder = mailbox.current_folder.as_ref();
+    folder.filter(|_| mailbox.status == MailboxStatus::Failed)
+}
+
 /// Which mailboxes the report is about.
 pub(super) fn whose(run: &RunResult, name: impl Fn(&str) -> String) -> String {
     let [one] = run.mailboxes.as_slice() else {
         // Else the list says how many there are.
-        let count = if run.look(name).is_empty() {
+        let count = if run.look(name, ToString::to_string).is_empty() {
             grouped(size(run.mailboxes.len())) + " "
         } else {
             String::new()
@@ -324,7 +330,7 @@ impl RunResult {
         name: impl Fn(&str) -> String,
         folder: impl Fn(&FolderPath) -> String,
     ) -> Verdict {
-        let refused = self.refused(&name, folder);
+        let refused = self.refused(&name, &folder);
         let is_safe = self.results.matched == Some(true);
         let is_by_hand = self.is_by_hand();
         let may_go = is_safe || is_by_hand;
@@ -333,7 +339,7 @@ impl RunResult {
         } else {
             ("old mailbox", "it")
         };
-        let look = self.look(&name);
+        let look = self.look(&name, &folder);
         let count = format!(
             "{} of {} mailboxes need{} a look",
             grouped(size(look.len())),
@@ -393,7 +399,7 @@ impl RunResult {
             } else {
                 None
             },
-            reasons: self.reasons(refused.len()),
+            reasons: self.reasons(refused.len(), &folder),
             untouched: self
                 .untouched(&name, &count)
                 .filter(|_| may_go)
@@ -432,7 +438,7 @@ impl RunResult {
         })
     }
 
-    fn reasons(&self, refused: usize) -> Vec<String> {
+    fn reasons(&self, refused: usize, folder: impl Fn(&FolderPath) -> String) -> Vec<String> {
         let mut said = Vec::new();
         let failed = self.not_copied();
         if self.results.matched == Some(true) {
@@ -489,6 +495,10 @@ impl RunResult {
         said.extend(self.where_are(["missing ", ""], missing, |row| row.dest_missing > Some(0)));
         // In a batch the list of the mailboxes says it.
         if let [one] = self.mailboxes.as_slice() {
+            if let Some(path) = refused_at(one) {
+                let folder = folder(path);
+                said.push(format!("The new mailbox did not take a folder, and the run ended there. Folder: {folder}."));
+            }
             if has_new_mail(one) {
                 said.push(explained(&ErrorCode::new(SOURCE_CHANGED)).diagnosis);
             }
@@ -511,7 +521,11 @@ impl RunResult {
     }
 
     /// `b@old.com: did not finish, 3 messages could not be copied`
-    fn look(&self, name: impl Fn(&str) -> String) -> Vec<String> {
+    fn look(
+        &self,
+        name: impl Fn(&str) -> String,
+        folder: impl Fn(&FolderPath) -> String,
+    ) -> Vec<String> {
         #[derive(Default)]
         struct Open {
             rows: usize,
@@ -549,6 +563,9 @@ impl RunResult {
                     } else {
                         "did not finish".to_owned()
                     }
+                }),
+                refused_at(mailbox).map(|path| {
+                    format!("the new mailbox did not take the folder {}", folder(path))
                 }),
                 (!started).then(|| "not started in this run".to_owned()),
                 (of.refused > 0).then(|| {
@@ -1018,6 +1035,26 @@ mod tests {
             said(&empty)[0],
             "Not checked: not every folder was compared."
         );
+    }
+
+    /// Nothing of the mailbox was copied, and only the name of the folder tells a person what to do.
+    #[test]
+    fn a_folder_that_the_new_mailbox_refuses_is_named() {
+        let mut one = run(JobStatus::Failed, None, vec![]);
+        one.mailboxes[0].status = MailboxStatus::Failed;
+        one.mailboxes[0].current_folder = Some(path("Projects/2024"));
+        let answer = "Not checked: not every folder was compared.";
+        let text = "The new mailbox did not take a folder, and the run ended there. Folder: Projects/2024.";
+        assert_eq!(said(&one), [answer, KEEP, NEXT, text, OPEN]);
+        // While a mailbox is at work it is the folder of the moment.
+        one.mailboxes[0].status = MailboxStatus::Running;
+        assert!(!said(&one).contains(&text.to_owned()));
+
+        one.mailboxes[0].status = MailboxStatus::Failed;
+        one.mailboxes.push(mailbox(2, "b@old.com", "b@new.com"));
+        let line =
+            "a@example.com: did not finish, the new mailbox did not take the folder Projects/2024";
+        assert!(said(&one).contains(&line.to_owned()), "{:?}", said(&one));
     }
 
     #[test]

@@ -296,6 +296,17 @@ describe("Results", () => {
     expect(page()).not.toContain("were compared on");
   });
 
+  it("names the folder that the new mailbox refused", async () => {
+    const taken = anExplained({ code: "GRAPH_FOLDER_NAME_TAKEN", detail: "graph:409:ErrorFolderExists", diagnosis: "The name is taken.", suggestion: "Look for this folder." });
+    const stopped = { ...done, status: "Failed" as const, error: taken, currentFolder: ["Projects", "2024"] };
+    await openResults({ job: { status: "Failed" }, boxes: [stopped], results: { matched: null, folders: [] } });
+    expect(points()).toEqual(["The name is taken. Folder: Projects › 2024."]);
+    expect(section("What went wrong")).toHaveTextContent("The name is taken. Folder: Projects › 2024.Look for this folder.");
+    cleanup();
+    await openResults({ job: { ...batch, status: "Failed" }, boxes: [stopped, { ...stopped, id: "b2", source: "b@old.com", currentFolder: ["Sent"] }], results: { matched: null, folders: [] } });
+    expect(points()).toEqual(["a@old.com, b@old.com: The name is taken. Folders: Projects › 2024, Sent."]);
+  });
+
   it("a_job_without_a_folder_says_so", async () => {
     await openResults({ results: { matched: null, folders: [], checkedAt: null } });
     expect(says("No folder was in the scope of this migration.")).toBe(true);

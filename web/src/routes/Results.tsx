@@ -296,14 +296,18 @@ function reasonsOf({ job, mailboxes, results }: Outcome) {
   const isSaid = ({ id, error }: MailboxProgress) =>
     (!job.dataDeletedAt && matched !== true && isSource(error)) || (error?.code === "MISSING_AT_DESTINATION" && missingOf(results) > 0)
     || folders.some((folder) => folder.mailboxId === id && folder.error?.detail === error?.detail);
-  const reasons = new Map<string, { error: Explained; sources: string[] }>();
+  const reasons = new Map<string, { error: Explained; sources: string[]; refused: string[] }>();
   for (const box of mailboxes) {
     if (!box.error || isSaid(box)) continue;
-    const reason = reasons.get(box.error.detail) ?? { error: box.error, sources: [] };
+    const reason = reasons.get(box.error.detail) ?? { error: box.error, sources: [], refused: [] };
     reason.sources.push(box.source);
+    // After the end it is the one that the new mailbox did not take.
+    if (box.currentFolder) reason.refused.push(pathText(box.currentFolder));
     reasons.set(box.error.detail, reason);
   }
-  return [...reasons.values()];
+  return [...reasons.values()].map(({ error, sources, refused }) => ({
+    sources, error: refused.length ? { ...error, diagnosis: `${error.diagnosis} ${refused.length === 1 ? "Folder" : "Folders"}: ${some(refused)}.` } : error,
+  }));
 }
 
 /** Whose copies are missing, and what brings them back. */
