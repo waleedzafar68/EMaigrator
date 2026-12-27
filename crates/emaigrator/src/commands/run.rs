@@ -107,6 +107,9 @@ pub async fn by_id(context: Context<'_, '_>, id: Uuid, again: Again) -> Result<E
     let (settings, _telemetry) = context.settings()?;
     let (app, access) = context.migrated(settings).await?;
     let found = unless(&context.stop, find(&app.store, access, id)).await?;
+    // Before a password is asked for that a setting brings back.
+    let look = async { Ok(app.store.look_for_other_keys().await?) };
+    unless(&context.stop, look).await?;
     begin(
         &context.stop.clone(),
         context.console,

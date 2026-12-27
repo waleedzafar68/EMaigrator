@@ -23,10 +23,10 @@ export const needsNewJob = (job: Migration) =>
 
 export const SECRETS: Partial<Record<ProviderId, string>> = { graph: "client secret", gmail: "service account key" };
 
-/** "The password and the client secret were" */
+/** "The password and the client secret" */
 function secretsOf(connections: ConnectionView[]): string {
   const [first, second] = connections.map(({ provider }) => SECRETS[provider] ?? "password");
-  return !second ? `The ${first} was` : first === second ? `The two ${first}s were` : `The ${first} and the ${second} were`;
+  return !second ? `The ${first}` : first === second ? `The two ${first}s` : `The ${first} and the ${second}`;
 }
 
 const isUntested = (refused: unknown) => refused instanceof ApiError && refused.code === "CONNECTION_NOT_TESTED";
@@ -152,7 +152,7 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
           >
             {open.length ? (
               <p className="text-sm">
-                {secretsOf(open.map((side) => job.connections[side]!))} deleted when the run ended. Enter {open.length === 1 ? "it" : "them"} again to start.
+                {secretsOf(open.map((side) => job.connections[side]!))} can no longer be used. Enter {open.length === 1 ? "it" : "them"} again to start.
               </p>
             ) : null}
             {open.map((side) => <SecretField key={side} side={side} isMany={job.mailboxCount > 1} connection={job.connections[side]!} />)}

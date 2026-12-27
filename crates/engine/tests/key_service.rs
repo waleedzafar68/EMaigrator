@@ -17,8 +17,8 @@ use std::{
 
 use async_trait::async_trait;
 use common::{
-    Db, FAST, Fake, Log, PlainKey, TEST_KEY, account, approved, db, engine_on, finished, imap,
-    keys, msg, ready, run_to_end, scope, settings, snapshot,
+    Db, FAST, Fake, Log, PlainKey, TEST_KEY, account, approved, db, engine_on, finished, graph,
+    imap, keys, msg, ready, run_to_end, scope, settings, snapshot,
 };
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{EngineSettings, ErrorCode, JobStatus, Mode, Side};
@@ -115,6 +115,25 @@ impl KeyWrapper for Vault {
     }
     async fn unwrap(&self, id: &str, wrapped: &[u8]) -> Result<Zeroizing<[u8; 32]>, SecretError> {
         PlainKey.unwrap(id, wrapped).await
+    }
+}
+
+/// A vault that gives back other bytes than those that were wrapped.
+struct OtherBytes;
+
+#[async_trait]
+impl KeyWrapper for OtherBytes {
+    fn key_id(&self) -> &'static str {
+        "fedcba9876543210fedcba9876543210"
+    }
+    fn is_remote(&self) -> bool {
+        true
+    }
+    async fn wrap(&self, data_key: &[u8; 32]) -> Result<Vec<u8>, SecretError> {
+        PlainKey.wrap(data_key).await
+    }
+    async fn unwrap(&self, _: &str, _: &[u8]) -> Result<Zeroizing<[u8; 32]>, SecretError> {
+        Ok(Zeroizing::new([7; 32]))
     }
 }
 
@@ -413,7 +432,7 @@ async fn waits_twice(db: &Db, fake: &Arc<Fake>, job: Uuid, keys: Arc<dyn KeyWrap
 }
 
 /// The master key or the mode was changed, or its line got lost. Both can be put back, and a password
-/// that was deleted cannot.
+/// that was deleted cannot. The last case: whatever a vault answers is no proof of damage.
 #[tokio::test]
 async fn a_start_with_another_key_ends_no_job() {
     let local = || keys(TEST_KEY, &[]);
@@ -429,6 +448,11 @@ async fn a_start_with_another_key_ends_no_job() {
         ),
         (vault_before, local().await, "secrets.mode: "),
         (local().await, vault_now, "secrets.mode: "),
+        (
+            local().await,
+            Arc::new(OtherBytes),
+            "key service unavailable",
+        ),
     ];
     for (old, new, setting) in cases {
         let (mut db, fake) = (db().await, Fake::new());
@@ -471,6 +495,12 @@ async fn stored_passwords_that_no_key_fits_are_named_at_once() {
     let text = "3 stored passwords do not open: secrets.master_key: ";
     assert!(line.contains(text), "{line}");
 
+    // An id without the form of one is damage, and no setting brings that back.
+    let damaged = "update credentials set sealed = set_byte(sealed, 2, ascii('g')) where mailbox_id is not null";
+    sqlx::query(damaged).execute(&db.pool).await.unwrap();
+    let lines = log_of(&db, keys(OTHER_KEY, &[]).await).await;
+    assert!(lines[0].contains("2 stored passwords do not"), "{lines:?}");
+    assert_eq!(lines.len(), 1);
     // A damaged row stops no start.
     let damaged = "update credentials set sealed = case side when 'from' then '\\x' else '\\x01ff'::bytea end";
     sqlx::query(damaged).execute(&db.pool).await.unwrap();
@@ -498,6 +528,97 @@ async fn who_has_lost_the_key_cancels_and_types_the_passwords_again() {
     }
     db.store.rerun(db.me, job).await.unwrap();
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+}
+
+/// With a keep date the passwords outlive the run, but not the key.
+#[tokio::test]
+async fn a_finished_job_whose_key_is_gone_asks_for_its_passwords() {
+    for end in [
+        JobStatus::Completed,
+        JobStatus::Cancelled,
+        JobStatus::Failed,
+    ] {
+        let (mut db, fake) = (db().await, Fake::new());
+        for (own, uid) in [(A.0, 1), (B.0, 2)] {
+            fake.put(own, INBOX, vec![msg(uid)]);
+        }
+        let job = approved(&db, &[A, B]).await;
+        let (old, me) = (db.store.clone(), db.me);
+        let new = store_on(&db, keys(OTHER_KEY, &[]).await).await;
+        if end != JobStatus::Completed {
+            db.store = new.clone();
+        }
+        if end == JobStatus::Cancelled {
+            old.cancel(me, job).await.unwrap();
+        }
+        let attempts = "update work set max_attempts = 2 where job_id = $1";
+        let attempts = sqlx::query(attempts).bind(job).execute(&db.pool);
+        attempts.await.unwrap();
+        assert_eq!(run_to_end(&db, &fake, job).await, end);
+        assert_eq!(count(&db, "select count(*) from credentials").await, 3);
+
+        // As with passwords that are gone, on the command line and on the page.
+        let missing = new.missing_secrets(me, job).await.unwrap();
+        let all = [
+            (Side::From, None),
+            (Side::From, Some(account(B.0))),
+            (Side::To, None),
+        ];
+        let needed = missing.iter().map(|m| (m.side, m.mailbox.clone()));
+        assert_eq!(needed.collect::<Vec<_>>(), all, "{end:?}");
+        let on_page = async |store: &Store| {
+            let sides = store.view(me, job).await.unwrap().connections;
+            sides.iter().map(|side| side.has_secret).collect::<Vec<_>>()
+        };
+        assert_eq!(on_page(&new).await, [false, false]);
+        let refused = new.rerun(me, job).await.map(drop);
+        assert!(
+            matches!(refused, Err(StoreError::NotReady("CONNECTION_NOT_TESTED"))),
+            "{refused:?}"
+        );
+
+        // The old key is back: nothing was deleted, and nobody is asked.
+        assert_eq!(old.missing_secrets(me, job).await.unwrap(), []);
+        assert_eq!(on_page(&old).await, [true, true]);
+        old.rerun(me, job).await.unwrap();
+        db.store = old;
+        assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+
+        // It never comes back: the passwords are typed again.
+        for (side, mailbox) in &all {
+            let renewed = new.renew_secret(me, job, *side, mailbox.as_ref(), "new".into());
+            renewed.await.unwrap();
+        }
+        assert_eq!(on_page(&new).await, [true, true]);
+        new.rerun(me, job).await.unwrap();
+        db.store = new;
+        assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+    }
+}
+
+#[tokio::test]
+async fn a_password_of_its_own_that_no_key_opens_is_not_replaced_by_the_one_of_the_connection() {
+    let db = db().await;
+    let job = ready(&db, &[A]).await;
+    let mut own = scope(&[A]);
+    own.pairs[0].source_secret = Some("own".into());
+    db.store.set_scope(db.me, job, own).await.unwrap();
+    assert_eq!(db.store.missing_secrets(db.me, job).await.unwrap(), []);
+    let other = store_on(&db, keys(OTHER_KEY, &[]).await).await;
+    for side in [Side::From, Side::To] {
+        let connection = if side == Side::From {
+            imap(A.0)
+        } else {
+            graph()
+        };
+        other.set_connection(db.me, job, connection).await.unwrap();
+    }
+    let missing = other.missing_secrets(db.me, job).await.unwrap();
+    let missing: Vec<_> = missing.into_iter().map(|m| (m.side, m.mailbox)).collect();
+    assert_eq!(missing, [(Side::From, Some(account(A.0)))]);
+    // The connections have theirs.
+    let sides = other.view(db.me, job).await.unwrap().connections;
+    assert!(sides.iter().all(|side| side.has_secret));
 }
 
 #[tokio::test]

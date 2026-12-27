@@ -101,7 +101,7 @@ describe("RunAgain", () => {
       expect(start).not.toHaveAttribute("aria-disabled", "true");
       expect(start).toHaveAccessibleDescription(name);
       expect(field(SOURCE)).toHaveAccessibleDescription("For the old mailbox");
-      expect(screen.getByText("The password and the client secret were deleted when the run ended. Enter them again to start.")).toBeInTheDocument();
+      expect(screen.getByText("The password and the client secret can no longer be used. Enter them again to start.")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "How to get a client secret (new tab)" })).toHaveAttribute("href", HELP.graph);
       expect(field(DEST)).toHaveAccessibleDescription("For the new mailbox. This is the secret that you entered when you set up the connection.");
       for (const label of [SOURCE, DEST]) {
@@ -125,7 +125,7 @@ describe("RunAgain", () => {
     await press("Run again");
     expect(field(SOURCE)).not.toBeInTheDocument();
     expect(button("Start")).toHaveAccessibleDescription(/Fill in the field to start\.$/);
-    expect(screen.getByText("The client secret was deleted when the run ended. Enter it again to start.")).toBeInTheDocument();
+    expect(screen.getByText("The client secret can no longer be used. Enter it again to start.")).toBeInTheDocument();
     await userEvent.type(field(DEST)!, "cs-1{Enter}");
     await waitFor(() => expect(step()).toBe("run"));
     expect(sent()).toEqual([["PUT /connection/to", bodyOf(to, "cs-1")], ["POST /rerun", undefined]]);
@@ -135,7 +135,7 @@ describe("RunAgain", () => {
     const key: ConnectionView = { ...to, provider: "gmail", auth: "GmailServiceAccountDwd", settings: { accountEmail: "alice@example.org" } };
     const { sent } = await openEnded({ ...ended, connections: { from: { ...from, settings: { preset: "workmail" } }, to: key } });
     await press("Run again");
-    expect(screen.getByText("The password and the service account key were deleted when the run ended. Enter them again to start.")).toBeInTheDocument();
+    expect(screen.getByText("The password and the service account key can no longer be used. Enter them again to start.")).toBeInTheDocument();
     expect(field("Service account JSON")).toHaveAccessibleDescription("For the new mailbox");
     expect(screen.queryByRole("link", { name: /client secret/ })).not.toBeInTheDocument();
     await userEvent.type(field("Password")!, "pw-1");
@@ -234,7 +234,7 @@ describe("RunAgain", () => {
     const imap = { ...from, settings: { ...from.settings, accountEmail: "alice@example.org" } };
     const first = await openEnded({ ...ended, connections: { from, to: imap } });
     await press("Run again");
-    expect(screen.getByText("The two passwords were deleted when the run ended. Enter them again to start.")).toBeInTheDocument();
+    expect(screen.getByText("The two passwords can no longer be used. Enter them again to start.")).toBeInTheDocument();
     first.unmount();
     await openEnded({ ...deleted, mailboxCount: 3, connections: { from: m365, to } });
     await press("Run again");

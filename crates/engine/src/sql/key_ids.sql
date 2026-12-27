@@ -1,4 +1,4 @@
--- prepare key_ids
--- The key ids in the envelopes, and how many passwords each one has: byte 2 is the length, then comes the id.
-select substring(sealed from 3 for get_byte(sealed, 1)) as "id!", count(*) as "passwords!"
-from credentials where octet_length(sealed) > 2 group by 1
+-- prepare key_ids(uuid)
+-- $1 job, or null for all. How the envelopes begin (version, length of the key id, key id), and how many passwords each beginning has.
+select substring(sealed for 2 + get_byte(sealed, 1)) as "head!", count(*) as "passwords!"
+from credentials where octet_length(sealed) > 2 and ($1::uuid is null or job_id = $1) group by 1

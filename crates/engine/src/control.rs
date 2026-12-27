@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    Counts, Job, Store, StoreError,
+    Counts, Job, KeyWrapper, Store, StoreError,
     finish::close_job,
     jobs::{read_job, word},
     ledger,
@@ -304,12 +304,12 @@ pub(crate) async fn commit(mut tx: PgTransaction<'_>, access: Access, job: Uuid)
 }
 
 /// What a job from Draft needs before a server is asked for mail.
-async fn is_complete(conn: &mut PgConnection, job: Uuid) -> R<()> {
+async fn is_complete(conn: &mut PgConnection, keys: &dyn KeyWrapper, job: Uuid) -> R<()> {
     let sides = sqlx::query_file!("src/sql/connections_of.sql", job)
         .fetch_all(&mut *conn)
         .await?;
     let tested = sides.iter().filter(|side| side.test_ok == Some(true));
-    if tested.count() < 2 || !missing(conn, job).await?.is_empty() {
+    if tested.count() < 2 || !missing(conn, keys, job).await?.is_empty() {
         return Err(StoreError::NotReady(NOT_TESTED));
     }
     let mailboxes = sqlx::query_file!("src/sql/mailboxes_of.sql", &[job])
@@ -391,7 +391,7 @@ impl Store {
             }
             begun => begun?,
         };
-        is_complete(&mut tx, job).await?;
+        is_complete(&mut tx, &*self.keys, job).await?;
         sqlx::query_file!("src/sql/start_preflight.sql", job)
             .fetch_one(&mut *tx)
             .await?;
@@ -416,7 +416,7 @@ impl Store {
         if found.preflight_no != preflight_no {
             return Err(StoreError::NotReady(PLAN_CHANGED));
         }
-        if !missing(&mut tx, job).await?.is_empty() {
+        if !missing(&mut tx, &*self.keys, job).await?.is_empty() {
             return Err(StoreError::NotReady(NOT_TESTED));
         }
         let (Some(to), Some(plan)) = (found.to, &found.plan) else {
@@ -492,8 +492,8 @@ impl Store {
             return Err(StoreError::NotReady("DATA_DELETED"));
         }
         if found.status == JobStatus::Draft {
-            is_complete(&mut tx, job).await?;
-        } else if !missing(&mut tx, job).await?.is_empty() {
+            is_complete(&mut tx, &*self.keys, job).await?;
+        } else if !missing(&mut tx, &*self.keys, job).await?.is_empty() {
             return Err(StoreError::NotReady(NOT_TESTED));
         }
         let unfinished = found.mode == Mode::Reconcile && found.status != JobStatus::Completed;

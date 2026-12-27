@@ -22,7 +22,7 @@ insert into credentials (id, job_id, side, sealed) values (gen_random_uuid(), :J
 insert into connections (job_id, side, provider, auth, settings) values
   (:J, 'from', 'imap', 'ImapBasic', '{"kind":"workMail","region":"us-east-1","account":"A@old.example"}'),
   (:J, 'to', 'graph', 'GraphAppOAuth', '{"kind":"graph"}');
-execute missing_secrets(:J, '{ImapBasic}') \gset q_
+execute missing_secrets(:J, '{ImapBasic}', '{}') \gset q_
 select pg_temp.ok(:'q_side' = 'from' and :'q_mailbox' = 'b@old.example', 'only the second mailbox needs its own password');
 \set WM '''{"kind":"workMail","region":"us-east-1","account":"A@old.example"}'''
 execute credential_for(:J, 'from', :M2, false, 'ImapBasic', :WM);
@@ -32,7 +32,7 @@ select pg_temp.ok(:ROW_COUNT = 1, 'one app secret opens every mailbox');
 execute credential_for(:J, 'from', null, true, 'ImapBasic', '{"kind":"workMail","region":"eu-west-1","account":"A@old.example"}');
 select pg_temp.ok(:ROW_COUNT = 0, 'a password is not given out for a connection that is not stored any more');
 insert into credentials (id, job_id, side, mailbox_id, sealed) values (gen_random_uuid(), :J, 'from', :M2, '\x02');
-execute missing_secrets(:J, '{ImapBasic}');
+execute missing_secrets(:J, '{ImapBasic}', '{}');
 select pg_temp.ok(:ROW_COUNT = 0, 'nothing is missing once each mailbox has its password');
 
 -- start: only from an allowed status

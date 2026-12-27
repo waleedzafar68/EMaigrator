@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::{
     Counts, Job, Page, Store, StoreError,
     jobs::{cancelling, read_jobs, tenant_id, word},
+    secrets::missing,
     store::{SNAPSHOT, decode},
 };
 
@@ -130,8 +131,16 @@ impl Store {
     pub async fn view(&self, access: Access, job: Uuid) -> R<JobView> {
         // `NotFound` for a job of another tenant. The statement below has no tenant of its own.
         self.job(access, job).await?;
-        let mut views = read_views(&mut *self.pool().acquire().await?, &[job]).await?;
-        views.pop().ok_or(StoreError::NotFound)
+        let mut conn = self.pool().acquire().await?;
+        let mut view = read_views(&mut conn, &[job]).await?;
+        let mut view = view.pop().ok_or(StoreError::NotFound)?;
+        // A password that no key opens has to be typed again, as one that is gone.
+        for gone in missing(&mut conn, &*self.keys, job).await? {
+            for side in &mut view.connections {
+                side.has_secret &= side.side != gone.side || gone.mailbox.is_some();
+            }
+        }
+        Ok(view)
     }
 
     pub async fn views(

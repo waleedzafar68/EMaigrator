@@ -1384,8 +1384,19 @@ async fn a_changed_master_key_makes_a_run_wait_and_says_why() {
         assert_eq!(fakes.sql("select status from jobs").await, "Running");
         assert_eq!(fakes.sql(SECRETS).await, "2");
     }
+    fakes
+        .change("update jobs set keep_secrets_until = now() + interval '1 day'")
+        .await;
     cli(&fakes, &resume, &[]).exits(0);
     assert_eq!(fakes.arrived(INBOX), 20);
+
+    // The next run asks for the passwords. First the way that needs none.
+    let nobody = [("EMAIGRATOR_SECRET_FROM", ""), ("EMAIGRATOR_SECRET_TO", "")];
+    let env = [&env[..], &nobody].concat();
+    let asked = cli(&fakes, &resume, &env).exits(7).err;
+    let at = |text: &str| asked.find(text).unwrap_or_else(|| panic!("{asked}"));
+    assert!(at(why) < at("EMAIGRATOR_SECRET_FROM"), "{asked}");
+    cli(&fakes, &resume, &nobody).exits(0);
 }
 
 /// The state can be read while the key service is away.

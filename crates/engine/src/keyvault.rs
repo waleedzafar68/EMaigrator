@@ -91,9 +91,9 @@ fn failed(error: &azure_core::Error, check: &str) -> SecretError {
     };
     tracing::warn!(status, "the {what} of Azure failed: {reason}");
     match (cause.kind(), status) {
-        // The last one: an answer of something else, such as a proxy.
+        // Also the answer of something on the way, such as a proxy.
         (ErrorKind::Connection | ErrorKind::Io | ErrorKind::DataConversion, _)
-        | (_, Some(408 | 429 | 500..)) => SecretError::Unavailable,
+        | (_, Some(300..400 | 407 | 408 | 429 | 500..)) => SecretError::Unavailable,
         _ if signs_in => refused(&format!(
             "Azure refused the sign-in of this program, check {check}"
         )),
@@ -189,7 +189,7 @@ impl KeyVault {
         proved.await.map_err(|error| match error {
             SecretError::Unavailable => refused(&format!(
                 "the key vault or the sign-in at Azure gave no usable answer, check the address, the \
-                 network and {check}"
+                 network, the proxy and {check}"
             )),
             SecretError::Broken => refused(
                 "this host does not give a key back as a key vault does, check the address",
@@ -704,6 +704,9 @@ mod tests {
             Mood::Answers(500),
             Mood::Answers(429),
             Mood::Answers(408),
+            // Something on the way, which knows nothing about a role.
+            Mood::Answers(302),
+            Mood::Answers(407),
             Mood::Says(200, "<html>a proxy</html>"),
             Mood::Says(200, "{}"),
             Mood::Silent,
@@ -719,11 +722,8 @@ mod tests {
             // The whole limit is used, and three times it is tried again. An answer that cannot be read
             // is one.
             assert_eq!(since.elapsed().as_secs() == 10, is_silent, "{mood:?}");
-            let times = if is_silent || matches!(mood, Mood::Says(..)) {
-                1
-            } else {
-                4
-            };
+            let is_answer = matches!(mood, Mood::Says(..) | Mood::Answers(302 | 407));
+            let times = if is_silent || is_answer { 1 } else { 4 };
             assert_eq!(vault.calls() - calls, times, "{mood:?}");
             let since = Instant::now();
             let sealed = seal(&keys, tenant(), ROW, &"b".into()).await;
@@ -731,7 +731,8 @@ mod tests {
             assert!(since.elapsed().as_secs() <= 10, "{mood:?}");
             // The start says it with the name of the setting.
             let since = Instant::now();
-            refused(vault.connect(KEY).await);
+            let text = refused(vault.connect(KEY).await);
+            assert!(text.contains("the network, the proxy and "), "{text}");
             assert!(since.elapsed().as_secs() <= 20, "{mood:?}");
         }
         vault.mood(Mood::Well);
@@ -842,6 +843,10 @@ mod tests {
             ),
             (&[no_host, tenant, client, secret], "AZURE_AUTHORITY_HOST"),
             (&[no_host, file, tenant, client], "AZURE_AUTHORITY_HOST"),
+            (
+                &[tenant, client, secret, ("AZURE_AUTHORITY_HOST", "http://a")],
+                "AZURE_AUTHORITY_HOST",
+            ),
             (&[file, client], "AZURE_TENANT_ID"),
             (&[file, tenant], "AZURE_CLIENT_ID"),
             (
@@ -926,6 +931,78 @@ mod tests {
             let client = settings(is_local);
             assert!(client.contains("Policy(None)"), "{client}");
         }
+    }
+
+    /// The part in the child process of the next test.
+    async fn asks_all_three() {
+        let scope = ["https://vault.azure.net/.default"];
+        let sign_in = credential(|_| None, None).unwrap();
+        sign_in.credential.get_token(&scope, None).await.unwrap();
+        // Nobody listens at the ports 1 and 2, with a proxy and without.
+        let env = |name: &str| std::env::var(name).ok();
+        let secret = credential(env, None).unwrap();
+        assert!(secret.credential.get_token(&scope, None).await.is_err());
+        let vault = KeyVault::connect("https://127.0.0.1:2/keys/master", sign_in, None).await;
+        assert!(vault.is_err());
+    }
+
+    /// In a process of its own, because only the environment says where the metadata are and which
+    /// proxy there is.
+    #[tokio::test]
+    async fn only_the_managed_identity_passes_the_proxy_by() {
+        const NAME: &str = "keyvault::tests::only_the_managed_identity_passes_the_proxy_by";
+        if std::env::var_os("IDENTITY_ENDPOINT").is_some() {
+            return asks_all_three().await;
+        }
+        // Gives this answer to everybody and notes the first line of each request.
+        let listen = |answer: String| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            let lines = Arc::new(Mutex::new(vec![]));
+            let noted = lines.clone();
+            std::thread::spawn(move || {
+                for asked in listener.incoming() {
+                    let mut asked = asked.unwrap();
+                    let mut request = [0; 4096];
+                    let length = std::io::Read::read(&mut asked, &mut request).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&request[..length]).into_owned();
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    noted.lock().unwrap().push(line);
+                    _ = asked.write_all(answer.as_bytes());
+                }
+            });
+            (address, lines)
+        };
+        let token = r#"{"token_type":"Bearer","access_token":"t","expires_on":"4102444800","resource":"x"}"#;
+        let length = token.len();
+        let head = "connection: close\r\ncontent-length:";
+        let (metadata, asked) =
+            listen(format!("HTTP/1.1 200 OK\r\n{head} {length}\r\n\r\n{token}"));
+        let (proxy, passed) = listen(format!("HTTP/1.1 502 Bad Gateway\r\n{head} 0\r\n\r\n"));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let child = child.args(["--exact", NAME]).env_clear().envs([
+            ("IDENTITY_ENDPOINT", format!("{metadata}/token")),
+            ("IDENTITY_HEADER", "x".to_owned()),
+            ("AZURE_AUTHORITY_HOST", "https://127.0.0.1:1".to_owned()),
+            ("AZURE_TENANT_ID", "x".to_owned()),
+            ("AZURE_CLIENT_ID", "x".to_owned()),
+            ("AZURE_CLIENT_SECRET", "x".to_owned()),
+            ("HTTP_PROXY", proxy.clone()),
+            ("HTTPS_PROXY", proxy),
+        ]);
+        let ended = child.output().unwrap();
+        let text = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success(), "{text}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        let mut passed = passed.lock().unwrap().clone();
+        passed.dedup();
+        assert_eq!(
+            passed,
+            [
+                "CONNECT 127.0.0.1:1 HTTP/1.1",
+                "CONNECT 127.0.0.1:2 HTTP/1.1"
+            ]
+        );
     }
 
     #[derive(Clone, Default)]

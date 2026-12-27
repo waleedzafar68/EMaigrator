@@ -329,7 +329,15 @@ pub async fn open(
         envelope.nonce,
         envelope.payload,
         &row_of(tenant, credential),
-    )?;
+    );
+    // What a service on the network gave for a data key is no proof of damage.
+    let plain = plain.map_err(|broken| {
+        if keys.is_remote() {
+            SecretError::Unavailable
+        } else {
+            broken
+        }
+    })?;
     let text = std::str::from_utf8(&plain).map_err(|_| SecretError::Broken)?;
     Ok(text.into())
 }
@@ -432,9 +440,32 @@ pub async fn credential_for(
     Ok((row.id, secret))
 }
 
+/// The passwords of one job, or of all, that were locked with a key that these settings do not have: how
+/// their envelopes begin, how many there are, and the setting to look at.
+async fn other_keys(
+    conn: &mut PgConnection,
+    keys: &dyn KeyWrapper,
+    job: Option<Uuid>,
+) -> Result<Vec<(Vec<u8>, i64, String)>, StoreError> {
+    let rows = sqlx::query_file!("src/sql/key_ids.sql", job)
+        .fetch_all(conn)
+        .await?;
+    let other = rows.into_iter().filter_map(|row| {
+        match keys.knows(&String::from_utf8_lossy(&row.head[2..])) {
+            Err(SecretError::Config(setting)) => Some((row.head, row.passwords, setting)),
+            _ => None,
+        }
+    });
+    Ok(other.collect())
+}
+
 /// `Store::missing_secrets` for a caller that already holds the lock of the job (03.5).
 #[doc(hidden)]
-pub async fn missing(conn: &mut PgConnection, job: Uuid) -> Result<Vec<MissingSecret>, StoreError> {
+pub async fn missing(
+    conn: &mut PgConnection,
+    keys: &dyn KeyWrapper,
+    job: Uuid,
+) -> Result<Vec<MissingSecret>, StoreError> {
     use AuthMethod as A;
     // No wildcard: a new method does not compile until it has its place here.
     let after = |auth: &A| match auth {
@@ -448,7 +479,9 @@ pub async fn missing(conn: &mut PgConnection, job: Uuid) -> Result<Vec<MissingSe
         // The stored word of a method is the name of its variant.
         .map(|auth| format!("{auth:?}"))
         .collect();
-    let rows = sqlx::query_file!("src/sql/missing_secrets.sql", job, &per_mailbox)
+    let other = other_keys(&mut *conn, keys, Some(job)).await?.into_iter();
+    let other: Vec<_> = other.map(|(head, ..)| head).collect();
+    let rows = sqlx::query_file!("src/sql/missing_secrets.sql", job, &per_mailbox, &other)
         .fetch_all(conn)
         .await?;
     let missing = rows.into_iter().map(|row| {
@@ -516,13 +549,10 @@ impl Store {
     /// One line in the log when stored passwords were locked with a key that these settings do not have.
     /// Their jobs only wait, so nobody would look for the reason.
     pub async fn look_for_other_keys(&self) -> Result<(), StoreError> {
-        let rows = sqlx::query_file!("src/sql/key_ids.sql");
+        let mut conn = self.pool().acquire().await?;
         let mut locked = BTreeMap::new();
-        for row in rows.fetch_all(self.pool()).await? {
-            let known = self.keys.knows(&String::from_utf8_lossy(&row.id));
-            if let Err(SecretError::Config(setting)) = known {
-                *locked.entry(setting).or_insert(0) += row.passwords;
-            }
+        for (_, passwords, setting) in other_keys(&mut conn, &*self.keys, None).await? {
+            *locked.entry(setting).or_insert(0) += passwords;
         }
         for (setting, passwords) in locked {
             tracing::warn!("{passwords} stored passwords do not open: {setting}");
@@ -539,7 +569,7 @@ impl Store {
     ) -> Result<Vec<MissingSecret>, StoreError> {
         // `NotFound` for a job of another tenant. The statement has no tenant of its own.
         self.job(access, job).await?;
-        missing(&mut *self.pool().acquire().await?, job).await
+        missing(&mut *self.pool().acquire().await?, &*self.keys, job).await
     }
 
     /// Finished jobs only, else `InvalidState`; also for a job that was cancelled before its first run. Same connection, new envelope. The status stays.
