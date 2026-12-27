@@ -58,7 +58,7 @@ export const AuditTable = memo(function AuditTable({ entries, isRunning = false,
             const path = status === "Migrated" ? newPath(sourceFolder, destFolder) : null;
             return (
               <tr key={id} tabIndex={-1} className="border-b border-border align-top last:border-0 max-sm:block max-sm:py-2 [&>*]:px-3 max-sm:[&>*]:block max-sm:[&>*]:py-0.5 sm:[&>*]:py-2">
-                <th scope="row" className="font-medium sm:min-w-40 [overflow-wrap:anywhere]">
+                <th scope="row" className="font-medium sm:min-w-40 lg:min-w-64 [overflow-wrap:anywhere]">
                   {/* The server forgets the subjects before the rest of the log. */}
                   {subject ? <span dir="auto">{subject}</span> : <span className="mono">{messageId ?? "No message ID"}</span>}
                 </th>

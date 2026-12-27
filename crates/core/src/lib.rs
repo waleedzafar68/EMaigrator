@@ -14,7 +14,7 @@ mod settings;
 mod state;
 mod who;
 
-pub use catalog::{ERROR_RULES, explain};
+pub use catalog::{ERROR_RULES, explain, while_waiting};
 pub use connector::{
     Attempt, DestEntry, ListItem, ListQuery, MailDestination, MailSource, Probe, SourceCaps,
     Window, WriteJournal, WriteRequest, Written,

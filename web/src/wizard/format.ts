@@ -13,6 +13,9 @@ export const day = (time: string) =>
 export const localDay = (time: string) =>
   new Date(time).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
 
+/** "27 December 2026 at 14:05" */
+export const timeOf = (time: string) => `${localDay(time)} at ${new Date(time).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
+
 /** "A, B, C and 2 more" */
 export const some = (names: string[]) => names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${(names.length - 3).toLocaleString()} more` : "");
 

@@ -50,7 +50,7 @@ function Reasons({ id, heading, show, onShow, failures }: { id: string; heading:
         {failures.map((failure) => (
           <li key={failure.error.detail}>
             <ExplainedAlert
-              error={{ ...failure.error, diagnosis: `${count(failure.count, "message")}: ${failure.error.diagnosis}` }} isQuiet
+              error={{ ...failure.error, diagnosis: `${count(failure.count, "message")} with this problem: ${failure.error.diagnosis}` }} isQuiet
               advice={adviceFor(failure)}
             />
           </li>

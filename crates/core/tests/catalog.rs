@@ -1,6 +1,8 @@
 //! The error codes and the rule each one reaches. The codes are stored, so a line here does not change.
 
-use emaigrator_core::{ERROR_RULES, ErrorCode, ErrorRule, RemediationAction, explain};
+use emaigrator_core::{
+    ERROR_RULES, ErrorCode, ErrorRule, RemediationAction, explain, while_waiting,
+};
 
 /// Each rule's public code and the codes the connectors and the engine send for it.
 const KNOWN: &str = "
@@ -382,6 +384,56 @@ fn mail_new_7_common_failures_have_their_own_codes() {
     ] {
         let action = rule(code).map(|rule| rule.action);
         assert_eq!(action, Some(RemediationAction::SkipMessage), "{code}");
+    }
+}
+
+/// The run goes on by itself then, so nobody has to start one. What a person has to do stays.
+#[test]
+fn the_advice_for_a_mailbox_that_waits_orders_no_run() {
+    for rule in ERROR_RULES {
+        let text = while_waiting(rule.suggestion);
+        let low = text.to_lowercase();
+        for order in [
+            "run again",
+            "run it again",
+            "run the migration",
+            "check and repair",
+        ] {
+            assert!(!low.contains(order), "{}: {text}", rule.public_code);
+        }
+        let is_whole = text.is_empty() || (text.ends_with('.') && !text.starts_with("It "));
+        assert!(is_whole, "{}: {text}", rule.public_code);
+        if ["run ", "check and repair"]
+            .iter()
+            .all(|order| !rule.suggestion.to_lowercase().contains(order))
+        {
+            assert_eq!(text, rule.suggestion);
+        }
+    }
+    let advice = |code| while_waiting(rule(code).unwrap().suggestion);
+    assert_eq!(
+        advice("graph:507"),
+        "Free space or assign a larger plan. Mail that has arrived is not copied twice."
+    );
+    assert_eq!(
+        advice("engine:worker-gave-up"),
+        "If it happens again, look at the log of the program."
+    );
+    assert_eq!(
+        advice("engine:unreachable"),
+        "Check the network and the server."
+    );
+    assert_eq!(advice("engine:missing-at-destination"), "");
+    assert_eq!(
+        advice("engine:key-service"),
+        rule("engine:key-service").unwrap().suggestion
+    );
+    // The page says when the next try is, and a test of a connection has none.
+    for code in ["imap:connect-failed", "graph:503", "gmail:500"] {
+        assert!(
+            !rule(code).unwrap().suggestion.contains("tries again"),
+            "{code}"
+        );
     }
 }
 

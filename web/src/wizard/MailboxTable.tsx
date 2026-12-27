@@ -120,6 +120,8 @@ function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: Mailbox
           {mailboxes.map((mailbox) => {
             const { id, source, dest, status, total, failed, currentFolder, throttledUntil, error } = mailbox;
             const isOpen = status === "Pending" || status === "Running";
+            const waitsUntil = job.status === "Running" && !job.cancelling ? throttledUntil : null;
+            const chip = (waiting: boolean) => <StatusChip status={isOpen && job.status === "Paused" ? "Paused" : status} mode={job.mode} cancelling={isOpen && job.cancelling} waiting={waiting} />;
             const isAbove = hasGuide && status === "Failed";
             const uncounted = total > 0 ? null : isOpen ? "Not counted yet" : status === "Failed" || status === "Cancelled" ? "Not counted" : null;
             return (
@@ -129,18 +131,18 @@ function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: Mailbox
                   <p className="text-fg-muted">to <Address>{dest}</Address></p>
                 </th>
                 <td className="max-sm:block max-sm:[&_span]:whitespace-normal sm:min-w-40">
-                  <StatusChip status={isOpen && job.status === "Paused" ? "Paused" : status} mode={job.mode} cancelling={isOpen && job.cancelling} />
+                  {waitsUntil && isOpen ? <Waiting key={`chip ${waitsUntil}`} until={waitsUntil}>{(time) => chip(time !== null)}</Waiting> : chip(false)}
                   <p className="mt-1 sm:hidden">{uncounted ?? `${doneOf(mailbox).toLocaleString()} of ${count(total, "message")}`}</p>
                   {failed ? <p className="sm:hidden">{failed.toLocaleString()} failed</p> : null}
                   {status === "Partial" && isLive(job) ? (
                     <p className="mt-1">{failed ? "Some messages failed" : "Some mail may be missing"}. The results show why when this run has ended.</p>
                   ) : null}
                   {currentFolder?.length ? <p className="mt-1 text-fg-muted [overflow-wrap:anywhere]">Folder: <bdi>{currentFolder.join(" › ")}</bdi></p> : null}
-                  {throttledUntil && job.status === "Running" && !job.cancelling ? (
-                    <Waiting key={throttledUntil} until={throttledUntil}>
+                  {waitsUntil ? (
+                    <Waiting key={waitsUntil} until={waitsUntil}>
                       {(time) => (!time ? null : isOpen && error ? (
                         <div className="mt-1 space-y-1">
-                          <p>Waiting. Next try: {time}. {error.diagnosis} {error.suggestion}</p>
+                          <p>{error.diagnosis} The program tries again by itself. Next try: {time}. {error.suggestion}</p>
                           {error.helpUrl ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
                         </div>
                       ) : <p className="mt-1">Waiting for the mail server until {time}</p>)}

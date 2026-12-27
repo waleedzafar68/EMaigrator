@@ -15,7 +15,7 @@ import { Button, buttonVariants } from "../components/ui/button";
 import { folded } from "../lib/passwords";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import { useTitle } from "../lib/useTitle";
-import { count, formatElapsed, localDay, nameOf, repaired, some } from "../wizard/format";
+import { count, formatElapsed, localDay, nameOf, repaired, some, timeOf } from "../wizard/format";
 import { isLive, isOpen } from "../wizard/ResumeStep";
 import { hasLimits, scopeLines } from "../wizard/ScopeLines";
 import { headingOf } from "../wizard/StepRun";
@@ -25,10 +25,6 @@ import { FailureList, isToCompare, isTooLarge } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
 import { againLabel, canPassAgain, outsideText, SecondPass } from "./SecondPass";
-
-const clockOf = (time: string) => new Date(time).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-
-const timeOf = (time: string) => `${localDay(time)} at ${clockOf(time)}`;
 
 const focusOn = (...ids: string[]) => ids.map((id) => document.getElementById(id)).find((heading) => heading)?.focus();
 
@@ -303,6 +299,7 @@ function factsOf(outcome: Outcome): string {
   if (refused) facts.push(`${count(refused, "folder")} could not be read at the source`);
   if (failed) facts.push(`${count(failed, "message")} could not be copied`);
   if (missing) facts.push(`${failed ? missing.toLocaleString() : count(missing, "message")} ${missing === 1 ? "is" : "are"} missing at the destination`);
+  if (matched === null && !facts.length && job.status === "Failed") return "Not complete: the run stopped before its end.";
   if (matched === null && !refused) facts.push("not every folder was compared");
   // Beside another fact it is among the reasons.
   const changed = mailboxes.filter(({ error }) => isSource(error)).length;
@@ -436,11 +433,18 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
       </>
     ) : null,
   ]), mayGo || !shared.length ? null : sharedText(shared)].filter(Boolean);
+  const limits = (title: string) => (hasLimits(job) ? (
+    <div>
+      <p><strong className="font-semibold">{title}</strong></p>
+      <ul className="list-disc pl-5">{scopeLines(job).map((line) => <li key={line}>{line}</li>)}</ul>
+    </div>
+  ) : null);
   return (
     <div className="flex items-start gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)]">
       <Icon size={20} aria-hidden data-verdict={isDeleted ? "deleted" : matched && isHand ? "by-hand" : String(matched)} className={`mt-0.5 shrink-0 ${cls}`} />
       <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
         <p className="text-[length:var(--fs-h2)] leading-snug font-semibold">{verdictOf(outcome)}</p>
+        {staysEmpty(outcome) ? limits("You chose:") : null}
         {mayGo ? null : (
           <p>
             <strong className="font-semibold">Keep the {old} for now.</strong>{" "}
@@ -466,13 +470,8 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
             </p>
           </div>
         ) : null}
-        {hasLimits(job) ? (
-          <div>
-            <p><strong className="font-semibold">Only a part of the mail is covered:</strong></p>
-            <ul className="list-disc pl-5">{scopeLines(job).map((line) => <li key={line}>{line}</li>)}</ul>
-            {mayGo ? null : <p>This page says nothing about the rest.</p>}
-          </div>
-        ) : null}
+        {staysEmpty(outcome) ? null : limits("Only a part of the mail is covered:")}
+        {mayGo || staysEmpty(outcome) || !hasLimits(job) ? null : <p>This page says nothing about the rest.</p>}
         {mayGo ? (
           <div>
             <p>{isHand ? <strong className="font-semibold">Keep the {old} until you have done these steps:</strong> : `Before you delete the ${old}:`}</p>
@@ -533,7 +532,7 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
         <h3 className="font-semibold">Messages</h3>
         <dl className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fit,minmax(8rem,1fr))]">
           {numbers.map(([label, value]) => (
-            <div key={label} className="rounded-[var(--radius)] border border-border bg-surface px-3 py-2.5">
+            <div key={label} className="rounded-[var(--radius)] border border-border bg-surface px-3 py-2.5 max-sm:odd:last:col-span-2">
               <dt className="text-xs text-fg-muted">{label}</dt>
               <dd className="mono text-[length:var(--fs-h2)] font-semibold">{value.toLocaleString()}</dd>
             </div>

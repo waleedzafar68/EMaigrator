@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use emaigrator_connectors::{ConnectionSpec, ImapTls, ProviderInfo};
 use emaigrator_core::{
     AuthMethod, ErrorCode, Estimate, FolderPath, Issue, JobStatus, MailboxStatus, Mode, ProviderId,
-    RemediationAction, Side, explain,
+    RemediationAction, Side, explain, while_waiting,
 };
 use emaigrator_engine::{AuditRow, ConnectionInfo, JobView, Mailbox};
 use secrecy::SecretString;
@@ -605,6 +605,12 @@ pub fn explained(code: &ErrorCode) -> Explained {
 }
 
 pub fn mailbox(row: &Mailbox) -> MailboxProgress {
+    let mut error = row.error_code.as_ref().map(explained);
+    if let Some(error) = &mut error
+        && matches!(row.status, MailboxStatus::Pending | MailboxStatus::Running)
+    {
+        error.suggestion = while_waiting(&error.suggestion);
+    }
     MailboxProgress {
         id: row.id,
         source: row.source.as_str().to_owned(),
@@ -616,7 +622,7 @@ pub fn mailbox(row: &Mailbox) -> MailboxProgress {
         throttled_until: row.throttled_until,
         started_at: row.started_at,
         finished_at: row.finished_at,
-        error: row.error_code.as_ref().map(explained),
+        error,
         has_secret: None,
     }
 }
@@ -834,6 +840,22 @@ mod tests {
         required.sort();
         all.sort();
         (required, all)
+    }
+
+    #[test]
+    fn a_mailbox_that_waits_is_not_told_to_run_again() {
+        let mut row = crate::report::sample::mailbox(1, "a@old.com", "a@new.com");
+        row.error_code = Some(ErrorCode::new("graph:507"));
+        let mut advice = |status| {
+            row.status = status;
+            mailbox(&row).error.unwrap().suggestion
+        };
+        let rest = " Mail that has arrived is not copied twice.";
+        let whole = format!("Free space or assign a larger plan, then run again.{rest}");
+        let short = format!("Free space or assign a larger plan.{rest}");
+        assert_eq!(advice(MailboxStatus::Failed), whole);
+        assert_eq!(advice(MailboxStatus::Pending), short);
+        assert_eq!(advice(MailboxStatus::Running), short);
     }
 
     /// The document says which fields are there. With nothing to tell, `serde` must send the same ones as `null`.

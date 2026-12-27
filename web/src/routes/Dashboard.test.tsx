@@ -9,6 +9,8 @@ import { m365, workmail } from "../test/wizard";
 
 const LIST = "GET /migrations?limit=100";
 const never = { from: "imap", to: "graph", connections: { from: workmail, to: m365 }, mailboxCount: 1 } as const;
+/** With the time: several jobs can be for the same mailbox. */
+const CREATED = `4 January 2027 at ${new Date("2027-01-04T09:00:00Z").toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
 const ends = { ...never, startedAt: "2027-01-04T10:00:00Z" } as const;
 const draft = aMigration({ id: "d1", from: "imap", to: "graph" });
 const running = aMigration({
@@ -79,8 +81,8 @@ describe("Dashboard", () => {
 
   it("api_new_8_a_job_waiting_for_approval_opens_its_review", async () => {
     const cases: [JobStatus, string, string, isFilled?: true][] = [
-      ["AwaitingApproval", "Review and approve", "/review", true], ["PreFlight", "View", "/review"], ["Running", "View", "/run"],
-      ["Paused", "View", "/run"], ["Draft", "Continue setup", ""], ["Completed", "See the results", "/results"],
+      ["AwaitingApproval", "Review and approve", "/review", true], ["PreFlight", "View", "/review"], ["Running", "See how far it is", "/run"],
+      ["Paused", "See how far it is", "/run"], ["Draft", "Continue setup", ""], ["Completed", "See the results", "/results"],
       ["Partial", "See the results", "/results", true], ["Failed", "See the results", "/results", true], ["Cancelled", "See the results", "/results"],
     ];
     await openDashboard(() => page(cases.map(([status], i) => aMigration({ id: `m${9 - i}`, status, ...ends }))));
@@ -93,7 +95,7 @@ describe("Dashboard", () => {
         expect(link, status).toHaveAttribute("href", `/migrations/m${9 - i}${path}`);
         expect(link, status).toHaveClass(isFilled ? "bg-primary" : "border-input");
         // Or a list of links is nine times the same.
-        expect(link).toHaveAccessibleDescription("alice@example.com WorkMail or IMAP → Microsoft 365, created 4 January 2027");
+        expect(link).toHaveAccessibleDescription(`alice@example.com WorkMail or IMAP → Microsoft 365, created ${CREATED}`);
       });
     }
   });
@@ -161,8 +163,8 @@ describe("Dashboard", () => {
     expect(within(jobs()[1]).getByText("alice@example.com")).toBeInTheDocument();
     expect(within(jobs()[1]).getByText("99%")).toBeInTheDocument();
     expect(within(jobs()[2]).getByText("No mailbox yet")).toBeInTheDocument();
-    expect(within(jobs()[2]).getByText("WorkMail or IMAP → Microsoft 365, created 4 January 2027")).toBeInTheDocument();
-    expect(within(jobs()[3]).getByText("Providers not chosen yet, created 4 January 2027")).toBeInTheDocument();
+    expect(within(jobs()[2]).getByText(`WorkMail or IMAP → Microsoft 365, created ${CREATED}`)).toBeInTheDocument();
+    expect(within(jobs()[3]).getByText(`Providers not chosen yet, created ${CREATED}`)).toBeInTheDocument();
     expect(screen.getByText("4 migrations")).toBeInTheDocument();
     expect(voice()).toBe("Copying: 1, Paused: 1, Draft: 2.");
     // Not beside the name when there is room, and below it when there is none.
@@ -171,7 +173,7 @@ describe("Dashboard", () => {
     }
   });
 
-  it.each(["cards", "list"])("does not say 100 percent of a job that may miss mail, and has no bar for a scan: %s", async (layout) => {
+  it.each(["cards", "list"])("has a bar and a percentage only while a job runs: %s", async (layout) => {
     localStorage.setItem("em-dash-layout", layout);
     const ended = aProgress({ total: 3200, migrated: 3197, failed: 3 });
     const items = [
@@ -183,22 +185,24 @@ describe("Dashboard", () => {
       aMigration({ id: "l9", ...never, status: "Cancelled", progress: aProgress({ total: 0, migrated: 0 }) }),
       aMigration({ id: "l8", ...ends, status: "Paused", progress: aProgress({ total: 0, migrated: 0 }) }),
       aMigration({ id: "l7", ...ends, status: "Running", progress: aProgress({ failed: 1 }) }),
+      aMigration({ id: "l6", ...ends, status: "Failed", progress: aProgress({ migrated: 20 }) }),
+      aMigration({ id: "l5", ...ends, status: "Cancelled", progress: aProgress() }),
     ];
     await openDashboard(() => page(items));
     await screen.findAllByRole("listitem");
     const job = (id: string) => within(theLink(id).closest("li")!);
-    for (const id of ["m4", "m3", "m1", "m0", "l9"]) {
+    for (const id of ["m4", "m3", "m2", "m1", "m0", "l9", "l6", "l5"]) {
       expect(job(id).queryByText(/%/)).not.toBeInTheDocument();
       expect(job(id).queryByRole("progressbar")).not.toBeInTheDocument();
     }
-    expect(job("m2").queryAllByRole("progressbar")).toHaveLength(layout === "cards" ? 1 : 0);
+    expect(job("l7").queryAllByRole("progressbar")).toHaveLength(layout === "cards" ? 1 : 0);
     // The list says as much as the card.
     for (const [id, text] of [
-      ["m4", "3,200 of 3,200 messages tried, 3 failed"], ["m3", "Some mail may be missing"], ["m0", "Not counted"], ["l9", "Not counted"],
+      ["m4", "3,200 of 3,200 messages tried, 3 failed"], ["m3", "Some mail may be missing"], ["m0", "The run stopped before its end"], ["l9", "Not counted"],
+      ["l6", "The run stopped before its end"], ["l5", "5 of 20 messages"], ["m2", "20 of 20 messages"],
       ["l8", "Not counted yet"], ["l7", "6 of 20 messages tried, 1 failed"],
     ]) expect(job(id).getByText(text), id).toBeInTheDocument();
     expect(job("m1").queryByText(/Not counted/)).not.toBeInTheDocument();
-    expect(job("m2").getByText("100%")).toBeInTheDocument();
   });
 
   it.each(["cards", "list"])("says how a paused job goes on, only while it is paused: %s", async (layout) => {

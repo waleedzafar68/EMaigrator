@@ -329,6 +329,9 @@ impl RunResult {
             facts.push(format!("{messages} {are} missing at the destination"));
         }
         if matched.is_none() && refused == 0 {
+            if facts.is_empty() && self.job.status == JobStatus::Failed {
+                return "Not complete: the run stopped before its end.".to_owned();
+            }
             if facts.is_empty() {
                 return format!("Not checked: {PART}.");
             }
@@ -1177,9 +1180,11 @@ mod tests {
         let answer = "No folder in the old mailboxes fits the folders that you chose.";
         assert_eq!(said(&chosen)[0], answer);
         let empty = run(JobStatus::Failed, None, vec![]);
+        let answer = "Not complete: the run stopped before its end.";
+        assert_eq!(said(&empty)[0], answer);
         assert_eq!(
-            said(&empty)[0],
-            "Not checked: not every folder was compared."
+            again(&empty),
+            "Result: not complete. The run stopped before its end."
         );
     }
 
@@ -1189,7 +1194,7 @@ mod tests {
         let mut one = run(JobStatus::Failed, None, vec![]);
         one.mailboxes[0].status = MailboxStatus::Failed;
         one.mailboxes[0].current_folder = Some(path("Projects/2024"));
-        let answer = "Not checked: not every folder was compared.";
+        let answer = "Not complete: the run stopped before its end.";
         let text = "The new mailbox did not take a folder, and the run ended there. Folder: Projects/2024.";
         assert_eq!(said(&one), [answer, KEEP, NEXT, text, OPEN]);
         // While a mailbox is at work it is the folder of the moment.

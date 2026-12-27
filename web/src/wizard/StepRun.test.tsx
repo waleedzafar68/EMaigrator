@@ -219,15 +219,20 @@ describe("StepRun", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date(2027, 0, 4, 14, 0) });
     const away = { ...authFailed, code: "KEY_SERVICE_FAILED", detail: "engine:key-service", diagnosis: "The key was not available.", suggestion: "Look at the log." };
     const page = await openRun(running, {}, [{ ...a, throttledUntil: new Date(2027, 0, 4, 14, 5).toISOString(), error: away }]);
-    expect(row("a@old.com")).toHaveTextContent("Waiting. Next try: 14:05. The key was not available. Look at the log.");
+    expect(row("a@old.com")).toHaveTextContent("The key was not available. The program tries again by itself. Next try: 14:05. Look at the log.");
+    const state = (text: string) => within(row("a@old.com")).queryByText(text);
+    expect(state("Waiting")).toBeInTheDocument();
+    expect(state("Copying")).not.toBeInTheDocument(); // one state at a time
     expect(row("a@old.com")).not.toHaveTextContent("Waiting for the mail server");
     expect(within(row("a@old.com")).getByRole("link", { name: /^Read the guide/ })).toBeInTheDocument();
     page.status("Paused");
     expect(row("a@old.com")).not.toHaveTextContent("The key was not available.");
+    expect(state("Paused")).toBeInTheDocument();
     page.status("Running");
     // The next try begins, and nothing else was told.
     await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
     expect(row("a@old.com")).not.toHaveTextContent(/Next try|The key was not available/);
+    expect(state("Copying")).toBeInTheDocument();
   });
 
   it.each<[string, Partial<Migration>, string]>([
@@ -922,6 +927,9 @@ describe("StepRun", () => {
     vi.resetModules();
     const { RateChart } = await import("./StepRun");
     const { rerender } = render(<RateChart progress={null} isLost={false} />);
+    // A line at 0 says nothing.
+    for (let i = 1; i <= 3; i++) rerender(<RateChart progress={aProgress({ msgPerMin: 0 })} isLost={false} />);
+    expect(screen.queryByText("Messages a minute")).not.toBeInTheDocument();
     for (let i = 1; i <= 40; i++) rerender(<RateChart progress={aProgress({ msgPerMin: i })} isLost={false} />);
     await waitFor(() => expect(drawn).toHaveBeenCalled());
     expect(drawn.mock.lastCall![0].samples.map(({ rate }) => rate)).toEqual(Array.from({ length: 30 }, (_, i) => i + 11));

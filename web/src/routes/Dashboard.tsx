@@ -18,7 +18,7 @@ import { useAction } from "../lib/useAction";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import { useReturn } from "../lib/useReturn";
 import { useRows } from "../lib/useRows";
-import { count, howFar, nameOf } from "../wizard/format";
+import { count, howFar, nameOf, timeOf } from "../wizard/format";
 import { isLive, stepFor } from "../wizard/ResumeStep";
 import { byProgress, byStatus } from "../wizard/useRun";
 
@@ -41,6 +41,8 @@ function actionFor(m: Migration): { to: string; label: string; variant: "default
     case "Completed":
     case "Cancelled": return { to, label: step === "results" ? "See the results" : "View", variant: "outline" };
     case "Draft": return { to: `/migrations/${m.id}`, label: "Continue setup", variant: "outline" };
+    case "Running":
+    case "Paused": return { to, label: "See how far it is", variant: "outline" };
     default: return { to, label: "View", variant: "outline" };
   }
 }
@@ -194,13 +196,14 @@ export function Dashboard() {
 
 function Job({ m, layout, isLost }: { m: Migration; layout: Layout; isLost: boolean }) {
   const { to, label, variant } = actionFor(m);
-  const far = howFar(m);
-  const created = new Date(m.createdAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+  const now = howFar(m);
+  // The number is of what was counted so far, and a full bar looks like a permission to delete the old mailbox.
+  const far = !now || isLive(m) ? now : { percent: null, share: null, text: m.status === "Failed" ? "The run stopped before its end" : now.text };
   const who = (
     <div id={`job-${m.id}`} className="min-w-0 [overflow-wrap:anywhere]">
       <p className="font-medium">{nameOf(m)}</p>
       <p className="mt-0.5 text-xs text-fg-muted">
-        {m.from && m.to ? `${providerName(m.from)} → ${providerName(m.to)}` : "Providers not chosen yet"}, created {created}
+        {m.from && m.to ? `${providerName(m.from)} → ${providerName(m.to)}` : "Providers not chosen yet"}, created {timeOf(m.createdAt)}
       </p>
     </div>
   );

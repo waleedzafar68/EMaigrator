@@ -78,6 +78,7 @@ const TRUE = "Every message that this migration covers is at the destination.";
 /** The server always has a reason. This is what the page would say without one. */
 const FALSE = "Not complete.";
 const NULL = "Not checked: not every folder was compared.";
+const STOPPED = "Not complete: the run stopped before its end.";
 const UNREAD = "A folder of the new mailbox could not be read, so nobody knows whether every copy is there.";
 const CHANGED = "The old mailbox changed after this run had read its list of messages, for example by new mail.";
 const MOVED = "Choose Run a second pass to copy what is new there.";
@@ -283,7 +284,7 @@ describe("Results", () => {
     const without = { sourceCount: null, destFound: null, destMissing: null };
     const folders = [aFolder(), aFolder({ source: ["Sent"], dest: ["Sent"], ...without })];
     const some = await openResults({ job: { status: "Failed" }, results: { matched: null, checkedAt, folders } });
-    expect(says(NULL)).toBe(true);
+    expect(says(STOPPED)).toBe(true);
     expect(says(compared)).toBe(true);
     some.unmount();
     const none = await openResults({ job: { status: "Failed" }, results: { matched: null, checkedAt, folders: [folders[1]] } });
@@ -314,12 +315,16 @@ describe("Results", () => {
       [{ ...batch, excludeFolders: [["INBOX"]] }, "No folder in the old mailboxes fits the folders that you chose.", "To copy mail, choose other folders in a new migration."],
       [{}, "This migration covered no folder.", "To copy mail, start a new migration."],
     ] as [Partial<Migration>, string, string][]) {
-      await openResults({ job, results: empty, ...(job.isBatch ? { boxes: [done, { ...done, id: "b2", source: "b@old.com" }] } : {}) });
+      await openResults({ job, results: empty, ...(job.isBatch ? { boxes: [done, other].map((one) => ({ ...one, total: 0, migrated: 0 })) } : {}) });
       expect(box()).toHaveTextContent(verdict);
       expect(says(`Keep the old mailbox${job.isBatch ? "es" : ""} for now. ${way}`)).toBe(true);
       // An empty log and a report of nothing help nobody.
       expect(screen.queryByRole("heading", { name: /Message log|Download/ })).not.toBeInTheDocument();
       expect(isFilled(newJob(box()))).toBe(true);
+      // What was chosen explains it, so it stands above the advice and the button.
+      expect(page()).not.toMatch(/Only a part of the mail|says nothing about the rest/);
+      expect(says("You chose:")).toBe(Boolean(job.includeFolders ?? job.excludeFolders));
+      if (says("You chose:")) expect(box().textContent).toMatch(/You chose:(Only|Not) these folders: .*Keep the old mailbox(es)? for now\..*Start a new migration$/);
       cleanup();
     }
     await openResults({ results: empty });
@@ -463,7 +468,7 @@ describe("Results", () => {
   it("f3_failure_shows_what_happened_and_what_to_do", async () => {
     await openResults({ job: { status: "Partial" }, results: { matched: false, failures: [{ error: anExplained(), count: 12 }] } });
     const list = screen.getByRole("heading", { name: "Why messages failed" }).closest("section")!;
-    expect(list).toHaveTextContent("12 messages: The message is too large.Copy it by hand.");
+    expect(list).toHaveTextContent("12 messages with this problem: The message is too large.Copy it by hand.");
     expect(list.textContent.split("The message is too large.")).toHaveLength(2);
     expect(list).not.toHaveTextContent("MESSAGE_TOO_LARGE");
     await userEvent.click(within(list).getByRole("button", { name: "Technical details" }));
@@ -1139,7 +1144,7 @@ describe("Results", () => {
 
   it("does not speak of the scope when a run failed before it saw a folder", async () => {
     await openResults({ job: { status: "Failed" }, boxes: [{ ...done, status: "Failed" }], results: { matched: null, folders: [] } });
-    expect(says(NULL)).toBe(true);
+    expect(says(STOPPED)).toBe(true);
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Copy failed");
     expect(screen.getByRole("button", { name: "Run again" })).toHaveClass("bg-primary");
   });
@@ -1445,7 +1450,7 @@ describe("Results", () => {
       expect(row("INBOX")).toHaveTextContent("3 messages to compare by hand");
       expect(says("Keep the old mailbox until you have done these steps:")).toBe(true);
       expect(steps()![0]).toBe(`Compare the 3 messages by hand. See how. ${DONE("them")}`);
-      expect(section("Messages to compare by hand")).toHaveTextContent(`3 messages: Nobody can tell.Compare the messages.${DONE("them")}`);
+      expect(section("Messages to compare by hand")).toHaveTextContent(`3 messages with this problem: Nobody can tell.Compare the messages.${DONE("them")}`);
       // A new run ends the same way.
       expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(false);
       await userEvent.click(screen.getByRole("link", { name: "See how" }));

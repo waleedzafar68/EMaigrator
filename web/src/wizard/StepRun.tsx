@@ -295,7 +295,7 @@ export function RateChart({ progress, isLost }: { progress: Migration["progress"
     setLast(progress);
     if (progress) setSamples((all) => [...all, { t: (all.at(-1)?.t ?? 0) + 1, rate: progress.msgPerMin }].slice(-30));
   }
-  if (isLost || samples.length < 2) return null;
+  if (isLost || samples.length < 2 || !samples.some(({ rate }) => rate)) return null;
   return (
     <Optional>
       <figure className="rounded-[var(--radius)] border border-border bg-surface-raised p-3">

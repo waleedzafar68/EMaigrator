@@ -56,7 +56,7 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^imap:folder-list-unreadable$", "IMAP_FOLDER_LIST_UNREADABLE", "The mail server sent a folder list that this program cannot read.", "Look at the folder names on the mail server. Rename folders with unusual characters, then run again.", Nothing, Blocker, WORKMAIL),
     rule(r"^imap:folder-list-too-big$", "IMAP_FOLDER_LIST_TOO_BIG", "The folder list of this mailbox is larger than this program reads.", "Remove folders that nobody needs at the old mail server, then test again.", Nothing, Blocker, WORKMAIL),
     rule(r"^imap:uidvalidity-changed$", "IMAP_FOLDER_RENUMBERED", "The mail server renumbered this folder during the run.", "Run again. Mail that has arrived is not copied twice.", Retry, Warning, AGAIN),
-    rule(r"^imap:(unavailable|connection-lost|connect-failed|not-connected|timeout|protocol-error|short-listing)$", "IMAP_UNAVAILABLE", "The mail server could not be reached or did not answer correctly.", "Nothing to do at first: the run tries again. If it goes on, check the host name, the port and the firewall.", Retry, Warning, WORKMAIL),
+    rule(r"^imap:(unavailable|connection-lost|connect-failed|not-connected|timeout|protocol-error|short-listing)$", "IMAP_UNAVAILABLE", "The mail server could not be reached or did not answer correctly.", "If this goes on, check the host name, the port and the firewall, or ask the administrator of the mail server to do it.", Retry, Warning, WORKMAIL),
     rule(r"^imap:command-bad$", "IMAP_COMMAND_NOT_UNDERSTOOD", "The mail server did not understand a command of this program.", "Run again. If it fails again, report the problem with this code. A message that failed can be copied by hand.", Skip, Warning, ISSUES),
     rule(r"^imap:command-(no|ok)$", "IMAP_COMMAND_REFUSED", "The mail server refused a command or gave an answer that cannot be used.", "Run again. If it fails again, copy this message by hand, or the mail of this folder.", Skip, Warning, ISSUES),
     rule(r"^graph:(429|509)(:|$)", "GRAPH_THROTTLED", "Microsoft 365 asked us to slow down.", "Nothing to do. The run waits and goes on by itself.", Retry, Info, RATE),
@@ -68,13 +68,13 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^graph:[45]\d\d:(ErrorInvalidRecipients)$", "GRAPH_RECIPIENT_INVALID", "Microsoft 365 did not accept the recipients of this message.", "Look at the To and Cc lines in the old mailbox. Copy the message by hand, or save it as a file.", Skip, Warning, ISSUES),
     rule(r"^graph:[45]\d\d:(ErrorItemSavePropertyError|ErrorPropertyUpdate)$", "GRAPH_DETAIL_REFUSED", "Microsoft 365 did not accept a detail of this message, such as a date, a flag or a category.", "Copy the message by hand, and report the problem with this code.", Skip, Warning, ISSUES),
     rule(r"^graph:[45]\d\d:(ErrorIrresolvableConflict)$", "GRAPH_CHANGED_MEANWHILE", "The message was changed in Microsoft 365 while the program worked on it.", "Run again. If the same message fails again, copy it by hand.", Retry, Warning, AGAIN),
-    rule(r"^graph:[45]\d\d:(ErrorFolderExists|nameAlreadyExists)$", "GRAPH_FOLDER_NAME_TAKEN", "A folder name from the old mailbox is already taken in the new mailbox, and the program cannot use what is there.", "Look for the folder of this name in the new mailbox, also among the search folders. Rename it there, then run again.", Nothing, Warning, AGAIN),
+    rule(r"^graph:[45]\d\d:(ErrorFolderExists|nameAlreadyExists)$", "GRAPH_FOLDER_NAME_TAKEN", "The new mailbox already uses the name of a folder from the old mailbox, and the program cannot copy into it.", "Look for the folder of this name in the new mailbox, also among the search folders. Rename it there, then run again.", Nothing, Warning, AGAIN),
     rule(r"^graph:[45]\d\d:(ErrorFolderSave|ErrorFolderSaveFailed|ErrorFolderSavePropertyError)$", "GRAPH_FOLDER_NOT_CREATED", "Microsoft 365 could not create a folder in the new mailbox.", "Create this folder by hand in the new mailbox, then run again. The program uses folders that are already there.", Nothing, Warning, AGAIN),
     rule(r"^graph:[45]\d\d:(ErrorFolderNotFound|ErrorParentFolderNotFound|ErrorToFolderNotFound)$", "GRAPH_FOLDER_GONE", "A folder that this run needs was not found in Microsoft 365.", "Check whether somebody deleted a folder during the run, then run again.", Retry, Warning, AGAIN),
     rule(r"^graph:[45]\d\d:(MailboxNotEnabledForRESTAPI|MailboxNotSupportedForRESTAPI|ErrorInvalidLicense)$", "GRAPH_MAILBOX_NOT_OPEN", "Microsoft 365 does not open this mailbox to apps.", "Check that the user has a licence with Exchange Online and that the mailbox is switched on. An old mailbox on your own Exchange server can be read with Other IMAP server, if that server offers IMAP.", Nothing, Blocker, M365),
     rule(r"^graph:[45]\d\d:(ErrorMailboxMoveInProgress)$", "GRAPH_MAILBOX_MOVING", "Microsoft 365 is moving this mailbox to another server.", "Wait some hours, then run again. Mail that has arrived is not copied twice.", Retry, Warning, AGAIN),
     rule(r"^graph:[45]\d\d:(ErrorInvalidIdMalformed|ErrorInvalidPropertyRequest|ErrorInvalidExtendedProperty|ErrorInvalidExtendedPropertyValue|InefficientFilter)$", "GRAPH_REQUEST_NOT_UNDERSTOOD", "This program sent a request that Microsoft 365 does not accept.", "This is an error of the program. Please report the problem with this code. A message that failed can be copied by hand.", Skip, Warning, ISSUES),
-    rule(r"^graph:((408|5\d\d)(:|$)|(timeout|connect-failed|connection-lost|token:unavailable|upload-expired)$)", "GRAPH_TEMPORARY_FAULT", "Microsoft 365 had a temporary fault.", "Nothing to do at first: the run tries again. If it goes on, look at the service health page of Microsoft 365.", Retry, Warning, AGAIN),
+    rule(r"^graph:((408|5\d\d)(:|$)|(timeout|connect-failed|connection-lost|token:unavailable|upload-expired)$)", "GRAPH_TEMPORARY_FAULT", "Microsoft 365 had a temporary fault.", "If this goes on, look at the service health page of Microsoft 365.", Retry, Warning, AGAIN),
     rule(r"^graph:(401(:|$)|token:)", "GRAPH_SIGN_IN_REFUSED", "Microsoft 365 refused the sign-in of the app.", "Check the tenant id, the client id and the client secret. A client secret expires.", Nothing, Blocker, M365),
     rule(r"^graph:write-check-failed$", "GRAPH_WRITE_CHECK_FAILED", "Microsoft 365 did not confirm that the app may write to this mailbox.", "Check the address of the mailbox and that the app has the role Application Mail.ReadWrite, then test again.", Nothing, Blocker, M365),
     rule(r"^graph:403(:|$)", "GRAPH_ACCESS_DENIED", "The app has no permission for this mailbox.", "Give the app the role Application Mail.ReadWrite for this mailbox. A change can take 30 minutes to 2 hours.", Nothing, Blocker, M365),
@@ -87,7 +87,7 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^graph:host-refused$", "GRAPH_ADDRESS_REFUSED", "Microsoft 365 sent an address that this program does not trust.", "Check whether a proxy in your network changes the answers, then run again.", Nothing, Blocker, ISSUES),
     rule(r"^gmail:403:(dailyLimitExceeded|quotaExceeded)$", "GMAIL_DAILY_LIMIT", "The daily limit of this Google account is used up.", "The run waits and goes on by itself. If this happens often, raise the quota of the Gmail API in the Google Cloud console.", Retry, Info, RATE),
     rule(r"^gmail:(429(:|$)|403:(user)?rateLimitExceeded$)", "GMAIL_THROTTLED", "Google asked us to slow down.", "Nothing to do. The run waits and goes on by itself.", Retry, Info, RATE),
-    rule(r"^gmail:((408|5\d\d)(:|$)|(timeout|connect-failed|connection-lost|token:unavailable)$)", "GMAIL_TEMPORARY_FAULT", "Google had a temporary fault.", "Nothing to do at first: the run tries again. If it goes on, look at the status page of Google Workspace.", Retry, Warning, AGAIN),
+    rule(r"^gmail:((408|5\d\d)(:|$)|(timeout|connect-failed|connection-lost|token:unavailable)$)", "GMAIL_TEMPORARY_FAULT", "Google had a temporary fault.", "If this goes on, look at the status page of Google Workspace.", Retry, Warning, AGAIN),
     rule(r"^gmail:token:invalid_grant$", "GMAIL_ADDRESS_OR_KEY_REFUSED", "Google does not know this address, or does not accept the key.", "Check the address of the mailbox. Check that the key file is not deleted or expired in the Google Cloud console, and that the clock of this computer is right.", Nothing, Blocker, GOOGLE),
     rule(r"^gmail:token:", "GMAIL_ACCESS_NOT_GRANTED", "Google did not accept the service account for this mailbox.", "Check the key file. Domain-wide delegation must list its client id with the scope https://www.googleapis.com/auth/gmail.readonly to read mail. To write mail it also needs https://www.googleapis.com/auth/gmail.insert and https://www.googleapis.com/auth/gmail.labels in the same list. A new grant may take up to 24 hours.", Nothing, Blocker, GOOGLE),
     rule(r"^gmail:(400|403):(failedPrecondition|accessNotConfigured|domainPolicy)$", "GMAIL_SWITCHED_OFF", "Google does not allow the program to read this mailbox.", "Check in the Google admin console that Gmail is switched on for this person. Check in the Google Cloud console that the Gmail API is switched on for the project of the key file.", Nothing, Blocker, GOOGLE),
@@ -108,7 +108,7 @@ pub static ERROR_RULES: &[ErrorRule] = &[
     rule(r"^engine:message-crashed$", "MESSAGE_CRASHED", "The program made an error while it worked on this message.", "Run again. If the same message fails again, copy it by hand and report the problem.", Skip, Warning, ISSUES),
     rule(r"^engine:attachment-unreadable$", "ATTACHMENT_UNREADABLE", "An attachment of this message is damaged at the source and could not be added.", "Open the message at the source and save the attachment by hand.", Skip, Warning, ISSUES),
     rule(r"^engine:attachments-differ$", "ATTACHMENTS_DIFFER", "The copy in the new mailbox does not have the same attachments as the original, and the program cannot tell which one is missing.", "Open the message in both mailboxes and compare the attachments. Copy a missing one by hand. This warning stays when a file has another name.", Skip, Warning, ISSUES),
-    rule(r"^engine:same-message-id$", "SAME_MESSAGE_ID", "The program cannot tell whether this message was copied with all its attachments, because another message or copy may have the same Message-ID.", "If a folder or a message of the old mailbox could not be read, solve that first and start Check and repair again. Compare the messages with this Message-ID in both mailboxes, and copy by hand what is missing. There must be one copy for each of them, with its attachments. This warning can stay after that.", Skip, Warning, ISSUES),
+    rule(r"^engine:same-message-id$", "SAME_MESSAGE_ID", "The program cannot tell whether this message was copied with all its attachments, because another message or copy may have the same Message-ID.", "Find the messages with this Message-ID in both mailboxes. The new mailbox must have one copy of each, with its attachments. Copy by hand what is missing. Only if a folder or a message of the old mailbox could not be read: solve that first and start Check and repair again. This warning can stay after that.", Skip, Warning, ISSUES),
     rule(r"^smtp:", "MAIL_NOT_SENT", "The mail server did not take the message.", "Check the [smtp] settings.", Retry, Info, CONFIG),
 ];
 
@@ -123,4 +123,29 @@ pub fn explain(code: &ErrorCode) -> Option<&'static ErrorRule> {
     });
     let first = SET.as_ref()?.matches(code.as_str()).into_iter().next()?;
     ERROR_RULES.get(first)
+}
+
+/// The advice for a mailbox that waits for its next try: without the sentences that order a new run, because this one goes
+/// on by itself.
+pub fn while_waiting(suggestion: &str) -> String {
+    const RUNS: [&str; 4] = [
+        "run again",
+        "run it again",
+        "run the migration",
+        "check and repair",
+    ];
+    let mut kept: Vec<String> = Vec::new();
+    let mut was_run = false;
+    for text in suggestion.split_inclusive(". ") {
+        let text = text.trim_end().replace(", then run again.", ".");
+        let low = text.to_lowercase();
+        // "It" is the run of the sentence before.
+        let is_run =
+            RUNS.iter().any(|run| low.contains(run)) || (was_run && text.starts_with("It "));
+        if !is_run {
+            kept.push(text);
+        }
+        was_run = is_run;
+    }
+    kept.join(" ")
 }
