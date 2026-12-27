@@ -1919,9 +1919,10 @@ async fn a_message_of_another_folder_shows_that_google_is_there() {
     ];
     let expected = expected.map(|(path, pattern)| (path.to_owned(), pattern.to_owned()));
     assert_eq!(patterns(&*source).await, expected);
-    // Only the last one that was read is asked again: here of the inbox, and then of `SENT`.
+    // Only the last one that was read is asked again: here of the inbox, and then of `SENT`. That
+    // one at the end of `SENT`, after five of `Old`, and at the end of `Old`.
     assert_eq!(count(&google, &inbox[2]), 2);
-    assert_eq!(count(&google, &sent[8]), 2);
+    assert_eq!(count(&google, &sent[8]), 1 + 3);
 }
 
 /// After a restart nothing was read yet. The last one of the folder is asked, then the last one
@@ -1948,9 +1949,13 @@ async fn without_a_message_read_before_two_others_are_asked() {
             };
             check(error, "gmail:500:backendError", ErrorClass::Unavailable);
         }
-        // The one of the folder first: it is asked with patience, and later it has its own turn.
-        assert_eq!(count(&google, &sent[6]), if is_there { 8 } else { 4 });
-        assert_eq!(count(&google, &inbox), if is_there { 1 } else { 4 });
+        // The one of the folder first: it is asked with patience, and later it has its own turn, and
+        // one more look before it is named. The other one is asked after five and at the end.
+        assert_eq!(
+            count(&google, &sent[6]),
+            if is_there { 4 + 4 + 1 } else { 4 }
+        );
+        assert_eq!(count(&google, &inbox), if is_there { 2 } else { 4 });
         assert_eq!(count(&google, &chat), 0);
     }
 }
@@ -2004,8 +2009,8 @@ async fn a_deleted_or_refused_message_is_an_answer() {
     google.remove_message(&ids[5]);
     google.refuse(&one(&ids[9]), 400, "invalidArgument");
     assert_eq!(pattern(&*source, &inbox).await, "ruuuuuuuuuu");
-    // Never five in a row, so the one that was read is not asked again.
-    assert_eq!(count(&google, &ids[0]), 1);
+    // Never five in a row, so the one that was read is asked again only at the end of the folder.
+    assert_eq!(count(&google, &ids[0]), 2);
 
     // The same when it is the one that is asked after five.
     for is_gone in [true, false] {
@@ -2026,6 +2031,89 @@ async fn a_deleted_or_refused_message_is_an_answer() {
     }
 }
 
+/// The profile answers all the time, and for some minutes no message is given. That blames none of
+/// them: the listing gives them all, or it ends with an error.
+#[tokio::test(start_paused = true)]
+async fn a_break_of_minutes_makes_no_good_message_unreadable() {
+    tick(50);
+    let run = |minutes: u64, good_before: usize| async move {
+        let (google, ids, source, inbox) = inbox_of(10).await;
+        let mut items = source.list_messages(&inbox, ListQuery::default());
+        for _ in 0..good_before {
+            meta(items.next().await.unwrap());
+        }
+        google.fault(GET, 1_000_000, Fault::Status(500));
+        let healed = google.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_mins(minutes)).await;
+            healed.heal();
+        });
+        let rest: Vec<_> = items.collect().await;
+        let what = format!("{minutes} minutes after {good_before}");
+        let blamed = |item: &Result<_, _>| matches!(item, Ok(ListItem::Unreadable { .. }));
+        assert!(!rest.iter().any(blamed), "{what}");
+        let ends = matches!(rest.last(), Some(Err(_)));
+        assert!(ends || rest.len() == ids.len() - good_before, "{what}");
+    };
+    let mut cases = Vec::new();
+    for minutes in [1, 3, 4, 10, 14, 15, 20, 40] {
+        cases.extend([0, 1, 8].map(|good| run(minutes, good)));
+    }
+    join_all(cases).await;
+}
+
+/// Folders of four messages: the fifth failure never comes, and the end of a folder is no reason to
+/// blame them while the inbox shows that no message is given.
+#[tokio::test(start_paused = true)]
+async fn small_folders_blame_no_message_during_a_break() {
+    tick(10);
+    let google = FakeGmail::start(USER).await;
+    google.add_label("Label_1", "Old");
+    put(&google, "INBOX", 1);
+    put(&google, "SENT", 4);
+    put(&google, "Label_1", 4);
+    let source = open(&google).await;
+    google.before(GET, 0, |google| {
+        google.fault(GET, 1_000_000, Fault::Status(500));
+    });
+    let expected = [("INBOX", "r"), ("SENT", "e"), ("Old", "e")];
+    let expected = expected.map(|(path, pattern)| (path.to_owned(), pattern.to_owned()));
+    assert_eq!(patterns(&*source).await, expected);
+    // Nothing was read in this session.
+    let source = open(&google).await;
+    assert_eq!(pattern(&*source, &stored("SENT")).await, "e");
+}
+
+/// The check after the run lists a folder once more. The message that was read well the last time can
+/// be one of those that fail now, and then another one is asked.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_fails_is_not_asked_whether_google_is_there() {
+    tick(10);
+    let google = FakeGmail::start(USER).await;
+    put(&google, "INBOX", 1);
+    let sent = put(&google, "SENT", 5);
+    let source = open(&google).await;
+    source.list_folders().await.unwrap();
+    assert_eq!(pattern(&*source, &stored("SENT")).await, "rrrrr");
+    always_fail(&google, &sent);
+    assert_eq!(pattern(&*source, &stored("SENT")).await, "uuuuu");
+}
+
+/// The messages come in the order of the folder, also the ones that were held back.
+#[tokio::test(start_paused = true)]
+async fn a_refused_message_comes_after_the_ones_that_were_held_back() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(5).await;
+    always_fail(&google, &ids[1..3]);
+    google.refuse(&one(&ids[3]), 400, "invalidArgument");
+    let found = list(&*source, &inbox, ListQuery::default()).await;
+    let id = |item: Result<ListItem, MailError>| match item.unwrap() {
+        ListItem::Message(meta) => meta.at.0,
+        ListItem::Unreadable { at, .. } => at.0,
+    };
+    assert_eq!(found.into_iter().map(id).collect::<Vec<_>>(), ids);
+}
+
 /// The profile has answered once. A fault right after it says nothing about the message.
 #[tokio::test(start_paused = true)]
 async fn the_profile_is_asked_once_for_a_message_that_fails() {
@@ -2042,7 +2130,8 @@ async fn the_profile_is_asked_once_for_a_message_that_fails() {
             google.fault("GET /profile", 1, fault);
         });
         assert_eq!(pattern(&*source, &inbox).await, "rur", "{shown}");
-        assert_eq!(count(&google, "/profile"), 1, "{shown}");
+        // And once more when the message was read again, which met the fault.
+        assert_eq!(count(&google, "/profile"), 1 + 2, "{shown}");
     }
 }
 
@@ -2173,6 +2262,12 @@ async fn a_long_throttle_stands_in_the_log_once() {
     source.list_folders().await.unwrap();
     assert_eq!(lines().len(), 2, "{:?}", lines());
     assert!(log.text().contains("seconds=90"));
+    // Also when short ones follow it.
+    for seconds in ["90", "30", "30", "30", "30"] {
+        google.fault(LIST, 1, named(seconds));
+    }
+    source.list_folders().await.unwrap();
+    assert_eq!(lines().len(), 2, "{:?}", lines());
     let code = "code=gmail:429:userRateLimitExceeded";
     assert!(lines().iter().all(|line| line.contains(code)));
     assert!(!log.text().contains(USER));

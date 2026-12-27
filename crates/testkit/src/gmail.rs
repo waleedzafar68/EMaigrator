@@ -306,6 +306,11 @@ impl FakeGmail {
             .push((checked(matching).to_owned(), times, trouble));
     }
 
+    /// Takes back the faults and answers that nobody has met yet.
+    pub fn heal(&self) {
+        self.shared.lock().troubles.clear();
+    }
+
     /// Changes the mailbox when a matching request arrives, before its answer. `after`: how many
     /// matching ones pass first.
     pub fn before(
