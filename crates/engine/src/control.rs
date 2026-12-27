@@ -548,8 +548,16 @@ pub async fn finish_preflight(
 pub enum End<'a> {
     Done,
     Failed(&'a ErrorCode),
+    /// The new mailbox refused this folder of the old one.
+    Refused {
+        code: &'a ErrorCode,
+        folder: &'a FolderPath,
+    },
     GiveBack,
-    Retry { code: &'a ErrorCode, wait: Duration },
+    Retry {
+        code: &'a ErrorCode,
+        wait: Duration,
+    },
 }
 
 /// `Lost`: the lease was gone, nothing changed. `Ready` and `Held`: the mailbox stays open.
@@ -599,7 +607,9 @@ pub async fn end_mailbox(store: &Store, lease: &Leased, end: End<'_>) -> R<Ended
             let given = queue::retry_later(&mut tx, lease, &gave_up, AGAIN).await?;
             (given, Some((M::Failed, Some(gave_up))))
         }
-        (_, End::Failed(code)) => (None, Some((M::Failed, Some(code.clone())))),
+        (_, End::Failed(code) | End::Refused { code, .. }) => {
+            (None, Some((M::Failed, Some(code.clone()))))
+        }
         (_, End::Done) if !open => {
             let refused = ledger::folder_error(&mut tx, mailbox).await?;
             let checked = ledger::verify_result(&mut tx, mailbox).await?;
@@ -630,6 +640,12 @@ pub async fn end_mailbox(store: &Store, lease: &Leased, end: End<'_>) -> R<Ended
         (_, None) => Ended::Lost,
         (_, Some((status, code))) => {
             finish_mailbox(&mut tx, mailbox, status, code.as_ref()).await?;
+            if let End::Refused { folder, .. } = end {
+                let folder = JsonValue::from(folder.segments());
+                sqlx::query_file!("src/sql/refused_folder.sql", mailbox, folder)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             let job = close_job(&mut tx, lease.job).await?;
             Ended::Closed {
                 mailbox: status,

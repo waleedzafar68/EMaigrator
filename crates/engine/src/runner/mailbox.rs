@@ -118,6 +118,7 @@ pub(super) async fn run(engine: Arc<Engine>, lease: Leased, stop: CancellationTo
         // The last save is over before the end: both lock the same rows.
         (done, ()) = join(work, hold.save_progress()) => done,
     };
+    let refused = lock(&hold.progress).refused.take();
     let end = match &done {
         Ok(()) => End::Done,
         Err(error) => match error.class {
@@ -128,7 +129,13 @@ pub(super) async fn run(engine: Arc<Engine>, lease: Leased, stop: CancellationTo
                 code: &error.code,
                 wait: hold.wait_for_next_claim(),
             },
-            ErrorClass::Rejected | ErrorClass::Gone | ErrorClass::Fatal => End::Failed(&error.code),
+            ErrorClass::Rejected | ErrorClass::Gone | ErrorClass::Fatal => match &refused {
+                Some(folder) => End::Refused {
+                    code: &error.code,
+                    folder,
+                },
+                None => End::Failed(&error.code),
+            },
         },
     };
     let stored = control::end_mailbox(&hold.engine.store, &hold.lease, end);
@@ -158,6 +165,8 @@ pub(super) struct Progress {
     pub(super) counts: Counts,
     rate: Rate,
     pub(super) folder: Option<FolderPath>,
+    /// The folder of the source that the destination refused to make.
+    refused: Option<FolderPath>,
     throttled_until: Option<OffsetDateTime>,
 }
 
@@ -195,6 +204,7 @@ impl Hold {
                 counts: Counts::default(),
                 rate: Rate::new(now),
                 folder: None,
+                refused: None,
                 throttled_until: None,
             }),
             copied: AtomicBool::new(false),
@@ -632,7 +642,7 @@ impl Unit<'_> {
         hold.db(tx.commit()).await?;
 
         for row in &rows {
-            let dest = hold.call(|| self.to.ensure_folder(&row.dest)).await?;
+            let dest = self.make_folder(row).await?;
             dests.insert(row.id, dest);
         }
         for (row, folder) in rows.iter().zip(&folders) {
@@ -652,6 +662,21 @@ impl Unit<'_> {
         hold.db(ledger::mailbox_listed(&mut tx, hold.mailbox, run))
             .await?;
         hold.db(tx.commit()).await
+    }
+
+    /// Finds or makes the destination folder. When it is refused, the mailbox ends and names the folder.
+    async fn make_folder(&self, row: &FolderRow) -> R<Folder> {
+        let make = || async {
+            let made = self.to.ensure_folder(&row.dest).await;
+            let refused = made
+                .as_ref()
+                .is_err_and(|error| matches!(error.class, ErrorClass::Rejected | ErrorClass::Gone));
+            if refused {
+                lock(&self.hold.progress).refused = Some(row.source.clone());
+            }
+            made
+        };
+        self.hold.call(make).await
     }
 
     /// The source refuses to list this folder. The others go on.
@@ -853,7 +878,7 @@ impl Unit<'_> {
             Entry::Occupied(known) => known.get().clone(),
             // An earlier claim listed the folder.
             Entry::Vacant(place) => {
-                let dest = hold.call(|| self.to.ensure_folder(&folder.dest)).await?;
+                let dest = self.make_folder(folder).await?;
                 place.insert(dest).clone()
             }
         };

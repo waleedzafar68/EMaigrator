@@ -723,6 +723,40 @@ async fn a_refused_folder_is_left_out_and_named() {
     assert_eq!(ask(&db, job, folder).await, "");
 }
 
+/// Nothing of the mailbox is copied, and only the name of the folder tells a person what to do.
+#[tokio::test]
+async fn a_folder_that_the_new_mailbox_refuses_is_named() {
+    let (db, fake, job) = one_job([1]).await;
+    fake.put(OLD, &["Projects", "2024"], msgs([2]));
+    let projects = Some(FolderPath(vec!["Projects".to_owned(), "2024".to_owned()]));
+    let taken = error(ErrorClass::Rejected, "graph:409:ErrorFolderExists");
+    fake.fail("ensure_folder Projects/2024", 1, taken);
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Failed);
+    let mailbox = first(&db, job).await;
+    assert_eq!(code(&mailbox), Some("graph:409:ErrorFolderExists"));
+    assert_eq!(mailbox.current_folder, projects);
+
+    // An error that is about no folder names none.
+    db.store.rerun(db.me, job).await.unwrap();
+    let denied = error(ErrorClass::Fatal, "graph:403:ErrorAccessDenied");
+    fake.fail("ensure_folder Projects/2024", 1, denied);
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Failed);
+    assert_eq!(first(&db, job).await.current_folder, None);
+
+    db.store.rerun(db.me, job).await.unwrap();
+    let taken = error(ErrorClass::Rejected, "graph:409:ErrorFolderExists");
+    fake.fail("ensure_folder Projects/2024", 1, taken);
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Failed);
+    assert_eq!(first(&db, job).await.current_folder, projects);
+    // "Delete my data" also means this name.
+    db.store.delete_data(db.me, job).await.unwrap();
+    assert_eq!(first(&db, job).await.current_folder, None);
+
+    let (db, fake, job) = one_job([1]).await;
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+    assert_eq!(first(&db, job).await.current_folder, None);
+}
+
 /// The user deletes a folder at the destination while the copy step reads it: nothing in it is ours any more.
 #[tokio::test]
 async fn a_destination_folder_that_vanishes_during_the_copy_is_empty() {
