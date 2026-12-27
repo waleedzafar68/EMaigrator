@@ -2,7 +2,7 @@ import { useId, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { getMailboxes, getMigration, putConnection, putScope, reconcile, rerun } from "../api/migrations";
-import type { ConnectionSide, ConnectionView, MailboxProgress, Migration, ProviderId, ScopeRequest } from "../api/types";
+import type { ConnectionSide, ConnectionView, Explained, MailboxProgress, Migration, ProviderId, ScopeRequest } from "../api/types";
 import { CsvField } from "../components/CsvField";
 import { ErrorAlert, HelpLink } from "../components/ErrorAlert";
 import { AreaField, Field, Form } from "../components/Field";
@@ -17,12 +17,38 @@ import { wayOut } from "../wizard/wayOut";
 const SIDES: ConnectionSide[] = ["from", "to"];
 
 /** The sides whose secret is gone. The server starts no run without it. */
-export const missing = ({ connections }: Migration) => SIDES.filter((side) => connections[side] && !connections[side].hasSecret);
+const missing = ({ connections }: Migration) => SIDES.filter((side) => connections[side] && !connections[side].hasSecret);
 
 const isPasswordBatch = (job: Migration) => (job.isBatch || job.mailboxCount > 1) && hasOwnPasswords(job.connections.from);
 
-/** All that a batch with a password for each mailbox needs, as it was when its fields opened: a try that fails takes nothing away. */
+/** What a batch with a password for each mailbox asks for, as it was when its fields opened: a try that fails takes nothing away. */
 interface Asked { job: Migration; sides: ConnectionSide[]; others: MailboxProgress[] }
+
+export const REFUSED_BY: Partial<Record<string, ProviderId>> = { IMAP_AUTH_FAILED: "imap", GRAPH_SIGN_IN_REFUSED: "graph", GMAIL_ADDRESS_OR_KEY_REFUSED: "gmail" };
+
+/** The sides that this refusal of a sign-in can be about. */
+export const refusedSides = ({ code }: Explained, job: Migration) => SIDES.filter((side) => {
+  const connection = job.connections[side];
+  return connection && connection.provider === REFUSED_BY[code] && connection.auth !== "WorkMailImpersonation"; // that one has no secret of its own
+});
+
+/** Why the last run was refused with the secret of this side. */
+const refusalAt = (side: ConnectionSide, job: Migration, mailboxes: MailboxProgress[]) => mailboxes.find(({ source, error }) =>
+  error && refusedSides(error, job).includes(side)
+  && (side === "to" || !isPasswordBatch(job) || isSameAddress(job.connections.from!.settings.accountEmail, source)))?.error;
+
+/** The same for a mailbox with a password of its own. */
+const refusalOf = ({ error }: MailboxProgress, job: Migration) => (error && refusedSides(error, job).includes("from") ? error : null);
+
+/** The sides whose secret is gone or was refused. */
+const sidesToAsk = (job: Migration, mailboxes: MailboxProgress[]) => SIDES.filter((side) => missing(job).includes(side) || refusalAt(side, job, mailboxes));
+
+/** What the field of a refused secret says. A stored one can be right by now: somebody has changed it at the mail server. */
+function hintAt(error: Explained | null | undefined, job: Migration, isStored: boolean): string | undefined {
+  if (!error) return undefined;
+  const why = refusedSides(error, job).length > 1 ? "One of the two sign-ins was refused." : error.diagnosis;
+  return `${why} Enter the right ${SECRETS[REFUSED_BY[error.code]!] ?? "password"}${isStored ? ", or leave this empty to use the stored one again" : ""}.`;
+}
 
 const passwordOf = ({ id }: MailboxProgress) => `password-${id}`;
 
@@ -34,10 +60,19 @@ function secretsOf(connections: ConnectionView[]): string {
   return !second ? `The ${first}` : first === second ? `The two ${first}s` : `The ${first} and the ${second}`;
 }
 
-function secretsOfBatch({ job, sides, others }: Asked): string {
-  if (!others.length) return secretsOf(sides.map((side) => job.connections[side]!));
-  const secret = SECRETS[job.connections.to!.provider];
-  return `The passwords${!sides.includes("to") ? "" : secret ? ` and the ${secret}` : " and the password of the destination"}`;
+/** What stands above the fields: only what is gone is called gone. */
+function introOf(label: string, { job, others }: Asked): string {
+  const sides = missing(job);
+  if (!others.length) return sides.length ? `${secretsOf(sides.map((side) => job.connections[side]!))} can no longer be used. Enter ${sides.length === 1 ? "it" : "them"} again to start.` : "";
+  const gone = others.filter((box) => !box.hasSecret).length + (sides.includes("from") ? 1 : 0);
+  const isAll = gone >= job.mailboxCount;
+  const names = [
+    ...(gone ? [`the ${gone === 1 ? "password" : "passwords"}${isAll ? "" : ` of ${count(gone, "mailbox")}`}`] : []),
+    ...(sides.includes("to") ? [`the ${SECRETS[job.connections.to!.provider] ?? "password of the destination"}`] : []),
+  ].join(" and ");
+  return `${label} opens ${job.mailboxCount === 1 ? "the mailbox" : `all ${count(job.mailboxCount, "mailbox")}`}${isAll ? ", so it needs every password again" : ""}. `
+    + `Mail that is already there is not copied twice. You can use the CSV file of step 5 again. ${names ? `T${names.slice(1)} can no longer be used. ` : ""}`
+    + "The mailbox passwords are those of the old mailboxes.";
 }
 
 /** The label of the field for the secret of a connection. */
@@ -51,6 +86,8 @@ const isUntested = (refused: unknown) => refused instanceof ApiError && refused.
 
 export interface RunAgainProps {
   job: Migration;
+  /** As the last run has left them. */
+  mailboxes: MailboxProgress[];
   action: "rerun" | "reconcile";
   label: string;
   /** The button that a person needs now. */
@@ -63,8 +100,8 @@ export interface RunAgainProps {
   onRefused: () => void;
 }
 
-/** One button that starts a new run of a job that has ended. It asks for the secrets that were deleted. */
-export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, onRefused }: RunAgainProps) {
+/** One button that starts a new run of a job that has ended. It asks for the secrets that are gone or were refused. */
+export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, onAnswer, onRefused }: RunAgainProps) {
   const navigate = useNavigate();
   const { run, busy, error } = useAction();
   const [isAsking, setIsAsking] = useState(false);
@@ -83,12 +120,13 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
   const opens = () => navigate(`/migrations/${id}/run`);
 
   async function readAll(now: Migration): Promise<Asked> {
-    const { from, to } = now.connections;
-    const others = (await getMailboxes(id)).filter(({ source }) => !isSameAddress(from!.settings.accountEmail, source));
-    return { job: now, sides: to && !to.hasSecret ? SIDES : ["from"], others };
+    const all = await getMailboxes(id);
+    const { accountEmail } = now.connections.from!.settings;
+    const others = all.filter((box) => !isSameAddress(accountEmail, box.source) && (!box.hasSecret || refusalOf(box, now)));
+    return { job: now, sides: sidesToAsk(now, all), others };
   }
 
-  /** With the fields for `all`, or for the secrets that are gone. */
+  /** With the fields for `all`, or for the secrets of the connections. */
   function ask(all: Asked | null) {
     setAsked(all);
     setFile(null);
@@ -104,24 +142,26 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
     } catch (refused) {
       if (!isUntested(refused)) throw refused;
       const now = await getMigration(id);
-      if (!missing(now).length && !isPasswordBatch(now)) throw refused;
+      const all = isPasswordBatch(now) ? await readAll(now) : null;
+      if (!missing(now).length && !all?.others.length) throw refused;
       onAnswer(now);
-      return now;
+      return { all };
     }
   }
 
   /** The passwords of the mailboxes first: the server refuses all of them or none. */
   async function startAll({ job: { connections, ...before }, sides, others }: Asked, secrets: Record<string, string>) {
-    if (others.length) {
+    const typed = file ? [] : others.filter((box) => secrets[passwordOf(box)]);
+    if (file || typed.length) {
       const scope: ScopeRequest = {
         isBatch: true,
-        pairs: file ? [] : others.map((box) => ({ sourceMailbox: box.source, destMailbox: box.dest, sourceSecret: secrets[passwordOf(box)] })),
+        pairs: typed.map((box) => ({ sourceMailbox: box.source, destMailbox: box.dest, sourceSecret: secrets[passwordOf(box)] })),
         includeFolders: before.includeFolders, excludeFolders: before.excludeFolders, since: before.since, before: before.before,
         storeSubjects: before.storeSubjects, keepSecretsUntil: null, sourceConnection: typedFor(connections.from!),
       };
       await putScope(id, file ? csvForm(file, scope) : scope);
     }
-    for (const side of sides) await putSecret(side, connections[side]!, secrets[side]);
+    for (const side of sides) if (secrets[side]) await putSecret(side, connections[side]!, secrets[side]);
     await start().catch((refused: unknown) => {
       throw !isUntested(refused) ? refused : new ApiError(409, file
         ? "The CSV file has no password for at least one mailbox. Add a row for each mailbox of this migration, then choose the file again."
@@ -139,7 +179,8 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
   /** The server takes one secret at a time. What it has taken is not asked for again. */
   async function startWith(secrets: Record<string, string>) {
     let now = job;
-    for (const side of missing(job)) {
+    for (const side of sidesToAsk(job, mailboxes)) {
+      if (!secrets[side]) continue; // the stored one is used again
       now = await putSecret(side, now.connections[side]!, secrets[side]);
       onAnswer(now);
     }
@@ -154,18 +195,28 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
     }
   }
 
-  const open = missing(job);
-  const sides = asked?.sides ?? open;
-  const others = asked?.others ?? [];
+  const isBatch = isPasswordBatch(job);
+  const isOpen = sidesToAsk(job, mailboxes).length > 0 || (isBatch && mailboxes.some((box) => refusalOf(box, job)));
+  const all: Asked = asked ?? { job, sides: sidesToAsk(job, mailboxes), others: [] };
+  const { sides, others } = all;
   const onlyFile = others.length > MOST_FIELDS;
-  const boxes = file || onlyFile ? [] : others;
-  const secretField = (side: ConnectionSide) => (sides.includes(side) ? [[side, labelOf(job.connections[side]!)] as const] : []);
-  // In the order of the page.
-  const fields = [...secretField("from"), ...boxes.map((box) => [passwordOf(box), passwordFor(box.source)] as const), ...secretField("to")];
+  const boxes = onlyFile ? [] : others;
+  const shown = sides.length + (file ? 0 : boxes.length);
+  const isGone = (side: ConnectionSide) => missing(all.job).includes(side);
+  const secretField = (side: ConnectionSide) => (sides.includes(side) && isGone(side) ? [[side, labelOf(job.connections[side]!)] as const] : []);
+  // Those that have to be filled in, in the order of the page.
+  const fields = [
+    ...secretField("from"), ...(file ? [] : boxes).filter((box) => !box.hasSecret).map((box) => [passwordOf(box), passwordFor(box.source)] as const), ...secretField("to"),
+  ];
   const empty = fields.filter(([name]) => !filled[name]);
-  const needsFile = onlyFile && !file;
+  const isFileNeeded = onlyFile && others.some((box) => !box.hasSecret);
+  const needsFile = isFileNeeded && !file;
   const isFilled = !needsFile && !empty.length;
   const account = job.connections.from?.settings.accountEmail;
+  const intro = introOf(label, all);
+  const fieldAt = (side: ConnectionSide) => ({
+    connection: job.connections[side]!, required: isGone(side), refusal: hintAt(refusalAt(side, job, mailboxes), job, !isGone(side)),
+  });
   const out = (refused: ApiError) => (refused.code === "CONNECTION_NOT_TESTED" ? null : wayOut(refused, job));
   return (
     <div className="space-y-3">
@@ -175,22 +226,19 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
         aria-describedby={describedBy}
         variant={isMain && !isAsking ? "default" : "outline"}
         aria-disabled={busy}
-        aria-expanded={open.length || isAsking ? isAsking : undefined}
+        aria-expanded={isOpen || isAsking ? isAsking : undefined}
         // A held Enter clicks again and again.
         onKeyDown={(event) => { if (event.repeat && event.key === "Enter") event.preventDefault(); }}
         onClick={(event) => {
           // The rest of a double click, or a form at work, whose end would lead nowhere without it.
           if (event.detail > 1 || isStarting.current) return;
           if (isAsking) setIsAsking(false);
-          else if (open.length && !isPasswordBatch(job)) ask(null);
-          else if (open.length) void run(() => readAll(job), ask);
-          else void run(async () => {
-            const now = await startNow();
-            return now && { all: isPasswordBatch(now) ? await readAll(now) : null };
-          }, (refused) => (refused ? ask(refused.all) : opens()));
+          else if (isOpen && !isBatch) ask(null);
+          else if (isOpen) void run(() => readAll(job), ask);
+          else void run(startNow, (refused) => (refused ? ask(refused.all) : opens()));
         }}
       >
-        {!busy ? label : open.length ? "Please wait…" : "Starting…"}
+        {!busy ? label : isOpen ? "Please wait…" : "Starting…"}
       </Button>
       {error ? <ErrorAlert {...errorAlertProps(error)}>{out(error)}</ErrorAlert> : null}
       {isAsking ? (
@@ -216,33 +264,32 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
               document.getElementById(button)?.focus();
             }}
           >
-            {sides.length ? (
-              <p className="text-sm">
-                {!others.length ? "" : `${label} opens ${job.mailboxCount === 1 ? "the mailbox" : `all ${count(job.mailboxCount, "mailbox")}`}, so it needs every password again. `
-                  + "Mail that is already there is not copied twice. You can use the CSV file of step 5 again. "}
-                {asked ? secretsOfBatch(asked) : secretsOf(open.map((side) => job.connections[side]!))} can no longer be used.
-                {others.length ? " The mailbox passwords are those of the old mailboxes." : ` Enter ${sides.length === 1 ? "it" : "them"} again to start.`}
-              </p>
-            ) : null}
-            {sides.includes("from") ? <SecretField side="from" isMany={!asked && job.mailboxCount > 1} hasHint={!others.length} connection={job.connections.from!} /> : null}
+            {intro ? <p className="text-sm">{intro}</p> : null}
+            {sides.includes("from") ? <SecretField side="from" isMany={!asked && job.mailboxCount > 1} hasHint={!others.length} {...fieldAt("from")} /> : null}
             {others.length ? (
               <CsvField
-                hasPasswords required={onlyFile}
+                hasPasswords required={isFileNeeded}
                 hint={`${onlyFile ? "Its passwords are for" : "Use a file instead of typing. It replaces the password fields of"} all mailboxes except ${account}. Up to 5 MiB and 10,000 pairs.`}
-                onFile={(chosen) => {
-                  setFile(chosen);
-                  if (chosen) setFilled(({ from, to }) => ({ from, to })); // the other fields go away with what they hold
-                }}
+                onFile={setFile}
               />
             ) : null}
-            {boxes.map((box) => (
-              <Field key={box.id} name={passwordOf(box)} label={passwordFor(box.source)} type="password" autoComplete="new-password" />
-            ))}
-            {sides.includes("to") ? <SecretField side="to" isMany={job.mailboxCount > 1} connection={job.connections.to!} /> : null}
+            {/* Hidden, not gone: what was typed is back when the choice of the file is cancelled. */}
+            {boxes.length ? (
+              <div hidden={file !== null} className="space-y-4">
+                {boxes.map((box) => (
+                  <Field
+                    key={box.id} name={passwordOf(box)} label={passwordFor(box.source)} type="password" autoComplete="new-password"
+                    required={!file && !box.hasSecret} hint={hintAt(refusalOf(box, job), job, box.hasSecret === true)} isWrong={refusalOf(box, job) !== null}
+                  />
+                ))}
+              </div>
+            ) : null}
+            {sides.includes("to") ? <SecretField side="to" isMany={job.mailboxCount > 1} {...fieldAt("to")} /> : null}
             {isFilled ? null : (
               <p id={why} className="text-sm text-fg-muted">
                 {needsFile ? `Choose the CSV file${empty.length ? ". " : " to start."}` : ""}
-                {!empty.length ? "" : fields.length === 1 ? "Fill in the field to start."
+                {!empty.length ? "" : shown === 1 ? "Fill in the field to start."
+                  : fields.length === 1 ? `Still empty: ${empty[0][1]}.`
                   : `${empty.length} of ${fields.length} fields ${empty.length === 1 ? "is" : "are"} empty. Next: ${empty[0][1]}.`}
               </p>
             )}
@@ -253,16 +300,20 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
   );
 }
 
-function SecretField({ side, isMany, hasHint = true, connection }: { side: ConnectionSide; isMany: boolean; hasHint?: boolean; connection: ConnectionView }) {
+function SecretField({ side, isMany, hasHint = true, connection, required, refusal }: {
+  side: ConnectionSide; isMany: boolean; hasHint?: boolean; connection: ConnectionView; required: boolean;
+  /** What it says after a refused sign-in. */
+  refusal?: string;
+}) {
   const { provider } = connection;
   const label = labelOf(connection);
   const hint = `For the ${side === "from" ? "old" : "new"} ${isMany ? "mailboxes" : "mailbox"}`;
-  if (provider === "gmail") return <AreaField name={side} label={label} hint={hint} rows={6} required autoComplete="off" />;
-  const field = { name: side, label, type: "password", autoComplete: "new-password" };
-  if (provider !== "graph") return <Field {...field} hint={hasHint ? hint : undefined} />;
+  if (provider === "gmail") return <AreaField name={side} label={label} hint={refusal ?? hint} rows={6} required={required} autoComplete="off" />;
+  const field = { name: side, label, type: "password", autoComplete: "new-password", required, isWrong: refusal !== undefined };
+  if (provider !== "graph") return <Field {...field} hint={refusal ?? (hasHint ? hint : undefined)} />;
   return (
     <div>
-      <Field {...field} hint={`${hint}. This is the secret that you entered when you set up the connection.`} />
+      <Field {...field} hint={refusal ?? `${hint}. This is the secret that you entered when you set up the connection.`} />
       <HelpLink href={HELP.graph}>How to get a client secret</HelpLink>
     </div>
   );

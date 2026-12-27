@@ -3,7 +3,7 @@ import { Link, Navigate, useParams } from "react-router-dom";
 import { AlertTriangle, Check, Download, HelpCircle } from "lucide-react";
 import { ApiError } from "../api/client";
 import { getMailboxes, getMigration, getResults, reportUrl } from "../api/migrations";
-import type { Explained, MailboxProgress, Migration, ProviderId, Results as ResultsData } from "../api/types";
+import type { Explained, MailboxProgress, Migration, Results as ResultsData } from "../api/types";
 import { Announcer } from "../components/Announcer";
 import { Disclosure, ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
 import { ProviderRoute } from "../components/ProviderRoute";
@@ -22,7 +22,7 @@ import { useRun } from "../wizard/useRun";
 import { MessageLog } from "./AuditTable";
 import { FailureList, isTooLarge } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
-import { missing as missingSecrets, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
+import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
 
 const clockOf = (time: string) => new Date(time).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
@@ -460,7 +460,7 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
       <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
       {staysEmpty(outcome) ? null : (
-        <Again job={job} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isOnlyTooLarge(outcome)} isInVain={isInVain(outcome)} purpose={purposeOf(outcome)} onRefused={onRefused} />
+        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isOnlyTooLarge(outcome)} purpose={purposeOf(outcome)} onRefused={onRefused} />
       )}
     </>
   );
@@ -480,9 +480,9 @@ function purposeOf(outcome: Outcome): string {
 
 /**
  * `isRepair`: copies are missing, and only a check and repair brings them back. `needsRun`: a new run can bring mail that is not known to be there.
- * `isInVain`: it would be refused again. `purpose`: of "Run again".
+ * `purpose`: of "Run again".
  */
-function Again({ job, isRepair, needsRun, isInVain, purpose, onRefused }: { job: Migration; isRepair: boolean; needsRun: boolean; isInVain: boolean; purpose: string } & Pick<RunAgainProps, "onRefused">) {
+function Again({ job, mailboxes, isRepair, needsRun, purpose, onRefused }: { isRepair: boolean; needsRun: boolean; purpose: string } & Pick<RunAgainProps, "job" | "mailboxes" | "onRefused">) {
   /** From an answer to one of the buttons, so that the other does not ask for a secret that the server has taken. */
   const [answered, setAnswered] = useState<Migration | null>(null);
   const now = answered ?? job;
@@ -497,11 +497,11 @@ function Again({ job, isRepair, needsRun, isInVain, purpose, onRefused }: { job:
       </NextStep>
     );
   }
-  const both = { job: now, onAnswer: setAnswered, onRefused };
+  const both = { job: now, mailboxes, onAnswer: setAnswered, onRefused };
   const goesOn = job.mode === "reconcile" && job.status !== "Completed"; // the rule of the server
   const choices = [
     <Choice
-      key="rerun" {...both} action="rerun" label="Run again" isMain={!isRepair && needsRun && !isInVain}
+      key="rerun" {...both} action="rerun" label="Run again" isMain={!isRepair && needsRun}
       text={`${purpose}${goesOn ? " Run again goes on with the check and repair." : ""}`}
     />,
     <Choice
@@ -536,38 +536,14 @@ function Choice({ text, children, ...button }: { text: string; children?: ReactN
   );
 }
 
-const REFUSED_BY: Partial<Record<string, ProviderId>> = { IMAP_AUTH_FAILED: "imap", GRAPH_SIGN_IN_REFUSED: "graph", GMAIL_ADDRESS_OR_KEY_REFUSED: "gmail" };
-
-const refusedSides = ({ code }: Explained, job: Migration) => (["from", "to"] as const).filter((side) => {
-  const connection = job.connections[side];
-  return connection && connection.provider === REFUSED_BY[code] && connection.auth !== "WorkMailImpersonation"; // that one has no secret of its own
-});
-
-/** Whether "Run again" asks for the secret that was refused. `null` when nobody can say it, or when it is another error. */
-function asksFor(error: Explained, job: Migration): boolean | null {
-  const sides = refusedSides(error, job);
-  const asked = missingSecrets(job).filter((side) => sides.includes(side));
-  return !sides.length || (asked.length > 0 && asked.length < sides.length) ? null : asked.length > 0;
-}
-
-/** Each mailbox that did not end well was refused with the sign-in details that a new run would use again. */
-const isInVain = ({ job, mailboxes }: Outcome) =>
-  mailboxes.some(({ error }) => error) && mailboxes.every(({ status, error }) => (error ? asksFor(error, job) === false : status === "Completed"));
-
-/** What a person can change after a refused sign-in. */
-function SignInHelp({ error, job, isOne }: { error: Explained; job: Migration; isOne: boolean }) {
-  const provider = REFUSED_BY[error.code];
-  if (!provider || job.dataDeletedAt) return null;
-  const isAsked = asksFor(error, job);
-  if (isAsked === null) return null;
-  const secret = SECRETS[provider] ?? "password";
-  // Both sides can have one, and in a batch each mailbox has a password of its own.
-  const isMany = refusedSides(error, job).length > 1 || (provider === "imap" && !isOne);
+/** What a person can change after a refused sign-in: "Run again" has a field for the secret. */
+function SignInHelp({ error, job }: { error: Explained; job: Migration }) {
+  if (job.dataDeletedAt || !refusedSides(error, job).length) return null;
+  const secret = SECRETS[REFUSED_BY[error.code]!];
   return (
     <p>
-      {!isAsked ? `Run again uses the stored ${secret}${isMany ? "s" : ""}. To change ${isMany ? "them" : "it"} or anything else of the connection`
-        : provider === "imap" ? "You can enter a new password with Run again. To change the username or the region"
-        : `You can enter the ${secret} again with Run again. To change anything else of the connection`},{" "}
+      {secret ? `You can enter the ${secret} again with Run again. To change anything else of the connection`
+        : "You can enter a new password with Run again. To change the username or the region"},{" "}
       <Link to="/migrations/new" className="text-accent-hover underline">start a new migration</Link>.
     </p>
   );
@@ -583,7 +559,7 @@ function MailboxErrors(outcome: Outcome) {
         {reasons.map(({ error, sources }) => (
           <li key={error.detail} className="space-y-1">
             {outcome.mailboxes.length > 1 ? <p className="text-sm font-medium [overflow-wrap:anywhere]">{some(sources)}</p> : null}
-            <ExplainedAlert error={error} isQuiet advice={<SignInHelp error={error} job={outcome.job} isOne={sources.length === 1} />} />
+            <ExplainedAlert error={error} isQuiet advice={<SignInHelp error={error} job={outcome.job} />} />
           </li>
         ))}
       </ul>

@@ -46,6 +46,9 @@ const isChanged = (issue: PreflightIssue, { action }: Answer) => action !== firs
 
 const isStuck = ({ severity, options }: PreflightIssue) => severity === "Blocker" && options.length === 0;
 
+/** The field for it. */
+const newNameOf = (id: string) => `name-${id}`;
+
 const isUnnamed = ({ action, newName }: Answer) => action === "RenameFolder" && !newName.trim();
 
 /** What keeps the start closed. */
@@ -178,7 +181,8 @@ export function StepReview() {
             }}
             isRecommended={isRecommended}
             recommend={() => {
-              setAnswers({});
+              // A name that was typed for the recommended choice stays.
+              setAnswers(Object.fromEntries(shown.issues.flatMap((issue) => (isChanged(issue, answerTo(issue)) ? [] : [[issue.id, answerTo(issue)]]))));
               setIsRecommended(true);
             }}
             onChanged={() => void readJob()}
@@ -231,7 +235,12 @@ const ADVICE: Partial<Record<string, string>> = {
 };
 
 /** The server's advice is for a run, which tries again by itself and has seen each mailbox. A scan that has ended does not. */
-const ofScan = (error: Explained): Explained => ({ ...error, suggestion: ADVICE[error.code] ?? (isPassing(error) ? LATER : error.suggestion) });
+const ofScan = (error: Explained): Explained => ({
+  ...error,
+  suggestion: ADVICE[error.code] ?? (isPassing(error) ? LATER
+    // The button of this page.
+    : error.suggestion.replace(/\b(run (it |the migration )?again|test again)\b/gi, (words) => (words.startsWith("R") ? "Press Scan again" : "press Scan again"))),
+});
 
 function reasonOf(error: Explained) {
   const { diagnosis, suggestion } = ofScan(error);
@@ -322,15 +331,20 @@ function Plan({ plan: { scanNo, issues, estimate }, sources, titleOf, answerTo, 
   }
   const isLong = open.length > MOST_OPEN;
   const warned = issues.filter(isOfAll).length;
+  const changed = open.filter((issue) => isChanged(issue, answerTo(issue))).length;
   const [each, change] = issues.length === 1 ? ["It", "it"] : ["Each choice", "an answer"];
 
   /** What to look at first, and that the rest is answered. */
   function todo() {
+    const left = open.length - changed;
+    const now = changed ? `${count(changed, "answer")} changed${left ? `, the ${left === 1 ? "other is the recommended one" : "others are the recommended ones"}` : ""}.` : "";
+    if (!warned && changed) return `${now} You can start now.`;
     if (!warned) return open.length ? `${each} already has the recommended answer, so you can start now or change ${change}.` : null;
     if (warned === issues.length) return warned === 1 ? "Check it first." : "Check them first.";
     const first = `Check the ${warned === 1 ? "note" : count(warned, "note")} with a warning sign first.`;
     if (!open.length) return first;
-    const rest = open.length < issues.length - warned ? `The ${open.length.toLocaleString()} with a choice` : `The other ${open.length === 1 ? "one" : open.length.toLocaleString()}`;
+    if (changed) return `${first} ${now}`;
+    const rest = open.length < issues.length - warned ? `The ${open.length === 1 ? "one" : open.length.toLocaleString()} with a choice` : `The other ${open.length === 1 ? "one" : open.length.toLocaleString()}`;
     return `${first} ${rest} already ${open.length === 1 ? "has" : "have"} the recommended answer.`;
   }
 
@@ -350,8 +364,12 @@ function Plan({ plan: { scanNo, issues, estimate }, sources, titleOf, answerTo, 
     try {
       return await approve(migration.id, { scanNo, resolutions });
     } catch (refused) {
-      if (refused instanceof ApiError && refused.code === "PLAN_CHANGED") onChanged();
-      throw refused;
+      if (!(refused instanceof ApiError)) throw refused;
+      if (refused.code === "PLAN_CHANGED") onChanged();
+      // The server names a refusal after the note. That of a new name belongs to its field, and goes with it.
+      const isRename = (id: string) => resolutions.some(({ issueId, action }) => issueId === id && action === "RenameFolder");
+      const fields = Object.entries(refused.fields).map(([id, texts]) => [isRename(id) ? newNameOf(id) : id, texts]);
+      throw new ApiError(refused.status, refused.message, { ...refused, fields: Object.fromEntries(fields) });
     }
   }
 
@@ -379,15 +397,14 @@ function Plan({ plan: { scanNo, issues, estimate }, sources, titleOf, answerTo, 
         </div>
         {issue.options.length ? (
           <SelectField
-            // The server names a refusal after the note. That of a new name belongs to the field below.
-            name={isRename ? "" : issue.id} label="What to do" aria-label={`What to do with ${about}`} value={answer.action}
+            name={issue.id} label="What to do" aria-label={`What to do with ${about}`} value={answer.action}
             options={issue.options.map((option) => [option, FIX[issue.issueType]?.[option] ?? ACTION[option]])}
             onChange={(e) => setAnswer(issue.id, { ...answer, action: e.target.value as RemediationAction })}
           />
         ) : null}
         {isRename ? (
           <Field
-            name={issue.id} label="New name" aria-label={`New name for ${about}`} dir="auto" autoComplete="off"
+            name={newNameOf(issue.id)} label="New name" aria-label={`New name for ${about}`} dir="auto" autoComplete="off"
             value={answer.newName} onChange={(e) => setAnswer(issue.id, { ...answer, newName: e.target.value })}
           />
         ) : null}
@@ -428,7 +445,7 @@ function Plan({ plan: { scanNo, issues, estimate }, sources, titleOf, answerTo, 
         </p>
       )}
       {/* It stays after its press, or the focus would go with it. */}
-      {open.length > 1 && (isRecommended || open.some((issue) => isChanged(issue, answerTo(issue)))) ? (
+      {open.length > 1 && (isRecommended || changed > 0) ? (
         <div className="flex flex-wrap items-center gap-3">
           <Button type="button" variant="outline" onClick={recommend}>Use the recommended choice for all</Button>
           <p role="status" className="text-sm text-fg-muted">{isRecommended ? "Every note has the recommended choice." : null}</p>

@@ -235,7 +235,11 @@ export function StepScope() {
         wayOut={(refused) => wayOut(refused, migration)}
       >
         <Choices
-          name="isBatch" label="Mailboxes" value={isBatch ? "many" : "one"} onChange={(value) => setIsBatch(value === "many")}
+          name="isBatch" label="Mailboxes" value={isBatch ? "many" : "one"}
+          onChange={(value) => {
+            setIsBatch(value === "many");
+            if (value === "one") forgetFile(); // its field goes, and with it what it shows
+          }}
           choices={[
             { value: "one", title: "One mailbox", text: "The two accounts that you connected." },
             { value: "many", title: "Many mailboxes", text: "A list of pairs, typed or from a CSV file." },
@@ -263,7 +267,7 @@ export function StepScope() {
               />
               <p role="status" className="text-sm not-empty:mt-4 [overflow-wrap:anywhere]">
                 {!file ? null : listed
-                  ? `${file.name} replaces the ${count(listed, "pair")} of the ${migration.isBatch && listed === migration.mailboxCount ? "saved " : ""}list when you press Read the file.`
+                  ? `${file.name} replaces the ${count(listed, "pair")} of the list when you press Read the file.`
                   : `The pairs of ${file.name} appear here when you press Read the file.`}
               </p>
             </div>

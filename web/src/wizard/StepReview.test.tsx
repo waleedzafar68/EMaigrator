@@ -72,6 +72,39 @@ describe("StepReview", () => {
     expect(page.sent()).toEqual([["POST /approve", { scanNo: 1, resolutions: two.map(({ id }) => ({ issueId: id, action: "SanitizeFolderName" })) }]]);
   });
 
+  it("says what is true after an answer was changed", async () => {
+    const ofAll = anIssue({ id: "all", issueType: "ScopeNotFound", path: ["Old"], options: [], recommendedAction: "None" });
+    const notes = [1, 2, 3].map((n) => anIssue({ id: `i${n}`, path: [`Folder ${n}`], options: ["SanitizeFolderName", "MergeFolder"] }));
+    const FIRST = "Check the note with a warning sign first.";
+    const cases: [PreflightIssue[], string[]][] = [
+      [notes, ["1 answer changed, the others are the recommended ones. You can start now.", "2 answers changed, the other is the recommended one. You can start now.", "3 answers changed. You can start now."]],
+      [[ofAll, ...notes], [`${FIRST} 1 answer changed, the others are the recommended ones.`]],
+      [[ofAll, notes[0]], [`${FIRST} 1 answer changed.`]],
+    ];
+    for (const [issues, texts] of cases) {
+      const page = await openStep("review", waiting, { "GET /preflight": () => json(200, aPlan({ issues })) });
+      const intro = await screen.findByText(/^\d notes? from the scan/);
+      for (const [i, text] of texts.entries()) {
+        await userEvent.selectOptions(screen.getAllByRole("combobox")[i], "MergeFolder");
+        expect(intro.textContent).toBe(`${issues.length} notes from the scan. ${text}`);
+      }
+      page.unmount();
+    }
+  });
+
+  it("keeps a name that was typed for the recommended choice", async () => {
+    const rename = anIssue({ id: "r", path: ["Only a name"], options: ["RenameFolder"], recommendedAction: "RenameFolder" });
+    const page = await openStep("review", waiting, {
+      "GET /preflight": () => json(200, aPlan({ issues: [rename, ...two] })), "POST /approve": (save) => save({ status: "Running" }),
+    });
+    await userEvent.type(await screen.findByLabelText(/^New name/), "Mine");
+    await userEvent.selectOptions(item("Rechnungen: 2024").getByRole("combobox"), "Rename");
+    await userEvent.click(screen.getByRole("button", { name: "Use the recommended choice for all" }));
+    expect(screen.getByLabelText(/^New name/)).toHaveValue("Mine");
+    await userEvent.click(start());
+    expect(page.sent()[0][1]).toMatchObject({ resolutions: [{ action: "RenameFolder", newName: "Mine" }, { action: "SanitizeFolderName" }, { action: "SanitizeFolderName" }] });
+  });
+
   it("names the notes that need a new name, and leaves the focus where it was when the scan ends", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const issues = ["Archive", "Offers", "Old", "Mail", "Notes"].map((name) => (
@@ -298,6 +331,9 @@ describe("StepReview", () => {
     await waitFor(() => expect(names[1]).toHaveFocus());
     expect(names[1]).toHaveAccessibleDescription("Two folders would get this name.");
     expect(screen.getAllByRole("combobox")[1]).toBeValid();
+    // Another answer has no name, so nothing is wrong with it.
+    await userEvent.selectOptions(screen.getAllByRole("combobox")[1], "SanitizeFolderName");
+    expect(screen.queryByText("Two folders would get this name.")).not.toBeInTheDocument();
   });
 
   it("scans again on demand, and drops the old choices", async () => {
@@ -310,6 +346,7 @@ describe("StepReview", () => {
     await screen.findByText("Rechnungen: 2024");
     const status = screen.getByText("The scan has ended. 2 notes.");
     await userEvent.selectOptions(screen.getAllByRole("combobox")[0], "Rename");
+    await userEvent.click(screen.getByRole("button", { name: "Use the recommended choice for all" }));
     let finish = () => {};
     scanned = new Promise((resolve) => { finish = resolve; });
     await userEvent.click(screen.getByRole("button", { name: "Scan again" }));
@@ -317,6 +354,7 @@ describe("StepReview", () => {
     await act(async () => finish());
     await waitFor(() => expect(page.asked("GET /preflight")).toBe(2));
     expect((await screen.findAllByRole("combobox"))[0]).toHaveDisplayValue(CLEAN);
+    expect(screen.queryByText("Every note has the recommended choice.")).not.toBeInTheDocument(); // that was the plan before
     expect(status).toHaveTextContent("The scan has ended. 2 notes.");
     // The button is gone while the scan runs, the focus is not.
     expect(screen.getByRole("heading", { name: "Review the plan" })).toHaveFocus();
@@ -402,6 +440,24 @@ const CREATE = "Check the address. When it is right, create the mailbox first, t
         if (text !== away.suggestion) expect(alert).not.toHaveTextContent(away.suggestion);
         page.unmount();
       }
+    }
+  });
+
+  it("names its own button where the advice of a run says to run or to test again", async () => {
+    // Words of the server's catalogue.
+    const cases = [
+      ["Rename folders with unusual characters, then run again.", "Rename folders with unusual characters, then press Scan again."],
+      ["Run again. If it fails again, report the problem with this code.", "Press Scan again. If it fails again, report the problem with this code."],
+      ["Check the address of the mailbox, then test again.", "Check the address of the mailbox, then press Scan again."],
+      ["Run it again to copy the new mail.", "Press Scan again to copy the new mail."],
+      ["If only some messages failed, run the migration again.", "If only some messages failed, press Scan again."],
+    ];
+    for (const [suggestion, text] of cases) {
+      const page = await openStep("review", { ...ready, error: { ...authFailed, code: "OTHER", suggestion } });
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(text);
+      expect(alert).not.toHaveTextContent(suggestion);
+      page.unmount();
     }
   });
 
@@ -494,7 +550,8 @@ const CREATE = "Check the address. When it is right, create the mailbox first, t
   it("closes the notes of each mailbox in a long plan, but not what needs an answer", async () => {
     const boxes = [1, 2, 3, 4].map((n) => aMailbox({ id: `m${n}`, source: `u${n}@old.com` }));
     const notes = boxes.flatMap(({ id }) => [1, 2].map((n) => anIssue({ id: `${id}-${n}`, mailboxId: id, path: [`${id}-${n}`] })));
-    let issues = notes.slice(0, 7);
+    // Only a note with a choice counts.
+    let issues = [...notes.slice(0, 7), anIssue({ id: "info", mailboxId: "m4", path: ["Large"], severity: "Info", options: [] })];
     const answers = { "GET /preflight": () => json(200, aPlan({ issues })), "GET /mailboxes": () => json(200, boxes) };
     const batch = { ...waiting, isBatch: true, mailboxCount: 4 };
     const short = await openStep("review", batch, answers);

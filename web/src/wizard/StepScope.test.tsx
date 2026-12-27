@@ -550,6 +550,7 @@ describe("StepScope", () => {
     expect(screen.getByRole("cell", { name: /^c@old\.com/ })).toHaveTextContent(/^c@old\.com$/);
     expect(screen.getByText("The mail server refused 1 mailbox. It stands first.")).toHaveClass("text-error");
     expect(passwordOf("b")).toHaveClass("border-destructive");
+    expect(screen.getByText("The mail server refused the sign-in. Type the right password.")).toHaveClass("text-error");
     expect(passwordOf("b")).not.toHaveAttribute("aria-invalid");
     expect(passwordOf("b")).not.toHaveFocus();
     expect(passwordOf("c")).not.toHaveClass("border-destructive");
@@ -584,7 +585,7 @@ describe("StepScope", () => {
     const file = screen.getByLabelText("CSV file");
     const hidden = () => [screen.getByLabelText("Source mailbox"), screen.getByLabelText("Destination mailbox"), passwordOf("a")!, screen.getByText("Add pair")];
     await userEvent.upload(file, csv());
-    const says = await screen.findByText("pairs.csv replaces the 2 pairs of the saved list when you press Read the file.");
+    const says = await screen.findByText("pairs.csv replaces the 2 pairs of the list when you press Read the file.");
     expect(says).toHaveAttribute("role", "status");
     for (const part of hidden()) expect(part).not.toBeVisible();
     expect(file).toHaveFocus();
@@ -596,13 +597,35 @@ describe("StepScope", () => {
     await userEvent.clear(screen.getByLabelText("Source mailbox"));
     await addPair("c");
     await userEvent.upload(file, csv());
-    expect(await screen.findByText("pairs.csv replaces the 3 pairs of the list when you press Read the file.")).toBeInTheDocument(); // one is not saved
+    expect(await screen.findByText("pairs.csv replaces the 3 pairs of the list when you press Read the file.")).toBeInTheDocument();
     page.unmount();
 
     await openStep("scope", ready);
     await many();
     await userEvent.upload(screen.getByLabelText("CSV file"), csv());
     expect(await screen.findByText("The pairs of pairs.csv appear here when you press Read the file.")).toBeInTheDocument();
+  });
+
+  it("forgets the file with its field, and what was said about the file before", async () => {
+    const list = [mailbox("a", { hasSecret: true }), mailbox("b", { hasSecret: true })];
+    await openStep("scope", { ...ready, isBatch: true, mailboxCount: 2 }, { "GET /mailboxes": () => json(200, list), "PUT /scope": (save) => save({}) });
+    await waitFor(() => expect(passwordOf("a")).toBeVisible());
+    await userEvent.upload(screen.getByLabelText("CSV file"), csv());
+    await screen.findByText(/^pairs\.csv replaces/);
+    await userEvent.click(screen.getByRole("radio", { name: /^One mailbox/ }));
+    await many();
+    expect(screen.queryByText(/pairs\.csv/)).not.toBeInTheDocument();
+    expect(passwordOf("a")).toBeVisible();
+    expect(next()).toBeEnabled();
+
+    await userEvent.upload(screen.getByLabelText("CSV file"), csv());
+    await waitFor(() => expect(read()).toBeEnabled());
+    await userEvent.click(read());
+    const notice = "The file has 2 pairs. Check them below, then go on.";
+    expect(await screen.findByText(notice)).toBeInTheDocument();
+    await userEvent.upload(screen.getByLabelText("CSV file"), csv("other.csv"));
+    await screen.findByText(/^other\.csv replaces/);
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
   });
 
   it("knows after a refusal that the password of step 3 was typed again in another window", async () => {

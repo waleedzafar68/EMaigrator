@@ -1,12 +1,12 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionView, Migration } from "../api/types";
+import type { ConnectionView, MailboxProgress, Migration } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { HELP } from "../lib/help";
 import { aMailbox, someResults } from "../test/fixtures";
-import { m365, openStep, ready, workmail } from "../test/wizard";
+import { authFailed, m365, openStep, ready, workmail } from "../test/wizard";
 
 const START = "2026-12-27T10:00:00Z";
 const ended: Partial<Migration> = { ...ready, status: "Partial", startedAt: START, finishedAt: "2026-12-27T10:12:34Z" };
@@ -382,12 +382,13 @@ describe("RunAgain", () => {
     await userEvent.type(passwordOf("b")!, "typed before");
     const file = new File(["x"], "pairs.csv", { type: "text/csv" });
     await userEvent.upload(screen.getByLabelText("CSV file"), file);
-    await waitFor(() => expect(passwordOf("b")).not.toBeInTheDocument());
+    await waitFor(() => expect(passwordOf("b")).not.toBeVisible());
     expect(button("Start")).toHaveAccessibleDescription(/ 2 of 2 fields are empty\. Next: Password for alice@example\.com\.$/);
-    // Without the file its fields are back, and empty.
+    // Without the file its fields are back, with what was typed.
     await userEvent.click(screen.getByLabelText("CSV file"));
-    expect(passwordOf("b")).toHaveValue("");
-    expect(button("Start")).toHaveAccessibleDescription(/ 4 of 4 fields are empty\. Next: Password for alice@example\.com\.$/);
+    expect(passwordOf("b")).toBeVisible();
+    expect(passwordOf("b")).toHaveValue("typed before");
+    expect(button("Start")).toHaveAccessibleDescription(/ 3 of 4 fields are empty\. Next: Password for alice@example\.com\.$/);
     await userEvent.upload(screen.getByLabelText("CSV file"), file);
     await userEvent.type(field(SOURCE)!, "pw-alice");
     await userEvent.type(field(DEST)!, "cs-1");
@@ -421,15 +422,126 @@ describe("RunAgain", () => {
     expect(sent()[3]).toEqual(sent()[0]);
   });
 
-  it("asks for all passwords when only those of the pairs are gone", async () => {
+  it("asks for the passwords of the pairs when only they are gone", async () => {
     const { sent } = await openEnded({ ...batch, connections: { from: workmail, to: m365 } }, {
       ...taken, "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first."),
     });
     await press("Run again");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
-    expect(field(SOURCE)).toBeInTheDocument();
+    expect(field(SOURCE)).not.toBeInTheDocument();
     expect(field(DEST)).not.toBeInTheDocument();
     expect(sent()).toHaveLength(1);
+  });
+
+  /** The passwords of `b` and `c` that the server has, and why the last run could not use one. */
+  const stored = (b: Partial<MailboxProgress>, c: Partial<MailboxProgress>, alice: Partial<MailboxProgress> = {}): Answers => ({
+    ...taken,
+    "GET /mailboxes": () => json(200, [alice, b, c].map((more, i) => {
+      const user = ["alice", "b", "c"][i];
+      return aMailbox({ id: `m${i}`, source: `${user}@example.com`, dest: `${user}@example.org`, status: "Completed", hasSecret: i > 0, ...more });
+    })),
+  });
+  const fields = () => document.querySelectorAll("main input[type=password]").length;
+  const refused = { status: "Failed" as const, error: authFailed };
+
+  it("asks in a batch only for what is gone, and names only that", async () => {
+    // The call for the client secret was broken off.
+    let page = await openEnded({ ...batch, connections: { from: workmail, to } }, stored({}, {}));
+    await press("Run again");
+    await waitFor(() => expect(field(DEST)).toHaveFocus());
+    expect(fields()).toBe(1);
+    expect(screen.getByText("The client secret can no longer be used. Enter it again to start.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("CSV file")).not.toBeInTheDocument();
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(page.step()).toBe("run"));
+    expect(page.sent()).toEqual([["PUT /connection/to", bodyOf(to, "cs-1")], ["POST /rerun", undefined]]);
+    page.unmount();
+
+    page = await openEnded({ ...batch, connections: { from: workmail, to } }, stored(gone, {}));
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    expect(fields()).toBe(2);
+    expect(screen.getByText(/can no longer be used/).textContent).toBe(
+      "Run again opens all 3 mailboxes. Mail that is already there is not copied twice. You can use the CSV file of step 5 again. "
+      + "The password of 1 mailbox and the client secret can no longer be used. The mailbox passwords are those of the old mailboxes.",
+    );
+    await userEvent.type(passwordOf("b")!, "pw-b");
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(page.step()).toBe("run"));
+    expect(page.sent()).toEqual([["PUT /scope", { ...scope, pairs: [pair("b")] }], ["PUT /connection/to", bodyOf(to, "cs-1")], ["POST /rerun", undefined]]);
+  });
+
+  it("shows a stored secret that was refused, with the reason, and can start without a new one", async () => {
+    const REASON = "The mail server refused the sign-in. Enter the right password, or leave this empty to use the stored one again.";
+    for (const typed of ["", "pw-new"]) {
+      const { sent, step, unmount } = await openEnded({ ...ended, status: "Failed" }, { "GET /mailboxes": () => json(200, [aMailbox(refused)]) });
+      await press("Run again");
+      expect(sent()).toEqual([]);
+      expect(fields()).toBe(1);
+      expect(field(SOURCE)).toHaveAccessibleDescription(REASON);
+      expect(screen.getByText(REASON)).toHaveClass("text-error");
+      expect(screen.queryByText(/can no longer be used/)).not.toBeInTheDocument();
+      expect(button("Start")).not.toHaveAttribute("aria-disabled", "true");
+      if (typed) await userEvent.type(field(SOURCE)!, typed);
+      await press("Start");
+      await waitFor(() => expect(step()).toBe("run"));
+      expect(sent()).toEqual([...(typed ? [["PUT /connection/from", bodyOf(workmail, typed)]] : []), ["POST /rerun", undefined]]);
+      unmount();
+    }
+    // That of one mailbox of a batch is not that of the connection.
+    const { sent, step } = await openEnded({ ...batch, status: "Partial", connections: { from: workmail, to } }, stored({}, refused));
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("c")).toHaveAccessibleDescription(REASON));
+    expect(fields()).toBe(2);
+    expect(passwordOf("c")).not.toBeRequired();
+    expect(button("Start")).toHaveAccessibleDescription(`Run again Still empty: ${DEST}.`);
+    await userEvent.type(field(DEST)!, "cs-1");
+    await userEvent.type(passwordOf("c")!, "pw-c");
+    await press("Start");
+    await waitFor(() => expect(step()).toBe("run"));
+    expect(sent().map(([call]) => call)).toEqual(["PUT /scope", "PUT /connection/to", "POST /rerun"]);
+    expect(sent()[0][1]).toEqual({ ...scope, pairs: [pair("c")] });
+  });
+
+  it("opens the fields of a batch when every secret is stored and some were refused, and sends only what was typed", async () => {
+    const all = { ...batch, status: "Partial" as const, connections: { from: workmail, to: m365 } };
+    for (const [alice, count] of [[{}, 1], [refused, 2]] as const) {
+      const { sent, step, unmount } = await openEnded(all, stored({}, refused, alice));
+      await press("Run again");
+      await waitFor(() => expect(passwordOf("c")).toBeInTheDocument());
+      expect(fields()).toBe(count);
+      expect(screen.queryByText(/can no longer be used/)).not.toBeInTheDocument();
+      expect(sent()).toEqual([]);
+      await press("Start");
+      await waitFor(() => expect(step()).toBe("run"));
+      expect(sent()).toEqual([["POST /rerun", undefined]]);
+      unmount();
+    }
+  });
+
+  it("says at the field of a secret that is gone why it was refused before", async () => {
+    const secret = { ...authFailed, code: "GRAPH_SIGN_IN_REFUSED", diagnosis: "Microsoft 365 refused the sign-in of the app." };
+    const page = await openEnded({ ...deleted, status: "Failed" }, { "GET /mailboxes": () => json(200, [aMailbox({ status: "Failed", error: secret })]) });
+    await press("Run again");
+    expect(field(DEST)).toHaveAccessibleDescription("Microsoft 365 refused the sign-in of the app. Enter the right client secret.");
+    expect(field(SOURCE)).toHaveAccessibleDescription("For the old mailbox");
+    page.unmount();
+    // Nobody can know which of the two it was.
+    await openEnded({ ...ended, status: "Failed", connections: { from: workmail, to: { ...workmail, settings: { accountEmail: "new@example.org" } } } }, {
+      "GET /mailboxes": () => json(200, [aMailbox(refused)]),
+    });
+    await press("Run again");
+    expect(fields()).toBe(2);
+    for (const box of [field(SOURCE), field("Password for new@example.org")]) expect(box).toHaveAccessibleDescription(/^One of the two sign-ins was refused\. /);
+  });
+
+  it("speaks of the mailbox when the list has only one", async () => {
+    await openEnded({ ...batch, mailboxCount: 1 }, { "GET /mailboxes": () => json(200, [aMailbox({ source: "b@example.com" })]) });
+    await press("Run again");
+    await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
+    expect(screen.getByText(/^Run again opens the mailbox, so it needs every password again\./)).toBeInTheDocument();
   });
 
   it("saves no pair when the batch has only the mailbox of the connection", async () => {
@@ -497,7 +609,7 @@ describe("RunAgain", () => {
     await press("Start");
     expect(await screen.findByRole("alert")).toHaveTextContent("A password is still missing. Each mailbox of this migration needs one.");
     await userEvent.upload(screen.getByLabelText("CSV file"), new File(["x"], "pairs.csv", { type: "text/csv" }));
-    await waitFor(() => expect(passwordOf("b")).not.toBeInTheDocument());
+    await waitFor(() => expect(passwordOf("b")).not.toBeVisible());
     await press("Start");
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(
       "The CSV file has no password for at least one mailbox. Add a row for each mailbox of this migration, then choose the file again.",

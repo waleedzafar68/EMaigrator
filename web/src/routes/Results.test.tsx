@@ -1349,8 +1349,6 @@ describe("Results", () => {
     expect(points()).toEqual(["The mail server refused the sign-in."]);
     cleanup();
     const ways: [Partial<Migration>, MailboxProgress[]][] = [
-      [{ ...failed, connections: ready.connections }, boxes], // it has the password
-      [{ ...failed, connections: { from: noSecret.from, to: ready.connections!.from! } }, boxes], // nobody knows which of the two
       [failed, [{ ...boxes[0], error: refused }]],
       [{ ...failed, connections: { ...noSecret, from: { ...noSecret.from, auth: "WorkMailImpersonation" } } }, boxes], // it has none
       [{ ...failed, dataDeletedAt: "2027-03-27T12:00:00Z" }, boxes],
@@ -1363,55 +1361,49 @@ describe("Results", () => {
   });
 
   it("says how to change a sign-in that was refused, for each kind of mail server", async () => {
-    const stored = (secret: string) => `Run again uses the stored ${secret}. To change it or anything else of the connection, start a new migration.`;
-    const PASSWORDS = "Run again uses the stored passwords. To change them or anything else of the connection, start a new migration.";
+    const PASSWORD = "You can enter a new password with Run again. To change the username or the region, start a new migration.";
+    const again = (secret: string) => `You can enter the ${secret} again with Run again. To change anything else of the connection, start a new migration.`;
     const { from, to } = ready.connections!;
     const gmail = { ...to!, provider: "gmail" as const, auth: "GmailServiceAccountDwd" as const };
     const error = (code: string) => anExplained({ code, detail: code, diagnosis: "Refused.", suggestion: "Check it.", helpUrl });
-    const ways: [string, string | null, NonNullable<Migration["connections"]["to"]>][] = [
-      ["IMAP_AUTH_FAILED", null, to!],
-      ["GRAPH_SIGN_IN_REFUSED", "client secret", to!],
-      ["GMAIL_ADDRESS_OR_KEY_REFUSED", "service account key", gmail],
+    const ways: [string, string, NonNullable<Migration["connections"]["to"]>][] = [
+      ["IMAP_AUTH_FAILED", PASSWORD, to!],
+      ["GRAPH_SIGN_IN_REFUSED", again("client secret"), to!],
+      ["GMAIL_ADDRESS_OR_KEY_REFUSED", again("service account key"), gmail],
     ];
-    for (const [code, secret, dest] of ways) {
-      const failed = { status: "Failed" as const, connections: { from, to: dest } };
+    for (const [code, text, dest] of ways) {
       const boxes = [{ ...done, status: "Failed" as const, error: error(code) }];
-      await openResults({ job: failed, boxes, results: { matched: null, folders: [] } });
-      expect(says(stored(secret ?? "password")), code).toBe(true);
-      const card = section("What went wrong");
-      expect(within(card).getByRole("link", { name: "start a new migration" })).toHaveAttribute("href", "/migrations/new");
-      expect(card.textContent.indexOf("Run again uses")).toBeLessThan(card.textContent.indexOf("Read the guide"));
-      expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(false);
-      expect(page()).not.toContain("Recommended now.");
-      cleanup();
-      if (!secret) continue;
-      await openResults({ job: { ...failed, connections: { from, to: { ...dest, hasSecret: false } } }, boxes, results: { matched: null, folders: [] } });
-      expect(says(`You can enter the ${secret} again with Run again. To change anything else of the connection, start a new migration.`), code).toBe(true);
-      expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
-      cleanup();
+      for (const hasSecret of [true, false]) { // Run again has a field for it in both cases
+        await openResults({ job: { status: "Failed", connections: { from: { ...from!, hasSecret }, to: { ...dest, hasSecret } } }, boxes, results: { matched: null, folders: [] } });
+        expect(says(text), code).toBe(true);
+        const card = section("What went wrong");
+        expect(within(card).getByRole("link", { name: "start a new migration" })).toHaveAttribute("href", "/migrations/new");
+        expect(card.textContent.indexOf("You can enter")).toBeLessThan(card.textContent.indexOf("Read the guide"));
+        expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
+        cleanup();
+      }
     }
     // The run helps the other mailbox.
     const mixed = [{ ...done, status: "Failed" as const, error: error("IMAP_AUTH_FAILED") }, { ...other, status: "Partial" as const, error: refused }];
     await openResults({ job: { ...batch, status: "Partial" }, boxes: mixed, results: { matched: null } });
-    expect(says(stored("password"))).toBe(true);
+    expect(says(PASSWORD)).toBe(true);
     expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
     cleanup();
-    // Each mailbox has a password of its own, and here nobody knows which side was refused.
     const both = [mixed[0], { ...other, status: "Failed" as const, error: mixed[0].error }];
     await openResults({ job: { ...batch, status: "Failed" }, boxes: both, results: { matched: null, folders: [] } });
-    expect(says(PASSWORDS)).toBe(true);
+    expect(says(PASSWORD)).toBe(true);
     cleanup();
     // But they share the app of Microsoft 365.
     const app = both.map((box) => ({ ...box, error: error("GRAPH_SIGN_IN_REFUSED") }));
     await openResults({ job: { ...batch, status: "Failed" }, boxes: app, results: { matched: null, folders: [] } });
-    expect(says(stored("client secret"))).toBe(true);
+    expect(says(again("client secret"))).toBe(true);
     cleanup();
     await openResults({ job: { status: "Failed", connections: { from, to: from } }, boxes: [mixed[0]], results: { matched: null, folders: [] } });
-    expect(says(PASSWORDS)).toBe(true);
+    expect(says(PASSWORD)).toBe(true);
     cleanup();
-    // The secret of the other side was refused, and this one is asked for.
+    // Stored, while the one of the other side is gone.
     await openResults({ job: { status: "Failed", connections: noSecret }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }], results: { matched: null, folders: [] } });
-    expect(says(stored("client secret"))).toBe(true);
+    expect(says(again("client secret"))).toBe(true);
     cleanup();
     await openResults({
       job: { status: "Failed", dataDeletedAt: "2027-03-27T12:00:00Z" }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }, other], results: { matched: null, folders: [] },
@@ -1420,7 +1412,7 @@ describe("Results", () => {
     cleanup();
     // In a batch the fields of Run again are for all mailboxes.
     await openResults({ job: { ...batch, status: "Failed", connections: noSecret }, boxes: both, results: { matched: null, folders: [] } });
-    expect(says("You can enter a new password with Run again. To change the username or the region, start a new migration.")).toBe(true);
+    expect(says(PASSWORD)).toBe(true);
   });
 
   it("names the mailboxes whose copies are missing", async () => {

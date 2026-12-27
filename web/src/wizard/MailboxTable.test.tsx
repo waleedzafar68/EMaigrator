@@ -111,6 +111,16 @@ describe("MailboxTable", () => {
     expect(within(table).getAllByText(`${authFailed.diagnosis} ${authFailed.suggestion}`)).toHaveLength(2);
   });
 
+  it("counts only the failed mailboxes for the line above, and leaves the advice at the others", () => {
+    const bad = { status: "Failed" as const, error: authFailed };
+    const short = { ...authFailed, code: "SOURCE_CHANGED", diagnosis: "New mail arrived.", suggestion: "Run it again." };
+    render(<MailboxTable job={job} mailboxes={users(3, { 1: bad, 2: bad, 3: { status: "Partial", error: short } })} />);
+    expect(screen.getByText(`All failed mailboxes: ${authFailed.suggestion}`)).toBeInTheDocument();
+    const partial = within(screen.getByRole("row", { name: /user3@old\.com/ }));
+    expect(partial.getByText("New mail arrived. Run it again.")).toBeInTheDocument();
+    expect(partial.getByRole("link", { name: /^Read the guide/ })).toBeInTheDocument();
+  });
+
   it("leaves what to do to the box at the top when the whole run has failed for one reason", () => {
     const bad = { status: "Failed" as const, error: authFailed };
     render(<MailboxTable job={{ ...job, status: "Failed" }} mailboxes={users(2, { 1: bad, 2: bad })} />);
