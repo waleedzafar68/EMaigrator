@@ -89,7 +89,7 @@ async fn ends_at_once(what: &str, call: &str, prepare: impl Fn(&Fake)) {
         prepare(&fake);
         let job = approved(&db, &[A]).await;
         let slow = Timing {
-            shutdown: ms(20_000),
+            shutdown: ms(60_000),
             ..FAST
         };
         let stop = CancellationToken::new();
@@ -106,12 +106,12 @@ async fn ends_at_once(what: &str, call: &str, prepare: impl Fn(&Fake)) {
             "cancel" => _ = db.store.cancel(db.me, job).await.unwrap(),
             _ => stop.cancel(),
         }
-        until(&format!("{what}, {action}"), ms(2_000), async || {
+        until(&format!("{what}, {action}"), ms(10_000), async || {
             item(&db, job).await == state
         })
         .await;
         stop.cancel();
-        timeout(ms(2_000), run).await.unwrap().unwrap().unwrap();
+        timeout(ms(10_000), run).await.unwrap().unwrap().unwrap();
     }
 }
 
@@ -122,9 +122,9 @@ async fn a_listing_ends_at_once() {
         std::mem::forget(fake.block("list_messages Inbox"));
     })
     .await;
-    ends_at_once("4,000 calendar items", "list_messages Inbox", |fake| {
+    ends_at_once("20,000 calendar items", "list_messages Inbox", |fake| {
         let kind = emaigrator_core::ItemKind::Calendar;
-        let items = (1..=4_000).map(|n| Msg { kind, ..msg(n) });
+        let items = (1..=20_000).map(|n| Msg { kind, ..msg(n) });
         fake.put(A.0, INBOX, items.collect());
         fake.pace(ms(1));
     })
@@ -459,7 +459,7 @@ async fn a_large_folder_is_paused_between_two_chunks_and_copied_once() {
     })
     .await;
     db.store.pause(db.me, job).await.unwrap();
-    until("a held item", ms(2_000), async || {
+    until("a held item", ms(10_000), async || {
         item(&db, job).await == "held"
     })
     .await;

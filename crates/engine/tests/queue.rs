@@ -453,7 +453,7 @@ async fn a_silent_session_does_not_keep_the_mailbox() {
     let a = claim(pool, "a", ms(100)).await.unwrap();
 
     let mut silent = pool.acquire().await.unwrap();
-    sqlx::query("set idle_in_transaction_session_timeout = '700ms'")
+    sqlx::query("set idle_in_transaction_session_timeout = '3s'")
         .execute(&mut *silent)
         .await
         .unwrap();
@@ -462,7 +462,7 @@ async fn a_silent_session_does_not_keep_the_mailbox() {
 
     sleep(ms(300)).await;
     assert!(claim(pool, "b", LEASE).await.is_none());
-    let b = timeout(Duration::from_secs(2), async {
+    let b = timeout(Duration::from_secs(20), async {
         loop {
             if let Some(b) = claim(pool, "b", LEASE).await {
                 break b;

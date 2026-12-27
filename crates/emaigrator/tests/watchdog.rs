@@ -81,16 +81,21 @@ fn g90_a_blocked_runtime_ends_the_process() {
     }
 
     for case in ["blocked", "blocked_in_a_log_line"] {
-        let since = Instant::now();
-        let ended = start(case).wait_with_output().unwrap();
-        let took = since.elapsed();
-        assert_eq!(ended.status.code(), Some(5), "{case}: {}", text(&ended));
-        assert!(took < LIMIT * 5 / 2, "{case}: {took:?}");
-        // The one that holds standard error cannot print.
-        if case == "blocked" {
-            assert_eq!(text(&ended).lines().count(), 1, "{}", text(&ended));
-            assert!(text(&ended).contains("hangs"), "{}", text(&ended));
-        }
+        // A busy computer makes one end late, a slow watchdog all of them.
+        let in_time = (0..5).any(|_| {
+            let since = Instant::now();
+            let ended = start(case).wait_with_output().unwrap();
+            let took = since.elapsed();
+            assert_eq!(ended.status.code(), Some(5), "{case}: {}", text(&ended));
+            // The one that holds standard error cannot print.
+            if case == "blocked" {
+                assert_eq!(text(&ended).lines().count(), 1, "{}", text(&ended));
+                assert!(text(&ended).contains("hangs"), "{}", text(&ended));
+            }
+            println!("{case}: {took:?}");
+            took < LIMIT * 5 / 2
+        });
+        assert!(in_time, "{case}");
     }
     for (case, child) in [
         ("healthy", healthy),

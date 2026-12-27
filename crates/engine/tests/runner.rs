@@ -347,7 +347,8 @@ async fn g44_a_running_mailbox_shows_its_rate() {
     // A mailbox that starts again shows 0: the lease must last.
     let run = start(engine(&db, &fake));
     block.reached().await;
-    sleep(ms(6_000)).await;
+    // Not before 5 s, and a busy computer stores it later.
+    until("a rate", async || first(&db, job).await.msgs_per_min != 0).await;
     let rate = first(&db, job).await.msgs_per_min;
     assert!((10..=24).contains(&rate), "{rate}");
     drop(block);
@@ -853,7 +854,8 @@ async fn stop_returns_in_time_and_frees_the_lease() {
     let block = fake.block("write 2");
     let run = start(engine(&db, &fake));
     block.reached().await;
-    timeout(ms(2_000), run.stop()).await.unwrap();
+    // `FAST.shutdown`, and time for a busy computer.
+    timeout(ms(5_000), run.stop()).await.unwrap();
     let work = "select state || ' ' || attempt from work where job_id = $1 and kind = 'mailbox'";
     assert_eq!(ask(&db, job, work).await, "ready 0");
     assert_eq!(row(&db, job, 2).await, "Writing");

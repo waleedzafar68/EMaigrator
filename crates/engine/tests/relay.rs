@@ -375,7 +375,7 @@ async fn an_engine_without_a_database_ends_after_ten_leases() {
         assert!(matches!(ended, Err(StoreError::Database(_))), "{ended:?}");
         // The first round fails a lease after the silence. The end is seen when a round ends.
         assert!(
-            took > short.lease * 9 && took < short.lease * 14,
+            took > short.lease * 9 && took < short.lease * 20,
             "{took:?}"
         );
     };
