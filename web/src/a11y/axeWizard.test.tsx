@@ -39,27 +39,23 @@ describe("axe a11y: every wizard step, with and without errors", () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  it("the other faces of the steps", async () => {
+  const failed = { ...workmail, testOk: false, testError: authFailed };
+  it.each<[string, Partial<Migration>, string]>([
+    ["connect/from", { ...ready, connections: { from: failed, to: m365 } }, "Test connection"],
+    ["connect/from", { from: "gmail", to: "graph" }, "Test connection"],
+    ["scope", { ...ready, isBatch: true }, "Remove a@old.com"],
+    ["scope", { ...ready, status: "Running" }, "Continue"],
+    ["review", { ...ready, status: "AwaitingApproval" }, "Start migration"],
+    ["review", { ...ready, error: authFailed }, "Scan again"],
+    ["review", { ...ready, status: "PreFlight" }, "Discard this migration"],
+    ["run", { ...ready, status: "Running" }, "Pause"],
+  ])("the other faces of the steps: %s %#", async (step, job, button) => {
     fakeEventSource();
-    const failed = { ...workmail, testOk: false, testError: authFailed };
-    const pages: [string, Partial<Migration>, string][] = [
-      ["connect/from", { ...ready, connections: { from: failed, to: m365 } }, "Test connection"],
-      ["connect/from", { from: "gmail", to: "graph" }, "Test connection"],
-      ["scope", { ...ready, isBatch: true }, "Remove a@old.com"],
-      ["scope", { ...ready, status: "Running" }, "Continue"],
-      ["review", { ...ready, status: "AwaitingApproval" }, "Start migration"],
-      ["review", { ...ready, error: authFailed }, "Scan again"],
-      ["review", { ...ready, status: "PreFlight" }, "Discard this migration"],
-      ["run", { ...ready, status: "Running" }, "Pause"],
-    ];
-    for (const [step, job, button] of pages) {
-      const { container, unmount } = await openStep(step, job, {
-        "GET /mailboxes": () => json(200, [aMailbox()]),
-        "GET /preflight": () => json(200, aPlan({ issues })),
-      });
-      await screen.findByRole("button", { name: button });
-      expect(await axe(container), `${step} ${button}`).toHaveNoViolations();
-      unmount();
-    }
+    const { container } = await openStep(step, job, {
+      "GET /mailboxes": () => json(200, [aMailbox()]),
+      "GET /preflight": () => json(200, aPlan({ issues })),
+    });
+    await screen.findByRole("button", { name: button });
+    expect(await axe(container)).toHaveNoViolations();
   });
 });
