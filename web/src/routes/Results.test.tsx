@@ -746,9 +746,11 @@ describe("Results", () => {
     await openResults({ job: batch, boxes: [done, more[0]] });
     expect(tick()).not.toBeNull();
     expect(says(`${ONE} Keep this mailbox for now. ${OTHER}`)).toBe(true);
-    const bold = screen.getByText("Nothing was copied from b@old.com.");
-    expect(bold.tagName).toBe("STRONG");
-    expect(bold.closest("div")!.querySelector("svg.lucide-triangle-alert")).not.toBeNull();
+    const isMarked = () => {
+      const bold = screen.getByText("Nothing was copied from b@old.com.");
+      return bold.tagName === "STRONG" && bold.closest("div")!.querySelector("svg.lucide-triangle-alert") !== null;
+    };
+    expect(isMarked()).toBe(true);
     cleanup();
     await openResults({ job: { ...batch, mailboxCount: 6 }, boxes: [done, ...more] });
     expect(says(`Nothing was copied from 5 mailboxes: ${all}. This migration covers none of their folders. Keep these mailboxes for now. To copy their mail, choose other folders in a new migration.`)).toBe(true);
@@ -772,6 +774,7 @@ describe("Results", () => {
     const results = { matched: null, folders: [], checkedAt: null };
     await openResults({ job: deleted, boxes: [done, gone[0]], results });
     expect(says("Nothing was copied from b@old.com. This page can no longer tell why. Keep this mailbox for now.")).toBe(true);
+    expect(isMarked()).toBe(true);
     cleanup();
     await openResults({ job: { ...deleted, mailboxCount: 6 }, boxes: [done, ...gone], results });
     expect(says(`Nothing was copied from 5 mailboxes: ${all}. This page can no longer tell why. Keep these mailboxes for now.`)).toBe(true);
@@ -1043,6 +1046,19 @@ describe("Results", () => {
       await openResults({ results: { matched } });
       expect(steps()).toBeNull();
       expect(page()).not.toContain("Before you delete");
+      cleanup();
+    }
+  });
+
+  it("counts a last day only when it was over at the end of the run", async () => {
+    const checkedAt = ended.finishedAt!;
+    const ways: [string, boolean][] = [["2027-01-01T00:00:00Z", false], [ended.finishedAt!, true], ["2026-07-01T00:00:00Z", true]];
+    for (const [before, isOver] of ways) {
+      await openResults({ job: { before }, results: { checkedAt } });
+      expect(steps(), before).toEqual(isOver ? [REST, SAVE, PROOF] : [REST, AGAIN, SAVE, PROOF]);
+      expect(screen.getByText(/Mail that reached the old mailbox later/).matches(".hidden"), before).toBe(!isOver);
+      expect(page().includes("There is nothing more to copy now."), before).toBe(isOver);
+      expect(page().includes("on is outside this migration."), before).toBe(isOver);
       cleanup();
     }
   });
