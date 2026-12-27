@@ -3,8 +3,8 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
-    sync::{Arc, PoisonError},
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -57,12 +57,12 @@ const WAITS: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_mins(2),
 ];
-/// Without a good answer for this long, a listing ends.
+/// Without a good answer for this long, or for three waits that the server names, a listing ends.
 const AWAY: Duration = Duration::from_mins(15);
 /// A longer wait is worth a line in the log.
 const LONG: Duration = Duration::from_mins(1);
-/// So many messages in a row that Google cannot give are no fault of the messages.
-const IN_A_ROW: u32 = 5;
+/// After so many messages in a row that Google cannot give, another one shows whose fault it is.
+const IN_A_ROW: usize = 5;
 /// Ten million messages. No list goes on for ever.
 const PAGES: usize = 20_000;
 
@@ -231,6 +231,10 @@ pub(crate) struct GmailSource {
     /// Id and name, `None` for a label of Google. Empty before the first request.
     names: std::sync::Mutex<HashMap<String, Option<String>>>,
     placement: Mutex<Option<Arc<Placement>>>,
+    /// The last message that a listing of this session read well, from any folder.
+    given: std::sync::Mutex<Option<String>>,
+    /// Since when Google refuses every request as too many, and whether the log says so.
+    throttled: std::sync::Mutex<Option<(Instant, bool)>>,
 }
 
 impl GmailSource {
@@ -247,6 +251,8 @@ impl GmailSource {
             client,
             names: std::sync::Mutex::default(),
             placement: Mutex::default(),
+            given: std::sync::Mutex::default(),
+            throttled: std::sync::Mutex::default(),
         })
     }
 
@@ -266,15 +272,17 @@ impl GmailSource {
         self.json(Call::Profile, "/profile").await
     }
 
-    /// Asks again inside a listing. Ends when Google answers the smallest question but not this
-    /// one, or when nobody answers for [`AWAY`].
+    /// Asks again inside a listing. Ends with `Transient` when Google answers the smallest question
+    /// but not this one, and with `Unavailable` when nobody answers for [`AWAY`].
     async fn patient<T, F>(&self, ask: impl Fn() -> F) -> Result<T, MailError>
     where
         F: Future<Output = Result<T, MailError>>,
     {
         let (mut waits, mut failing) = (WAITS.into_iter(), None);
         loop {
-            let error = match ask().await {
+            let answer = ask().await;
+            self.note_throttle(answer.as_ref().err());
+            let error = match answer {
                 Ok(answer) => return Ok(answer),
                 Err(error) => error,
             };
@@ -295,13 +303,42 @@ impl GmailSource {
                 None if error.class != ErrorClass::Unavailable && self.profile().await.is_ok() => {
                     return Err(error);
                 }
-                None if since.elapsed() >= AWAY => return Err(error),
+                // The runner would wait as long again for a `Transient`, three times.
+                None if since.elapsed() >= AWAY => {
+                    let class = ErrorClass::Unavailable;
+                    return Err(MailError { class, ..error });
+                }
                 None => WAITS[2],
             };
             let wait = wait.max(least);
             note_long(&error, wait);
             sleep(wait).await;
         }
+    }
+
+    fn given(&self) -> MutexGuard<'_, Option<String>> {
+        self.given.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One line for each throttle that lasts, also when many requests wait for it.
+    fn note_throttle(&self, error: Option<&MailError>) {
+        let mut throttled = self
+            .throttled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((error, ErrorClass::Throttled { retry_after })) = error.map(|e| (e, e.class))
+        else {
+            *throttled = None;
+            return;
+        };
+        let (since, is_noted) = throttled.get_or_insert_with(|| (Instant::now(), false));
+        // A long wait with a name has its line already.
+        let is_named = retry_after.is_some_and(|wait| wait > LONG);
+        let lasts = since.elapsed();
+        if lasts > LONG && !*is_noted && !is_named {
+            tracing::warn!(code = %error.code, seconds = lasts.as_secs(), "a throttle goes on");
+        }
+        *is_noted |= is_named || lasts > LONG;
     }
 
     async fn json<T: DeserializeOwned>(&self, call: Call, path: &str) -> Result<T, MailError> {
@@ -633,8 +670,10 @@ struct Listing<'a> {
     next: usize,
     /// Messages that were deleted since the ids were read.
     gone: usize,
-    /// How many of the last messages Google had a fault with, one after the other.
-    failed: u32,
+    /// The last messages, one after the other, that Google had a fault with. Nobody hears of them
+    /// before it is clear that the fault is theirs: a row `Failed` would stay.
+    failed: Vec<(usize, ListItem)>,
+    ready: VecDeque<ListItem>,
 }
 
 impl<'a> Listing<'a> {
@@ -652,21 +691,27 @@ impl<'a> Listing<'a> {
             query,
             next: 0,
             gone: 0,
-            failed: 0,
+            failed: Vec::new(),
+            ready: VecDeque::new(),
         })
     }
 
     async fn next(&mut self) -> Result<Option<ListItem>, MailError> {
         let placement = Arc::clone(&self.placement);
-        while let Some((id, rank)) = placement
-            .ids
-            .get(self.next)
-            .zip(placement.ranks.get(self.next))
-        {
+        loop {
+            if let Some(item) = self.ready.pop_front() {
+                return Ok(Some(item));
+            }
             let at = self.next;
+            let Some((id, rank)) = placement.ids.get(at).zip(placement.ranks.get(at)) else {
+                if self.failed.is_empty() {
+                    break;
+                }
+                self.release();
+                continue;
+            };
             self.next += 1;
-            let inside = self.inside.as_ref().is_none_or(|all| all.contains(&at));
-            if !inside || !self.ranks.contains(rank) {
+            if !self.holds(at) {
                 continue;
             }
             if placement.is_chat(*rank) {
@@ -674,40 +719,100 @@ impl<'a> Listing<'a> {
             }
             let error = match self.source.message(id, self.query).await {
                 Ok(found) => {
-                    self.failed = 0;
-                    if let Some(meta) = found {
-                        return Ok(Some(ListItem::Message(Box::new(meta))));
-                    }
+                    let given = Some(id.to_string());
+                    *self.source.given() = given;
+                    self.release();
+                    let found = found.map(|meta| ListItem::Message(Box::new(meta)));
+                    self.ready.extend(found);
                     continue;
                 }
                 Err(error) => error,
             };
-            // A message that Google cannot give must not hold back all the others. When Google
-            // still answers the smallest question, the fault is in the message.
+            let unreadable = |error| ListItem::Unreadable {
+                at: SourceRef(id.to_string()),
+                error,
+            };
+            // A message that Google cannot give must not hold back all the others.
             match error.class {
                 ErrorClass::Gone => {
                     self.gone += 1;
-                    continue;
+                    self.release();
                 }
                 // Never the end of the folder: the runner would leave out all its mail.
                 ErrorClass::Rejected => {
-                    self.source.patient(|| self.source.profile()).await?;
+                    let profile = self.source.patient(|| self.source.profile()).await;
+                    if let Err(away) = profile
+                        && !matches!(away.class, ErrorClass::Transient { .. })
+                    {
+                        return Err(away);
+                    }
+                    self.release();
+                    self.ready.push_back(unreadable(error));
                 }
-                ErrorClass::Transient { .. } if self.source.profile().await.is_ok() => {
-                    self.failed += 1;
-                    if self.failed == IN_A_ROW {
-                        return Err(error);
+                // Google still answers the smallest question.
+                ErrorClass::Transient { .. } => {
+                    self.failed.push((at, unreadable(error)));
+                    if self.failed.len() == IN_A_ROW {
+                        self.ask_for_another().await?;
+                        self.release();
                     }
                 }
                 _ => return Err(error),
             }
-            let at = SourceRef(id.to_string());
-            return Ok(Some(ListItem::Unreadable { at, error }));
         }
         if self.gone > 0 {
             tracing::info!(gone = self.gone, "messages were deleted during the listing");
         }
         Ok(None)
+    }
+
+    /// Whether this message is in the folder and in the window.
+    fn holds(&self, at: usize) -> bool {
+        let inside = self.inside.as_ref().is_none_or(|all| all.contains(&at));
+        let rank = self.placement.ranks.get(at);
+        inside && rank.is_some_and(|rank| self.ranks.contains(rank))
+    }
+
+    /// Google is there: what it had a fault with is unreadable.
+    fn release(&mut self) {
+        self.ready
+            .extend(self.failed.drain(..).map(|(_, item)| item));
+    }
+
+    /// `Ok` when Google still answers about a message, or when there is no other one to ask for: the
+    /// last one that was read well, or else the last one of this folder and the last one outside it.
+    async fn ask_for_another(&self) -> Result<(), MailError> {
+        let placement = &self.placement;
+        let last = |is_here: bool| {
+            let is_other = |at: &usize| {
+                self.holds(*at) == is_here
+                    && !placement.is_chat(placement.ranks[*at])
+                    && self.failed.iter().all(|(failed, _)| failed != at)
+            };
+            let at = (0..placement.ids.len()).rev().find(is_other);
+            at.map(|at| placement.ids[at].to_string())
+        };
+        let given = self.source.given().clone();
+        let others = match given {
+            Some(id) => [Some(id), None],
+            None => [last(true), last(false)],
+        };
+        let mut answer = Ok(());
+        for id in others.iter().flatten() {
+            answer = match self.source.message(id, self.query).await {
+                // The runner would list the folder three times more for a `Transient`.
+                Err(error) if matches!(error.class, ErrorClass::Transient { .. }) => {
+                    let class = ErrorClass::Unavailable;
+                    Err(MailError { class, ..error })
+                }
+                // An answer about a message is as good as the message.
+                Err(error) if !matches!(error.class, ErrorClass::Gone | ErrorClass::Rejected) => {
+                    return Err(error);
+                }
+                _ => return Ok(()),
+            };
+        }
+        answer
     }
 }
 

@@ -685,6 +685,20 @@ async fn a_refused_list_of_a_label_is_not_an_empty_one() {
     check(&error, "gmail:400:invalidArgument", ErrorClass::Rejected);
 }
 
+/// Whether the label still exists is asked with patience too.
+#[tokio::test(start_paused = true)]
+async fn a_fault_after_the_refused_list_of_a_deleted_label_ends_nothing() {
+    tick(10);
+    let (google, _) = v9().await;
+    let source = open(&google).await;
+    google.before(LIST, 0, |google| {
+        google.remove_label("Label_10");
+        google.fault("GET /labels", 1, Fault::DropConnection);
+    });
+    source.list_folders().await.unwrap();
+    assert_eq!(count(&google, "/labels"), 3);
+}
+
 #[tokio::test]
 async fn mail_new_2_labels_with_empty_parts_keep_their_mail() {
     let google = FakeGmail::start(USER).await;
@@ -1728,6 +1742,7 @@ async fn a_listing_outlives_a_sign_in_server_that_is_away() {
 }
 
 /// A server that is away is no bad message: the listing ends with the error, and nothing after it.
+/// The class says that the wait is over, so the runner does not wait as long three times more.
 #[tokio::test(start_paused = true)]
 async fn a_listing_ends_with_its_error() {
     tick(10);
@@ -1740,40 +1755,266 @@ async fn a_listing_ends_with_its_error() {
     let [Ok(ListItem::Message(_)), Err(error)] = &found[..] else {
         panic!("{found:?}");
     };
-    let transient = ErrorClass::Transient { retry_after: None };
-    check(error, "gmail:500:backendError", transient);
+    check(error, "gmail:500:backendError", ErrorClass::Unavailable);
     let took = start.elapsed();
     assert!(minutes(15..18).contains(&took), "{took:?}");
     // After 0 s, 5 s, 35 s, 155 s, and then every two minutes.
     assert_eq!(count(&google, "format=metadata"), 1 + 11);
-    let error = source.list_folders().await.unwrap_err();
-    check(&error, "gmail:500:backendError", transient);
 }
 
-/// So many in a row are no fault of the messages. The runner tries the folder again.
+/// How long one call of `list_folders` lasts when nobody is there.
 #[tokio::test(start_paused = true)]
-async fn five_messages_in_a_row_that_fail_end_the_listing() {
+async fn a_list_of_folders_ends_once_when_google_is_away() {
     tick(10);
-    let (google, ids, source, inbox) = inbox_of(10).await;
-    let fail = |n: usize| {
-        let one = format!("GET /messages/{}", ids[n]);
-        google.fault(&one, 4, Fault::Status(500));
-    };
-    let is_read = |item: &Result<ListItem, MailError>| match item {
+    let silent = Fault::Delay(Duration::from_hours(100));
+    for (fault, code, lasts) in [
+        (Fault::Status(500), "gmail:500:backendError", 16..17),
+        (Fault::DropConnection, "gmail:connection-lost", 16..17),
+        (silent, "gmail:timeout", 18..20),
+    ] {
+        let google = FakeGmail::start(USER).await;
+        let source = open(&google).await;
+        google.fault("*", 1_000, fault);
+        let start = Instant::now();
+        let error = source.list_folders().await.unwrap_err();
+        let took = start.elapsed();
+        check(&error, code, ErrorClass::Unavailable);
+        assert!(minutes(lasts).contains(&took), "{code}: {took:?}");
+    }
+}
+
+/// 0 s, 5 s, 30 s, 2 min: a short break costs a short wait.
+#[tokio::test(start_paused = true)]
+async fn the_first_waits_of_a_listing_are_short() {
+    tick(1);
+    let (google, _, source, inbox) = inbox_of(1).await;
+    for (faults, seconds) in [(1, 5), (2, 5 + 30), (3, 5 + 30 + 120)] {
+        google.fault(GET, faults, Fault::Status(500));
+        let start = Instant::now();
+        assert_eq!(metas(&*source, &inbox).await.len(), 1);
+        let (took, least) = (start.elapsed(), Duration::from_secs(seconds));
+        let range = least..least + Duration::from_secs(4);
+        assert!(range.contains(&took), "{faults}: {took:?}");
+    }
+}
+
+/// `r` for a message that was read, `u` for one that is named as unreadable, `e` for an error.
+async fn pattern(source: &dyn MailSource, folder: &Folder) -> String {
+    let found = list(source, folder, ListQuery::default()).await;
+    let letter = |item: &Result<ListItem, MailError>| match item {
         Ok(ListItem::Message(_)) => 'r',
         Ok(ListItem::Unreadable { .. }) => 'u',
         Err(_) => 'e',
     };
-    for (bad, expected) in [
-        (&[0, 1, 2, 3, 5, 6, 7, 8][..], "uuuuruuuur"),
-        (&[1, 2, 3, 4, 5, 6], "ruuuue"),
+    found.iter().map(letter).collect()
+}
+
+fn one(id: &str) -> String {
+    format!("GET /messages/{id}")
+}
+
+/// However many messages Google cannot give, the others are read, as long as it gives one of them.
+#[tokio::test(start_paused = true)]
+async fn messages_that_always_fail_never_hold_back_the_others() {
+    tick(10);
+    for (messages, bad, expected) in [
+        // The last one that was read decides.
+        (10, 1..6, "ruuuuurrrr"),
+        (13, 1..12, "ruuuuuuuuuuur"),
+        // None was read before: the last one of the folder.
+        (7, 0..5, "uuuuurr"),
+        // There is no other message, so the profile alone decides.
+        (5, 0..5, "uuuuu"),
+        (4, 0..4, "uuuu"),
     ] {
-        for &n in bad {
-            fail(n);
+        let (google, ids, source, inbox) = inbox_of(messages).await;
+        for id in &ids[bad.clone()] {
+            google.fault(&one(id), 1_000, Fault::Status(500));
         }
-        let found = list(&*source, &inbox, ListQuery::default()).await;
-        assert_eq!(found.iter().map(is_read).collect::<String>(), expected);
+        assert_eq!(pattern(&*source, &inbox).await, expected, "{bad:?}");
     }
+}
+
+/// The folders as (path, pattern), in the order in which the runner lists them.
+async fn patterns(source: &dyn MailSource) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for folder in source.list_folders().await.unwrap() {
+        found.push((folder.path.to_string(), pattern(source, &folder).await));
+    }
+    found
+}
+
+/// Puts messages under a label, and gives their ids.
+fn put(google: &FakeGmail, label: &str, messages: usize) -> Vec<String> {
+    let new = |n| google.add_message(&[label], MS, &mail(&format!("{label}{n}")));
+    (0..messages).map(new).collect()
+}
+
+fn always_fail<'a>(google: &FakeGmail, ids: impl IntoIterator<Item = &'a String>) {
+    for id in ids {
+        google.fault(&one(id), 1_000, Fault::Status(500));
+    }
+}
+
+/// The last message of the folder is broken too, but Google has just given the inbox.
+#[tokio::test(start_paused = true)]
+async fn a_message_of_another_folder_shows_that_google_is_there() {
+    tick(10);
+    let google = FakeGmail::start(USER).await;
+    google.add_label("Label_1", "Old");
+    google.add_label("Label_2", "Work");
+    let inbox = put(&google, "INBOX", 3);
+    let sent = put(&google, "SENT", 10);
+    let old = put(&google, "Label_1", 6);
+    put(&google, "Label_2", 2);
+    always_fail(&google, sent[..5].iter().chain(&sent[9..]).chain(&old));
+    let source = open(&google).await;
+    let expected = [
+        ("INBOX", "rrr"),
+        ("SENT", "uuuuurrrru"),
+        ("Old", "uuuuuu"),
+        ("Work", "rr"),
+    ];
+    let expected = expected.map(|(path, pattern)| (path.to_owned(), pattern.to_owned()));
+    assert_eq!(patterns(&*source).await, expected);
+    // Only the last one that was read is asked again: here of the inbox, and then of `SENT`.
+    assert_eq!(count(&google, &inbox[2]), 2);
+    assert_eq!(count(&google, &sent[8]), 2);
+}
+
+/// After a restart nothing was read yet. The last one of the folder is asked, then the last one
+/// outside it.
+#[tokio::test(start_paused = true)]
+async fn without_a_message_read_before_two_others_are_asked() {
+    tick(10);
+    for is_there in [true, false] {
+        let google = FakeGmail::start(USER).await;
+        let sent = put(&google, "SENT", 7);
+        // A chat is no message to ask for.
+        let [inbox, chat] = ["INBOX", "CHAT"].map(|label| put(&google, label, 1).remove(0));
+        always_fail(&google, &sent);
+        if !is_there {
+            always_fail(&google, [&inbox]);
+        }
+        let source = open(&google).await;
+        let found = list(&*source, &stored("SENT"), ListQuery::default()).await;
+        if is_there {
+            assert_eq!(found.len(), 7);
+        } else {
+            let [Err(error)] = &found[..] else {
+                panic!("{found:?}");
+            };
+            check(error, "gmail:500:backendError", ErrorClass::Unavailable);
+        }
+        // The one of the folder first: it is asked with patience, and later it has its own turn.
+        assert_eq!(count(&google, &sent[6]), if is_there { 8 } else { 4 });
+        assert_eq!(count(&google, &inbox), if is_there { 1 } else { 4 });
+        assert_eq!(count(&google, &chat), 0);
+    }
+}
+
+/// The right is withdrawn just then. That is neither a bad message nor a server that is away.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_the_other_message_keeps_its_class() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(8).await;
+    always_fail(&google, &ids[1..6]);
+    let first = one(&ids[0]);
+    google.before(&one(&ids[5]), 0, move |google| {
+        google.refuse(&first, 403, "forbidden");
+    });
+    let found = list(&*source, &inbox, ListQuery::default()).await;
+    let [Ok(ListItem::Message(_)), Err(error)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    check(error, "gmail:403:forbidden", ErrorClass::Fatal);
+}
+
+/// Google still says who the user is, and gives no message any more. That is no fault of the
+/// messages, so none is named, and the folder is tried again later.
+#[tokio::test(start_paused = true)]
+async fn a_listing_ends_when_google_gives_no_message_any_more() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(10).await;
+    google.before(GET, 1, |google| {
+        google.fault(GET, 6 * 4, Fault::Status(500));
+    });
+    assert_eq!(pattern(&*source, &inbox).await, "rre");
+    // Read before, and asked again.
+    assert_eq!(count(&google, &ids[1]), 1 + 4);
+    assert_eq!(pattern(&*source, &inbox).await, "rrrrrrrrrr");
+
+    // From the first one on.
+    let seen = count(&google, &ids[9]);
+    google.fault(GET, 6 * 4, Fault::Status(500));
+    assert_eq!(pattern(&*source, &inbox).await, "e");
+    assert_eq!(count(&google, &ids[9]), seen + 4);
+}
+
+/// Google has just answered about a message, so the count begins anew.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_or_refused_message_is_an_answer() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(12).await;
+    for n in [1, 2, 3, 4, 6, 7, 8, 10, 11] {
+        google.fault(&one(&ids[n]), 1_000, Fault::Status(500));
+    }
+    google.remove_message(&ids[5]);
+    google.refuse(&one(&ids[9]), 400, "invalidArgument");
+    assert_eq!(pattern(&*source, &inbox).await, "ruuuuuuuuuu");
+    // Never five in a row, so the one that was read is not asked again.
+    assert_eq!(count(&google, &ids[0]), 1);
+
+    // The same when it is the one that is asked after five.
+    for is_gone in [true, false] {
+        let (google, ids, source, inbox) = inbox_of(7).await;
+        for id in &ids[1..6] {
+            google.fault(&one(id), 1_000, Fault::Status(500));
+        }
+        let first = ids[0].clone();
+        google.before(&one(&ids[5]), 0, move |google| {
+            if is_gone {
+                google.remove_message(&first);
+            } else {
+                google.refuse(&one(&first), 400, "invalidArgument");
+            }
+        });
+        assert_eq!(pattern(&*source, &inbox).await, "ruuuuur");
+        assert_eq!(count(&google, &ids[0]), 2);
+    }
+}
+
+/// The profile has answered once. A fault right after it says nothing about the message.
+#[tokio::test(start_paused = true)]
+async fn the_profile_is_asked_once_for_a_message_that_fails() {
+    tick(10);
+    for fault in [
+        Fault::DropConnection,
+        Fault::Status(503),
+        Fault::StatusWithRetryAfter(429, "1".into()),
+    ] {
+        let (google, ids, source, inbox) = inbox_of(3).await;
+        google.fault(&one(&ids[1]), 1_000, Fault::Status(500));
+        let shown = format!("{fault:?}");
+        google.before("GET /profile", 0, |google| {
+            google.fault("GET /profile", 1, fault);
+        });
+        assert_eq!(pattern(&*source, &inbox).await, "rur", "{shown}");
+        assert_eq!(count(&google, "/profile"), 1, "{shown}");
+    }
+}
+
+/// The name of a label that came after the list of labels is asked with patience too.
+#[tokio::test(start_paused = true)]
+async fn a_fault_at_the_name_of_a_label_ends_no_listing() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(3).await;
+    google.add_label("Label_77", "later");
+    google.relabel(&ids[1], &["INBOX", "Label_77"]);
+    google.fault("GET /labels", 1, Fault::DropConnection);
+    let found = metas(&*source, &inbox).await;
+    assert_eq!(found[1].labels, ["later"]);
+    assert_eq!((found.len(), count(&google, "/labels")), (3, 1 + 2));
 }
 
 /// A refusal is about its message, however many there are: the rest of the folder is copied. But
@@ -1795,14 +2036,20 @@ async fn refused_messages_never_end_a_folder() {
     assert!(matches!(found[7], Ok(ListItem::Message(_))));
     assert_eq!((found.len(), count(&google, "/profile")), (8, 7));
 
+    // The profile is asked with patience, and any answer in the end is one.
+    for faults in [1, 4] {
+        refuse();
+        google.fault("GET /profile", faults, Fault::Status(503));
+        assert_eq!(pattern(&*source, &inbox).await, "uuuuuuur", "{faults}");
+    }
+
     refuse();
     google.fault("GET /profile", 1_000, Fault::Status(503));
     let found = list(&*source, &inbox, ListQuery::default()).await;
     let [Err(error)] = &found[..] else {
         panic!("{found:?}");
     };
-    let transient = ErrorClass::Transient { retry_after: None };
-    check(error, "gmail:503:backendError", transient);
+    check(error, "gmail:503:backendError", ErrorClass::Unavailable);
 }
 
 /// A page of a proxy with status 200 does not say that Google is there.
@@ -1850,6 +2097,43 @@ async fn a_long_wait_of_a_listing_stands_in_the_log() {
         assert!(line.ends_with(end), "{line}");
     }
     assert!(!log.contains(USER), "{log}");
+}
+
+/// Google names no wait, or a short one, and goes on for minutes: one line, also when four lists
+/// wait at the same time. The next throttle has its own.
+#[tokio::test(start_paused = true)]
+async fn a_long_throttle_stands_in_the_log_once() {
+    tick(10);
+    let (log, _guard) = Log::start();
+    let (google, _) = v9().await;
+    let source = open(&google).await;
+    let lines = || {
+        let log = log.text();
+        let lines = log.lines().filter(|line| line.contains("throttle"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let named = |seconds: &str| Fault::StatusWithRetryAfter(429, seconds.into());
+    // Shorter than a minute.
+    google.fault(LIST, 2, named("20"));
+    source.list_folders().await.unwrap();
+    assert!(lines().is_empty(), "{:?}", lines());
+    for (n, fault) in [(1, Fault::Status(429)), (2, named("20"))] {
+        google.before(LIST, 1, move |google| google.fault(LIST, 60, fault));
+        let start = Instant::now();
+        source.list_folders().await.unwrap();
+        assert!(start.elapsed() > Duration::from_mins(2));
+        assert_eq!(lines().len(), n, "{:?}", lines());
+    }
+    // A long wait that Google names has its own line, and needs no second one.
+    for seconds in ["25", "25", "20", "90"] {
+        google.fault(LIST, 1, named(seconds));
+    }
+    source.list_folders().await.unwrap();
+    assert_eq!(lines().len(), 2, "{:?}", lines());
+    assert!(log.text().contains("seconds=90"));
+    let code = "code=gmail:429:userRateLimitExceeded";
+    assert!(lines().iter().all(|line| line.contains(code)));
+    assert!(!log.text().contains(USER));
 }
 
 /// `open` in a new session, as after a restart: the names of the labels are read first, once.

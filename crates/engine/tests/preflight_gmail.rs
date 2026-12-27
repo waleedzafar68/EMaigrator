@@ -20,7 +20,7 @@ use emaigrator_engine::{Engine, NewConnection, Resolution, Scope, Timing};
 use emaigrator_testkit::{FakeGmail, FakeGraph, Fault, message};
 use sqlx::AssertSqlSafe;
 use time::macros::datetime;
-use tokio::time::{sleep, timeout};
+use tokio::time::{advance, pause, resume, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -174,6 +174,53 @@ impl World {
         let mailbox = self.db.store.mailboxes(self.db.me, job).await.unwrap();
         let code = mailbox[0].error_code.as_ref().map(ErrorCode::as_str);
         (status, code.map(str::to_owned))
+    }
+
+    async fn ready_job(&self) -> Uuid {
+        let job = self.job(|scope| scope).await;
+        self.scan(job).await;
+        self.approve(job).await;
+        job
+    }
+
+    /// Runs the engine until the job or `is_enough` ends it. The minutes that a listing waits pass
+    /// at once.
+    async fn run_without_waits(&self, job: Uuid, is_enough: impl Fn() -> bool) {
+        let stop = CancellationToken::new();
+        let run = tokio::spawn(Arc::clone(&self.engine).run(stop.clone()));
+        let mut jumps = 0;
+        while !is_enough()
+            && self.db.store.job(self.db.me, job).await.unwrap().status == JobStatus::Running
+        {
+            let before = self.google.requests();
+            sleep(Duration::from_millis(100)).await;
+            let after = self.google.requests();
+            let listing =
+                |line: &String| ["=metadata", "/profile"].iter().any(|p| line.contains(p));
+            if before.len() == after.len() && after.last().is_some_and(listing) {
+                jumps += 1;
+                assert!(jumps < 200, "the listing never ends");
+                pause();
+                advance(Duration::from_mins(2)).await;
+                resume();
+            }
+        }
+        stop.cancel();
+        run.await.unwrap().unwrap();
+    }
+
+    async fn copy_without_waits(&self, job: Uuid) -> (JobStatus, Option<String>) {
+        self.run_without_waits(job, || false).await;
+        self.copy(job).await
+    }
+
+    /// Message, status and code of the rows that failed.
+    async fn failed(&self, job: Uuid) -> Vec<String> {
+        let rows = "select concat_ws(' ', l.source_ref, l.status, l.error_code)
+                    from ledger l join mailboxes m on m.id = l.mailbox_id
+                    where m.job_id = $1 and l.status = 'Failed' order by l.source_ref";
+        let rows = sqlx::query_scalar::<_, String>(rows).bind(job);
+        rows.fetch_all(&self.db.pool).await.unwrap()
     }
 
     /// Mail without a label goes into the archive that Microsoft 365 has already.
@@ -506,16 +553,83 @@ async fn refused_messages_do_not_hold_back_their_folder() {
     let (status, _) = world.copy(job).await;
     assert_eq!(status, JobStatus::Partial);
     assert_eq!(world.arrived(), arrived(&[("Inbox", 3)]));
-    let rows = "select string_agg(concat_ws(' ', l.source_ref, l.status, l.error_code), ', ' order by l.source_ref)
-                from ledger l join mailboxes m on m.id = l.mailbox_id where m.job_id = $1 and l.status = 'Failed'";
-    let rows = sqlx::query_scalar::<_, String>(rows).bind(job);
     let failed = |id: &String| format!("{id} Failed gmail:400:invalidArgument");
     let failed: Vec<_> = ids[1..6].iter().map(failed).collect();
-    assert_eq!(
-        rows.fetch_one(&world.db.pool).await.unwrap(),
-        failed.join(", ")
-    );
+    assert_eq!(world.failed(job).await, failed);
     world.db.store.rerun(world.db.me, job).await.unwrap();
     assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
     assert_eq!(world.arrived(), arrived(&[("Inbox", 8)]));
+}
+
+/// A jump of the clock costs no lease.
+async fn quiet_world() -> World {
+    world_with(Timing {
+        lease: Duration::from_mins(1),
+        heartbeat_timeout: Duration::from_hours(24),
+        give_up: Duration::from_hours(24),
+        ..FAST
+    })
+    .await
+}
+
+/// 40 messages in the inbox, and a job that is ready to run.
+async fn forty() -> (World, Vec<String>, Uuid) {
+    let world = quiet_world().await;
+    let ids = (0..40).map(|n| world.put(&["INBOX"], n)).collect();
+    let job = world.ready_job().await;
+    (world, ids, job)
+}
+
+/// Five messages side by side that Google can never give are five failed rows, and the other 35
+/// arrive.
+#[tokio::test]
+async fn messages_that_always_fail_do_not_hold_back_their_mailbox() {
+    let (world, ids, job) = forty().await;
+    for id in &ids[20..25] {
+        let one = format!("GET /messages/{id}");
+        world.google.fault(&one, 1_000, Fault::Status(500));
+    }
+    let (status, _) = world.copy_without_waits(job).await;
+    assert_eq!(status, JobStatus::Partial);
+    assert_eq!(world.arrived(), arrived(&[("Inbox", 35)]));
+    let failed = |id: &String| format!("{id} Failed gmail:500:backendError");
+    let failed: Vec<_> = ids[20..25].iter().map(failed).collect();
+    assert_eq!(world.failed(job).await, failed);
+}
+
+/// From message 20 on nobody answers, or Google answers the profile and gives no message. The
+/// listing ends without a failed row, and a later attempt copies all.
+#[tokio::test]
+async fn a_mailbox_is_copied_whole_after_google_was_away() {
+    // The requests of one listing until it gives up.
+    for (matching, requests) in [("*", 11 + 8), ("GET /messages/*", 6 * 4)] {
+        let (world, ids, job) = forty().await;
+        world.google.before("GET /messages/*", 18, move |google| {
+            google.fault(matching, requests, Fault::Status(500));
+        });
+        let done = world.copy_without_waits(job).await;
+        assert_eq!(done, (JobStatus::Completed, None), "{matching}");
+        assert_eq!(world.failed(job).await, [""; 0], "{matching}");
+        assert_eq!(world.arrived(), arrived(&[("Inbox", 40)]), "{matching}");
+        // The listing began again.
+        let first = format!("/messages/{}?format=metadata", ids[0]);
+        assert_eq!(world.asked(&first), 2, "{matching}");
+    }
+}
+
+/// The runner stores its rows in blocks of 1,000, and the block is full in the middle of a row of
+/// messages that Google does not give. None of them may be stored as failed.
+#[tokio::test]
+async fn a_full_block_stores_no_message_that_is_in_doubt() {
+    let world = quiet_world().await;
+    let ids: Vec<_> = (0..1_005).map(|_| world.put(&["INBOX"], 0)).collect();
+    let job = world.ready_job().await;
+    world.google.before("GET /messages/*", 997, |google| {
+        google.fault("GET /messages/*", 6 * 4, Fault::Status(500));
+    });
+    let first = format!("/messages/{}?format=metadata", ids[0]);
+    let is_listed_again = || world.asked(&first) == 2;
+    world.run_without_waits(job, is_listed_again).await;
+    assert!(is_listed_again());
+    assert_eq!(world.failed(job).await, [""; 0]);
 }
