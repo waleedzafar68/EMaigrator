@@ -93,6 +93,7 @@ export function StepRun() {
 
   const open = mailboxes.filter((box) => box.status === "Pending" || box.status === "Running");
   const failed = mailboxes.filter((box) => box.status === "Failed");
+  const withFailed = mailboxes.filter((box) => box.status === "Partial" && box.failed);
   // Then the total is that of the plan, and does not grow when a mailbox is counted.
   const hasEstimate = isRunning && mode === "migrate" && !!progress && progress.total > mailboxes.reduce((sum, box) => sum + box.total, 0);
   const uncounted = isRunning && progress?.total && !hasEstimate ? open.filter((box) => box.total === 0).length : 0;
@@ -177,6 +178,15 @@ export function StepRun() {
                 {failed.length === 1 ? <>1 mailbox failed: <RowLink id={failed[0].id}>{failed[0].source}</RowLink>.</>
                   : <><RowLink id={failed[0].id}>{count(failed.length, "mailbox")}</RowLink> failed.</>}
                 {goesOn && open.length ? " The other mailboxes go on." : ""} You can correct {failed.length === 1 ? "it" : "them"} when this run has ended.
+              </span>
+            </p>
+          ) : null}
+          {isRunning && isBatch && withFailed.length ? (
+            <p className="flex items-start gap-2 text-sm">
+              <AlertTriangle size={16} aria-hidden className="mt-0.5 shrink-0 text-warning" />
+              <span>
+                {withFailed.length === 1 ? <>1 mailbox has messages that failed: <RowLink id={withFailed[0].id}>{withFailed[0].source}</RowLink>.</>
+                  : <><RowLink id={withFailed[0].id}>{count(withFailed.length, "mailbox")}</RowLink> have messages that failed.</>}
               </span>
             </p>
           ) : null}

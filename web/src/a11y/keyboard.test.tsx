@@ -184,10 +184,10 @@ describe("the run page by keyboard and by ear", () => {
     expect(region).toHaveClass("overflow-x-auto");
     const table = within(region).getByRole("table", { name: "Mailboxes" });
     const heads = within(table).getAllByRole("columnheader");
-    expect(heads.map((head) => head.textContent)).toEqual(["Source", "Status", "Messages", "Failed messages", "Folder", "Destination"]);
+    expect(heads.map((head) => head.textContent)).toEqual(["Mailbox", "Status", "Messages", "Failed messages"]);
     for (const head of heads) expect(head).toHaveAttribute("scope", "col");
     expect(within(table).getAllByRole("rowheader").map((head) => [head.textContent, head.getAttribute("scope")]))
-      .toEqual([["b@old.com", "row"], ["a@old.com", "row"]]);
+      .toEqual([["b@old.comto a@new.com", "row"], ["a@old.comto a@new.com", "row"]]);
     expect(within(table).getByText("Failed", { selector: "td *" })).toBeInTheDocument();
   });
 

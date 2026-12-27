@@ -42,7 +42,8 @@ async function openRun(job: Partial<Migration> = running, answers: Answers = {},
 const button = (name: string | RegExp) => screen.queryByRole("button", { name });
 const press = (name: string | RegExp) => userEvent.click(screen.getByRole("button", { name }));
 const follow = (name: string) => userEvent.click(screen.getByRole("link", { name }));
-const row = (address: string) => screen.getByRole("rowheader", { name: address }).closest("tr")!;
+/** By the source. Below it stands where the mailbox goes. */
+const row = (address: string) => screen.getAllByRole("rowheader").find((head) => head.firstElementChild!.textContent === address)!.closest("tr")!;
 const heading = () => screen.getByRole("heading", { level: 2 });
 /** The state of the job, which stands beside the heading. */
 const chip = (text: string) => within(heading().parentElement!).queryByText(text);
@@ -205,8 +206,7 @@ describe("StepRun", () => {
     await openRun(running, {}, [{ ...a, status: "Failed", failed: 5, error: authFailed }, waits]);
     const failed = within(row("a@old.com"));
     expect(failed.getByText("Failed")).toBeInTheDocument();
-    expect(failed.getByText(authFailed.diagnosis)).toBeInTheDocument();
-    expect(failed.getByText(authFailed.suggestion)).toBeInTheDocument();
+    expect(failed.getByText(`${authFailed.diagnosis} ${authFailed.suggestion}`)).toBeInTheDocument();
     expect(failed.getByRole("link", { name: /^Read the guide/ })).toHaveAttribute("href", authFailed.helpUrl);
     expect(row("b@old.com")).toHaveTextContent("Waiting for the mail server until 14:05");
     expect(row("b@old.com")).not.toHaveTextContent(authFailed.diagnosis);
@@ -279,7 +279,7 @@ describe("StepRun", () => {
   it("shows a failed mailbox of a batch at the top, with the way to its row", async () => {
     const bad = (box: MailboxProgress) => ({ ...box, status: "Failed" as const, error: authFailed });
     const page = await openRun({ ...batch, mailboxCount: 3 }, {}, [a, b, bad({ ...a, id: "b3", source: "farid@old.com" })]);
-    const rows = () => screen.getAllByRole("rowheader").map((head) => head.textContent);
+    const rows = () => screen.getAllByRole("rowheader").map((head) => head.firstElementChild!.textContent);
     expect(rows()).toEqual(["farid@old.com", "a@old.com", "b@old.com"]);
     expect(says("1 mailbox failed: farid@old.com. The other mailboxes go on. You can correct it when this run has ended.")).toBe(true);
     await follow("farid@old.com");
@@ -325,10 +325,12 @@ describe("StepRun", () => {
     ]);
     const heads = screen.getAllByRole("columnheader");
     expect(heads.map((head) => [head.textContent, head.classList.contains("max-sm:hidden")])).toEqual([
-      ["Source", false], ["Status", false], ["Messages", true], ["Failed messages", true], ["Folder", true], ["Destination", true],
+      ["Mailbox", false], ["Status", false], ["Messages", true], ["Failed messages", true],
     ]);
     const cells = within(row("a@old.com")).getAllByRole("cell");
-    expect(cells.map((cell) => cell.classList.contains("max-sm:hidden"))).toEqual([false, true, true, true, true]);
+    expect(cells.map((cell) => cell.classList.contains("max-sm:hidden"))).toEqual([false, true, true]);
+    expect(within(cells[0]).getByText("Inbox").closest("p")).not.toHaveClass("max-sm:hidden");
+    expect(cells[1]).toHaveClass("whitespace-nowrap");
     expect(within(cells[0]).getByText("1,812 of 3,200 messages")).toHaveClass("sm:hidden");
     expect(within(cells[0]).getByText("3 failed")).toHaveClass("sm:hidden");
     const open = within(row("b@old.com")).getAllByRole("cell")[0];
@@ -338,18 +340,34 @@ describe("StepRun", () => {
     expect(row("c@old.com")).not.toHaveTextContent("0 of 0");
   });
 
-  it("has a column for the folder only when a mailbox is in one, and breaks an address before its @", async () => {
+  it("names the folder below the status while a mailbox is in one, and breaks an address before its @", async () => {
     const page = await openRun(running, {}, [a, b]);
-    const heads = () => screen.getAllByRole("columnheader").map((head) => head.textContent);
-    expect(heads()).toEqual(["Source", "Status", "Messages", "Failed messages", "Destination"]);
-    expect(within(row("a@old.com")).getAllByRole("cell")).toHaveLength(4);
-    for (const [cell, address] of [["rowheader", "a@old.com"], ["cell", "a@new.com"]]) {
-      const [name, gap, domain] = within(row("a@old.com")).getByRole(cell, { name: address }).childNodes;
-      expect([name.textContent, gap.nodeName, domain.textContent]).toEqual(["a", "WBR", address.slice(1)]);
-    }
-    page.progress(aProgress(), { mailbox: { ...a, currentFolder: ["Inbox"] } });
-    expect(heads()).toEqual(["Source", "Status", "Messages", "Failed messages", "Folder", "Destination"]);
-    expect(within(row("b@old.com")).getAllByRole("cell")).toHaveLength(5);
+    const [source, dest] = within(row("a@old.com")).getByRole("rowheader").children;
+    expect([source.textContent, dest.textContent]).toEqual(["a@old.com", "to a@new.com"]);
+    expect([...source.childNodes].map((node) => node.nodeName === "WBR" ? "WBR" : node.textContent)).toEqual(["a", "WBR", "@old.com"]);
+    expect([...dest.childNodes].map((node) => node.nodeName === "WBR" ? "WBR" : node.textContent)).toEqual(["to ", "a", "WBR", "@new.com"]);
+    expect(screen.queryByText(/^Folder: /)).not.toBeInTheDocument();
+    page.progress(aProgress(), { mailbox: { ...a, currentFolder: ["Inbox", "2024"] } });
+    expect(row("a@old.com")).toHaveTextContent("Folder: Inbox › 2024");
+    expect(row("b@old.com")).not.toHaveTextContent("Folder:");
+  });
+
+  it("says at the top of a batch how many mailboxes have failed messages", async () => {
+    const partial = (box: MailboxProgress, failed = 1) => ({ ...box, status: "Partial" as const, failed });
+    const page = await openRun(batch, {}, [partial(a), b]);
+    expect(says("1 mailbox has messages that failed: a@old.com.")).toBe(true);
+    page.progress(aProgress(), { mailbox: partial(b) });
+    expect(says("2 mailboxes have messages that failed.")).toBe(true);
+    await follow("2 mailboxes");
+    expect(row("a@old.com")).toHaveFocus();
+    page.status("Partial");
+    expect(says("2 mailboxes have messages that failed.")).toBe(false);
+  });
+
+  it("does not count with a plan in a check and repair, which has none", async () => {
+    await openRun({ ...repairing, isBatch: true, mailboxCount: 2 }, {}, [{ ...a, status: "Completed" }, { ...b, status: "Pending", total: 0 }]);
+    expect(screen.getByText(/^1 of 2 mailboxes is not counted yet\./)).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 mailboxes complete")).toBeInTheDocument();
   });
 
   it("g59_a_finished_run_links_to_its_results", async () => {
