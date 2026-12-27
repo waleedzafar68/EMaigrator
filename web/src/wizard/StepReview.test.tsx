@@ -340,6 +340,7 @@ describe("StepReview", () => {
 
   const correct = "Correct the mailboxes or their passwords";
   const WAIT = "Wait a few minutes, then press Scan again.";
+const CREATE = "Check the address. When it is right, create the mailbox first, then press Scan again.";
   const away: Explained = { code: "IMAP_UNAVAILABLE", detail: "imap:timeout", diagnosis: "The mail server could not be reached.", suggestion: "The run tries again.", helpUrl: null };
   const notScanned = (errors: (Explained | null)[]) => openStep("review", { ...ready, isBatch: true, mailboxCount: errors.length, error: errors.find(Boolean) }, {
     "GET /mailboxes": () => json(200, errors.map((error, n) => aMailbox({ id: `m${n}`, source: `u${n + 1}@old.example.com`, dest: `u${n + 1}@new.example.com`, error }))),
@@ -382,6 +383,10 @@ describe("StepReview", () => {
       ["IMAP_LIMIT_REACHED", "Ask the mail provider which limit applies, then press Scan again."],
       ["GMAIL_DAILY_LIMIT", "Press Scan again when the limit has ended."],
       ["GRAPH_THROTTLED", WAIT],
+      ["SERVER_UNREACHABLE", `${WAIT} If it fails again, check the network and the server.`],
+      ["GRAPH_NOT_FOUND", CREATE],
+      ["GMAIL_NOT_FOUND", CREATE],
+      ["IMAP_FOLDER_NOT_FOUND", away.suggestion], // a folder is no mailbox
       ["OTHER_UNAVAILABLE", WAIT], // not in the table
       ["IMAP_TLS_FAILED", away.suggestion], // waiting does not help
     ];
@@ -412,11 +417,16 @@ describe("StepReview", () => {
   });
 
   it("offers a new scan first when only waiting helps", async () => {
-    await notScanned([away, { ...away, code: "IMAP_LIMIT_REACHED" }]);
-    const again = await screen.findByRole("button", { name: "Scan again" });
-    const link = screen.getByRole("link", { name: correct });
-    expect([again.dataset.variant, link.dataset.variant]).toEqual(["default", "outline"]);
-    expect(again.compareDocumentPosition(link)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    for (const code of ["IMAP_LIMIT_REACHED", "GRAPH_TEMPORARY_FAULT", "SERVER_UNREACHABLE"]) {
+      const page = await notScanned([away, { ...away, code }]);
+      const again = await screen.findByRole("button", { name: "Scan again" });
+      const link = screen.getByRole("link", { name: correct });
+      expect([again.dataset.variant, link.dataset.variant]).toEqual(["default", "outline"]);
+      expect(again.compareDocumentPosition(link)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      page.unmount();
+    }
+    await notScanned([{ ...away, code: "GRAPH_NOT_FOUND" }]); // it has to be created or corrected first
+    expect((await screen.findByRole("link", { name: correct })).dataset.variant).toBe("default");
   });
 
   it("says why the scan of a batch failed when no mailbox has the reason or the list cannot be read", async () => {

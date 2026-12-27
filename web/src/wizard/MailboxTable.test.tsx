@@ -111,6 +111,14 @@ describe("MailboxTable", () => {
     expect(within(table).getAllByText(`${authFailed.diagnosis} ${authFailed.suggestion}`)).toHaveLength(2);
   });
 
+  it("leaves what to do to the box at the top when the whole run has failed for one reason", () => {
+    const bad = { status: "Failed" as const, error: authFailed };
+    render(<MailboxTable job={{ ...job, status: "Failed" }} mailboxes={users(2, { 1: bad, 2: bad })} />);
+    expect(screen.queryByText(/^All failed mailboxes/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getAllByText(authFailed.diagnosis)).toHaveLength(2);
+  });
+
   it("says no number of failed messages for a mailbox that was never counted", () => {
     render(<MailboxTable job={job} mailboxes={[
       user(1, { status: "Failed", total: 0 }), user(2, { status: "Failed", total: 0, failed: 3 }), user(3, { status: "Failed", failed: 0 }),

@@ -453,6 +453,7 @@ describe("StepScope", () => {
     const later = await openStep("scope", { ...ready, isBatch: true, connections: gone }, list(false));
     await waitFor(() => expect(passwordOf("a")).toBeInTheDocument());
     expect(passwordOf("a")).not.toHaveAccessibleDescription();
+    expect(screen.getByLabelText("Password for Alice@example.com")).not.toHaveAccessibleDescription();
     later.unmount();
 
     // Its password was typed in the step before.
@@ -602,6 +603,24 @@ describe("StepScope", () => {
     await many();
     await userEvent.upload(screen.getByLabelText("CSV file"), csv());
     expect(await screen.findByText("The pairs of pairs.csv appear here when you press Read the file.")).toBeInTheDocument();
+  });
+
+  it("knows after a refusal that the password of step 3 was typed again in another window", async () => {
+    const connected = (hasSecret: boolean, region: string) => ({ from: { ...workmail, hasSecret, settings: { ...workmail.settings, region } }, to: m365 });
+    const list = [mailbox("a", { source: "Alice@example.com" })];
+    let connections = connected(false, "eu-west-1");
+    await openStep("scope", { ...ready, isBatch: true, connections }, {
+      "GET ": () => json(200, aMigration({ ...ready, isBatch: true, connections })),
+      "GET /mailboxes": () => json(200, list),
+      "PUT /scope": () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { pairs: [CHANGED] }),
+    });
+    const field = () => screen.findByLabelText("Password for Alice@example.com");
+    await userEvent.type(await field(), "pw-1");
+    expect(await field()).not.toHaveAccessibleDescription();
+    connections = connected(true, "us-east-1");
+    await userEvent.click(next());
+    expect(await screen.findByRole("alert")).toHaveTextContent(CHANGED);
+    expect(await field()).toHaveAccessibleDescription(ofStep3);
   });
 
   it("takes the source connection of another window before the passwords are typed again", async () => {

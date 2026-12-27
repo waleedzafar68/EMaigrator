@@ -214,19 +214,24 @@ const Connections = ({ id }: { id: string }) => (
 const MOST_LINES = 50;
 
 /** The mail server is away or over a limit. The same scan can work later. */
-const isPassing = ({ code }: Explained) => /_(UNAVAILABLE|TEMPORARY_FAULT|THROTTLED|LIMIT_REACHED|DAILY_LIMIT)$/.test(code);
+const isPassing = ({ code }: Explained) => /_(UNAVAILABLE|UNREACHABLE|TEMPORARY_FAULT|THROTTLED|LIMIT_REACHED|DAILY_LIMIT)$/.test(code);
 
 const LATER = "Wait a few minutes, then press Scan again.";
+const NOT_FOUND = "Check the address. When it is right, create the mailbox first, then press Scan again.";
 const ADVICE: Partial<Record<string, string>> = {
   IMAP_UNAVAILABLE: `${LATER} If it fails again, check the host name, the port and the firewall.`,
   GRAPH_TEMPORARY_FAULT: `${LATER} If it fails again, look at the service status page of Microsoft 365.`,
   GMAIL_TEMPORARY_FAULT: `${LATER} If it fails again, look at the service status page of Google Workspace.`,
   IMAP_LIMIT_REACHED: "Ask the mail provider which limit applies, then press Scan again.",
   GMAIL_DAILY_LIMIT: "Press Scan again when the limit has ended.",
+  SERVER_UNREACHABLE: `${LATER} If it fails again, check the network and the server.`,
+  // A scan takes a folder that has gone for an empty one, so this is the mailbox.
+  GRAPH_NOT_FOUND: NOT_FOUND,
+  GMAIL_NOT_FOUND: NOT_FOUND,
 };
 
-/** The server's advice is for a run, which tries again by itself. A scan that has ended does not. */
-const ofScan = (error: Explained): Explained => (isPassing(error) ? { ...error, suggestion: ADVICE[error.code] ?? LATER } : error);
+/** The server's advice is for a run, which tries again by itself and has seen each mailbox. A scan that has ended does not. */
+const ofScan = (error: Explained): Explained => ({ ...error, suggestion: ADVICE[error.code] ?? (isPassing(error) ? LATER : error.suggestion) });
 
 function reasonOf(error: Explained) {
   const { diagnosis, suggestion } = ofScan(error);
