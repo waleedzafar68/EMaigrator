@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare mailboxes_of(uuid[])\nselect * from mailboxes where job_id = any($1) order by job_id, position\n",
+  "query": "-- prepare mailboxes_of(uuid[])\n-- `waits_for` and `waits_until`: why an open mailbox is back in the queue, and when its next try is. The first code of a program error is no reason to show.\nwith waits as (\n    select distinct on (mailbox_id) mailbox_id, last_error, run_at from work\n    where job_id = any($1) and kind = 'mailbox' and state = 'ready' and run_at > now() and last_error <> 'engine:worker-gave-up'\n    order by mailbox_id, run_at)\nselect m.*, w.last_error as \"waits_for?\", w.run_at as \"waits_until?\"\nfrom mailboxes m left join waits w on w.mailbox_id = m.id and m.status in ('Pending','Running')\nwhere m.job_id = any($1) order by m.job_id, m.position\n",
   "describe": {
     "columns": [
       {
@@ -189,6 +189,28 @@
             "name": "finished_at"
           }
         }
+      },
+      {
+        "ordinal": 17,
+        "name": "waits_for?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "last_error"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "waits_until?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "run_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -213,8 +235,10 @@
       true,
       true,
       true,
-      true
+      true,
+      true,
+      false
     ]
   },
-  "hash": "87b3ec8742ba2b59650fe1856348194e9e6973f89445ca3b0d78f96a9b376ca9"
+  "hash": "9b1d9d50ff2142c9e5ef07dc14020208c7fb7c8fc1aee9ecf418088d001a50f5"
 }

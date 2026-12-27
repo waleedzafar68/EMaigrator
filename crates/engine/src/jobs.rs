@@ -254,8 +254,11 @@ pub(crate) async fn read_mailboxes(
                 },
                 msgs_per_min: row.msgs_per_min,
                 current_folder: row.current_folder.map(decode).transpose()?,
-                throttled_until: row.throttled_until,
-                error_code: row.error_code.map(|code| ErrorCode::new(&code)),
+                throttled_until: row.throttled_until.or(row.waits_until),
+                error_code: row
+                    .error_code
+                    .or(row.waits_for)
+                    .map(|code| ErrorCode::new(&code)),
                 started_at: row.started_at,
                 finished_at: row.finished_at,
             })

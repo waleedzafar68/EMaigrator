@@ -17,6 +17,7 @@ use emaigrator_core::{
 };
 use emaigrator_engine::{Counts, Engine, Mailbox, Rate, Resolution, StoreError, Timing, queue};
 use sqlx::AssertSqlSafe;
+use time::OffsetDateTime;
 use tokio::{
     task::JoinHandle,
     time::{Instant, sleep, timeout},
@@ -721,6 +722,35 @@ async fn a_refused_folder_is_left_out_and_named() {
     assert_eq!(fake.mail_in(NEW, &["Sent"]), ids([4]));
     assert_eq!(code(&first(&db, job).await), None);
     assert_eq!(ask(&db, job, folder).await, "");
+}
+
+/// Without the reason a mailbox that waits for hours looks like one that hangs.
+#[tokio::test]
+async fn an_open_mailbox_says_why_it_waits_and_until_when() {
+    let (db, _, job) = one_job([1]).await;
+    let set = async |change: &str| {
+        let change = format!("update work set {change} where job_id = $1 and kind = 'mailbox'");
+        let done = sqlx::query(AssertSqlSafe(change)).bind(job);
+        assert_eq!(done.execute(&db.pool).await.unwrap().rows_affected(), 1);
+        let mailbox = first(&db, job).await;
+        let waits = mailbox
+            .throttled_until
+            .map(|until| until > OffsetDateTime::now_utc());
+        (code(&mailbox).map(str::to_owned), waits)
+    };
+    let away = (Some("engine:key-service".to_owned()), Some(true));
+    let later = "run_at = now() + interval '5 minutes'";
+    assert_eq!(set("last_error = null").await, (None, None));
+    assert_eq!(
+        set(&format!("last_error = 'engine:key-service', {later}")).await,
+        away
+    );
+    // The next try can begin at any moment, or it goes on, or the user has paused the job.
+    assert_eq!(set("run_at = now()").await, (None, None));
+    assert_eq!(set(&format!("state = 'held', {later}")).await, (None, None));
+    // "Several times" is not true after the first time.
+    let crashed = set("state = 'ready', last_error = 'engine:worker-gave-up'").await;
+    assert_eq!(crashed, (None, None));
 }
 
 /// Nothing of the mailbox is copied, and only the name of the folder tells a person what to do.

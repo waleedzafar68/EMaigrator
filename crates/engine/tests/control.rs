@@ -2231,7 +2231,7 @@ async fn a_mailbox_ends_as_the_wish_and_the_worker_say() {
     let named = Some("imap:busy");
     let (run, pause, cancel) = (Wish::Run, Wish::Pause, Wish::Cancel);
     let shut = |mailbox, job| closed(mailbox, Some(job));
-    // The wish, the end, an open message, the last attempt. Then the answer, the code of the mailbox, the seconds until the next try.
+    // The wish, the end, an open message, the last attempt. Then the answer, the code that the mailbox shows, the seconds until the next try.
     #[rustfmt::skip]
     let cases = [
         (run, done, false, false, shut(M::Completed, J::Completed), None, 0),
@@ -2239,7 +2239,7 @@ async fn a_mailbox_ends_as_the_wish_and_the_worker_say() {
         (run, done, true, true, shut(M::Failed, J::Failed), gave_up, 0),
         (run, failed, true, false, shut(M::Failed, J::Failed), named, 0),
         (run, back, true, true, Ended::Ready, None, 0),
-        (run, retry, false, false, Ended::Ready, None, 60),
+        (run, retry, false, false, Ended::Ready, named, 60), // why it waits
         (run, retry, true, true, shut(M::Failed, J::Failed), unreachable, 0),
         (pause, done, false, false, Ended::Held, None, 0),
         (pause, failed, false, false, Ended::Held, None, 0),

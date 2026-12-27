@@ -215,6 +215,21 @@ describe("StepRun", () => {
     expect(row("b@old.com")).not.toHaveTextContent("Waiting for");
   });
 
+  it("says why a mailbox waits, and when the next try is", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date(2027, 0, 4, 14, 0) });
+    const away = { ...authFailed, code: "KEY_SERVICE_FAILED", detail: "engine:key-service", diagnosis: "The key was not available.", suggestion: "Look at the log." };
+    const page = await openRun(running, {}, [{ ...a, throttledUntil: new Date(2027, 0, 4, 14, 5).toISOString(), error: away }]);
+    expect(row("a@old.com")).toHaveTextContent("Waiting. Next try: 14:05. The key was not available. Look at the log.");
+    expect(row("a@old.com")).not.toHaveTextContent("Waiting for the mail server");
+    expect(within(row("a@old.com")).getByRole("link", { name: /^Read the guide/ })).toBeInTheDocument();
+    page.status("Paused");
+    expect(row("a@old.com")).not.toHaveTextContent("The key was not available.");
+    page.status("Running");
+    // The next try begins, and nothing else was told.
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+    expect(row("a@old.com")).not.toHaveTextContent(/Next try|The key was not available/);
+  });
+
   it.each<[string, Partial<Migration>, string]>([
     ["a copy", running, "Copying"],
     ["a check and repair", repairing, "The work"],

@@ -138,10 +138,15 @@ function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: Mailbox
                   {currentFolder?.length ? <p className="mt-1 text-fg-muted [overflow-wrap:anywhere]">Folder: <bdi>{currentFolder.join(" › ")}</bdi></p> : null}
                   {throttledUntil && job.status === "Running" && !job.cancelling ? (
                     <Waiting key={throttledUntil} until={throttledUntil}>
-                      {(time) => (time ? <p className="mt-1">Waiting for the mail server until {time}</p> : null)}
+                      {(time) => (!time ? null : isOpen && error ? (
+                        <div className="mt-1 space-y-1">
+                          <p>Waiting. Next try: {time}. {error.diagnosis} {error.suggestion}</p>
+                          {error.helpUrl ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
+                        </div>
+                      ) : <p className="mt-1">Waiting for the mail server until {time}</p>)}
                     </Waiting>
                   ) : null}
-                  {error ? (
+                  {error && !isOpen ? (
                     <div className="mt-1 space-y-1">
                       <p>{error.diagnosis}{isAbove ? null : ` ${error.suggestion}`}</p>
                       {error.helpUrl && !isAbove ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
