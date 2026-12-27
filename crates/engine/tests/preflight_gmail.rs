@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use common::{Db, FAST, db, finished, scope};
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors};
@@ -16,10 +16,11 @@ use emaigrator_core::{
     JobStatus, LimitSettings, Plan, ProviderId, RemediationAction, RetentionSettings, Severity,
     Side,
 };
-use emaigrator_engine::{Engine, NewConnection, Resolution, Scope};
-use emaigrator_testkit::{FakeGmail, FakeGraph, message};
+use emaigrator_engine::{Engine, NewConnection, Resolution, Scope, Timing};
+use emaigrator_testkit::{FakeGmail, FakeGraph, Fault, message};
 use sqlx::AssertSqlSafe;
 use time::macros::datetime;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -37,6 +38,10 @@ struct World {
 }
 
 async fn world() -> World {
+    world_with(FAST).await
+}
+
+async fn world_with(timing: Timing) -> World {
     let (db, google, graph) = (
         db().await,
         FakeGmail::start(OLD).await,
@@ -61,7 +66,7 @@ async fn world() -> World {
         EngineSettings::default(),
         RetentionSettings::default(),
         "http://localhost:8080".into(),
-        FAST,
+        timing,
     );
     World {
         db,
@@ -153,10 +158,10 @@ impl World {
         let run = tokio::spawn(Arc::clone(&self.engine).run(stop.clone()));
         let wait = async {
             while self.db.store.job(self.db.me, job).await.unwrap().status == status {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                sleep(Duration::from_millis(10)).await;
             }
         };
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), wait).await;
+        let ended = timeout(Duration::from_secs(20), wait).await;
         assert!(ended.is_ok(), "still {status:?}");
         stop.cancel();
         run.await.unwrap().unwrap();
@@ -397,4 +402,110 @@ async fn mail_that_arrives_during_the_run_is_reported() {
     world.db.store.rerun(world.db.me, job).await.unwrap();
     assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
     assert_eq!(world.counted(job).await, (6, 6));
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum End {
+    Pause,
+    Cancel,
+    Stop,
+}
+
+/// The listing waits 5 s before it asks again. The work is given back long before that.
+async fn a_waiting_listing_ends_at_once(end: End) {
+    // A stop that has to wait for the listing would end only after `shutdown`.
+    let world = world_with(Timing {
+        shutdown: Duration::from_secs(10),
+        ..FAST
+    });
+    let world = world.await;
+    let ids: Vec<_> = (0..3).map(|n| world.put(&["INBOX"], n)).collect();
+    let job = world.job(|scope| scope).await;
+    world.scan(job).await;
+    world.approve(job).await;
+    // The second message.
+    world.google.before("GET /messages/*", 0, |google| {
+        google.fault("GET /messages/*", 1, Fault::DropConnection);
+    });
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(Arc::clone(&world.engine).run(stop.clone()));
+    let soon = Duration::from_millis(10);
+    let begun = async {
+        while world.asked("format=metadata") < 2 {
+            sleep(soon).await;
+        }
+    };
+    timeout(Duration::from_secs(20), begun).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    let (store, me) = (&world.db.store, world.db.me);
+    match end {
+        End::Pause => _ = store.pause(me, job).await.unwrap(),
+        End::Cancel => _ = store.cancel(me, job).await.unwrap(),
+        End::Stop => stop.cancel(),
+    }
+    let given_back = async {
+        loop {
+            let state = "select state from work where job_id = $1 and kind = 'mailbox'";
+            let state = sqlx::query_scalar::<_, String>(state).bind(job);
+            let state = state.fetch_one(&world.db.pool).await.unwrap();
+            if state != "leased" {
+                return state;
+            }
+            sleep(soon).await;
+        }
+    };
+    let given_back = timeout(Duration::from_secs(3), given_back).await;
+    let state = given_back.unwrap();
+    assert_eq!(world.asked("format=metadata"), 2);
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    let status = store.job(me, job).await.unwrap().status;
+    match end {
+        End::Pause => assert_eq!((&*state, status), ("held", JobStatus::Paused)),
+        End::Cancel => {
+            assert_eq!(status, JobStatus::Cancelled);
+            return;
+        }
+        End::Stop => assert_eq!((&*state, status), ("ready", JobStatus::Running)),
+    }
+    if end == End::Pause {
+        store.resume(me, job).await.unwrap();
+    }
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    assert_eq!(world.arrived(), arrived(&[("Inbox", ids.len())]));
+}
+
+#[tokio::test]
+async fn a_pause_ends_the_wait_of_a_listing() {
+    a_waiting_listing_ends_at_once(End::Pause).await;
+}
+
+#[tokio::test]
+async fn a_cancel_ends_the_wait_of_a_listing() {
+    a_waiting_listing_ends_at_once(End::Cancel).await;
+}
+
+#[tokio::test]
+async fn a_stop_of_the_program_ends_the_wait_of_a_listing() {
+    a_waiting_listing_ends_at_once(End::Stop).await;
+}
+
+/// Many messages that Google refuses leave the rest of their folder to be copied.
+#[tokio::test]
+async fn refused_messages_do_not_hold_back_their_folder() {
+    let world = world().await;
+    let ids: Vec<_> = (0..8).map(|n| world.put(&["INBOX"], n)).collect();
+    let job = world.job(|scope| scope).await;
+    world.scan(job).await;
+    world.approve(job).await;
+    for id in &ids[..6] {
+        let one = format!("GET /messages/{id}");
+        world.google.refuse(&one, 400, "invalidArgument");
+    }
+    let (status, _) = world.copy(job).await;
+    assert_eq!(status, JobStatus::Partial);
+    assert_eq!(world.arrived(), arrived(&[("Inbox", 2)]));
+    world.db.store.rerun(world.db.me, job).await.unwrap();
+    assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
+    assert_eq!(world.arrived(), arrived(&[("Inbox", 8)]));
 }

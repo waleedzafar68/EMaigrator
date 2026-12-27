@@ -41,6 +41,10 @@ pub fn cost(call: Call) -> u32 {
     }
 }
 
+/// One request with its whole answer. Google sends a message in one piece, and 50 MB take long on
+/// a slow line.
+const WHOLE: Duration = Duration::from_mins(30);
+
 /// Signs in, counts units and names the errors. No `Debug`: it holds the key.
 struct Client {
     http: Arc<Http>,
@@ -81,6 +85,7 @@ impl Client {
         loop {
             let token = self.sign_in.token(refused.as_ref()).await?;
             let mut request = Request::new(Method::GET, url.clone());
+            *request.timeout_mut() = Some(WHOLE);
             request.headers_mut().insert(AUTHORIZATION, token.clone());
             let sent = self.http.send_units(&self.pacer, cost(call), request).await;
             let reply = sent.map_err(|none| {
@@ -180,6 +185,69 @@ fn failure(reply: &Reply) -> MailError {
             mail_error(throttled(Some(wait)), &named("forbidden"))
         }
         403 => mail_error(ErrorClass::Fatal, &named("forbidden")),
+        // Gmail is switched off for this person: no other request will do better.
+        400 if reason.as_deref() == Some("failedPrecondition") => {
+            mail_error(ErrorClass::Fatal, &named("refused"))
+        }
         _ => mail_error(ErrorClass::Rejected, &named("refused")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::HeaderMap;
+
+    use super::*;
+
+    /// The wait that the server names is kept, and without one each class has its own.
+    #[test]
+    fn a_wait_of_the_server_reaches_the_runner() {
+        let (seven, day) = (Duration::from_secs(7), Duration::from_mins(15));
+        let transient = |retry_after| ErrorClass::Transient { retry_after };
+        let throttled = |retry_after| ErrorClass::Throttled { retry_after };
+        for (status, reason, with, without) in [
+            (408, "timeout", transient(Some(seven)), transient(None)),
+            (500, "backendError", transient(Some(seven)), transient(None)),
+            (503, "backendError", throttled(Some(seven)), transient(None)),
+            (
+                429,
+                "rateLimitExceeded",
+                throttled(Some(seven)),
+                throttled(None),
+            ),
+            (
+                403,
+                "rateLimitExceeded",
+                throttled(Some(seven)),
+                throttled(None),
+            ),
+            (
+                403,
+                "quotaExceeded",
+                throttled(Some(seven)),
+                throttled(Some(day)),
+            ),
+            (
+                403,
+                "dailyLimitExceeded",
+                throttled(Some(seven)),
+                throttled(Some(day)),
+            ),
+        ] {
+            for (retry_after, class) in [(Some(seven), with), (None, without)] {
+                let body = format!(r#"{{"error":{{"errors":[{{"reason":"{reason}"}}]}}}}"#);
+                let error = failure(&Reply {
+                    status,
+                    retry_after,
+                    headers: HeaderMap::new(),
+                    body: body.into(),
+                });
+                let code = format!("gmail:{status}:{reason}");
+                assert_eq!((error.class, error.code.as_str()), (class, &*code));
+            }
+        }
+        for none in [NoAnswer::Timeout, NoAnswer::Lost] {
+            assert_eq!(no_answer(none).class, transient(None));
+        }
     }
 }

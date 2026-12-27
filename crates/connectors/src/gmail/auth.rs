@@ -5,6 +5,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aws_lc_rs::{
+    encoding::{AsDer as _, Pkcs8V1Der},
+    rsa::KeyPair,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emaigrator_core::{ErrorClass, MailError, Side};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{
@@ -14,12 +19,15 @@ use reqwest::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, time::Instant};
+use tokio_rustls::rustls::pki_types::{PrivateKeyDer, pem::PemObject as _};
 
 use super::{config, mail_error};
 use crate::{BaseUrls, Endpoint, Pacer, Rates, http::Http};
 
-/// Who may read the signed request. Never the `token_uri` of the key file (MAIL-NEW-6).
+/// The token server of Google. The program knows it, the key file is not asked (MAIL-NEW-6).
 const AUDIENCE: &str = "https://oauth2.googleapis.com/token";
+/// Bytes of the PEM text. A key of 8,192 bits fits.
+const LARGEST_KEY: usize = 8 * 1024;
 /// Google allows one hour.
 const LIFE: u64 = 3600;
 /// A token is not used in its last minute.
@@ -100,7 +108,6 @@ impl SignIn {
             .filter(|file: &KeyFile| file.kind == "service_account")
             .filter(|file| !file.client_email.is_empty() && !file.private_key_id.is_empty())
             .ok_or_else(config)?;
-        let key = EncodingKey::from_rsa_pem(file.private_key.expose_secret().as_bytes());
         Ok(Self {
             http,
             pacer: Pacer::new(Rates {
@@ -113,7 +120,7 @@ impl SignIn {
             address: Url::parse(&urls.google_token).map_err(|_| config())?,
             email: file.client_email,
             key_id: file.private_key_id,
-            key: key.map_err(|_| config())?,
+            key: rsa_key(file.private_key.expose_secret()).ok_or_else(config)?,
             mailbox: at.mailbox.as_str().to_owned(),
             scope: scope(side),
             token: Mutex::default(),
@@ -189,6 +196,10 @@ impl SignIn {
                         "invalid_grant",
                         "invalid_scope",
                         "access_denied",
+                        "disabled_client",
+                        "deleted_client",
+                        "admin_policy_enforced",
+                        "org_internal",
                     ];
                     let known = known.into_iter().find(|known| *known == error);
                     let code = format!("gmail:token:{}", known.unwrap_or("refused"));
@@ -202,6 +213,26 @@ impl SignIn {
     }
 }
 
+/// A key is an RSA key of at most 8 KB, in PKCS#8 or PKCS#1. `aws-lc-rs` reads it and writes it
+/// anew in one form.
+fn rsa_key(pem: &str) -> Option<EncodingKey> {
+    if pem.len() > LARGEST_KEY {
+        return None;
+    }
+    let pair = match PrivateKeyDer::from_pem_slice(pem.as_bytes()).ok()? {
+        PrivateKeyDer::Pkcs8(der) => KeyPair::from_pkcs8(der.secret_pkcs8_der()),
+        PrivateKeyDer::Pkcs1(der) => KeyPair::from_der(der.secret_pkcs1_der()),
+        _ => return None,
+    };
+    let der: Pkcs8V1Der<'_> = pair.ok()?.as_der().ok()?;
+    // Two parts, so that no search for keys in the repository stops here.
+    let (kind, text) = ("PRIVATE KEY", STANDARD.encode(der.as_ref()));
+    let pem = SecretString::from(format!(
+        "-----BEGIN {kind}-----\n{text}\n-----END {kind}-----\n"
+    ));
+    EncodingKey::from_rsa_pem(pem.expose_secret().as_bytes()).ok()
+}
+
 fn token(granted: &Granted) -> Option<Token> {
     let mut header = HeaderValue::from_str(&format!("Bearer {}", granted.access_token)).ok()?;
     header.set_sensitive(true);
@@ -211,4 +242,67 @@ fn token(granted: &Granted) -> Option<Token> {
         header,
         until: Instant::now() + life.saturating_sub(MARGIN),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::rsa::KeySize;
+
+    use super::*;
+
+    fn pem(kind: &str, der: &[u8]) -> String {
+        let text = STANDARD.encode(der);
+        format!("-----BEGIN {kind}-----\n{text}\n-----END {kind}-----\n")
+    }
+
+    /// `inside` in a DER value with this first byte.
+    fn wrapped(tag: u8, inside: &[u8]) -> Vec<u8> {
+        let length = u16::try_from(inside.len()).unwrap().to_be_bytes();
+        [&[tag, 0x82], &length[..], inside].concat()
+    }
+
+    #[test]
+    fn a_key_is_an_rsa_key_of_at_most_8_kb() {
+        let pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
+        let der: Pkcs8V1Der<'_> = pair.as_der().unwrap();
+        let der = der.as_ref();
+        // PKCS#8 is PKCS#1 behind 26 bytes that say "RSA".
+        for (kind, der) in [("PRIVATE KEY", der), ("RSA PRIVATE KEY", &der[26..])] {
+            let key = pem(kind, der);
+            assert!(rsa_key(&key).is_some(), "{kind}");
+            // Spaces after the key change nothing but the size.
+            let full = format!("{key:8192}");
+            assert!(rsa_key(&full).is_some(), "{kind}");
+            assert!(rsa_key(&format!("{full} ")).is_none(), "{kind}");
+        }
+
+        // Keys of another form, as large as they may be.
+        let other = (0..1_500).fold(Vec::new(), |inside, _| wrapped(0x30, &inside));
+        for kind in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+            let key = pem(kind, &other);
+            assert!(key.len() > 8_000 && key.len() <= LARGEST_KEY);
+            assert!(rsa_key(&key).is_none(), "{kind}");
+        }
+        // PKCS#8 has a place for more after the key. It is not passed on.
+        let more = (0..1_100).fold(Vec::new(), |inside, _| wrapped(0x31, &inside));
+        let with_more = wrapped(0x30, &[&der[4..], &wrapped(0xa0, &more)].concat());
+        let key = pem("PRIVATE KEY", &with_more);
+        assert!(key.len() <= LARGEST_KEY);
+        assert!(rsa_key(&key).is_some());
+    }
+
+    #[test]
+    fn a_token_is_a_secret_and_lasts_a_day_at_most() {
+        let granted = |expires_in| Granted {
+            access_token: "t".into(),
+            expires_in,
+        };
+        let day = Duration::from_hours(24);
+        for (seconds, most) in [(u64::MAX, day), (3_600, Duration::from_hours(1))] {
+            let token = token(&granted(seconds)).unwrap();
+            assert!(token.header.is_sensitive());
+            assert!(token.until <= Instant::now() + most.saturating_sub(MARGIN));
+            assert!(token.until > Instant::now() + most.saturating_sub(MARGIN * 2));
+        }
+    }
 }

@@ -22,12 +22,15 @@ use futures_core::stream::BoxStream;
 use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, de::DeserializeOwned};
 use time::OffsetDateTime;
-use tokio::{sync::Mutex, time::sleep};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep},
+};
 
 use super::{Call, Client, mail_error, no_answer};
 use crate::{
     BaseUrls, Endpoint, Pacer,
-    content_key::{content_key, files_of, head, is_outside, one_line},
+    content_key::{Head, content_key, files_of, head, is_outside, one_line},
     graph::encode,
     http::{Http, NoAnswer, Reply},
     imap::path_from,
@@ -47,8 +50,21 @@ const CHAT: &str = "CHAT";
 const ARCHIVE: &str = "ARCHIVE";
 /// Lists of ids that are read at the same time. The pacer lets no more through.
 const LISTS: usize = 4;
-/// How often a listing asks again after a fault that passes. The runner repeats nothing in it.
-const REPEATS: u32 = 3;
+/// How long a listing waits before it asks again after a fault that passes. The runner begins the
+/// whole list or folder anew after an error, so the source repeats first (CONTRACTS, section 6).
+const WAITS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_mins(2),
+];
+/// Without a good answer for this long, a listing ends.
+const AWAY: Duration = Duration::from_mins(15);
+/// A longer wait is worth a line in the log.
+const LONG: Duration = Duration::from_mins(1);
+/// So many messages in a row that Google cannot give are no fault of the messages.
+const IN_A_ROW: u32 = 5;
+/// Ten million messages. No list goes on for ever.
+const PAGES: usize = 20_000;
 
 #[derive(Deserialize)]
 struct Labels {
@@ -150,13 +166,26 @@ fn decode(text: &str) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// A header block that the shared parser reads. Folded values become one line.
+/// A folded value on one line.
+fn unfolded(value: &str) -> Vec<u8> {
+    one_line(value.replace(['\r', '\n'], "").as_bytes())
+}
+
+/// The id on one line, so that the headers and the whole message give the same key.
+fn head_of(read: &Read) -> Head {
+    let mut head = head(&read.text.0);
+    let id = head.message_id.as_deref().map(unfolded);
+    head.message_id = id.map(|id| String::from_utf8_lossy(&id).into_owned());
+    head
+}
+
+/// A header block that the shared parser reads.
 fn block(headers: &[Header]) -> Vec<u8> {
     let mut out = Vec::new();
     for Header { name, value } in headers {
         out.extend(one_line(name.as_bytes()));
         out.extend_from_slice(b": ");
-        out.extend(one_line(value.replace(['\r', '\n'], "").as_bytes()));
+        out.extend(unfolded(value));
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -238,11 +267,54 @@ impl GmailSource {
     pub async fn probe(&self) -> Result<Probe, MailError> {
         let labels = self.labels().await?;
         let folders = labels.iter().filter(|label| label.is_of_the_user());
-        let profile: Profile = parse(&self.client.get(Call::Profile, "/profile").await?)?;
+        let profile = self.profile().await?;
         Ok(Probe {
             folders: (SYSTEM.len() + folders.count()) as u64,
             messages: Some(profile.messages_total),
         })
+    }
+
+    /// The smallest question.
+    async fn profile(&self) -> Result<Profile, MailError> {
+        self.json(Call::Profile, "/profile").await
+    }
+
+    /// Asks again inside a listing. Ends when Google answers the smallest question but not this
+    /// one, or when nobody answers for [`AWAY`].
+    async fn patient<T, F>(&self, ask: impl Fn() -> F) -> Result<T, MailError>
+    where
+        F: Future<Output = Result<T, MailError>>,
+    {
+        let (mut waits, mut failing) = (WAITS.into_iter(), None);
+        loop {
+            let error = match ask().await {
+                Ok(answer) => return Ok(answer),
+                Err(error) => error,
+            };
+            let wait = match error.class {
+                ErrorClass::Throttled { retry_after } => {
+                    // Google is there. The pacer holds the next request back for as long as it wants.
+                    failing = None;
+                    note_long(&error, retry_after.unwrap_or_default());
+                    continue;
+                }
+                ErrorClass::Transient { retry_after } => retry_after.unwrap_or_default(),
+                ErrorClass::Unavailable => Duration::ZERO,
+                _ => return Err(error),
+            };
+            let since = *failing.get_or_insert_with(Instant::now);
+            let least = match waits.next() {
+                Some(least) => least,
+                None if error.class != ErrorClass::Unavailable && self.profile().await.is_ok() => {
+                    return Err(error);
+                }
+                None if since.elapsed() >= AWAY => return Err(error),
+                None => WAITS[2],
+            };
+            let wait = wait.max(least);
+            note_long(&error, wait);
+            sleep(wait).await;
+        }
     }
 
     async fn json<T: DeserializeOwned>(&self, call: Call, path: &str) -> Result<T, MailError> {
@@ -282,14 +354,14 @@ impl GmailSource {
         let mut path = first.clone();
         let mut seen = HashSet::new();
         loop {
-            let page: Page = patient(|| self.json(Call::List, &path)).await?;
+            let page: Page = self.patient(|| self.json(Call::List, &path)).await?;
             // It becomes the reference of a message and a part of an address.
             let usable = |id: &str| {
                 let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
                 (1..=128).contains(&id.len()) && id.bytes().all(plain)
             };
             if !page.messages.iter().all(|message| usable(&message.id)) {
-                return Err(lost());
+                return Err(unusable("the form of an id"));
             }
             take(page.messages);
             // Only the end of the tokens ends the list, not an empty page (MAIL-NEW-11).
@@ -298,7 +370,10 @@ impl GmailSource {
             };
             path = format!("{first}&pageToken={}", encode(&token));
             if !seen.insert(token) {
-                return Err(lost());
+                return Err(unusable("a page token that came before"));
+            }
+            if seen.len() >= PAGES {
+                return Err(unusable("the number of pages"));
             }
         }
     }
@@ -316,7 +391,8 @@ impl GmailSource {
             // The user has just deleted it. Its mail has other labels or none.
             Err(error)
                 if error.class == ErrorClass::Rejected
-                    && !patient(|| self.labels())
+                    && !self
+                        .patient(|| self.labels())
                         .await?
                         .iter()
                         .any(|l| l.id == label) =>
@@ -330,7 +406,7 @@ impl GmailSource {
     /// Reads the labels, then all ids, then the ids of each label. In this order mail that arrives
     /// meanwhile is in no folder, and never in `Archive` by mistake.
     async fn place(&self) -> Result<Placement, MailError> {
-        let labels = patient(|| self.labels()).await?;
+        let labels = self.patient(|| self.labels()).await?;
         let mut of_the_user: Vec<Label> =
             labels.into_iter().filter(Label::is_of_the_user).collect();
         of_the_user.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
@@ -457,7 +533,8 @@ impl GmailSource {
         Ok(Read {
             labels: answer.label_ids,
             received_at: date.and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(ns).ok()),
-            size: answer.size_estimate,
+            // MAIL-G26
+            size: answer.size_estimate.or(is_raw.then_some(text.len() as u64)),
             text: RawMessage(text.into()),
         })
     }
@@ -470,17 +547,17 @@ impl GmailSource {
         } else {
             Call::Metadata
         };
-        let mut read = patient(|| self.read(call, id)).await?;
+        let mut read = self.patient(|| self.read(call, id)).await?;
         if is_outside(query.window, read.received_at) {
             return Ok(None);
         }
-        let mut head = head(&read.text.0);
+        let mut head = head_of(&read);
         let of = |id: &Option<String>| id.as_deref().and_then(IdentityKey::from_message_id);
         let mut identity = of(&head.message_id);
         if identity.is_none() && call == Call::Metadata {
             call = Call::Raw;
-            read = patient(|| self.read(call, id)).await?;
-            head = self::head(&read.text.0);
+            read = self.patient(|| self.read(call, id)).await?;
+            head = head_of(&read);
             identity = of(&head.message_id);
         }
         let received_at = read.received_at.or(head.date);
@@ -491,7 +568,7 @@ impl GmailSource {
             received_at,
             subject: head.subject,
             flags: flags(&read.labels),
-            labels: patient(|| self.names_of(&read.labels)).await?,
+            labels: self.patient(|| self.names_of(&read.labels)).await?,
             size: read.size,
             attachments: if query.attachments {
                 files_of(&read.text)
@@ -503,31 +580,16 @@ impl GmailSource {
     }
 }
 
-/// Asks again inside a listing, because the runner would begin it anew.
-async fn patient<T, F>(ask: impl Fn() -> F) -> Result<T, MailError>
-where
-    F: Future<Output = Result<T, MailError>>,
-{
-    let mut repeats = 0;
-    loop {
-        let error = match ask().await {
-            Ok(answer) => return Ok(answer),
-            Err(error) => error,
-        };
-        match error.class {
-            // The pacer holds the next request back for as long as Google wants.
-            ErrorClass::Throttled { .. } => {}
-            ErrorClass::Transient { .. } | ErrorClass::Unavailable if repeats < REPEATS => {
-                let wait = match error.class {
-                    ErrorClass::Transient { retry_after } => retry_after,
-                    _ => None,
-                };
-                sleep(wait.unwrap_or(Duration::from_secs(1 << repeats))).await;
-                repeats += 1;
-            }
-            _ => return Err(error),
-        }
+fn note_long(error: &MailError, wait: Duration) {
+    if wait > LONG {
+        tracing::warn!(code = %error.code, seconds = wait.as_secs(), "a listing waits");
     }
+}
+
+/// A list of ids that must not be believed.
+fn unusable(what: &str) -> MailError {
+    tracing::debug!(what, "a list of ids is not usable");
+    lost()
 }
 
 fn position(ids: &[Box<str>], id: &str) -> Option<usize> {
@@ -584,6 +646,8 @@ struct Listing<'a> {
     next: usize,
     /// Messages that were deleted since the ids were read.
     gone: usize,
+    /// How many of the last messages Google had a fault with, one after the other.
+    failed: u32,
 }
 
 impl<'a> Listing<'a> {
@@ -601,6 +665,7 @@ impl<'a> Listing<'a> {
             query,
             next: 0,
             gone: 0,
+            failed: 0,
         })
     }
 
@@ -620,36 +685,42 @@ impl<'a> Listing<'a> {
             if placement.is_chat(*rank) {
                 return Ok(Some(chat(id)));
             }
-            match self.source.message(id, self.query).await {
-                Ok(Some(meta)) => return Ok(Some(ListItem::Message(Box::new(meta)))),
-                Ok(None) => {}
-                Err(error) => match error.class {
-                    ErrorClass::Gone => self.gone += 1,
-                    _ if self.is_about_one(&error).await => {
-                        let at = SourceRef(id.to_string());
-                        return Ok(Some(ListItem::Unreadable { at, error }));
+            let error = match self.source.message(id, self.query).await {
+                Ok(found) => {
+                    self.failed = 0;
+                    if let Some(meta) = found {
+                        return Ok(Some(ListItem::Message(Box::new(meta))));
                     }
-                    _ => return Err(error),
-                },
+                    continue;
+                }
+                Err(error) => error,
+            };
+            // A message that Google cannot give must not hold back all the others. When Google
+            // still answers the smallest question, the fault is in the message.
+            match error.class {
+                ErrorClass::Gone => {
+                    self.gone += 1;
+                    continue;
+                }
+                // Never the end of the folder: the runner would leave out all its mail.
+                ErrorClass::Rejected => {
+                    self.source.patient(|| self.source.profile()).await?;
+                }
+                ErrorClass::Transient { .. } if self.source.profile().await.is_ok() => {
+                    self.failed += 1;
+                    if self.failed == IN_A_ROW {
+                        return Err(error);
+                    }
+                }
+                _ => return Err(error),
             }
+            let at = SourceRef(id.to_string());
+            return Ok(Some(ListItem::Unreadable { at, error }));
         }
         if self.gone > 0 {
             tracing::info!(gone = self.gone, "messages were deleted during the listing");
         }
         Ok(None)
-    }
-
-    /// A message that Google cannot give must not hold back all the others. When it still answers
-    /// the smallest question, the fault is in the message.
-    async fn is_about_one(&self, error: &MailError) -> bool {
-        match error.class {
-            ErrorClass::Rejected => true,
-            ErrorClass::Transient { .. } => {
-                let client = &self.source.client;
-                client.get(Call::Profile, "/profile").await.is_ok()
-            }
-            _ => false,
-        }
     }
 }
 

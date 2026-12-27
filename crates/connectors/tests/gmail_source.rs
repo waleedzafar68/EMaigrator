@@ -5,10 +5,14 @@ mod log;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    future::pending,
     sync::Arc,
     time::Duration,
 };
 
+use axum::{Router, body::Body};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use emaigrator_connectors::{
     BaseUrls, ConnectionSpec, ConnectorFactory as _, Connectors, Credential, Endpoint, ImapTls,
     Pacer, Rates,
@@ -20,13 +24,13 @@ use emaigrator_core::{
     MailSource, MessageMeta, Probe, Side, SourceRef, Window, explain,
 };
 use emaigrator_testkit::{FakeGmail, FakeImap, Fault, message};
-use futures_util::{StreamExt as _, future::join_all};
+use futures_util::{StreamExt as _, future::join_all, stream};
 use log::Log;
 use serde_json::{Value, json};
 use time::macros::datetime;
 use tokio::{
     net::TcpListener,
-    time::{Instant, timeout},
+    time::{Instant, sleep},
 };
 
 const USER: &str = "user@old.example.com";
@@ -41,6 +45,16 @@ fn fast() -> LimitSettings {
         gmail_imports_per_second: 1_000_000,
         ..LimitSettings::default()
     }
+}
+
+/// For a test with a paused clock, which jumps over the time limits while a request is on the wire.
+/// It moves at most `ms` at a time: 1 for a test that measures seconds, 10 for one of many minutes.
+fn tick(ms: u64) {
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_millis(ms)).await;
+        }
+    });
 }
 
 fn connectors_at(urls: BaseUrls, limits: LimitSettings) -> Arc<Connectors> {
@@ -67,6 +81,21 @@ async fn open(google: &FakeGmail) -> Box<dyn MailSource> {
     let connectors = connectors_at(google.urls(), fast());
     let source = connectors.source(&endpoint(&google.key_file())).await;
     source.unwrap()
+}
+
+/// A mailbox with `n` messages in the inbox, and a source that has placed them already.
+async fn inbox_of(n: i64) -> (FakeGmail, Vec<String>, Box<dyn MailSource>, Folder) {
+    let google = FakeGmail::start(USER).await;
+    let ids = (0..n)
+        .map(|n| google.add_message(&["INBOX"], MS + n, &mail(&format!("m{n}"))))
+        .collect();
+    let source = open(&google).await;
+    let inbox = source.list_folders().await.unwrap().remove(0);
+    (google, ids, source, inbox)
+}
+
+fn minutes(minutes: std::ops::Range<u64>) -> std::ops::Range<Duration> {
+    Duration::from_mins(minutes.start)..Duration::from_mins(minutes.end)
 }
 
 fn mail(id: &str) -> Vec<u8> {
@@ -271,6 +300,96 @@ async fn g41_folded_message_id_gives_the_same_key() {
     assert_eq!(count(&google, "format=raw"), 0);
 }
 
+/// Google gives the headers in one form and the whole message in another. A second look in the
+/// other form must not make a second copy.
+#[tokio::test]
+async fn both_forms_of_a_message_give_the_same_key() {
+    let google = FakeGmail::start(USER).await;
+    let ids = [
+        "<a\r\n b@x.example>",
+        "<a\r\n\tb@x.example>",
+        "<a\tb@x.example>",
+        "<a@\r\n x.example>",
+        "\r\n <a@x.example>",
+        "<a@x.example>\r\n ",
+        "a\r\n b",
+        "<A@X.example>",
+    ];
+    for (n, id) in (0..).zip(ids) {
+        let raw = format!("Message-ID: {id}\r\nSubject: s\r\n\r\ntext");
+        google.add_message(&["INBOX"], MS + n, raw.as_bytes());
+    }
+    let source = open(&google).await;
+    let inbox = source.list_folders().await.unwrap().remove(0);
+    let mut keys = Vec::new();
+    for attachments in [false, true] {
+        let query = ListQuery {
+            attachments,
+            ..ListQuery::default()
+        };
+        let found = list(&*source, &inbox, query).await.into_iter().map(meta);
+        let key = |m: MessageMeta| (m.identity, m.message_id);
+        keys.push(found.map(key).collect::<Vec<_>>());
+    }
+    assert_eq!(count(&google, "format=raw"), ids.len());
+    assert_eq!((keys[0].len(), &keys[0]), (ids.len(), &keys[1]));
+    assert_eq!(keys[0][0].0.as_str(), "mid:a b@x.example");
+}
+
+/// Google can leave out the date and the size.
+#[tokio::test]
+async fn a_message_without_a_date_or_size_of_google_has_its_own() {
+    let (google, ids, source, inbox) = inbox_of(1).await;
+    let date = "Thu, 1 Jan 2026 10:00:00 +0200";
+    let raw = format!("Message-ID: <m@x.example>\r\nDate: {date}\r\n\r\ntext");
+    let headers = json!([
+        { "name": "Message-ID", "value": "<m@x.example>" },
+        { "name": "Date", "value": date },
+    ]);
+    let encoded = URL_SAFE.encode(&raw);
+    let own = Some(raw.len() as u64);
+    for (attachments, answer, size) in [
+        (
+            false,
+            json!({ "id": ids[0], "payload": { "headers": headers } }),
+            None,
+        ),
+        (true, json!({ "id": ids[0], "raw": encoded }), own),
+        // Its own number wins.
+        (
+            true,
+            json!({ "id": ids[0], "raw": encoded, "sizeEstimate": 7 }),
+            Some(7),
+        ),
+    ] {
+        google.answer(GET, 200, &answer.to_string());
+        let query = ListQuery {
+            attachments,
+            ..ListQuery::default()
+        };
+        let found = meta(list(&*source, &inbox, query).await.remove(0));
+        assert_eq!(found.received_at, Some(datetime!(2026-01-01 8:00 UTC)));
+        assert_eq!(found.size, size, "{answer}");
+    }
+}
+
+/// The copy of a draft stays a draft (V-7).
+#[tokio::test]
+async fn a_draft_is_marked_as_one() {
+    let google = FakeGmail::start(USER).await;
+    let id = google.add_message(&["DRAFT"], MS, &mail("m"));
+    let source = open(&google).await;
+    let drafts = source.list_folders().await.unwrap().remove(0);
+    assert_eq!(drafts.role, FolderRole::Drafts);
+    let flags = Flags {
+        seen: true,
+        draft: true,
+        ..Flags::default()
+    };
+    assert_eq!(metas(&*source, &drafts).await[0].flags, flags);
+    assert_eq!(source.open(&drafts, &at(&id)).await.unwrap().flags, flags);
+}
+
 /// The same bytes and the same date at both servers.
 #[tokio::test]
 async fn a_message_gets_the_same_key_from_gmail_and_from_imap() {
@@ -324,6 +443,7 @@ async fn a_message_gets_the_same_key_from_gmail_and_from_imap() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one row for each answer")]
 async fn g89_each_side_asks_for_its_own_scopes() {
     let google = FakeGmail::start(USER).await;
     drop(open(&google).await);
@@ -370,6 +490,30 @@ async fn g89_each_side_asks_for_its_own_scopes() {
             "gmail:token:access_denied",
             ErrorClass::Fatal,
         ),
+        (
+            401,
+            "disabled_client",
+            "gmail:token:disabled_client",
+            ErrorClass::Fatal,
+        ),
+        (
+            401,
+            "deleted_client",
+            "gmail:token:deleted_client",
+            ErrorClass::Fatal,
+        ),
+        (
+            400,
+            "admin_policy_enforced",
+            "gmail:token:admin_policy_enforced",
+            ErrorClass::Fatal,
+        ),
+        (
+            403,
+            "org_internal",
+            "gmail:token:org_internal",
+            ErrorClass::Fatal,
+        ),
         // Its own words could name somebody.
         (
             400,
@@ -380,6 +524,12 @@ async fn g89_each_side_asks_for_its_own_scopes() {
         (
             400,
             "temporarily_unavailable",
+            "gmail:token:unavailable",
+            ErrorClass::Unavailable,
+        ),
+        (
+            408,
+            "timeout",
             "gmail:token:unavailable",
             ErrorClass::Unavailable,
         ),
@@ -441,17 +591,12 @@ async fn o09_reading_stays_inside_the_unit_budget() {
 /// Every request of a real listing pays its units, also when four are open.
 #[tokio::test(start_paused = true)]
 async fn o09_every_request_pays_its_units() {
-    // A paused clock jumps over the time limits while a request is on the wire.
-    let ticker = tokio::spawn(async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    tick(1);
     let google = FakeGmail::start(USER).await;
     for n in 0..60 {
         google.add_label(&format!("Label_{n}"), &format!("L{n}"));
     }
-    for n in 0..20 {
+    for n in 0..40 {
         // Every other one needs its body too.
         let id = (n % 2 == 0).then(|| format!("<m{n}@x.example>"));
         google.add_message(&["INBOX"], MS + n, &message(id.as_deref(), "s", "t", &[]));
@@ -465,13 +610,12 @@ async fn o09_every_request_pays_its_units() {
     // Labels, all ids, 5 system labels, the chats and 60 labels: 1 + 67 * 5 units.
     assert_eq!(count(&google, "maxResults=500"), 67);
     assert!(placed >= Duration::from_millis(2_300), "{placed:?}");
-    assert_eq!(metas(&*source, &folders[0]).await.len(), 20);
-    // And 20 * 20 + 10 * 60. The first 100 are free.
+    assert_eq!(metas(&*source, &folders[0]).await.len(), 40);
+    // And 40 * 20 + 20 * 60. The first 100 are free, so 2,236 at 98.33 in a second.
     let took = start.elapsed();
-    assert!(took >= Duration::from_millis(12_300), "{took:?}");
+    assert!(took >= Duration::from_millis(22_700), "{took:?}");
     // The clock also runs while a request is on the wire, so the end is not exact.
-    assert!(took < Duration::from_secs(30), "{took:?}");
-    ticker.abort();
+    assert!(took < Duration::from_secs(32), "{took:?}");
 }
 
 #[tokio::test]
@@ -507,10 +651,10 @@ async fn a_refused_list_of_a_label_is_not_an_empty_one() {
     let (google, _) = v9().await;
     let source = open(&google).await;
     google.before(LIST, 3, |google| {
-        google.refuse(LIST, 400, "failedPrecondition");
+        google.refuse(LIST, 400, "invalidArgument");
     });
     let error = source.list_folders().await.unwrap_err();
-    check(&error, "gmail:400:failedPrecondition", ErrorClass::Rejected);
+    check(&error, "gmail:400:invalidArgument", ErrorClass::Rejected);
 }
 
 #[tokio::test]
@@ -558,7 +702,7 @@ async fn mail_new_6_the_key_file_cannot_choose_the_token_server() {
         "audience",
         "universe_domain",
     ] {
-        key[name] = json!("http://169.254.169.254/evil");
+        key[name] = json!("https://other.example/token");
     }
     let connectors = connectors_at(google.urls(), fast());
     // The fake refuses every other audience than https://oauth2.googleapis.com/token.
@@ -695,6 +839,12 @@ async fn mail_new_7_every_gmail_answer_has_its_own_code_and_class() {
             "gmail:400:invalidArgument",
             Rejected,
         ),
+        // Gmail is switched off for the person: no other message will do better.
+        (
+            Trouble::Refuse(400, "failedPrecondition"),
+            "gmail:400:failedPrecondition",
+            Fatal,
+        ),
         // Only this word says that the message is not there.
         (Trouble::Refuse(404, "notFound"), "gmail:404:notFound", Gone),
         (
@@ -772,24 +922,55 @@ enum Trouble {
     Refuse(u16, &'static str),
 }
 
-/// The pacer knows a throttle that comes as a 403, so the next request waits too.
-#[tokio::test]
+/// The pacer knows a throttle that comes as a 403, so the next request waits too, also the one of
+/// another source of the same mailbox.
+#[tokio::test(start_paused = true)]
 async fn a_throttle_with_status_403_holds_the_mailbox_back() {
+    tick(10);
+    let (minute, day) = (Duration::from_mins(1), Duration::from_mins(15));
+    for (reason, retry_after, least, most) in [
+        ("rateLimitExceeded", None, Duration::from_secs(10), minute),
+        // The daily limit.
+        ("quotaExceeded", Some(day), day, day + minute),
+    ] {
+        let google = FakeGmail::start(USER).await;
+        let id = at(&google.add_message(&["INBOX"], MS, &mail("m")));
+        let connectors = connectors_at(google.urls(), fast());
+        let endpoint = endpoint(&google.key_file());
+        let source = connectors.source(&endpoint).await.unwrap();
+        let other = connectors.source(&endpoint).await.unwrap();
+        google.refuse(GET, 403, reason);
+        let folder = stored("INBOX");
+        let error = source.open(&folder, &id).await.unwrap_err();
+        let throttled = ErrorClass::Throttled { retry_after };
+        check(&error, &format!("gmail:403:{reason}"), throttled);
+        let start = Instant::now();
+        other.open(&folder, &id).await.unwrap();
+        let took = start.elapsed();
+        assert!((least..most).contains(&took), "{reason}: {took:?}");
+    }
+}
+
+/// `Http` tells the pacer of a 429, and nobody tells it a second time: one throttle halves the pace
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_throttle_halves_the_pace_once() {
+    tick(1);
     let google = FakeGmail::start(USER).await;
-    let id = google.add_message(&["INBOX"], MS, &mail("m"));
-    let source = open(&google).await;
-    google.refuse(GET, 403, "rateLimitExceeded");
-    let folder = stored("INBOX");
-    let error = source.open(&folder, &at(&id)).await.unwrap_err();
-    check(
-        &error,
-        "gmail:403:rateLimitExceeded",
-        ErrorClass::Throttled { retry_after: None },
-    );
-    let second = at(&id);
-    let again = source.open(&folder, &second);
-    assert!(timeout(Duration::from_secs(1), again).await.is_err());
-    assert_eq!(count(&google, "format=raw"), 1);
+    let id = at(&google.add_message(&["INBOX"], MS, &mail("m")));
+    let connectors = connectors_at(google.urls(), LimitSettings::default());
+    let source = connectors.source(&endpoint(&google.key_file())).await;
+    let (source, folder) = (source.unwrap(), stored("INBOX"));
+    google.fault(GET, 1, Fault::StatusWithRetryAfter(429, "0".into()));
+    source.open(&folder, &id).await.unwrap_err();
+    let start = Instant::now();
+    for _ in 0..10 {
+        source.open(&folder, &id).await.unwrap();
+    }
+    // 560 units at half of 98 in a second, or a little more after each answer.
+    let took = start.elapsed();
+    let expected = Duration::from_secs(8)..Duration::from_secs(14);
+    assert!(expected.contains(&took), "{took:?}");
 }
 
 #[tokio::test]
@@ -805,9 +986,43 @@ async fn mail_new_11_an_empty_page_does_not_end_the_listing() {
     assert_eq!(refs(&*source, &folders[0]).await, ids);
 }
 
-/// A server that never ends its list must not hold the run for ever.
+/// Google may name the end as an empty text, and a token can hold any letter.
+#[tokio::test]
+async fn a_page_token_is_sent_as_it_came() {
+    let google = FakeGmail::start(USER).await;
+    let ids: Vec<_> = (0..2)
+        .map(|n| google.add_message(&["INBOX"], MS + n, &mail(&format!("m{n}"))))
+        .collect();
+    let source = open(&google).await;
+    let page = |id: &str, next: &str| json!({ "messages": [{ "id": id }], "nextPageToken": next });
+    google.answer(LIST, 200, &page(&ids[0], "a%26b&c=+/").to_string());
+    google.answer(LIST, 200, &page(&ids[1], "").to_string());
+    let folders = source.list_folders().await.unwrap();
+    assert_eq!(folders[0].count, Some(2));
+    // The fake shows each address decoded once.
+    let requests = google.requests();
+    let next = requests.iter().filter_map(|r| r.split_once("&pageToken="));
+    assert_eq!(next.map(|(_, t)| t).collect::<Vec<_>>(), ["a%26b&c=+/"]);
+}
+
+/// Ten million messages are the most. A list of empty pages must end too.
+#[tokio::test]
+async fn a_list_without_an_end_is_a_lost_answer() {
+    let google = FakeGmail::start(USER).await;
+    google.add_message(&["INBOX"], MS, &mail("m"));
+    let source = open(&google).await;
+    google.page_sizes(&vec![0; 30_000]);
+    let error = source.list_folders().await.unwrap_err();
+    let transient = ErrorClass::Transient { retry_after: None };
+    check(&error, "gmail:connection-lost", transient);
+    assert_eq!(count(&google, "maxResults"), 20_000);
+}
+
+/// A server that never ends its list must not hold the run for ever. The log says which rule it
+/// was, and shows nothing of the answer.
 #[tokio::test]
 async fn a_page_that_points_to_itself_ends_the_listing_with_an_error() {
+    let (log, _guard) = Log::start();
     let google = FakeGmail::start(USER).await;
     google.add_message(&["INBOX"], MS, &mail("m"));
     let source = open(&google).await;
@@ -816,6 +1031,19 @@ async fn a_page_that_points_to_itself_ends_the_listing_with_an_error() {
     let transient = ErrorClass::Transient { retry_after: None };
     check(&error, "gmail:connection-lost", transient);
     assert_eq!(count(&google, "maxResults"), 2);
+    google.answer(LIST, 200, r#"{"messages":[{"id":"no id"}]}"#);
+    source.list_folders().await.unwrap_err();
+    let log = log.text();
+    let line = |what: &str| format!("a list of ids is not usable what=\"{what}\"");
+    assert!(
+        log.contains(&line("a page token that came before")),
+        "{log}"
+    );
+    assert!(log.contains(&line("the form of an id")), "{log}");
+    assert!(
+        !log.contains("no id") && !log.contains(&i64::MAX.to_string()),
+        "{log}"
+    );
 }
 
 #[tokio::test]
@@ -882,6 +1110,8 @@ async fn a_date_range_lists_only_the_messages_inside() {
         }
         assert_eq!(found, all, "{since:?} {before:?}");
     }
+    // Such a second has no form in a search.
+    assert_eq!(count(&google, "after:-") + count(&google, "before:-"), 0);
 }
 
 /// `list_refs` shows what the mailbox holds now, and reads no message for it.
@@ -904,10 +1134,13 @@ async fn gmail_verify_sees_new_mail_when_the_numbers_are_equal() {
 /// Nobody copies a chat, so no count may promise it.
 #[tokio::test]
 async fn a_chat_is_no_mail_and_no_folder_counts_it() {
+    let (log, _guard) = Log::start();
     let google = FakeGmail::start(USER).await;
     let chat = google.add_message(&["CHAT", "UNREAD"], MS, b"hello");
     let source = open(&google).await;
     assert_eq!(source.list_folders().await.unwrap(), []);
+    let line = "chat items are not mail and are left out chats=1";
+    assert!(log.text().contains(line), "{}", log.text());
     let mail = google.add_message(&[], MS, &mail("m"));
     // A conversation that a user has filed is in the folder of its label.
     google.add_message(&["CHAT", "INBOX"], MS, b"Subject: filed\r\n\r\nhello");
@@ -1130,6 +1363,11 @@ async fn a_change_at_any_moment_loses_no_message_and_doubles_none() {
             5 => google.rename_label("Label_1", "Renamed"),
             6 => google.remove_label("Label_1"),
             7 => drop(google.add_message(&["Label_1"], MS + 9, &mail("new"))),
+            // The list of labels has been read already, or it comes with this one.
+            8 => {
+                google.add_label("Label_4", "Four");
+                google.relabel(&moves, &["Label_4"]);
+            }
             _ => google.relabel(&moves, &[]),
         };
         google.before("*", moment, act);
@@ -1171,7 +1409,7 @@ async fn a_change_at_any_moment_loses_no_message_and_doubles_none() {
     };
     let requests = run(5, 1_000).await;
     assert!(requests > 12, "{requests}");
-    let all = (0..9).flat_map(|event| (0..requests + 6).map(move |moment| (event, moment)));
+    let all = (0..10).flat_map(|event| (0..requests + 6).map(move |moment| (event, moment)));
     let all: Vec<_> = all.collect();
     for some in all.chunks(40) {
         join_all(some.iter().map(|&(event, moment)| run(event, moment))).await;
@@ -1179,8 +1417,9 @@ async fn a_change_at_any_moment_loses_no_message_and_doubles_none() {
 }
 
 /// One fault at each request of a listing in turn: the result is the same as without.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fault_at_any_request_changes_nothing_in_the_listing() {
+    tick(10);
     let run = |fault: Option<Fault>, moment: usize| async move {
         let (google, _) = v9().await;
         google.add_message(&["INBOX"], MS, &message(None, "s", "no id", &[]));
@@ -1239,8 +1478,9 @@ async fn a_throttle_in_a_long_listing_repeats_only_its_own_request() {
 }
 
 /// An answer that does not fit the question is a lost one, and never believed.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_answer_that_does_not_fit_is_not_believed() {
+    tick(10);
     let one = |id: &str| json!({ "messages": [{ "id": id }] });
     let long = "a".repeat(129);
     let transient = ErrorClass::Transient { retry_after: None };
@@ -1335,12 +1575,7 @@ async fn an_answer_that_does_not_fit_is_not_believed() {
 /// A token lasts an hour, and is not used in its last minute.
 #[tokio::test(start_paused = true)]
 async fn a_token_is_renewed_a_minute_before_its_end() {
-    // A paused clock jumps over the time limits while a request is on the wire.
-    let ticker = tokio::spawn(async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    tick(1);
     let (google, ids) = v9().await;
     let source = open(&google).await;
     for (seconds, tokens) in [(3_500, 1), (45, 2), (3_500, 2)] {
@@ -1349,7 +1584,6 @@ async fn a_token_is_renewed_a_minute_before_its_end() {
         assert!(opened.is_ok(), "{opened:?}");
         assert_eq!(google.scopes().len(), tokens);
     }
-    ticker.abort();
 }
 
 /// Four lists are open when the token ends. One new token serves them all.
@@ -1364,8 +1598,9 @@ async fn a_token_that_ends_in_the_middle_is_renewed_once() {
 }
 
 /// A message that Google cannot give is named, and the rest is read.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_bad_message_does_not_hold_back_the_others() {
+    tick(10);
     let google = FakeGmail::start(USER).await;
     let ids: Vec<_> = (0..4)
         .map(|n| google.add_message(&["INBOX"], MS, &mail(&format!("m{n}"))))
@@ -1373,7 +1608,7 @@ async fn one_bad_message_does_not_hold_back_the_others() {
     let source = open(&google).await;
     let inbox = source.list_folders().await.unwrap().remove(0);
     let bad = |id: &str| format!("GET /messages/{id}");
-    google.refuse(&bad(&ids[0]), 400, "failedPrecondition");
+    google.refuse(&bad(&ids[0]), 400, "invalidArgument");
     google.fault(&bad(&ids[1]), 100, Fault::Status(500));
     // Deleted since the ids were read.
     google.remove_message(&ids[2]);
@@ -1389,38 +1624,204 @@ async fn one_bad_message_does_not_hold_back_the_others() {
         },
     };
     let rejected = ErrorClass::Rejected;
-    assert_eq!(
-        *first,
-        unreadable(0, rejected, "gmail:400:failedPrecondition")
-    );
+    assert_eq!(*first, unreadable(0, rejected, "gmail:400:invalidArgument"));
     let transient = ErrorClass::Transient { retry_after: None };
     assert_eq!(*second, unreadable(1, transient, "gmail:500:backendError"));
     assert_eq!(last.at.0, ids[3]);
 }
 
-/// A server that is away is no bad message: the listing ends with the error, and nothing after it.
-#[tokio::test]
-async fn a_listing_ends_with_its_error() {
-    let google = FakeGmail::start(USER).await;
-    for n in 0..3 {
-        google.add_message(&["INBOX"], MS, &mail(&format!("m{n}")));
+/// A server that is away for minutes costs no second look at what was read.
+#[tokio::test(start_paused = true)]
+async fn a_listing_outlives_a_break_of_minutes() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(3).await;
+    let (lists, start) = (count(&google, "maxResults"), Instant::now());
+    // Each time the message fails 7 times, and from the fourth time on the profile too: 10 minutes.
+    // Both breaks together are longer than one may be, but there was a good answer between them.
+    // The fault begins with the request after the act.
+    for after in [0, 8] {
+        google.before(GET, after, |google| {
+            google.fault("*", 11, Fault::DropConnection);
+        });
     }
-    let source = open(&google).await;
-    let inbox = source.list_folders().await.unwrap().remove(0);
+    let found: Vec<_> = metas(&*source, &inbox).await;
+    assert_eq!(found.into_iter().map(|m| m.at.0).collect::<Vec<_>>(), ids);
+    let took = start.elapsed();
+    assert!(minutes(20..23).contains(&took), "{took:?}");
+    assert_eq!(count(&google, "format=metadata"), 3 + 2 * 7);
+    assert_eq!(count(&google, "maxResults"), lists);
+
+    // A throttle is a sign of life too: 8 minutes before it, and 10 after it.
+    let (seen, start) = (count(&google, "format=metadata"), Instant::now());
+    google.fault("*", 9, Fault::DropConnection);
+    google.fault("*", 1, Fault::StatusWithRetryAfter(429, "0".into()));
+    google.fault("*", 10, Fault::DropConnection);
+    assert_eq!(metas(&*source, &inbox).await.len(), 3);
+    assert!(minutes(18..21).contains(&start.elapsed()));
+    assert_eq!(count(&google, "format=metadata"), seen + 3 + 6 + 1 + 5);
+
+    // The lists of ids too.
+    google.fault("*", 11, Fault::Status(503));
+    assert_eq!(source.list_folders().await.unwrap(), [inbox]);
+}
+
+/// A sign-in that fails for a while is a break like any other, and one that is refused is not.
+#[tokio::test(start_paused = true)]
+async fn a_listing_outlives_a_sign_in_server_that_is_away() {
+    tick(10);
+    let (google, _, source, inbox) = inbox_of(3).await;
+    google.before(GET, 1, |google| {
+        google.forget_tokens();
+        google.fault("POST /token", 5, Fault::Status(503));
+    });
+    assert_eq!(metas(&*source, &inbox).await.len(), 3);
+    assert_eq!(count(&google, "POST /token"), 1 + 6);
+
+    google.forget_tokens();
+    google.fault("POST /token", 1_000, Fault::Status(503));
+    let start = Instant::now();
+    let found = list(&*source, &inbox, ListQuery::default()).await;
+    let [Err(error)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    check(error, "gmail:token:unavailable", ErrorClass::Unavailable);
+    assert!(minutes(15..18).contains(&start.elapsed()));
+    // It needs the same sign-in, so its answer would say nothing more.
+    assert_eq!(count(&google, "/profile"), 0);
+
+    // The right is withdrawn in the middle: nothing after it is a bad message.
+    let (google, _, source, inbox) = inbox_of(3).await;
+    google.before(GET, 0, |google| google.refuse(GET, 403, "forbidden"));
+    let found = list(&*source, &inbox, ListQuery::default()).await;
+    let [Ok(ListItem::Message(_)), Err(error)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    check(error, "gmail:403:forbidden", ErrorClass::Fatal);
+}
+
+/// A server that is away is no bad message: the listing ends with the error, and nothing after it.
+#[tokio::test(start_paused = true)]
+async fn a_listing_ends_with_its_error() {
+    tick(10);
+    let (google, _, source, inbox) = inbox_of(3).await;
     google.before(GET, 0, |google| {
         google.fault("*", 1_000, Fault::Status(500));
     });
+    let start = Instant::now();
     let found = list(&*source, &inbox, ListQuery::default()).await;
     let [Ok(ListItem::Message(_)), Err(error)] = &found[..] else {
         panic!("{found:?}");
     };
     let transient = ErrorClass::Transient { retry_after: None };
     check(error, "gmail:500:backendError", transient);
-    // Four times the message, and once whether anything answers.
-    assert_eq!(count(&google, "format=metadata"), 1 + 4);
-    assert_eq!(count(&google, "/profile"), 1);
+    let took = start.elapsed();
+    assert!(minutes(15..18).contains(&took), "{took:?}");
+    // After 0 s, 5 s, 35 s, 155 s, and then every two minutes.
+    assert_eq!(count(&google, "format=metadata"), 1 + 11);
     let error = source.list_folders().await.unwrap_err();
     check(&error, "gmail:500:backendError", transient);
+}
+
+/// So many in a row are no fault of the messages. The runner tries the folder again.
+#[tokio::test(start_paused = true)]
+async fn five_messages_in_a_row_that_fail_end_the_listing() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(10).await;
+    let fail = |n: usize| {
+        let one = format!("GET /messages/{}", ids[n]);
+        google.fault(&one, 4, Fault::Status(500));
+    };
+    let is_read = |item: &Result<ListItem, MailError>| match item {
+        Ok(ListItem::Message(_)) => 'r',
+        Ok(ListItem::Unreadable { .. }) => 'u',
+        Err(_) => 'e',
+    };
+    for (bad, expected) in [
+        (&[0, 1, 2, 3, 5, 6, 7, 8][..], "uuuuruuuur"),
+        (&[1, 2, 3, 4, 5, 6], "ruuuue"),
+    ] {
+        for &n in bad {
+            fail(n);
+        }
+        let found = list(&*source, &inbox, ListQuery::default()).await;
+        assert_eq!(found.iter().map(is_read).collect::<String>(), expected);
+    }
+}
+
+/// A refusal is about its message, however many there are: the rest of the folder is copied. But
+/// only when Google still answers.
+#[tokio::test(start_paused = true)]
+async fn refused_messages_never_end_a_folder() {
+    tick(10);
+    let (google, ids, source, inbox) = inbox_of(8).await;
+    let refuse = || (0..7).for_each(|_| google.refuse(GET, 400, "invalidArgument"));
+    refuse();
+    let found = list(&*source, &inbox, ListQuery::default()).await;
+    for (item, id) in found.iter().zip(&ids).take(7) {
+        let Ok(ListItem::Unreadable { at, error }) = item else {
+            panic!("{item:?}");
+        };
+        assert_eq!(at.0, *id);
+        check(error, "gmail:400:invalidArgument", ErrorClass::Rejected);
+    }
+    assert!(matches!(found[7], Ok(ListItem::Message(_))));
+    assert_eq!((found.len(), count(&google, "/profile")), (8, 7));
+
+    refuse();
+    google.fault("GET /profile", 1_000, Fault::Status(503));
+    let found = list(&*source, &inbox, ListQuery::default()).await;
+    let [Err(error)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    let transient = ErrorClass::Transient { retry_after: None };
+    check(error, "gmail:503:backendError", transient);
+}
+
+/// A page of a proxy with status 200 does not say that Google is there.
+#[tokio::test(start_paused = true)]
+async fn only_a_real_profile_blames_the_message() {
+    tick(10);
+    let (google, _, source, inbox) = inbox_of(1).await;
+    google.fault(GET, 4, Fault::Status(500));
+    google.answer("GET /profile", 200, "<html>please sign in</html>");
+    assert_eq!(metas(&*source, &inbox).await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_of_a_listing_stands_in_the_log() {
+    tick(10);
+    let (log, _guard) = Log::start();
+    let (google, _, source, inbox) = inbox_of(1).await;
+    // The first two waits are short, and a wait that the server names counts.
+    for fault in [
+        Fault::StatusWithRetryAfter(429, "20".into()),
+        Fault::Status(500),
+        Fault::StatusWithRetryAfter(500, "7".into()),
+        Fault::StatusWithRetryAfter(500, "300".into()),
+        Fault::StatusWithRetryAfter(429, "400".into()),
+    ] {
+        google.fault(GET, 1, fault);
+    }
+    let start = Instant::now();
+    assert_eq!(metas(&*source, &inbox).await.len(), 1);
+    let took = start.elapsed();
+    let least = Duration::from_secs(20 + 5 + 30 + 300 + 400);
+    assert!(
+        (least..least + Duration::from_mins(2)).contains(&took),
+        "{took:?}"
+    );
+    let log = log.text();
+    let lines = log.lines().filter(|line| line.contains("a listing waits"));
+    let lines: Vec<_> = lines.filter_map(|l| l.split_once("WARN")).collect();
+    let ends = [
+        "code=gmail:500:backendError seconds=300",
+        "code=gmail:429:userRateLimitExceeded seconds=400",
+    ];
+    assert_eq!(lines.len(), ends.len(), "{log}");
+    for ((_, line), end) in lines.iter().zip(ends) {
+        assert!(line.ends_with(end), "{line}");
+    }
+    assert!(!log.contains(USER), "{log}");
 }
 
 /// `open` in a new session, as after a restart: the names of the labels are read first, once.
@@ -1438,6 +1839,10 @@ async fn an_open_after_a_restart_knows_the_labels() {
     google.relabel(&ids[1], &["Label_77"]);
     let opened = source.open(&stored("Label_10"), &at(&ids[1])).await;
     assert_eq!(opened.unwrap().labels, ["later"]);
+    // One that no list has keeps its id as name.
+    google.relabel(&ids[1], &["Label_78"]);
+    let opened = source.open(&stored("Label_10"), &at(&ids[1])).await;
+    assert_eq!(opened.unwrap().labels, ["Label_78"]);
     google.remove_message(&ids[1]);
     let error = source.open(&stored("Label_10"), &at(&ids[1])).await;
     check(&error.unwrap_err(), "gmail:404:notFound", ErrorClass::Gone);
@@ -1523,6 +1928,8 @@ async fn nothing_secret_reaches_a_log_or_an_error() {
         "iam.gserviceaccount.com",
         "Label_5",
         "key-1",
+        // The id of a message leads to it.
+        &id,
     ] {
         assert!(!logged.contains(secret), "{secret} in {logged}");
         assert!(!said.contains(secret), "{secret} in {said}");
@@ -1535,4 +1942,58 @@ fn said_of(at: &Endpoint) {
         !shown.contains("PRIVATE") && !shown.contains("gserviceaccount"),
         "{shown}"
     );
+}
+
+/// A server that sends one piece each minute, `pieces` times, and then the end or nothing more.
+async fn slow_google(id: &str, pieces: u32, ends: bool) -> String {
+    let answer = json!({ "id": id, "raw": "SGk" }).to_string();
+    let app = Router::new().fallback(move || async move {
+        let pieces = stream::iter(0..pieces).then(|_| async {
+            sleep(Duration::from_mins(1)).await;
+            Ok::<_, Infallible>(" ".to_owned())
+        });
+        let rest = stream::once(async move {
+            if !ends {
+                pending::<()>().await;
+            }
+            Ok(answer)
+        });
+        Body::from_stream(pieces.chain(rest))
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    address
+}
+
+/// 50 MB on a slow line take longer than two minutes. Two minutes without a byte are the end, and
+/// half an hour in all.
+#[tokio::test(start_paused = true)]
+async fn a_large_message_may_come_slowly_but_steadily() {
+    tick(10);
+    let google = FakeGmail::start(USER).await;
+    for (pieces, ends, is_read, took) in [
+        (20, true, true, 20..21),
+        (2, false, false, 4..5),
+        (100, true, false, 30..31),
+    ] {
+        let urls = BaseUrls {
+            google: slow_google("m1", pieces, ends).await,
+            ..google.urls()
+        };
+        let connectors = connectors_at(urls, fast());
+        let source = connectors.source(&endpoint(&google.key_file())).await;
+        let (source, start) = (source.unwrap(), Instant::now());
+        let opened = source.open(&stored("INBOX"), &at("m1")).await;
+        let elapsed = start.elapsed();
+        assert!(minutes(took).contains(&elapsed), "{pieces}: {elapsed:?}");
+        match opened {
+            Ok(opened) => assert_eq!((is_read, &opened.raw.0[..]), (true, &b"Hi"[..])),
+            Err(error) => {
+                assert!(!is_read, "{pieces}: {error:?}");
+                let transient = ErrorClass::Transient { retry_after: None };
+                check(&error, "gmail:timeout", transient);
+            }
+        }
+    }
 }

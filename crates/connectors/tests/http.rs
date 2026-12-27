@@ -50,7 +50,8 @@ impl Seen {
 }
 
 /// `/status/503` answers with that status, `/slow` after 50 ms, `/never` not at all. `/late` sends its body 50 ms
-/// after the head, and is open until then.
+/// after the head, and is open until then. `/steady` sends ten pieces 100 ms apart, and `/silent` one
+/// and then nothing more.
 async fn answer(
     State(seen): State<Arc<Seen>>,
     method: Method,
@@ -69,6 +70,16 @@ async fn answer(
             Ok::<_, Infallible>("hello")
         };
         return Body::from_stream(stream::once(body)).into_response();
+    }
+    if matches!(uri.path(), "/steady" | "/silent") {
+        let wait = if uri.path() == "/steady" { 100 } else { 60_000 };
+        let pieces = stream::unfold(0, move |sent| async move {
+            if sent > 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            (sent < 10).then_some((Ok::<_, Infallible>("x"), sent + 1))
+        });
+        return Body::from_stream(pieces).into_response();
     }
     let wait = match uri.path() {
         "/slow" => 50,
@@ -162,6 +173,33 @@ async fn g38_every_request_takes_a_permit_and_never_more_than_four_are_open() {
         let get = request(Method::GET, &format!("{base}{path}"));
         http.send(&pacer, get).await.unwrap();
         assert_eq!(pacer.blocked_until().is_some(), blocked, "{path}");
+    }
+}
+
+/// The limit of the client is for the whole answer. A request with a longer one of its own may take
+/// that long, but the limit of the client stays the longest time without a byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_answer_may_take_longer_than_a_silent_one() {
+    let (base, _) = server().await;
+    let http = client(&base, Duration::from_millis(500));
+    for (path, own, expected) in [
+        ("/steady", Some(SHORT), Ok("xxxxxxxxxx")),
+        ("/silent", Some(SHORT), Err(NoAnswer::Timeout)),
+        ("/steady", None, Err(NoAnswer::Timeout)),
+        ("/silent", None, Err(NoAnswer::Timeout)),
+        (
+            "/steady",
+            Some(Duration::from_millis(300)),
+            Err(NoAnswer::Timeout),
+        ),
+    ] {
+        let mut get = request(Method::GET, &format!("{base}{path}"));
+        *get.timeout_mut() = own;
+        let start = Instant::now();
+        let reply = http.send(&graph_pacer(), get).await;
+        let body = reply.map(|reply| reply.body);
+        assert_eq!(body, expected.map(Bytes::from), "{path} {own:?}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{path} {own:?}");
     }
 }
 

@@ -24,7 +24,7 @@ memory_budget_mb = 512       # one message takes about three times its size
 graph_requests_per_10_min = 10000
 graph_open_requests = 4
 graph_upload_mb_per_5_min = 150
-gmail_imports_per_second = 4
+gmail_imports_per_second = 4 # also sets the pace of reading: 25 units for each, 6000 a minute at most
 imap_connections = 2
 
 [imap]

@@ -678,8 +678,17 @@ async fn a_message_that_was_gone_and_is_back_is_new_mail() {
 
 #[tokio::test]
 async fn a_message_that_cannot_be_read_any_more_is_still_at_the_source() {
-    for (lost, numbers) in [(false, "10 10 0"), (true, "10 9 1")] {
-        let (db, fake, job) = ten().await;
+    // With a date range the check lists the messages, and without one only their references.
+    for (lost, range, numbers) in [
+        (false, false, "10 10 0"),
+        (true, false, "10 9 1"),
+        (false, true, "10 10 0"),
+        (true, true, "10 9 1"),
+    ] {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(OLD, INBOX, msgs(1..=10));
+        let since = range.then(|| msg(0).received);
+        let job = with_scope(&db, |scope| scope.since = since).await;
         fake.after_writes(10, move |fake| {
             let broken = error(ErrorClass::Rejected, "imap:bad-body");
             fake.fail("list_messages Inbox 1", 1, broken);
@@ -693,7 +702,7 @@ async fn a_message_that_cannot_be_read_any_more_is_still_at_the_source() {
             (JobStatus::Completed, None)
         };
         ends(&db, &fake, job, how, why).await;
-        assert_eq!(row(&db, job, INBOX).await, numbers);
+        assert_eq!(row(&db, job, INBOX).await, numbers, "{lost} {range}");
     }
 }
 

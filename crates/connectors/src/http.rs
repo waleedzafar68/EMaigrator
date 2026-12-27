@@ -47,7 +47,8 @@ pub struct Http {
 }
 
 impl Http {
-    /// `timeout` is for one request with its whole answer.
+    /// `timeout`: a request ends when no byte comes for so long. It is also the limit for the
+    /// whole answer, unless the request has a longer one of its own.
     pub fn new(urls: &BaseUrls, timeout: Duration) -> Result<Arc<Self>, StartError> {
         let parse = |text: &str| {
             Url::parse(text)
@@ -62,6 +63,7 @@ impl Http {
             // Over HTTP/2 the library would send a refused POST again by itself.
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(timeout)
             .timeout(timeout)
             .build()
             .map_err(|_| StartError("the HTTP client could not be set up".to_owned()))?;

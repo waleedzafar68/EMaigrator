@@ -34,8 +34,10 @@ GRAPH_ADDRESS_REFUSED: graph:host-refused
 GMAIL_DAILY_LIMIT: gmail:403:dailyLimitExceeded gmail:403:quotaExceeded
 GMAIL_THROTTLED: gmail:429:rateLimitExceeded gmail:429:userRateLimitExceeded gmail:403:rateLimitExceeded gmail:403:userRateLimitExceeded
 GMAIL_TEMPORARY_FAULT: gmail:token:unavailable gmail:500:backendError gmail:503 gmail:timeout gmail:connect-failed gmail:connection-lost
-GMAIL_ACCESS_NOT_GRANTED: gmail:token:invalid_grant gmail:token:unauthorized_client gmail:token:access_denied gmail:token:invalid_client gmail:token:invalid_scope gmail:token:refused
-GMAIL_ACCESS_DENIED: gmail:401:authError gmail:403:domainPolicy gmail:403:insufficientPermissions
+GMAIL_ADDRESS_OR_KEY_REFUSED: gmail:token:invalid_grant
+GMAIL_ACCESS_NOT_GRANTED: gmail:token:unauthorized_client gmail:token:access_denied gmail:token:invalid_client gmail:token:invalid_scope gmail:token:refused gmail:token:disabled_client gmail:token:deleted_client gmail:token:admin_policy_enforced gmail:token:org_internal
+GMAIL_SWITCHED_OFF: gmail:400:failedPrecondition gmail:403:failedPrecondition gmail:403:accessNotConfigured gmail:403:domainPolicy
+GMAIL_ACCESS_DENIED: gmail:401:authError gmail:403:insufficientPermissions
 GMAIL_NOT_FOUND: gmail:404:notFound gmail:label-not-found
 GMAIL_MESSAGE_TOO_LARGE: gmail:413 gmail:too-large
 GMAIL_REQUEST_REFUSED: gmail:400:invalidArgument
@@ -183,7 +185,7 @@ fn o16_published_imap_and_gmail_codes_reach_a_rule() {
         (
             "403 domainPolicy",
             "gmail:403:domainPolicy",
-            "GMAIL_ACCESS_DENIED",
+            "GMAIL_SWITCHED_OFF",
         ),
         (
             "429 userRateLimitExceeded",

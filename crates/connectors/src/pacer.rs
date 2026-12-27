@@ -43,11 +43,12 @@ impl Rates {
         }
     }
 
-    /// Counted in quota units: an import costs 25. At most one second of them is saved up.
+    /// Counted in quota units: an import costs 25. At most one second of them is saved up, and the
+    /// refill leaves room for it: no minute has more than the limit.
     pub fn gmail(limits: &LimitSettings) -> Self {
         let units = f64::from(limits.gmail_imports_per_second) * 25.0;
         Self {
-            requests_per_second: units,
+            requests_per_second: units * 59.0 / 60.0,
             burst: units,
             bytes_per_second: f64::INFINITY,
             byte_burst: f64::INFINITY,
@@ -277,6 +278,25 @@ mod tests {
             assert!(used <= limit, "{used}");
             // And the limit is used, not only kept.
             assert!(used > limit / 10 * 9, "{used}");
+        }
+    }
+
+    /// The limit of Google counts every minute, wherever it begins.
+    #[tokio::test(start_paused = true)]
+    async fn no_minute_of_a_gmail_mailbox_has_more_than_6000_units() {
+        let rates = Rates::gmail(&LimitSettings::default());
+        assert_eq!(rates.open, 4);
+        for units in [1, 5, 20, 60] {
+            let (pacer, start) = (Pacer::new(rates), Instant::now());
+            let mut used = 0;
+            loop {
+                drop(pacer.acquire(units, 0).await);
+                if start.elapsed() > Duration::from_mins(1) {
+                    break;
+                }
+                used += units;
+            }
+            assert!((5_900..=6_000).contains(&used), "{units}: {used}");
         }
     }
 

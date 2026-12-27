@@ -23,7 +23,8 @@ use crate::{
     spec::unbracketed,
 };
 
-/// One request to Microsoft 365 with its whole answer.
+/// One request to Microsoft 365 or to a sign-in server with its whole answer. For a request to
+/// Gmail it is the time without a byte, see `gmail::WHOLE`.
 const REQUEST: Duration = Duration::from_secs(120);
 /// A test of a connection answers within this.
 const TEST: Duration = Duration::from_secs(60);
