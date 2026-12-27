@@ -347,9 +347,9 @@ describe("RunAgain", () => {
       await press(name);
       await waitFor(() => expect(field(SOURCE)).toHaveFocus());
       const fields = [passwordOf("alice"), passwordOf("b"), passwordOf("c"), field(DEST)];
-      expect(screen.getByText(/deleted when the run ended/)).toHaveTextContent(
-        "The passwords of the mailboxes and the client secret were deleted when the run ended. Enter them again to start. "
-        + "The mailbox passwords are those of the old mailboxes.",
+      expect(screen.getByText(/can no longer be used/)).toHaveTextContent(
+        `${name} opens all 3 mailboxes, so it needs every password again. Mail that is already there is not copied twice. `
+        + "You can use the CSV file of step 5 again. The passwords and the client secret can no longer be used. The mailbox passwords are those of the old mailboxes.",
       );
       for (const user of ["alice", "b", "c"]) expect(passwordOf(user)).not.toHaveAccessibleDescription();
       // Before the fields that it takes away.

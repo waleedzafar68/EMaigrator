@@ -11,6 +11,7 @@ import { Button } from "../components/ui/button";
 import { HELP } from "../lib/help";
 import { csvForm, hasOwnPasswords, isSameAddress, MOST_FIELDS, typedFor } from "../lib/passwords";
 import { useAction } from "../lib/useAction";
+import { count } from "../wizard/format";
 import { wayOut } from "../wizard/wayOut";
 
 const SIDES: ConnectionSide[] = ["from", "to"];
@@ -36,7 +37,7 @@ function secretsOf(connections: ConnectionView[]): string {
 function secretsOfBatch({ job, sides, others }: Asked): string {
   if (!others.length) return secretsOf(sides.map((side) => job.connections[side]!));
   const secret = SECRETS[job.connections.to!.provider];
-  return `The passwords of the mailboxes${!sides.includes("to") ? "" : secret ? ` and the ${secret}` : " and the password of the destination"}`;
+  return `The passwords${!sides.includes("to") ? "" : secret ? ` and the ${secret}` : " and the password of the destination"}`;
 }
 
 /** The label of the field for the secret of a connection. */
@@ -217,9 +218,10 @@ export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, on
           >
             {sides.length ? (
               <p className="text-sm">
+                {!others.length ? "" : `${label} opens ${job.mailboxCount === 1 ? "the mailbox" : `all ${count(job.mailboxCount, "mailbox")}`}, so it needs every password again. `
+                  + "Mail that is already there is not copied twice. You can use the CSV file of step 5 again. "}
                 {asked ? secretsOfBatch(asked) : secretsOf(open.map((side) => job.connections[side]!))} can no longer be used.
-                {" "}Enter {sides.length + others.length === 1 ? "it" : "them"} again to start.
-                {others.length ? " The mailbox passwords are those of the old mailboxes." : ""}
+                {others.length ? " The mailbox passwords are those of the old mailboxes." : ` Enter ${sides.length === 1 ? "it" : "them"} again to start.`}
               </p>
             ) : null}
             {sides.includes("from") ? <SecretField side="from" isMany={!asked && job.mailboxCount > 1} hasHint={!others.length} connection={job.connections.from!} /> : null}
