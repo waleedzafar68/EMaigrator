@@ -7,11 +7,11 @@
 //! missing, nothing is changed and the row fails with a code. A copy with our key was complete, because the key
 //! comes last, so it is never repaired: what the user took out of it stays out.
 //!
-//! A file is added only when the program knows one message and one entry with the Message-ID. When their seconds
-//! differ, the source must also have listed every folder and shown every message for this destination folder, and
-//! no message for another folder that the program knows may have the Message-ID. Several messages with one Message-ID
-//! are paired by the same second and the same files. An entry with the second of a message for another folder that no
-//! tool copied there is the copy of that message.
+//! A file is added only when the program knows one message for this destination folder and one entry in it with the
+//! Message-ID. When their seconds differ, the source must also have listed every folder and shown every message for
+//! this destination folder, and no message for another folder that the program knows may have the Message-ID. Several
+//! messages with one Message-ID are paired by the same second and the same files. An entry with the second of a
+//! message for another folder, for which the ledger knows no copy of a tool, is the copy of that message.
 //!
 //! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
 //!
@@ -25,6 +25,9 @@
 //!   is in it, and so does one of the same type and nearly the same size.
 //! - A tool copied the other message twice and this one not at all. It lost the dates, or both came in one second, or
 //!   the second copy lies here and the other message goes to another folder.
+//! - A tool lost the dates, and the only copy of the other message, which goes to another folder, lies here. This
+//!   message has no file, or that copy has all its files.
+//! - A tool lost the dates, and the person deleted the other message at the source between two runs: its copy counts.
 //! - A tool stored the time of the Date field, and the other message came in just that second.
 //! - Which of two copies that look alike belongs to which message is stored, also when nobody can know it. When the
 //!   person deletes one of them, or it loses a file, the answer can be that of the wrong message.
@@ -34,13 +37,14 @@
 //!
 //! A message is there twice:
 //! - It has neither a Message-ID nor a key of ours. Or its copy lay in another folder than ours before the first
-//!   reconcile, or was moved there while `note_copies` ran: the same Message-ID in another folder can be another
-//!   message of the source. The copy of another tool is also lost when its repair failed after we wrote the row once,
-//!   and the user moved it.
+//!   reconcile, or was moved there while `note_copies` ran, or before the turn of its folder, when the other message
+//!   is possible: the same Message-ID in another folder can be another message of the source. The copy of another tool
+//!   is also lost when its repair failed after we wrote the row once, and the user moved it.
 //! - Its folder was renamed at the source. A retention rule moved its copy to the online archive. The user moved it
 //!   to Drafts.
 //! - A tool stored the time of the Date field, and the other message came in just that second. When that one goes to
-//!   another folder, only if nobody finds its copy there, as when the tool gave the folder another name.
+//!   another folder, only if the ledger does not hold a copy there that a tool made: it has another name, there are
+//!   several, or we wrote or tried to write it.
 //! - The half copy that a stop left behind stays when the row takes the copy of another tool afterwards. Only `write`
 //!   removes one.
 //!

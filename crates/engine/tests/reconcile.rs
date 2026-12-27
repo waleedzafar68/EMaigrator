@@ -2806,6 +2806,27 @@ async fn limit_a_second_copy_of_a_message_of_another_folder_counts_here() {
     assert_at_rest(&db, &fake, job, "both copies are of message 2").await;
 }
 
+/// Without a second nothing tells whose copy it is. A rule that holds such rows back would leave mail to oneself open
+/// in each mailbox with lost dates.
+#[tokio::test]
+async fn limit_the_only_copy_of_a_message_of_another_folder_counts_here_without_its_date() {
+    for is_first in [false, true] {
+        let two = twin(2, 1);
+        let there = Msg {
+            received: msg(12).received,
+            ..entry(12, two.clone())
+        };
+        let mut mail: [(&[&str], _); 2] = [(INBOX, msgs([1])), (&["Lists"], vec![two])];
+        if is_first {
+            mail.reverse();
+        }
+        let (db, fake, job) = pair(&mail, &[(INBOX, vec![there])]).await;
+        assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+        assert_eq!(changes(&fake), ["write 2"]);
+        assert_at_rest(&db, &fake, job, "message 1 is not there").await;
+    }
+}
+
 /// The tool stored the time of the `Date` field and gave the other folder another name, so nobody finds its copy.
 #[tokio::test]
 async fn limit_mail_to_oneself_is_there_twice_when_the_other_folder_has_another_name() {
