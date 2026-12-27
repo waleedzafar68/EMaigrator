@@ -36,7 +36,7 @@ export function FailureList({ failures, total, onShow }: Props) {
 function adviceFor(failure: Results["failures"][number]) {
   if (isToCompare(failure)) return <p>When you have compared {failure.count === 1 ? "it" : "them"} and nothing is missing, this point is done.</p>;
   if (!isTooLarge(failure)) return null;
-  return <p>Run again does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p>;
+  return <p>Another run does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p>;
 }
 
 function Reasons({ id, heading, show, onShow, failures }: { id: string; heading: string; show: string } & Pick<Props, "failures" | "onShow">) {

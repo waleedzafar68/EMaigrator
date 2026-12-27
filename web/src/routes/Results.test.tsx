@@ -64,7 +64,7 @@ const steps = () => {
   const list = box().querySelector("ol");
   return list && [...list.querySelectorAll("li")].map((item) => item.textContent);
 };
-const AGAIN = "If new mail has arrived there since, choose Run again.";
+const AGAIN = "If new mail has arrived there since, choose Run a second pass.";
 const ANEW = "If new mail has arrived there since, start a new migration for it.";
 const REST = "Look at the rest of its mail in your mail program, and save what you need. This page says nothing about that mail.";
 const SAVE = "Save its contacts, calendars and mail rules. Only mail was copied.";
@@ -80,7 +80,7 @@ const FALSE = "Not complete.";
 const NULL = "Not checked: not every folder was compared.";
 const UNREAD = "A folder of the new mailbox could not be read, so nobody knows whether every copy is there.";
 const CHANGED = "The old mailbox changed after this run had read its list of messages, for example by new mail.";
-const MOVED = "Choose Run again to copy what is new there.";
+const MOVED = "Choose Run a second pass to copy what is new there.";
 const SHORT = "Copy ended: some mail may be missing";
 const changed = anExplained({ code: "SOURCE_CHANGED", detail: "engine:source-changed", diagnosis: "New mail arrived.", suggestion: "Run it again." });
 const lost = anExplained({ code: "MISSING_AT_DESTINATION", detail: "engine:missing-at-destination", diagnosis: "Not found.", suggestion: "Use Check and repair." });
@@ -128,8 +128,8 @@ describe("Results", () => {
     await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
     expect(screen.getByRole("heading", { name: "Run it again" })).toHaveFocus();
     // Only this one brings them back.
-    const [first, second] = within(section("Run it again")).getAllByRole("button").filter(({ textContent }) => /^(Run again|Check and repair)$/.test(textContent));
-    expect([first.textContent, isFilled(first), second.textContent, isFilled(second)]).toEqual(["Check and repair", true, "Run again", false]);
+    const [first, second] = within(section("Run it again")).getAllByRole("button").filter(({ textContent }) => /^(Run a second pass|Check and repair)$/.test(textContent));
+    expect([first.textContent, isFilled(first), second.textContent, isFilled(second)]).toEqual(["Check and repair", true, "Run a second pass", false]);
     expect(first).toHaveAccessibleDescription("Recommended now. Use this when copied mail is not in the new mailbox any more. It compares both mailboxes and copies what is missing.");
     expect(second).toHaveAccessibleDescription(/^Use this for new mail/);
   });
@@ -301,7 +301,7 @@ describe("Results", () => {
     expect(says("No folder was in the scope of this migration.")).toBe(true);
     // Another run would copy nothing either.
     expect(says("Keep the old mailbox for now. To copy mail, choose other folders in a new migration. Start a new migration")).toBe(true);
-    expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Run again|Run a second pass|Check and repair/ })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied");
     expect(chip("Complete")).not.toBeInTheDocument();
     expect(document.title).toBe("Nothing was copied: alice@example.com - EMaigrator");
@@ -311,11 +311,11 @@ describe("Results", () => {
   it("offers Run again when the only folder in scope came during the run", async () => {
     await openResults({ boxes: [{ ...done, error: changed }], results: { matched: null, folders: [], checkedAt: null } });
     expect(says("No folder was in the scope of this migration.")).toBe(true);
-    expect(says(`${CHANGED} Choose Run again to copy what is new there.`)).toBe(true);
+    expect(says(`${CHANGED} Choose Run a second pass to copy what is new there.`)).toBe(true);
     expect(page()).not.toContain("choose other folders");
     await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
     expect(screen.getByRole("heading", { name: "Run it again" })).toHaveFocus();
-    expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
+    expect(isFilled(screen.getByRole("button", { name: "Run a second pass" }))).toBe(true);
   });
 
   it("a_renamed_folder_shows_its_new_name", async () => {
@@ -350,7 +350,7 @@ describe("Results", () => {
   });
 
   it("explains a higher number at the source only after new mail", async () => {
-    const NOTE = "In source can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had read its list of messages. Run again copies mail that you moved to another folder in between to that folder too.";
+    const NOTE = "In source can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had read its list of messages. Another run copies mail that you moved to another folder in between to that folder too.";
     for (const [error, folder, isThere] of [[changed, aFolder({ sourceCount: 12 }), true], [lost, aFolder({ destMissing: 1 }), false], [null, aFolder(), false], [changed, closed(["Team"]), false]] as const) {
       await openResults({ results: { matched: false, folders: [folder] }, boxes: [{ ...done, error }] });
       expect(says(NOTE), `${error?.code} ${folder.source[0]}`).toBe(isThere);
@@ -537,7 +537,7 @@ describe("Results", () => {
     expect(isFilled(newJob(section("Check again")))).toBe(true);
     await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
     expect(screen.getByRole("heading", { name: "Check again" })).toHaveFocus();
-    expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Run again|Run a second pass|Check and repair/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /Message log|Download/ })).not.toBeInTheDocument();
     expect(first.asked("GET /audit")).toBe(0);
     first.unmount();
@@ -690,7 +690,7 @@ describe("Results", () => {
       "GET ": () => (isSlow ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(job))); }) : json(200, aMigration(job))),
     });
     if (way !== "the first one") snapshot("Partial");
-    await user.click(await screen.findByRole("button", { name: "Run again" }));
+    await user.click(await screen.findByRole("button", { name: "Run a second pass" }));
     const field = document.querySelector<HTMLInputElement>("main input[type=password]")!;
     await user.type(field, "pw-1");
     const focus = vi.spyOn(HTMLElement.prototype, "focus");
@@ -736,7 +736,7 @@ describe("Results", () => {
     const { snapshot } = await openResults({ job, results: { matched: false } }, {
       "GET ": () => (isSlow ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(job))); }) : json(200, aMigration(job))),
     });
-    await userEvent.click(await screen.findByRole("button", { name: "Run again" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Run a second pass" }));
     const field = document.querySelector<HTMLInputElement>("main input[type=password]")!;
     isSlow = true;
     snapshot("Partial");
@@ -830,16 +830,16 @@ describe("Results", () => {
 
   it("fills the button that helps, and none when nothing is open", async () => {
     const ways: [Partial<Migration>, Partial<Results>, string | null][] = [
-      [{}, { matched: false }, "Run again"],
-      [{}, { matched: null }, "Run again"],
-      [{ status: "Partial" }, { matched: false }, "Run again"],
+      [{}, { matched: false }, "Run a second pass"],
+      [{}, { matched: null }, "Run a second pass"],
+      [{ status: "Partial" }, { matched: false }, "Run a second pass"],
       [{}, { matched: false, folders: [aFolder({ destMissing: 1 })] }, "Check and repair"],
       [{}, {}, null],
       [{ status: "Cancelled" }, {}, null], // the cancel came too late
     ];
     for (const [job, results, name] of ways) {
       await openResults({ job, results });
-      const filled = ["Run again", "Check and repair"].filter((label) => screen.getByRole("button", { name: label }).classList.contains("bg-primary"));
+      const filled = [job.status === "Cancelled" ? "Run again" : "Run a second pass", "Check and repair"].filter((label) => screen.getByRole("button", { name: label }).classList.contains("bg-primary"));
       expect(filled, JSON.stringify([job, results])).toEqual(name ? [name] : []);
       cleanup();
     }
@@ -932,7 +932,7 @@ describe("Results", () => {
     await openResults({ job: batch, boxes: [done, { ...more[0], error: changed }], results: { matched: false } });
     expect(page()).not.toContain("Nothing was copied from");
     expect(page()).not.toContain("choose other folders");
-    expect(says(`b@old.com: ${CHANGED} Choose Run again to copy what is new there.`)).toBe(true);
+    expect(says(`b@old.com: ${CHANGED} Choose Run a second pass to copy what is new there.`)).toBe(true);
     cleanup();
     // The box says already that they have to stay.
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, more[0]], results: { matched: false } });
@@ -974,9 +974,9 @@ describe("Results", () => {
       },
     });
     const before = asked("GET /results");
-    await userEvent.click(screen.getByRole("button", { name: "Run again" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run a second pass" }));
     expect(await screen.findByRole("heading", { name: "Copy more mail" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Run again|Run a second pass|Check and repair/ })).not.toBeInTheDocument();
     expect(screen.getAllByRole("link", { name: "Start a new migration" })).toHaveLength(1);
     expect(asked("GET /results")).toBe(before + 1);
   });
@@ -1009,7 +1009,7 @@ describe("Results", () => {
     save({ status: "Partial", finishedAt: "2026-12-27T12:00:00Z", connections: noSecret });
     status("Partial");
     // Without a try first, which the server would refuse.
-    for (const name of ["Run again", "Check and repair"]) {
+    for (const name of ["Run a second pass", "Check and repair"]) {
       await waitFor(() => expect(screen.getByRole("button", { name })).toHaveAttribute("aria-expanded", "false"));
     }
   });
@@ -1031,13 +1031,13 @@ describe("Results", () => {
 
   it.each<JobStatus>(["Failed", "Partial", "Cancelled", "Completed"])("offers a new run after each end, also without a failure: %s", async (status) => {
     await openResults({ job: { status }, results: { matched: status === "Completed" || null } });
-    expect(screen.getByRole("button", { name: "Run again" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: status === "Partial" || status === "Completed" ? "Run a second pass" : "Run again" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Check and repair" })).toBeInTheDocument();
   });
 
   it.each<[Partial<Migration>, boolean]>([
     [{ mode: "migrate", status: "Partial" }, false], [{ mode: "reconcile", status: "Partial" }, true], [{ mode: "reconcile", status: "Completed" }, false],
-    [{ mode: "migrate", status: "Partial", before: "2027-01-01T00:00:00Z" }, false], // the last day is still to come
+    [{ mode: "migrate", status: "Partial", before: LAST }, false], // the last day is still to come
   ])("says what Run again will do, by the rule of the server: %j", async (job, goesOn) => {
     await openResults({ job, results: { matched: false } });
     const text = "Recommended now. Use this for new mail and for messages that failed. It copies mail that is new and tries failed messages once more.";
@@ -1053,23 +1053,23 @@ describe("Results", () => {
     const ways: [string, Parameters<typeof openResults>[0]][] = [
       [BOTH, {}],
       ["Recommended now. It copies the mail that was not copied yet and tries failed messages once more.", { job: partial, results: { matched: null } }],
-      ["Recommended now. It copies the mail that was not copied yet and tries failed messages once more.", { job: { ...partial, ...day }, results: { matched: null } }],
+      [`Recommended now. It copies the mail that was not copied yet and tries failed messages once more. ${OUTSIDE}`, { job: { ...partial, ...day }, results: { matched: null } }],
       ["Use this for new mail.", { job: partial, results: large }],
       [OUTSIDE, { job: { ...partial, ...day }, results: large }],
       [`There is nothing more to copy now. ${OUTSIDE}`, { job: day }],
       [`Recommended now. Use this for messages that failed. It tries them once more. ${OUTSIDE}`, { job: { ...partial, ...day }, results: { matched: false } }],
-      [`Recommended now. ${BOTH}`, { job: { ...partial, ...day }, boxes: [{ ...done, status: "Partial", error: changed }], results: { matched: false } }],
+      [`Recommended now. ${BOTH} ${OUTSIDE}`, { job: { ...partial, ...day }, boxes: [{ ...done, status: "Partial", error: changed }], results: { matched: false } }],
     ];
     for (const [text, state] of ways) {
       await openResults(state);
-      expect(screen.getByRole("button", { name: "Run again" }), JSON.stringify(state)).toHaveAccessibleDescription(text);
+      expect(screen.getByRole("button", { name: "Run a second pass" }), JSON.stringify(state)).toHaveAccessibleDescription(text);
       cleanup();
     }
   });
 
   it("api_new_15_a_failed_rerun_says_why", async () => {
     const { sent } = await openResults({}, { "POST /rerun": () => refusal(409, "INVALID_STATE", "This job is Running.") });
-    const button = screen.getByRole("button", { name: "Run again" });
+    const button = screen.getByRole("button", { name: "Run a second pass" });
     const address = window.location.href;
     await userEvent.click(button);
     expect(await screen.findByRole("alert")).toHaveTextContent("This job is Running.");
@@ -1098,7 +1098,7 @@ describe("Results", () => {
     expect(page()).not.toContain(TRUE);
     expect(says("This run is still going on. The results are ready when it ends. See how far it is")).toBe(true);
     expect(screen.queryByRole("term")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Run again" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Run again|Run a second pass/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /CSV/ })).not.toBeInTheDocument();
     results = someResults({ matched: false });
     items = [entry("1", "Old"), entry("2", "New")];
@@ -1131,7 +1131,7 @@ describe("Results", () => {
     expect(says("Nothing was copied. Keep the old mailbox.")).toBe(true);
     expect(isFilled(newJob(document.querySelector("main")!))).toBe(true);
     expect(page()).not.toContain("Ended on");
-    expect(screen.queryByRole("button", { name: /Run again|Check and repair/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Run again|Run a second pass|Check and repair/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Report/ })).not.toBeInTheDocument(); // the server has none
     expect(asked("GET /results") + asked("GET /audit")).toBe(0);
   });
@@ -1253,7 +1253,7 @@ describe("Results", () => {
     expect(steps()).toEqual([REST, SAVE, PROOF]);
     expect(box().textContent.indexOf("Only mail before")).toBeLessThan(box().textContent.indexOf("Before you delete"));
     cleanup();
-    for (const job of [{ since: "2024-01-01T00:00:00Z" }, { before: "2027-01-01T00:00:00Z" }]) { // a first day, or a last one that is still to come
+    for (const job of [{ since: "2024-01-01T00:00:00Z" }, { before: LAST }]) { // a first day, or a last one that is still to come
       await openResults({ job });
       expect(steps()).toEqual([REST, AGAIN, SAVE, PROOF]);
       cleanup();
@@ -1269,16 +1269,17 @@ describe("Results", () => {
   it("counts a last day only when it was over before the run began", async () => {
     const checkedAt = ended.finishedAt!;
     const ways: [string, boolean][] = [
-      ["2027-01-01T00:00:00Z", false], [ended.finishedAt!, false],
+      [LAST, false], [ended.finishedAt!, false],
       ["2026-12-27T10:11:00Z", false], // a folder that was compared before it can have got mail since
       [START, true], ["2026-07-01T00:00:00Z", true],
     ];
     for (const [before, isOver] of ways) {
       await openResults({ job: { before }, results: { checkedAt } });
-      expect(steps(), before).toEqual(isOver ? [REST, SAVE, PROOF] : [REST, AGAIN, SAVE, PROOF]);
+      const outside = before === LAST ? "" : ` Mail from ${before === ways[4][0] ? "1 July" : "27 December"} 2026 on is outside this migration.`; // over by now
+      expect(steps(), before).toEqual(isOver ? [REST, SAVE, PROOF] : [REST, AGAIN + outside, SAVE, PROOF]);
       expect(screen.getByText(/Mail that reached the old mailbox later/).matches(".hidden"), before).toBe(!isOver);
       expect(page().includes("There is nothing more to copy now."), before).toBe(isOver);
-      expect(page().includes("on is outside this migration."), before).toBe(isOver);
+      expect(page().includes("on is outside this migration."), before).toBe(outside !== "");
       cleanup();
     }
   });
@@ -1351,8 +1352,8 @@ describe("Results", () => {
   });
 
   it("tells when the only open points are messages that are too large", async () => {
-    const NEVER = "Run again does not help here.";
-    const RAISED = "Run again does not help here, unless the size limit of the new mailbox was raised.";
+    const NEVER = "Another run does not help here.";
+    const RAISED = "Another run does not help here, unless the size limit of the new mailbox was raised.";
     const failed = (n: number, change: Partial<Results> = {}): Partial<Results> => ({ matched: false, counts: { total: 10, migrated: 10 - n, skipped: 0, failed: n }, ...change });
     const large = [
       tooLarge(1), tooLarge(1, "IMAP_MESSAGE_TOO_LARGE"), tooLarge(1, "GRAPH_SIGNED_MESSAGE_TOO_LARGE"),
@@ -1367,7 +1368,7 @@ describe("Results", () => {
     const until = screen.getByText("Keep the old mailbox until you have done these steps:");
     expect([until.tagName, until.closest("div")!.contains(box().querySelector("ol"))]).toEqual(["STRONG", true]);
     expect(filled()).toEqual([]);
-    expect(screen.getAllByText(/^Run again does not help here/).map((text) => text.textContent)).toEqual([RAISED, NEVER, NEVER, NEVER]);
+    expect(screen.getAllByText(/^Another run does not help here/).map((text) => text.textContent)).toEqual([RAISED, NEVER, NEVER, NEVER]);
     await userEvent.click(screen.getByRole("button", { name: "See which ones" }));
     expect(screen.getByRole("heading", { name: "Message log" })).toHaveFocus();
     expect(screen.getByRole("checkbox", { name: "Only failed messages" })).toBeChecked();
@@ -1399,7 +1400,7 @@ describe("Results", () => {
     expect(steps()).toEqual([ONE.replace("See", "It is from a@old.com. See"), AGAIN, "Save their contacts, calendars and mail rules. Only mail was copied.", PROOF]);
     expect(says(RAISED)).toBe(true);
     expect(section("Why messages failed")).toHaveTextContent(tooLarge(1).error.suggestion);
-    expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(false);
+    expect(isFilled(screen.getByRole("button", { name: "Run a second pass" }))).toBe(false);
     cleanup();
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [{ ...done, failed: 1 }, { ...other, failed: 1 }], results: failed(2, { failures: [tooLarge(2)] }) });
     expect(steps()![0]).toBe(LARGE.replace("See", "They are from a@old.com, b@old.com. See"));
@@ -1453,8 +1454,8 @@ describe("Results", () => {
     // The run helps the other mailbox.
     const mixed = [{ ...done, status: "Failed" as const, error: error("IMAP_AUTH_FAILED") }, { ...other, status: "Partial" as const, error: refused }];
     await openResults({ job: { ...batch, status: "Partial" }, boxes: mixed, results: { matched: null } });
-    expect(says(PASSWORD)).toBe(true);
-    expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
+    expect(says(PASSWORD.replace("Run again", "Run a second pass"))).toBe(true);
+    expect(isFilled(screen.getByRole("button", { name: "Run a second pass" }))).toBe(true);
     cleanup();
     const both = [mixed[0], { ...other, status: "Failed" as const, error: mixed[0].error }];
     await openResults({ job: { ...batch, status: "Failed" }, boxes: both, results: { matched: null, folders: [] } });
@@ -1475,7 +1476,7 @@ describe("Results", () => {
     await openResults({
       job: { status: "Failed", dataDeletedAt: "2027-03-27T12:00:00Z" }, boxes: [{ ...done, status: "Failed", error: error("GRAPH_SIGN_IN_REFUSED") }, other], results: { matched: null, folders: [] },
     });
-    expect(page()).not.toMatch(/Run again|Check the user/);
+    expect(page()).not.toMatch(/Run again|Run a second pass|Check the user/);
     cleanup();
     // In a batch the fields of Run again are for all mailboxes.
     await openResults({ job: { ...batch, status: "Failed", connections: noSecret }, boxes: both, results: { matched: null, folders: [] } });
@@ -1523,7 +1524,7 @@ describe("Results", () => {
     cleanup();
     await openResults({ job: { ...batch, status: "Partial" }, boxes, results: { matched: false, folders: [aFolder({ destMissing: 1 })] } });
     expect(points()[1]).toBe(`a@old.com: ${CHANGED} Check and repair copies what is new there too.`);
-    expect(points().join()).not.toContain("Run again"); // two orders
+    expect(points().join()).not.toMatch(/Run again|Run a second pass/); // two orders
   });
 
   it("says when the run ended", async () => {

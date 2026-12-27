@@ -112,7 +112,7 @@ describe("StepConnect", () => {
   it("says when the password is deleted, and nothing about it when it is kept", async () => {
     const page = await openStep("connect/from", ready);
     expect(screen.getByText(/never stores/)).toHaveTextContent(
-      "This tool copies your mail and never stores its contents. The password is deleted when the run ends.",
+      "This tool copies your mail and never stores its contents. The password is deleted when the run ends, or on a later day that you choose in step 5.",
     );
     page.unmount();
     await openStep("connect/from", { ...ready, keepSecretsUntil: "2027-02-01T00:00:00Z" });

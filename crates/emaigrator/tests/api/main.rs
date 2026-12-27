@@ -11,4 +11,5 @@ mod finish_mail;
 mod people;
 mod report;
 mod results;
+mod second_pass;
 mod support;

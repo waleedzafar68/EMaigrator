@@ -118,7 +118,7 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
       {hasNewMail && isCounted ? (
         <p className="text-sm text-fg-muted">
           In source can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had read its list of messages.
-          {" "}Run again copies mail that you moved to another folder in between to that folder too.
+          {" "}Another run copies mail that you moved to another folder in between to that folder too.
         </p>
       ) : null}
     </section>

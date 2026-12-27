@@ -24,7 +24,7 @@ describe("StepConnect (OAuth providers)", () => {
       "Create a client secret. Copy its Value, not its Secret ID.",
     ]);
     expect(screen.getByLabelText("Mailbox address")).toHaveAccessibleDescription("The mailbox that receives the mail, not your admin account.");
-    expect(screen.getByText(/never stores/)).toHaveTextContent("The secret is deleted when the run ends.");
+    expect(screen.getByText(/never stores/)).toHaveTextContent("The secret is deleted when the run ends, or on a later day that you choose in step 5.");
     await userEvent.type(screen.getByLabelText("Directory (tenant) ID"), "contoso");
     await userEvent.type(screen.getByLabelText("Application (client) ID"), "app-1");
     await userEvent.type(screen.getByLabelText("Mailbox address"), "alice@example.org");

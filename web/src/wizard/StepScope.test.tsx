@@ -34,7 +34,32 @@ const CHANGED = "The source connection has changed. Type the passwords again.";
 const address = (text: string) => (_: string, element: Element | null) => element?.tagName === "TD" && element.textContent!.replace(/^to /, "") === text;
 
 describe("StepScope", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it("f4_scope_sends_the_chosen_day", async () => {
+    vi.useFakeTimers({ now: new Date("2027-01-01T10:00:00Z"), toFake: ["Date"] });
+    const until = () => screen.getByLabelText("Keep the passwords for a second pass until");
+    const ways: [string | null, string, string | null, string[], RegExp][] = [
+      [null, "2027-01-10", "2027-01-10T23:59:59Z", ["2027-01-02", "2027-01-14"], /deleted on 10 January 2027\.$/],
+      [null, "", null, ["2027-01-02", "2027-01-14"], /deleted when the run ends\.$/],
+      ["2027-01-10T23:59:59Z", "", null, ["2027-01-02", "2027-01-14"], /deleted when the run ends\.$/],
+      ["2027-01-15T08:00:00Z", "2027-01-15", "2027-01-15T08:00:00Z", ["2027-01-02", "2027-01-15"], /deleted on 15 January 2027\.$/], // saved by the command line
+      ["2026-12-31T23:59:59Z", "", null, ["2027-01-02", "2027-01-14"], /deleted when the run ends\.$/], // they are gone
+    ];
+    for (const [saved, day, sent, range, says] of ways) {
+      const page = await openStep("scope", { ...ready, keepSecretsUntil: saved }, { "PUT /scope": (save) => save({}) });
+      expect(until()).not.toBeRequired();
+      expect(until()).toHaveAccessibleDescription("Leave empty to delete them when the run ends. A second pass copies the mail that arrives while you switch to the new mailbox.");
+      expect([until().getAttribute("min"), until().getAttribute("max")], String(saved)).toEqual(range);
+      if ((until() as HTMLInputElement).value !== day) fireEvent.change(until(), { target: { value: day } });
+      await many();
+      expect(screen.getByText(/^Passwords are kept encrypted and/)).toHaveTextContent(says);
+      await userEvent.click(screen.getByRole("radio", { name: /^One mailbox/ }));
+      await userEvent.click(next());
+      expect(page.sent()[0], String(saved)).toEqual(["PUT /scope", { ...plain, keepSecretsUntil: sent }]);
+      page.unmount();
+    }
+  });
 
   it("g21_folder_lists_are_sent_and_shown_again", async () => {
     const lists = { includeFolders: [["INBOX"]], excludeFolders: [["Archive"], ["Projects", "2019"]] };

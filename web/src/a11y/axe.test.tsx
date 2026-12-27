@@ -70,7 +70,7 @@ describe("axe a11y", () => {
       "GET /audit": () => json(200, { items: [{ ...entry, id: "1", status: "Failed", error }, { ...entry, id: "2", status: "Migrated", error: null }], nextAfter: "2" }),
     });
     await screen.findByRole("button", { name: "Load more" });
-    for (const name of ["Run again", "Check and repair"]) await userEvent.click(screen.getByRole("button", { name }));
+    for (const name of ["Run a second pass", "Check and repair"]) await userEvent.click(screen.getByRole("button", { name }));
     expect(container.querySelectorAll("input[type=password]")).toHaveLength(4);
     expect(await axe(container)).toHaveNoViolations();
   });

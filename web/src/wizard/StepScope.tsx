@@ -12,7 +12,7 @@ import { Skeleton } from "../components/states/Skeleton";
 import { Button } from "../components/ui/button";
 import { csvForm, folded, hasOwnPasswords, isSameAddress, MOST_FIELDS, typedFor } from "../lib/passwords";
 import { useAction } from "../lib/useAction";
-import { count } from "./format";
+import { count, day } from "./format";
 import { Address } from "./MailboxTable";
 import { isOpen } from "./ResumeStep";
 import { useWizard } from "./useWizard";
@@ -67,9 +67,16 @@ const accounts = ({ connections: { from, to } }: Migration) =>
 const instant = (day: string, saved: string | null) =>
   day === (saved?.slice(0, 10) ?? "") ? saved : day ? `${day}T00:00:00Z` : null;
 
+/** The day in UTC, so many days from now, as a date field has it. */
+const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+
 export function StepScope() {
   const { migration, setMigration } = useWizard();
-  const { id, connections, keepSecretsUntil } = migration;
+  const { id, connections } = migration;
+  // The server refuses a time that has passed.
+  const kept = migration.keepSecretsUntil && Date.parse(migration.keepSecretsUntil) > Date.now() ? migration.keepSecretsUntil : null;
+  const keptDay = kept?.slice(0, 10) ?? "";
+  const [until, setUntil] = useState(keptDay);
   const navigate = useNavigate();
   const isRepair = migration.mode === "reconcile";
   const unchecked = isRepair ? " A wrong name is not reported before the start." : "";
@@ -160,8 +167,7 @@ export function StepScope() {
       since: instant(values.since, migration.since),
       before: instant(values.before, migration.before),
       storeSubjects: "storeSubjects" in values,
-      // Not on this page. The server refuses a time that has passed.
-      keepSecretsUntil: keepSecretsUntil && Date.parse(keepSecretsUntil) > Date.now() ? keepSecretsUntil : null,
+      keepSecretsUntil: until === keptDay ? kept : until ? `${until}T23:59:59Z` : null,
       ...(source && hasPasswords ? { sourceConnection: typedFor(source) } : {}),
     };
     const job = await putScope(id, upload ? csvForm(upload, scope) : scope).catch(async (refused: unknown) => {
@@ -272,7 +278,7 @@ export function StepScope() {
               </p>
             </div>
             {needsPasswords ? (
-              <p className="text-sm">Each source mailbox signs in with its own password. <span>Passwords are kept encrypted and deleted when the run ends.</span></p>
+              <p className="text-sm">Each source mailbox signs in with its own password. <span>Passwords are kept encrypted and deleted {until ? `on ${day(until)}` : "when the run ends"}.</span></p>
             ) : null}
             {/* Hidden, not gone: what was typed is back when the choice of the file is cancelled. */}
             <div hidden={file !== null} className="space-y-4">
@@ -356,6 +362,16 @@ export function StepScope() {
             </div>
           </div>
         ) : null}
+
+        <div className="sm:max-w-sm">
+          {/* The server keeps them for 14 days at most, and the whole last day has to fit. A saved day stays allowed. */}
+          <Field
+            label="Keep the passwords for a second pass until" name="keepSecretsUntil" type="date" required={false} value={until}
+            min={[inDays(1), keptDay].filter(Boolean).sort()[0]} max={[inDays(13), keptDay].sort()[1]}
+            onChange={(event) => setUntil(event.target.value)}
+            hint="Leave empty to delete them when the run ends. A second pass copies the mail that arrives while you switch to the new mailbox."
+          />
+        </div>
 
         <details open={isPart} className="rounded-[var(--radius)] border border-border p-3">
           <summary className="min-h-6 cursor-pointer text-sm font-medium">Dates, folders and log (optional)</summary>

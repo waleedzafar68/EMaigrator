@@ -270,7 +270,7 @@ fn started(answer: Answer) {
 }
 
 /// Mail in the Inbox at the source, one for each number.
-fn mail(app: &TestApp, numbers: std::ops::RangeInclusive<u32>) {
+pub fn mail(app: &TestApp, numbers: std::ops::RangeInclusive<u32>) {
     for n in numbers {
         let id = format!("<{n}@source.com>");
         let mime = message(Some(&id), "subject", "body", &[]);

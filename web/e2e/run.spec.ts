@@ -116,7 +116,7 @@ test("the_keyboard_alone_can_run_a_job", async ({ page }, { repeatEachIndex }) =
   await openResults(page, () => press("link", "See the results"));
   await expect(heading(page, "Copy complete")).toBeFocused();
   // The line is back, and the page hides its result until it has read the job.
-  const again = await reach("button", "Run again");
+  const again = await reach("button", "Run a second pass");
   await page.route(/\/api\/v1\/migrations\/[^/]+$/, async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     await route.continue();

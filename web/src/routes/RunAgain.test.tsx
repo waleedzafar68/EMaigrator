@@ -55,7 +55,7 @@ function fakeMailboxes(answer: () => Response | null) {
 const button = (name: string) => screen.getByRole("button", { name });
 const press = (name: string) => userEvent.click(button(name));
 const field = (label: string) => screen.queryByLabelText(label);
-const both = [["Run again", "POST /rerun"], ["Check and repair", "POST /reconcile"]] as const;
+const both = [["Run a second pass", "POST /rerun"], ["Check and repair", "POST /reconcile"]] as const;
 
 describe("RunAgain", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -72,7 +72,7 @@ describe("RunAgain", () => {
 
   it("f7_try_again_starts_a_new_run: a second person was faster", async () => {
     const { sent, step } = await openEnded(ended, { "POST /rerun": () => refusal(409, "INVALID_STATE", "This job is Running.") });
-    await press("Run again");
+    await press("Run a second pass");
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("This job is Running.");
     expect(within(alert).getByRole("link", { name: "See where this migration is now" })).toBeInTheDocument();
@@ -82,7 +82,7 @@ describe("RunAgain", () => {
 
   it("sends one call for a double click and for a held Enter", async () => {
     const { sent } = await openEnded(ended, { "POST /rerun": () => new Promise(() => {}) });
-    const run = button("Run again");
+    const run = button("Run a second pass");
     await userEvent.dblClick(run);
     expect(fireEvent.keyDown(run, { key: "Enter", repeat: true })).toBe(false);
     expect(sent()).toHaveLength(1);
@@ -132,7 +132,7 @@ describe("RunAgain", () => {
 
   it("asks for one secret when one is gone, and Enter starts", async () => {
     const { sent, step } = await openEnded({ ...ended, connections: { from: workmail, to } });
-    await press("Run again");
+    await press("Run a second pass");
     expect(field(SOURCE)).not.toBeInTheDocument();
     expect(button("Start")).toHaveAccessibleDescription(/Fill in the field to start\.$/);
     expect(screen.getByText("The client secret can no longer be used. Enter it again to start.")).toBeInTheDocument();
@@ -144,7 +144,7 @@ describe("RunAgain", () => {
   it("names a password without an account, and a key of Google", async () => {
     const key: ConnectionView = { ...to, provider: "gmail", auth: "GmailServiceAccountDwd", settings: { accountEmail: "alice@example.org" } };
     const { sent } = await openEnded({ ...ended, connections: { from: { ...from, settings: { preset: "workmail" } }, to: key } });
-    await press("Run again");
+    await press("Run a second pass");
     expect(screen.getByText("The password and the service account key can no longer be used. Enter them again to start.")).toBeInTheDocument();
     expect(field("Service account JSON")).toHaveAccessibleDescription("For the new mailbox");
     expect(screen.queryByRole("link", { name: /client secret/ })).not.toBeInTheDocument();
@@ -161,7 +161,7 @@ describe("RunAgain", () => {
     const { sent, step } = await openEnded(deleted, {
       "PUT /connection/to": (save) => (isRefused ? refusal(409, "INVALID_STATE", "This is not possible now.") : save({ connections: { from: workmail, to: m365 } })),
     });
-    await press("Run again");
+    await press("Run a second pass");
     await userEvent.type(field(SOURCE)!, "pw-1");
     await userEvent.type(field(DEST)!, "cs-1");
     await press("Start");
@@ -178,7 +178,7 @@ describe("RunAgain", () => {
 
   it("puts what is wrong with a secret at its field", async () => {
     await openEnded(deleted, { "PUT /connection/to": () => refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { secret: ["This is too long."] }) });
-    await press("Run again");
+    await press("Run a second pass");
     await userEvent.type(field(SOURCE)!, "pw-1");
     await userEvent.type(field(DEST)!, "cs-1");
     await press("Start");
@@ -191,7 +191,7 @@ describe("RunAgain", () => {
     const { step } = await openEnded(deleted, {
       "POST /rerun": (save) => (isRefused ? refusal(500, "INTERNAL", "Something went wrong on the server.") : save({ status: "Running" })),
     });
-    await press("Run again");
+    await press("Run a second pass");
     await userEvent.type(field(SOURCE)!, "pw-1");
     await userEvent.type(field(DEST)!, "cs-1");
     await press("Start");
@@ -206,22 +206,22 @@ describe("RunAgain", () => {
 
   it("says at each button what it does", async () => {
     await openEnded(ended);
-    expect(button("Run again")).toHaveAccessibleDescription(/It copies mail that is new/);
+    expect(button("Run a second pass")).toHaveAccessibleDescription(/It copies mail that is new/);
     expect(button("Check and repair")).toHaveAccessibleDescription(/compares both mailboxes/);
   });
 
   it("closes its fields with Cancel, and is not the strongest button while they are open", async () => {
     const { sent } = await openEnded(deleted);
-    expect(button("Run again")).toHaveClass("bg-primary");
-    await press("Run again");
-    expect(button("Run again")).not.toHaveClass("bg-primary");
+    expect(button("Run a second pass")).toHaveClass("bg-primary");
+    await press("Run a second pass");
+    expect(button("Run a second pass")).not.toHaveClass("bg-primary");
     await userEvent.type(field(SOURCE)!, "pw-1");
     expect(button("Cancel")).not.toHaveClass("bg-primary");
     await press("Cancel");
     expect(field(SOURCE)).not.toBeInTheDocument();
-    expect(button("Run again")).toHaveFocus();
-    expect(button("Run again")).toHaveClass("bg-primary");
-    await press("Run again");
+    expect(button("Run a second pass")).toHaveFocus();
+    expect(button("Run a second pass")).toHaveClass("bg-primary");
+    await press("Run a second pass");
     expect(field(SOURCE)).toHaveValue("");
     // What was written before does not count.
     await userEvent.type(field(DEST)!, "cs-1");
@@ -231,7 +231,7 @@ describe("RunAgain", () => {
 
   it("does not cancel what has begun", async () => {
     await openEnded(deleted, { "PUT /connection/from": () => new Promise(() => {}) });
-    await press("Run again");
+    await press("Run a second pass");
     await userEvent.type(field(SOURCE)!, "pw-1");
     await userEvent.type(field(DEST)!, "cs-1");
     await press("Start");
@@ -243,22 +243,22 @@ describe("RunAgain", () => {
   it("speaks of two passwords when both are gone, and of all mailboxes in a batch", async () => {
     const imap = { ...from, settings: { ...from.settings, accountEmail: "alice@example.org" } };
     const first = await openEnded({ ...ended, connections: { from, to: imap } });
-    await press("Run again");
+    await press("Run a second pass");
     expect(screen.getByText("The two passwords can no longer be used. Enter them again to start.")).toBeInTheDocument();
     first.unmount();
     await openEnded({ ...deleted, mailboxCount: 3, connections: { from: m365, to } });
-    await press("Run again");
+    await press("Run a second pass");
     expect(field(DEST)).toHaveAccessibleDescription(/^For the new mailboxes\. /);
   });
 
   it("asks anew after its fields were closed", async () => {
     const { sent } = await openEnded(deleted);
-    await press("Run again");
+    await press("Run a second pass");
     await userEvent.type(field(SOURCE)!, "pw-1");
     await userEvent.type(field(DEST)!, "cs-1");
-    await press("Run again");
+    await press("Run a second pass");
     expect(field(SOURCE)).not.toBeInTheDocument();
-    await press("Run again");
+    await press("Run a second pass");
     expect(field(SOURCE)).toHaveValue("");
     expect(button("Start")).toHaveAttribute("aria-disabled", "true");
     expect(sent()).toEqual([]);
@@ -272,7 +272,7 @@ describe("RunAgain", () => {
         return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.");
       },
     });
-    await press("Run again");
+    await press("Run a second pass");
     await userEvent.type(field(SOURCE)!, "pw-1");
     await userEvent.type(field(DEST)!, "cs-1");
     await press("Start");
@@ -291,20 +291,20 @@ describe("RunAgain", () => {
     const { step } = await openEnded(deleted, {
       "POST /rerun": (save) => new Promise((resolve) => { begin = () => resolve(save({ status: "Running", finishedAt: null })); }),
     });
-    await press("Run again");
+    await press("Run a second pass");
     await userEvent.type(field(SOURCE)!, "pw-1");
     await userEvent.type(field(DEST)!, "cs-1");
     await press("Start");
     await waitFor(() => expect(document.querySelector("main input[type=password]")).toBeNull());
-    await press("Run again");
-    expect(button("Run again")).toHaveAttribute("aria-expanded", "true");
+    await press("Run a second pass");
+    expect(button("Run a second pass")).toHaveAttribute("aria-expanded", "true");
     begin();
     await waitFor(() => expect(step()).toBe("run"));
   });
 
   it("asks for one secret in a batch that signs in with one", async () => {
     await openEnded({ ...deleted, mailboxCount: 3, connections: { from: { ...from, auth: "GmailServiceAccountDwd", provider: "gmail" }, to: m365 } });
-    await press("Run again");
+    await press("Run a second pass");
     expect(field("Service account JSON")).toHaveFocus();
   });
 
@@ -315,7 +315,7 @@ describe("RunAgain", () => {
         return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.");
       },
     });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(field(SOURCE)).toHaveFocus());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(sent()).toHaveLength(1);
@@ -323,7 +323,7 @@ describe("RunAgain", () => {
 
   it("shows a refusal for which it has no field", async () => {
     await openEnded(ended, { "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.") });
-    await press("Run again");
+    await press("Run a second pass");
     expect(await screen.findByRole("alert")).toHaveTextContent("Test the connection first.");
     expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
   });
@@ -377,7 +377,7 @@ describe("RunAgain", () => {
 
   it("g63_run_again_asks_for_every_password: from a CSV file", async () => {
     const { sent, step } = await openEnded(batch, taken);
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     await userEvent.type(passwordOf("b")!, "typed before");
     const file = new File(["x"], "pairs.csv", { type: "text/csv" });
@@ -407,7 +407,7 @@ describe("RunAgain", () => {
       ...taken,
       "PUT /connection/to": (save) => (isRefused ? refusal(400, "VALIDATION_FAILED", "Check the highlighted fields.", { secret: ["This is too long."] }) : save({})),
     });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     for (const user of ["alice", "b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
     await userEvent.type(field(DEST)!, "cs-1");
@@ -426,7 +426,7 @@ describe("RunAgain", () => {
     const { sent } = await openEnded({ ...batch, connections: { from: workmail, to: m365 } }, {
       ...taken, "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first."),
     });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     expect(field(SOURCE)).not.toBeInTheDocument();
     expect(field(DEST)).not.toBeInTheDocument();
@@ -447,7 +447,7 @@ describe("RunAgain", () => {
   it("asks in a batch only for what is gone, and names only that", async () => {
     // The call for the client secret was broken off.
     let page = await openEnded({ ...batch, connections: { from: workmail, to } }, stored({}, {}));
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(field(DEST)).toHaveFocus());
     expect(fields()).toBe(1);
     expect(screen.getByText("The client secret can no longer be used. Enter it again to start.")).toBeInTheDocument();
@@ -459,12 +459,12 @@ describe("RunAgain", () => {
     page.unmount();
 
     page = await openEnded({ ...batch, connections: { from: workmail, to } }, stored(gone, {}));
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     expect(fields()).toBe(2);
     expect(passwordOf("b")).toHaveFocus(); // and not the file, which nobody has to choose
     expect(screen.getByText(/can no longer be used/).textContent).toBe(
-      "Run again opens all 3 mailboxes. Mail that is already there is not copied twice. You can use the CSV file of step 5 again. "
+      "Run a second pass opens all 3 mailboxes. Mail that is already there is not copied twice. You can use the CSV file of step 5 again. "
       + "The password of 1 mailbox and the client secret can no longer be used. The mailbox passwords are those of the old mailboxes.",
     );
     await userEvent.type(passwordOf("b")!, "pw-b");
@@ -494,11 +494,11 @@ describe("RunAgain", () => {
     }
     // That of one mailbox of a batch is not that of the connection.
     const { sent, step } = await openEnded({ ...batch, status: "Partial", connections: { from: workmail, to } }, stored({}, refused));
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("c")).toHaveAccessibleDescription(REASON));
     expect(fields()).toBe(2);
     expect(passwordOf("c")).not.toBeRequired();
-    expect(button("Start")).toHaveAccessibleDescription(`Run again Still empty: ${DEST}.`);
+    expect(button("Start")).toHaveAccessibleDescription(`Run a second pass Still empty: ${DEST}.`);
     await userEvent.type(field(DEST)!, "cs-1");
     await userEvent.type(passwordOf("c")!, "pw-c");
     await press("Start");
@@ -511,7 +511,7 @@ describe("RunAgain", () => {
     const all = { ...batch, status: "Partial" as const, connections: { from: workmail, to: m365 } };
     for (const [alice, count] of [[{}, 1], [refused, 2]] as const) {
       const { sent, step, unmount } = await openEnded(all, stored({}, refused, alice));
-      await press("Run again");
+      await press("Run a second pass");
       await waitFor(() => expect(passwordOf("c")).toBeInTheDocument());
       expect(fields()).toBe(count);
       expect(screen.queryByText(/can no longer be used/)).not.toBeInTheDocument();
@@ -551,22 +551,22 @@ describe("RunAgain", () => {
     // The account of the connection is not in the list.
     const boxes = [gone, { hasSecret: true }].map((more, i) => aMailbox({ id: `m${i}`, source: `${"bc"[i]}@example.com`, status: "Completed", ...more }));
     await openEnded({ ...batch, mailboxCount: 2, connections: { from, to: m365 } }, { "GET /mailboxes": () => json(200, boxes) });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
-    expect(screen.getByText(/can no longer be used/)).toHaveTextContent(/^Run again opens all 2 mailboxes\. .* The passwords of 2 mailboxes can no longer be used\./);
+    expect(screen.getByText(/can no longer be used/)).toHaveTextContent(/^Run a second pass opens all 2 mailboxes\. .* The passwords of 2 mailboxes can no longer be used\./);
     expect(passwordOf("c")).not.toBeInTheDocument();
   });
 
   it("speaks of the mailbox when the list has only one", async () => {
     await openEnded({ ...batch, mailboxCount: 1 }, { "GET /mailboxes": () => json(200, [aMailbox({ source: "b@example.com" })]) });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
-    expect(screen.getByText(/^Run again opens the mailbox, so it needs every password again\./)).toBeInTheDocument();
+    expect(screen.getByText(/^Run a second pass opens the mailbox, so it needs every password again\./)).toBeInTheDocument();
   });
 
   it("saves no pair when the batch has only the mailbox of the connection", async () => {
     const { sent, step } = await openEnded({ ...batch, mailboxCount: 1 }, { "GET /mailboxes": () => json(200, [aMailbox({ source: "Alice@example.com" })]) });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(field(SOURCE)).toBeInTheDocument());
     expect(screen.queryByLabelText("CSV file")).not.toBeInTheDocument();
     await userEvent.type(field(SOURCE)!, "pw-alice");
@@ -579,7 +579,7 @@ describe("RunAgain", () => {
   it("takes the passwords of more than 200 mailboxes only from a file", async () => {
     const boxes = Array.from({ length: 202 }, (_, n) => aMailbox({ id: `m${n}`, source: `u${n}@example.com` }));
     await openEnded({ ...batch, mailboxCount: 202 }, { "GET /mailboxes": () => json(200, boxes) });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(screen.getByLabelText("CSV file")).toBeRequired());
     expect(document.querySelectorAll("main input[type=password]")).toHaveLength(2);
     expect(button("Start")).toHaveAccessibleDescription(/Choose the CSV file\. 2 of 2 fields are empty\. Next: Password for alice@example\.com\.$/);
@@ -594,9 +594,9 @@ describe("RunAgain", () => {
     for (const isOneGone of [false, true]) {
       const boxes = Array.from({ length: 202 }, (_, n) => aMailbox({ id: `m${n}`, source: `u${n}@example.com`, hasSecret: n > 0 || !isOneGone, ...(n ? refused : {}) }));
       const { sent, step, unmount } = await openEnded({ ...batch, mailboxCount: 202, connections: { from: workmail, to: m365 } }, { "GET /mailboxes": () => json(200, boxes) });
-      await press("Run again");
+      await press("Run a second pass");
       await waitFor(() => expect(screen.getByLabelText("CSV file")).toBeInTheDocument());
-      const text = screen.getByText(/^Run again opens/).textContent;
+      const text = screen.getByText(/^Run a second pass opens/).textContent;
       if (isOneGone) {
         expect(text).toContain(`${REFUSED}. The mailbox`);
         expect(button("Start")).toHaveAttribute("aria-disabled", "true");
@@ -615,11 +615,11 @@ describe("RunAgain", () => {
     const boxes = three["GET /mailboxes"];
     const { sent } = await openEnded(batch, { "GET /mailboxes": boxes });
     fakeMailboxes(() => (isFirst ? refusal(500, "INTERNAL", "Something went wrong on the server.") : null));
-    await press("Run again");
+    await press("Run a second pass");
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
-    expect(button("Run again")).toHaveAttribute("aria-expanded", "false");
+    expect(button("Run a second pass")).toHaveAttribute("aria-expanded", "false");
     isFirst = false;
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     expect(sent()).toEqual([]);
   });
@@ -633,7 +633,7 @@ describe("RunAgain", () => {
         return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.");
       },
     });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     for (const user of ["alice", "b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
     await userEvent.type(field(DEST)!, "cs-1");
@@ -645,7 +645,7 @@ describe("RunAgain", () => {
   it("reads the job anew when its fields open, because a secret can be gone since the page was read", async () => {
     const page = await openEnded({ ...batch, status: "Partial", connections: { from: workmail, to: m365 } }, stored(gone, refused));
     page.save({ connections: { from, to } });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(fields()).toBe(4));
     expect(page.sent()).toEqual([]);
   });
@@ -663,7 +663,7 @@ describe("RunAgain", () => {
         return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.");
       },
     });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     expect(field(SOURCE)).not.toBeInTheDocument();
     for (const user of ["b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
@@ -673,7 +673,7 @@ describe("RunAgain", () => {
     expect(field(SOURCE)).toHaveValue("");
     expect(passwordOf("c")).toHaveValue("pw-c");
     for (const taken of [passwordOf("b"), field(DEST)]) expect(taken).not.toBeInTheDocument();
-    expect(button("Start")).toHaveAccessibleDescription(`Run again Still empty: ${SOURCE}.`);
+    expect(button("Start")).toHaveAccessibleDescription(`Run a second pass Still empty: ${SOURCE}.`);
     await userEvent.type(field(SOURCE)!, "pw-alice");
     await press("Start");
     await waitFor(() => expect(step()).toBe("run"));
@@ -689,7 +689,7 @@ describe("RunAgain", () => {
       "PUT /scope": (save) => { boxes = stored({}, {}); isSaved = true; return save({}); },
       "POST /rerun": (save) => { if (isSaved) save({ connections: { from: workmail, to } }); return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first."); },
     });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     await userEvent.upload(screen.getByLabelText("CSV file"), new File(["x"], "pairs.csv", { type: "text/csv" }));
     await waitFor(() => expect(passwordOf("b")).not.toBeVisible());
@@ -719,7 +719,7 @@ describe("RunAgain", () => {
 
   it("says where a password is missing: in the file or in the fields", async () => {
     await openEnded({ ...batch, connections: { from, to: m365 } }, { ...taken, "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.") });
-    await press("Run again");
+    await press("Run a second pass");
     await waitFor(() => expect(passwordOf("b")).toBeInTheDocument());
     for (const user of ["alice", "b", "c"]) await userEvent.type(passwordOf(user)!, `pw-${user}`);
     await press("Start");
