@@ -82,7 +82,7 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
             };
             let secret = match password {
                 Some((_, columns)) if found.len() > columns || has_text_after_quote(line, separator) => Err(
-                    "has more fields than the header. Put a password with a separator or a quote in double quotes.",
+                    "has a separator or a quote in the wrong place. Put a name or a password that holds one in double quotes, and write each quote in it twice.",
                 ),
                 // Taken as it is: a space can be a part of a password.
                 Some((at, _)) => str::from_utf8(found.get(at).copied().unwrap_or_default())
@@ -485,7 +485,7 @@ mod tests {
     fn text_after_a_closing_quote_is_refused_when_there_are_passwords() {
         let text = |row| {
             format!(
-                "Row {row} has more fields than the header. Put a password with a separator or a quote in double quotes."
+                "Row {row} has a separator or a quote in the wrong place. Put a name or a password that holds one in double quotes, and write each quote in it twice."
             )
         };
         let bad = ["\"hun\"ter2", "\"\"hunter2", "\"hunter2\" ", "\"a\"\"b\"c"];
@@ -495,6 +495,10 @@ mod tests {
         }
         let file = "source_password;source_mailbox;destination_mailbox\n\"hun\"ter2;a@o.c;a@n.c\n";
         refused(file, &[&text(2)]);
+        // Any column: a name, and as the text says to write it.
+        let file = |name| format!("{H},name,source_password\na@o.c,a@n.c,{name},hunter2\n");
+        refused(file("\"Ann\" Lee"), &[&text(2)]);
+        assert_eq!(passwords(file("\"\"\"Ann\"\" Lee\"")), ["hunter2"]);
         let good = [
             ("hun\"ter\"2", "hun\"ter\"2"),
             ("\"\"\"hunter2\"\"\"", "\"hunter2\""),
@@ -514,7 +518,7 @@ mod tests {
     fn a_row_with_more_fields_than_the_header_is_refused_when_there_are_passwords() {
         let text = |row| {
             format!(
-                "Row {row} has more fields than the header. Put a password with a separator or a quote in double quotes."
+                "Row {row} has a separator or a quote in the wrong place. Put a name or a password that holds one in double quotes, and write each quote in it twice."
             )
         };
         let file = format!("{H},source_password\na@o.c,a@n.c,hunter2\nb@o.c,b@n.c,hun,ter2\n");
