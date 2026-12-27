@@ -6,7 +6,7 @@ type Scope = Pick<Migration, "since" | "before" | "includeFolders" | "excludeFol
 export const hasLimits = ({ since, before, includeFolders, excludeFolders }: Scope) =>
   Boolean(since || before || includeFolders.length || excludeFolders.length);
 
-const folders = (paths: FolderPath[]) => some(paths.map((path) => path.join("/")));
+const folders = (paths: FolderPath[]) => `${some(paths.map((path) => path.join(" › ")))} (${paths.length > 1 ? "each " : ""}with all subfolders)`;
 
 /** Which part of the mail is copied. Nothing when it is all of it. */
 export const scopeLines = ({ since, before, includeFolders, excludeFolders }: Scope): string[] => [

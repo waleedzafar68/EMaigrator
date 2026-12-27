@@ -181,7 +181,7 @@ function Page({ first }: { first: Migration }) {
             <p>Nothing was copied. Keep the old {job.mailboxCount > 1 ? "mailboxes" : "mailbox"}.</p>
             <NewJobLink />
           </div>
-        ) : outcome ? <Verdict {...outcome} sources={sources} />
+        ) : outcome ? <Verdict {...outcome} sources={sources} onShowFailed={showFailed} />
           : isDoubted && unread ? <Unread error={unread} retry={look} />
           : error ? <Unread error={error} retry={retry} />
           : <Skeleton label="Loading the results" />}
@@ -196,7 +196,7 @@ function Page({ first }: { first: Migration }) {
           <Details {...held} sources={sources} onRefused={look} onShowFailed={showFailed} />
         </div>
       ) : null}
-      {outcome && !isDeleted ? <Downloads id={job.id} {...outcome.results} /> : null}
+      {outcome && !isDeleted ? <Downloads {...outcome} /> : null}
       {hasRun && !isDeleted ? (
         <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
       ) : null}
@@ -253,8 +253,11 @@ function verdictOf(outcome: Outcome): string {
   if (failed) facts.push(`${count(failed, "message")} could not be copied`);
   if (missing) facts.push(`${failed ? missing.toLocaleString() : count(missing, "message")} ${missing === 1 ? "is" : "are"} missing at the destination`);
   if (matched === null && !refused) facts.push("not every folder was compared");
+  // Beside another fact it is among the reasons.
+  const changed = mailboxes.filter(({ error }) => isSource(error)).length;
+  if (!facts.length && changed) facts.push(`${mailboxes.length > 1 ? count(changed, "old mailbox") : "the old mailbox"} changed during the run`);
   if (facts.length) return `${matched === null && !refused && facts.length === 1 ? "Not checked" : "Not complete"}: ${joined(facts)}.`;
-  return mailboxes.length > 1 ? "Not every mailbox matches yet." : "The two mailboxes do not match yet.";
+  return "Not complete."; // the server always has a reason
 }
 
 /** In a batch: mailboxes that ended well because the folder lists fit none of their folders. The deletion leaves only the number of messages. */
@@ -289,13 +292,40 @@ function lostText(missing: number, owners: string | null, canRepair: boolean) {
   return `The missing ${messages} ${missing === 1 ? "is" : "are"} from ${owners}.${canRepair ? ` Check and repair copies ${them} again.` : ""}`;
 }
 
+/** Whose messages failed, and where the reasons stand. */
+function failedText({ counts: { failed }, failures }: ResultsData, owners: string | null, areLarge: boolean, hasAdvice: boolean) {
+  const [messages, are, they, them] = failed === 1 ? ["message", "is", "it", "it"] : ["messages", "are", "they", "them"];
+  const what = `${messages} that could not be copied`;
+  const said = [
+    owners ? `The ${what} ${are} from ${owners}.` : null,
+    areLarge ? `${owners ? (failed === 1 ? "It" : "They") : `The ${what}`} ${are} too large.` : null,
+  ].filter((text) => text !== null);
+  if (failures.length) {
+    const all = failed === 1 ? messages : count(failed, "message");
+    said.push(`The section Why messages failed says ${hasAdvice
+      ? `what to do about ${said.length ? them : `the ${all} that could not be copied`}`
+      : `why ${said.length ? they : `the ${all}`} could not be copied`}.`);
+  }
+  return said.join(" ");
+}
+
+/** The day on which the records go: "today", "before 27 March 2027". `null` when it is over or unknown. */
+function dueOf(time: string | null, now: number): string | null {
+  if (!time || Date.parse(time) <= now) return null;
+  return localDay(time) === localDay(new Date(now).toISOString()) ? "today" : `before ${localDay(time)}`;
+}
+
 type Sources = { sources: Map<string, string> | null };
 
-function Verdict({ sources, ...outcome }: Outcome & Sources) {
+function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { onShowFailed: () => void }) {
   const { job, mailboxes, results } = outcome;
-  const { matched, checkedAt, counts, folders } = results;
+  const { matched, checkedAt, counts, folders, logDeletesAt } = results;
+  const [now] = useState(Date.now);
+  const due = dueOf(logDeletesAt, now);
   const isDeleted = Boolean(job.dataDeletedAt);
   const missing = missingOf(results);
+  const canRunAgain = !needsNewJob(job);
+  const failing = sources && some(mailboxes.filter(({ failed }) => failed).map(({ source }) => source));
   const lossy = mailboxes.filter(({ id }) => folders.some(({ mailboxId, destMissing }) => mailboxId === id && destMissing));
   const changed = mailboxes.filter(({ error }) => isSource(error));
   // One error for each mailbox: another one can hide this one.
@@ -314,24 +344,34 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
   const [Icon, cls] = isDeleted ? [HelpCircle, "text-fg-muted"] as const : matched ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
   // The headline has the numbers.
   const reasons: ReactNode[] = isDeleted || matched ? [] : [
-    refused.length ? `${refused.length === 1 ? "Folder" : "Folders"}: ${some(refused)}.` : null,
+    refused.length ? `${refused.length === 1 ? "Folder" : "Folders"} that could not be read: ${some(refused)}. The table Folders says ${canRunAgain ? "what to do" : "why"}.` : null,
+    counts.failed && !isLarge ? failedText(results, failing, areAllTooLarge(results), canRunAgain) : null,
+    missing ? lostText(missing, sources && some(lossy.map(({ source }) => source)), canRunAgain) : null,
     ...why.slice(0, 3).map(({ error, sources: names }) => of(names) + error.diagnosis),
     why.length > 3 ? `and ${count(why.length - 3, "more reason")} below` : null,
     unread.length ? `${of(unread.map(({ source }) => source))}A folder of the new mailbox could not be read, so nobody knows whether every copy is there.` : null,
-    areAllTooLarge(results) && !isLarge ? `The ${counts.failed === 1 ? "message that could not be copied is" : "messages that could not be copied are"} too large.` : null,
-    missing ? lostText(missing, sources && some(lossy.map(({ source }) => source)), !needsNewJob(job)) : null,
-    changed.length ? `${of(changed.map(({ source }) => source))}${changed[0].error!.diagnosis} ${missing && !needsNewJob(job) ? "Check and repair copies it too." : changed[0].error!.suggestion}`.trim() : null,
+    changed.length ? `${of(changed.map(({ source }) => source))}The old mailbox changed after this run had read its list of messages, for example by new mail.${
+      !canRunAgain ? "" : missing ? " Check and repair copies what is new there too." : " Choose Run again to copy what is new there."}` : null,
     waiting.length ? (
       <>
         {count(waiting.length, "mailbox")} {waiting.length === 1 ? "was" : "were"} not started in this run{sources ? <>: {some(waiting)}. <EachMailbox id={job.id} /></> : "."}
       </>
     ) : null,
-  ].filter((text) => text !== null);
+  ].filter(Boolean);
   return (
     <div className="flex items-start gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)]">
       <Icon size={20} aria-hidden data-verdict={isDeleted ? "deleted" : String(matched)} className={`mt-0.5 shrink-0 ${cls}`} />
       <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
         <p className="text-[length:var(--fs-h2)] leading-snug font-semibold">{verdictOf(outcome)}</p>
+        {mayGo ? null : (
+          <p>
+            <strong className="font-semibold">Keep the {old} for now.</strong>{" "}
+            {isEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
+              // First why, then what to do. Without a button to run it again, the reasons have no advice.
+              <span className="print:hidden"><JumpLink to={isDeleted || needsNewJob(job) ? ["run-again"] : [...(refused.length ? ["folders"] : []), "what-went-wrong", "why-failed", "run-again"]}>See what to do next</JumpLink></span>
+            )}
+          </p>
+        )}
         {isDeleted ? <p>The numbers below stay, but this page can no longer tell whether the mailboxes match. The mail itself was not touched.</p> : null}
         {reasons.length ? <ul className="list-disc space-y-1 pl-5">{reasons.map((text, i) => <li key={i}>{text}</li>)}</ul> : null}
         {untouched.length ? (
@@ -349,34 +389,32 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
         ) : null}
         {hasLimits(job) ? (
           <div>
-            <p>Only a part of the mail is covered:</p>
+            <p><strong className="font-semibold">Only a part of the mail is covered:</strong></p>
             <ul className="list-disc pl-5">{scopeLines(job).map((line) => <li key={line}>{line}</li>)}</ul>
             {mayGo ? null : <p>This page says nothing about the rest.</p>}
           </div>
         ) : null}
         {mayGo ? (
           <div>
-            <p>Before you delete the {old}:</p>
+            <p>{isLarge ? <strong className="font-semibold">Keep the {old} until you have done these steps:</strong> : `Before you delete the ${old}:`}</p>
             {/* What a person can only press is not on paper. */}
             <ol className="list-decimal space-y-1 pl-5">
-              {isLarge ? <li>Save the messages that were too large to copy.<span className="print:hidden"> <JumpLink to={["why-failed"]}>See which ones</JumpLink></span></li> : null}
-              {hasLimits(job) ? <li>Check the rest yourself. This page says nothing about it.</li> : null}
+              {isLarge ? (
+                <li>
+                  Save the {counts.failed === 1 ? "message that was" : "messages that were"} too large to copy.
+                  {failing ? ` ${counts.failed === 1 ? "It is" : "They are"} from ${failing}.` : ""}
+                  <span className="print:hidden">{" "}<button type="button" onClick={onShowFailed} className="text-accent-hover underline">See which {counts.failed === 1 ? "one" : "ones"}</button></span>
+                </li>
+              ) : null}
+              {hasLimits(job) ? <li>Look at the rest of {its} mail in your mail program, and save what you need. This page says nothing about that mail.</li> : null}
               {/* The deletion takes the folder lists, and leaves the dates. */}
               {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
               {hasNewMailStep ? <li className={isDeleted ? undefined : "print:hidden"}>If new mail has arrived there since, {isDeleted || needsNewJob(job) ? "start a new migration for it" : "choose Run again"}.</li> : null}
               <li>Save {its} contacts, calendars and mail rules. Only mail was copied.</li>
-              {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink> as your proof.</li>}
+              {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink> as your proof{due ? `, ${due}` : ""}.</li>}
             </ol>
           </div>
-        ) : (
-          <p>
-            Keep the {old} for now.{" "}
-            {isEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
-              // First why, then what to do. Without a button to run it again, the reasons have no advice.
-              <span className="print:hidden"><JumpLink to={isDeleted || needsNewJob(job) ? ["run-again"] : ["what-went-wrong", "why-failed", "run-again"]}>See what to do next</JumpLink></span>
-            )}
-          </p>
-        )}
+        ) : null}
         {!checkedAt || isDeleted ? null : matched !== null ? (
           <p className="text-sm text-fg-muted">
             Checked on {timeOf(checkedAt)}.
@@ -384,7 +422,7 @@ function Verdict({ sources, ...outcome }: Outcome & Sources) {
             <span className={hasNewMailStep ? "hidden print:inline" : undefined}> Mail that reached the {old} later is not in this result.</span>
           </p>
         ) : folders.some(({ sourceCount, error }) => sourceCount !== null && !error) ? (
-          <p className="text-sm text-fg-muted">The folders with a number under &quot;In source&quot; were compared on {timeOf(checkedAt)} or later.</p>
+          <p className="text-sm text-fg-muted">The folders that show a number &quot;in source&quot; were compared on {timeOf(checkedAt)} or later.</p>
         ) : null}
       </div>
     </div>
@@ -413,10 +451,11 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
         {repairs ? <p className="text-sm">{repairs}</p> : null}
         {/* The server does not say which run it was, so the second sentence also stands after a first one. */}
         {isDone ? null : <p className="text-sm">This run did not finish, so these numbers may not include every message. They can also include messages of an earlier run that this run did not look at.</p>}
+        {isDone && folders.some(({ error }) => error) ? <p className="text-sm">These numbers can also include messages of an earlier run that this run did not look at.</p> : null}
         {missing ? <p className="text-sm">Copied and Already there also count the {count(missing, "message")} that {missing === 1 ? "is" : "are"} missing at the destination now.</p> : null}
       </section>
       <MailboxErrors {...outcome} />
-      <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} />
+      <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} hasRunAgain={!needsNewJob(job)} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} hasRunAgain={!needsNewJob(job)} onShow={onShowFailed} />}
       {isEmpty(outcome) ? null : (
         <Again job={job} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isOnlyTooLarge(outcome)} isInVain={isInVain(outcome)} purpose={purposeOf(outcome)} onRefused={onRefused} />
@@ -566,22 +605,25 @@ function MailboxErrors(outcome: Outcome) {
   );
 }
 
-function Downloads({ id, matched, logDeletesAt }: { id: string } & Pick<ResultsData, "matched" | "logDeletesAt">) {
+function Downloads(outcome: Outcome) {
+  const { job, results: { matched, logDeletesAt } } = outcome;
   const [now] = useState(Date.now);
+  const due = dueOf(logDeletesAt, now);
+  const isProof = isSafe(outcome) || isOnlyTooLarge(outcome);
   return (
     <section className="space-y-2 print:hidden">
       <h3 id="download" tabIndex={-1} className="font-semibold outline-none!">Download the report</h3>
       <p>
-        {matched === null
-          ? "The report has the result of this run and the numbers of each folder that was compared. It does not list single messages."
-          : "Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages."}
+        {isProof ? "Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages."
+          : `The report has the result of this run and the numbers of each folder ${matched === null ? "that was compared" : "on both sides"}. It does not list single messages.`}
+        {isProof || needsNewJob(job) || isEmpty(outcome) ? "" : " After the next run, download a new report."}
       </p>
       {/* The server can come to it some time after that day. */}
-      {logDeletesAt && Date.parse(logDeletesAt) > now ? <p>Download it before {localDay(logDeletesAt)}. On that day the message log and the folder numbers are deleted here.</p> : null}
+      {due ? <p>Download it {due}. {due === "today" ? "The message log and the folder numbers are deleted here today." : "On that day the message log and the folder numbers are deleted here."}</p> : null}
       <p className="flex flex-wrap gap-x-5 gap-y-1">
-        {([["csv", "Report as a table (CSV)"], ["pdf", "Report to print (PDF)"]] as const).map(([format, text]) => (
+        {([["pdf", "Report to print (PDF)"], ["csv", "Report as a table (CSV)"]] as const).map(([format, text]) => (
           // `download`: a refusal does not take the place of the page. The server gives the name of the file.
-          <a key={format} href={reportUrl(id, format)} download className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
+          <a key={format} href={reportUrl(job.id, format)} download className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
             <Download size={14} aria-hidden /> {text}
           </a>
         ))}

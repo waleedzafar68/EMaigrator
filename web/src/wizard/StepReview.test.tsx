@@ -233,7 +233,7 @@ describe("StepReview", () => {
     const box = (await screen.findByText("3,201 messages")).closest("div")!;
     expect([...box.querySelectorAll("p")].map((line) => line.textContent)).toEqual([
       "From alice@example.com to alice@example.org", "Only mail since 1 January 2024", "Only mail before 1 July 2026",
-      "Only these folders: INBOX, Offers/2024", "Not these folders: A, B, C/2019 and 4 more",
+      "Only these folders: INBOX, Offers › 2024 (each with all subfolders)", "Not these folders: A, B, C › 2019 and 4 more (each with all subfolders)",
     ]);
     page.unmount();
     const plain = await openStep("review", waiting, answers);

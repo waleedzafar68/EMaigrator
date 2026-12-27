@@ -20,16 +20,29 @@ export const newPath = (source: FolderPath, dest: FolderPath) =>
 
 const hasProblem = ({ error, sourceCount, destMissing, failed }: FolderResult) => Boolean(error || sourceCount === null || destMissing || failed);
 
-/** `sources`: the address of each mailbox, when there is more than one. `hasNewMail`: some arrived after a run had listed it. */
-export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderResult[]; sources: Map<string, string> | null; hasNewMail: boolean }) {
+interface Props {
+  folders: FolderResult[];
+  /** The address of each mailbox, when there is more than one. */
+  sources: Map<string, string> | null;
+  /** Some arrived after a run had listed it. */
+  hasNewMail: boolean;
+  /** Only mail of some dates is copied. */
+  hasDates: boolean;
+  /** The page has the button "Run again". */
+  hasRunAgain: boolean;
+}
+
+export function FolderTable({ folders, sources, hasNewMail, hasDates, hasRunAgain }: Props) {
   const [more, setMore] = useState(0);
   const body = useRef<HTMLTableSectionElement>(null);
   if (!folders.length) return null;
+  const isCounted = folders.some(({ sourceCount }) => sourceCount !== null);
   const isWell = !folders.some(hasProblem);
   const isMixed = !isWell && !folders.every(hasProblem);
   const shown = (isWell && !hasNewMail ? FEW : PAGE) + more;
   const isFirst = isWell ? ({ sourceCount }: FolderResult) => Boolean(sourceCount) : hasProblem;
-  const rows = [...folders.filter(isFirst), ...folders.filter((folder) => !isFirst(folder))];
+  // The box above leads here for those that could not be read.
+  const rows = [...folders.filter(({ error }) => error), ...folders.filter((folder) => !folder.error && isFirst(folder)), ...folders.filter((folder) => !folder.error && !isFirst(folder))];
 
   function showMore() {
     flushSync(() => setMore(more + PAGE));
@@ -39,7 +52,7 @@ export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderR
   return (
     <section className="space-y-3">
       <div>
-        <h3 id="folders" className="font-semibold">Folders</h3>
+        <h3 id="folders" tabIndex={-1} className="font-semibold outline-none!">Folders</h3>
         <p className="text-sm text-fg-muted">
           {rows.length > shown ? `The first ${shown.toLocaleString()} of ${count(rows.length, "folder")}.` : `${count(rows.length, "folder")}.`}
           {isMixed ? " Folders with a problem come first." : ""}
@@ -98,9 +111,14 @@ export function FolderTable({ folders, sources, hasNewMail }: { folders: FolderR
           Missing at destination: messages that were copied and are not there any more. Messages that could not be copied are under Failed.
         </p>
       ) : null}
-      {hasNewMail && folders.some(({ sourceCount }) => sourceCount !== null) ? (
+      {hasDates && isCounted ? <p className="text-sm text-fg-muted">In source counts only mail inside the dates that this migration covers.</p> : null}
+      {folders.some(({ sourceCount, destFound }) => sourceCount !== null && destFound !== null && destFound > sourceCount) ? (
+        <p className="text-sm text-fg-muted">Found at destination can be higher than In source: mail that is no longer in the source folder is still counted.</p>
+      ) : null}
+      {hasNewMail && isCounted ? (
         <p className="text-sm text-fg-muted">
           In source can be higher than Found at destination: it also counts mail that arrived or was moved there after this run had read its list of messages.
+          {hasRunAgain ? " Run again copies mail that you moved to another folder in between to that folder too." : ""}
         </p>
       ) : null}
     </section>
