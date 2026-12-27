@@ -9,7 +9,8 @@ import { aMigration } from "../test/fixtures";
 const signIn = () => userEvent.click(screen.getByRole("button", { name: "Sign in" }));
 
 async function fill() {
-  await userEvent.type(screen.getByLabelText("Email"), "admin@example.com");
+  // The router has the address a moment before the page is drawn.
+  await userEvent.type(await screen.findByLabelText("Email"), "admin@example.com");
   await userEvent.type(screen.getByLabelText("Password"), "wrong");
 }
 
