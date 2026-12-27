@@ -1692,7 +1692,9 @@ async fn one_bad_message_does_not_hold_back_the_others() {
     let source = open(&google).await;
     let inbox = source.list_folders().await.unwrap().remove(0);
     let bad = |id: &str| format!("GET /messages/{id}");
-    google.refuse(&bad(&ids[0]), 400, "invalidArgument");
+    for _ in 0..10 {
+        google.refuse(&bad(&ids[0]), 400, "invalidArgument");
+    }
     google.fault(&bad(&ids[1]), 100, Fault::Status(500));
     // Deleted since the ids were read.
     google.remove_message(&ids[2]);
@@ -2073,19 +2075,19 @@ async fn a_listing_ends_when_google_gives_no_message_any_more() {
     assert_eq!(count(&google, &ids[9]), seen + 1);
 }
 
-/// Google has just answered about a message, so the count begins anew.
+/// Google has just answered about a message, so the count begins anew. A refusal is no answer.
 #[tokio::test(start_paused = true)]
-async fn a_deleted_or_refused_message_is_an_answer() {
+async fn a_deleted_message_is_an_answer() {
     let _guard = skip_waits();
     let (google, ids, source, inbox) = inbox_of(12).await;
     for n in [1, 2, 3, 4, 6, 7, 8, 10, 11] {
         google.fault(&one(&ids[n]), 1_000, Fault::Status(500));
     }
     google.remove_message(&ids[5]);
-    google.refuse(&one(&ids[9]), 400, "invalidArgument");
+    google.fault(&one(&ids[9]), 1_000, Fault::Status(400));
     assert_eq!(pattern(&*source, &inbox).await, "ruuuuuuuuuu");
-    // Never five in a row, so the one that was read is asked again only at the end of the folder.
-    assert_eq!(count(&google, &ids[0]), 2);
+    // The one that was read is asked again after five in a row, from the seventh to the eleventh, and at the end.
+    assert_eq!(count(&google, &ids[0]), 1 + 2);
 
     // The same when it is the one that is asked after five.
     for is_gone in [true, false] {
@@ -2255,7 +2257,7 @@ async fn a_refused_message_comes_after_the_ones_that_were_held_back() {
     tick(10);
     let (google, ids, source, inbox) = inbox_of(5).await;
     always_fail(&google, &ids[1..3]);
-    google.refuse(&one(&ids[3]), 400, "invalidArgument");
+    google.fault(&one(&ids[3]), 1_000, Fault::Status(400));
     let found = list(&*source, &inbox, ListQuery::default()).await;
     let id = |item: Result<ListItem, MailError>| match item.unwrap() {
         ListItem::Message(meta) => meta.at.0,
@@ -2298,39 +2300,82 @@ async fn a_fault_at_the_name_of_a_label_ends_no_listing() {
     assert_eq!((found.len(), count(&google, "/labels")), (3, 1 + 2));
 }
 
-/// A refusal is about its message, however many there are: the rest of the folder is copied. But
-/// only when Google still answers.
+/// Messages that Google always refuses are named, however many there are, and the rest of the folder is copied. But only
+/// when Google still answers.
 #[tokio::test(start_paused = true)]
 async fn refused_messages_never_end_a_folder() {
     let _guard = skip_waits();
+    let refuse = |google: &FakeGmail, ids: &[String]| {
+        for id in ids {
+            google.fault(&one(id), 1_000, Fault::Status(400));
+        }
+    };
     let (google, ids, source, inbox) = inbox_of(8).await;
-    let refuse = || (0..7).for_each(|_| google.refuse(GET, 400, "invalidArgument"));
-    refuse();
+    refuse(&google, &ids[..7]);
     let found = list(&*source, &inbox, ListQuery::default()).await;
     for (item, id) in found.iter().zip(&ids).take(7) {
         let Ok(ListItem::Unreadable { at, error }) = item else {
             panic!("{item:?}");
         };
         assert_eq!(at.0, *id);
-        check(error, "gmail:400:invalidArgument", ErrorClass::Rejected);
+        check(error, "gmail:400:badRequest", ErrorClass::Rejected);
     }
     assert!(matches!(found[7], Ok(ListItem::Message(_))));
-    assert_eq!((found.len(), count(&google, "/profile")), (8, 7));
+    assert_eq!(found.len(), 8);
 
-    // The profile is asked with patience, and any answer in the end is one.
-    for faults in [1, 4] {
-        refuse();
+    // No other message is left. The profile is asked with patience, and any answer in the end is one.
+    for faults in [0, 1, 4] {
+        let (google, ids, source, inbox) = inbox_of(7).await;
+        refuse(&google, &ids);
         google.fault("GET /profile", faults, Fault::Status(503));
-        assert_eq!(pattern(&*source, &inbox).await, "uuuuuuur", "{faults}");
+        assert_eq!(pattern(&*source, &inbox).await, "uuuuuuu", "{faults}");
     }
+    for (status, code) in [
+        (503, "gmail:503:backendError"),
+        (400, "gmail:400:badRequest"),
+    ] {
+        let (google, ids, source, inbox) = inbox_of(7).await;
+        refuse(&google, &ids);
+        google.fault("GET /profile", 1_000, Fault::Status(status));
+        let found = list(&*source, &inbox, ListQuery::default()).await;
+        let [Err(error)] = &found[..] else {
+            panic!("{found:?}");
+        };
+        check(error, code, ErrorClass::Unavailable);
+    }
+}
 
-    refuse();
-    google.fault("GET /profile", 1_000, Fault::Status(503));
-    let found = list(&*source, &inbox, ListQuery::default()).await;
-    let [Err(error)] = &found[..] else {
-        panic!("{found:?}");
-    };
-    check(error, "gmail:503:backendError", ErrorClass::Unavailable);
+/// Something between this program and Google refuses every message for a while. None is to blame, and the class is not the
+/// one with which the runner would leave the whole folder out.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_every_message_blames_none() {
+    let _guard = skip_waits();
+    for (status, code) in [(400, "gmail:400:badRequest"), (410, "gmail:410:badRequest")] {
+        for good_before in [0, 3] {
+            let (google, _, source, inbox) = inbox_of(20).await;
+            let mut items = source.list_messages(&inbox, ListQuery::default());
+            for _ in 0..good_before {
+                meta(items.next().await.unwrap());
+            }
+            google.fault(GET, 1_000_000, Fault::Status(status));
+            let mut rest: Vec<_> = items.collect().await;
+            let error = rest.pop().unwrap().unwrap_err();
+            check(&error, code, ErrorClass::Unavailable);
+            assert!(rest.is_empty(), "{status} after {good_before}: {rest:?}");
+        }
+    }
+}
+
+/// One refusal is no proof: the message is asked again after another one was read.
+#[tokio::test(start_paused = true)]
+async fn one_wrong_refusal_hides_no_message() {
+    let _guard = skip_waits();
+    for (messages, refused) in [(3, 1), (12, 5), (12, 1)] {
+        let (google, ids, source, inbox) = inbox_of(messages).await;
+        google.fault(GET, refused, Fault::Status(400));
+        let expected = "r".repeat(ids.len());
+        assert_eq!(pattern(&*source, &inbox).await, expected, "{refused}");
+    }
 }
 
 /// A page of a proxy with status 200 does not say that Google is there.

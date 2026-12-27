@@ -1041,6 +1041,31 @@ async fn a_refusal_of_every_message_blames_none() {
     }
 }
 
+/// The same in a mailbox that is too small for the question to other messages. The folder itself is refused too.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_everything_blames_no_message_of_a_small_mailbox() {
+    tick(10);
+    for (status, code) in [
+        (400, "graph:400:ErrorInvalidRequest"),
+        (410, "graph:410:UnknownError"),
+    ] {
+        let fake = start().await;
+        fill(&fake, &INBOX, 7);
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        fake.before(FILES, 0, move |fake| {
+            fake.fault("*", 1_000_000, Fault::Status(status));
+        });
+        let found = list(&*source, &inbox, WITH_FILES).await;
+        let Some((Err(error), good)) = found.split_last() else {
+            panic!("{found:?}");
+        };
+        check(error, code, ErrorClass::Unavailable);
+        let is_read = |item: &Result<_, _>| matches!(item, Ok(ListItem::Message(_)));
+        assert!(good.iter().all(is_read), "{found:?}");
+    }
+}
+
 /// A server that fails now and then must not make a good message unreadable.
 #[tokio::test(start_paused = true)]
 async fn a_held_message_is_read_again_with_patience() {

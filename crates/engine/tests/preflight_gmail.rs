@@ -542,7 +542,7 @@ async fn a_stop_of_the_program_ends_the_wait_of_a_listing() {
     a_waiting_listing_ends_at_once(End::Stop).await;
 }
 
-/// Five messages side by side that Google refuses are five failed rows, and the rest of their folder
+/// Five messages side by side that Google always refuses are five failed rows, and the rest of their folder
 /// is copied.
 #[tokio::test]
 async fn refused_messages_do_not_hold_back_their_folder() {
@@ -553,7 +553,9 @@ async fn refused_messages_do_not_hold_back_their_folder() {
     world.approve(job).await;
     for id in &ids[1..6] {
         let one = format!("GET /messages/{id}");
-        world.google.refuse(&one, 400, "invalidArgument");
+        for _ in 0..10 {
+            world.google.refuse(&one, 400, "invalidArgument");
+        }
     }
     let (status, _) = world.copy(job).await;
     assert_eq!(status, JobStatus::Partial);
@@ -561,6 +563,7 @@ async fn refused_messages_do_not_hold_back_their_folder() {
     let failed = |id: &String| format!("{id} Failed gmail:400:invalidArgument");
     let failed: Vec<_> = ids[1..6].iter().map(failed).collect();
     assert_eq!(world.failed(job).await, failed);
+    world.google.heal();
     world.db.store.rerun(world.db.me, job).await.unwrap();
     assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
     assert_eq!(world.arrived(), arrived(&[("Inbox", 8)]));

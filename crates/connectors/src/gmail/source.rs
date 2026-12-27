@@ -765,34 +765,20 @@ impl<'a> Listing<'a> {
             }
             Err(error) => error,
         };
-        match error.class {
-            ErrorClass::Gone => {
-                self.read_again(&asked).await?;
-                self.note_lost(at, error);
+        if error.class == ErrorClass::Gone {
+            self.read_again(&asked).await?;
+            self.note_lost(at, error);
+        } else if is_doubt(&error) {
+            self.held.push(Held {
+                what: at,
+                asks: asked.pop().into_iter().collect(),
+                error,
+            });
+            if self.held.len() >= HELD {
+                self.release().await?;
             }
-            // Never the end of the folder: the runner would leave out all its mail.
-            ErrorClass::Rejected => {
-                let profile = source.patient(|| source.profile()).await;
-                if let Err(away) = profile
-                    && !matches!(away.class, ErrorClass::Transient { .. })
-                {
-                    return Err(away);
-                }
-                self.read_again(&asked).await?;
-                self.blame(id, error);
-            }
-            // Google still answers the smallest question.
-            ErrorClass::Transient { .. } => {
-                self.held.push(Held {
-                    what: at,
-                    asks: asked.pop().into_iter().collect(),
-                    error,
-                });
-                if self.held.len() >= HELD {
-                    self.release().await?;
-                }
-            }
-            _ => return Err(error),
+        } else {
+            return Err(error);
         }
         Ok(())
     }
@@ -889,9 +875,9 @@ impl<'a> Listing<'a> {
         Ok(())
     }
 
-    /// `Ok` when Google answers these requests for a message that did not fail, or when there is no
-    /// other one to ask for: the last one that was read well, some from all over this folder, one of
-    /// each other folder. Else `away`.
+    /// `Ok` when Google answers these requests for a message that did not fail: the last one that was
+    /// read well, some from all over this folder, one of each other folder. When there is no other one
+    /// to ask for, the profile decides. Else `away`.
     async fn ask_for_another(&self, asks: &[Call], away: MailError) -> Result<(), MailError> {
         let (source, placement) = (self.source, &self.placement);
         let id_of = |at: &usize| placement.ids[*at].to_string();
@@ -937,8 +923,15 @@ impl<'a> Listing<'a> {
                 source.known().given = Some(Given { id, asks });
                 Ok(())
             }
-            // The profile was answered after each of them.
-            Others::Left if !has_changed => Ok(()),
+            // Any answer to the smallest question is one, but not a refusal: that is no fault of a message.
+            Others::Left if !has_changed => match source.patient(|| source.profile()).await {
+                Err(error) => match error.class {
+                    ErrorClass::Transient { .. } => Ok(()),
+                    ErrorClass::Gone | ErrorClass::Rejected => Err(away),
+                    _ => Err(error),
+                },
+                Ok(_) => Ok(()),
+            },
             _ => Err(away),
         }
     }

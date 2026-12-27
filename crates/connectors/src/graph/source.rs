@@ -690,8 +690,8 @@ impl<'a> Listing<'a> {
                 let path = format!("/mailFolders/{}?$select=id", encode(&self.folder.native));
                 match patient(&[], || mailbox.get::<Named>(&path)).await {
                     Err(error) => match error.class {
-                        ErrorClass::Transient { .. } => Err(away),
-                        ErrorClass::Gone | ErrorClass::Rejected => Ok(()),
+                        ErrorClass::Transient { .. } | ErrorClass::Rejected => Err(away),
+                        ErrorClass::Gone => Ok(()),
                         _ => Err(error),
                     },
                     Ok(_) => Ok(()),
