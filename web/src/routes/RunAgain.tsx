@@ -1,5 +1,4 @@
 import { useId, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { getMailboxes, getMigration, putConnection, putScope, reconcile, rerun } from "../api/migrations";
 import type { ConnectionSide, ConnectionView, Explained, MailboxProgress, Migration, ProviderId, ScopeRequest } from "../api/types";
@@ -104,11 +103,12 @@ export interface RunAgainProps {
   onAnswer: (job: Migration) => void;
   /** The job is not as the page shows it. */
   onRefused: () => void;
+  /** The new run has begun. This component can be gone by then. */
+  onStarted: () => void;
 }
 
 /** One button that starts a new run of a job that has ended. It asks for the secrets that are gone or were refused. */
-export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, onAnswer, onRefused }: RunAgainProps) {
-  const navigate = useNavigate();
+export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, onAnswer, onRefused, onStarted }: RunAgainProps) {
   const { run, busy, error } = useAction();
   const [isAsking, setIsAsking] = useState(false);
   const [filled, setFilled] = useState<Record<string, boolean>>({});
@@ -119,11 +119,10 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
   const why = useId();
   const { id } = job;
 
-  const start = () => (action === "rerun" ? rerun : reconcile)(id).catch((refused: unknown) => {
+  const start = () => (action === "rerun" ? rerun : reconcile)(id).then(onStarted, (refused: unknown) => {
     onRefused();
     throw refused;
   });
-  const opens = () => navigate(`/migrations/${id}/run`);
 
   async function readAll(now: Migration): Promise<Asked> {
     const all = await getMailboxes(id);
@@ -253,7 +252,7 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
           if (isAsking) setIsAsking(false);
           else if (isOpen && !isBatch) ask(null);
           else if (isOpen) void run(async () => readAll(await getMigration(id)), (now) => { onAnswer(now.job); ask(now); });
-          else void run(startNow, (refused) => (refused ? ask(refused.all) : opens()));
+          else void run(startNow, (refused) => { if (refused) ask(refused.all); });
         }}
       >
         {!busy ? label : isOpen ? "Please wait…" : "Starting…"}
@@ -275,7 +274,7 @@ export function RunAgain({ job, mailboxes, action, label, isMain, describedBy, o
               isStarting.current = true;
               return (asked ? startAll(asked, secrets) : startWith(secrets)).finally(() => { isStarting.current = false; });
             }}
-            done={opens}
+            done={() => {}}
             wayOut={out}
             onCancel={() => {
               setIsAsking(false); // the next press forgets which fields were filled

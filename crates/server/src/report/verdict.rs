@@ -6,7 +6,7 @@ use std::{
 };
 
 use emaigrator_core::{ErrorCode, FolderPath, JobStatus, MailboxStatus};
-use emaigrator_engine::{FolderResult, Mailbox};
+use emaigrator_engine::{FolderResult, Job, Mailbox};
 use time::UtcOffset;
 
 use super::{grouped, has_dates, new_address, size};
@@ -269,7 +269,21 @@ impl RunResult {
             return "Every message that this migration covers is at the destination.".to_owned();
         }
         if matched.is_none() && self.is_empty() {
-            return "No folder was in the scope of this migration.".to_owned();
+            let Job {
+                include, exclude, ..
+            } = &self.job;
+            // Else a folder that fits came during the run.
+            let fits_none = !self.mailboxes.iter().any(has_new_mail);
+            return if fits_none && !(include.is_empty() && exclude.is_empty()) {
+                let old = if self.is_batch() {
+                    "mailboxes"
+                } else {
+                    "mailbox"
+                };
+                format!("No folder in the old {old} fits the folders that you chose.")
+            } else {
+                "This migration covered no folder.".to_owned()
+            };
         }
         if self.is_by_hand() && failed > 0 {
             let were = if failed == 1 { "was" } else { "were" };
@@ -1028,8 +1042,19 @@ mod tests {
         assert_eq!(said(&second), [answer, KEEP, NEXT, OPEN]);
 
         let empty = run(JobStatus::Completed, None, vec![]);
-        let answer = "No folder was in the scope of this migration.";
+        let answer = "This migration covered no folder.";
         assert_eq!(said(&empty), [answer, KEEP, NEXT]);
+        let mut chosen = run(JobStatus::Completed, None, vec![]);
+        chosen.job.include = vec![path("Work")];
+        let answer = "No folder in the old mailbox fits the folders that you chose.";
+        assert_eq!(said(&chosen)[0], answer);
+        // By now there is one that fits.
+        chosen.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
+        assert_eq!(said(&chosen)[0], "This migration covered no folder.");
+        chosen.mailboxes[0].error_code = None;
+        chosen.mailboxes.push(mailbox(2, "b@old.com", "b@new.com"));
+        let answer = "No folder in the old mailboxes fits the folders that you chose.";
+        assert_eq!(said(&chosen)[0], answer);
         let empty = run(JobStatus::Failed, None, vec![]);
         assert_eq!(
             said(&empty)[0],

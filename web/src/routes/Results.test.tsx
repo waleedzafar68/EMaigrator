@@ -308,10 +308,22 @@ describe("Results", () => {
   });
 
   it("a_job_without_a_folder_says_so", async () => {
-    await openResults({ results: { matched: null, folders: [], checkedAt: null } });
-    expect(says("No folder was in the scope of this migration.")).toBe(true);
+    const empty: Partial<Results> = { matched: null, folders: [], checkedAt: null };
+    for (const [job, verdict, way] of [
+      [{ includeFolders: [["Work"]] }, "No folder in the old mailbox fits the folders that you chose.", "To copy mail, choose other folders in a new migration."],
+      [{ ...batch, excludeFolders: [["INBOX"]] }, "No folder in the old mailboxes fits the folders that you chose.", "To copy mail, choose other folders in a new migration."],
+      [{}, "This migration covered no folder.", "To copy mail, start a new migration."],
+    ] as [Partial<Migration>, string, string][]) {
+      await openResults({ job, results: empty, ...(job.isBatch ? { boxes: [done, { ...done, id: "b2", source: "b@old.com" }] } : {}) });
+      expect(box()).toHaveTextContent(verdict);
+      expect(says(`Keep the old mailbox${job.isBatch ? "es" : ""} for now. ${way}`)).toBe(true);
+      // An empty log and a report of nothing help nobody.
+      expect(screen.queryByRole("heading", { name: /Message log|Download/ })).not.toBeInTheDocument();
+      expect(isFilled(newJob(box()))).toBe(true);
+      cleanup();
+    }
+    await openResults({ results: empty });
     // Another run would copy nothing either.
-    expect(says("Keep the old mailbox for now. To copy mail, choose other folders in a new migration. Start a new migration")).toBe(true);
     expect(screen.queryByRole("button", { name: /Run again|Run a second pass|Check and repair/ })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied");
     expect(chip("Finished")).not.toBeInTheDocument();
@@ -320,8 +332,8 @@ describe("Results", () => {
   });
 
   it("offers Run again when the only folder in scope came during the run", async () => {
-    await openResults({ boxes: [{ ...done, error: changed }], results: { matched: null, folders: [], checkedAt: null } });
-    expect(says("No folder was in the scope of this migration.")).toBe(true);
+    await openResults({ job: { includeFolders: [["Work"]] }, boxes: [{ ...done, error: changed }], results: { matched: null, folders: [], checkedAt: null } });
+    expect(says("This migration covered no folder.")).toBe(true); // by now there is one that fits
     expect(says(`${CHANGED} Choose Run a second pass to copy what is new there.`)).toBe(true);
     expect(page()).not.toContain("choose other folders");
     await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
@@ -767,6 +779,76 @@ describe("Results", () => {
     expect(title).toHaveFocus();
   });
 
+  it.each([true, false])("opens the run also when it begins before the answer, but not for a person who has gone: gone %s", async (isGone) => {
+    let answer: () => void = () => {};
+    const { status, save, step } = await openResults({ job: { status: "Partial" }, results: { matched: false } }, {
+      "POST /rerun": (keep) => new Promise((resolve) => { answer = () => resolve(keep({ status: "Running", finishedAt: null })); }),
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Run a second pass" }));
+    save({ status: "Running", finishedAt: null });
+    status("Running");
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^(Run a second pass|Starting…)$/ })).not.toBeInTheDocument());
+    if (isGone) await act(() => router.navigate("/invite"));
+    await act(async () => answer());
+    if (isGone) expect(router.state.location.pathname).toBe("/invite");
+    else await waitFor(() => expect(step()).toBe("run"));
+  });
+
+  it("leads to sign-in when the session has ended and the person asks for a report", async () => {
+    let isOut = false;
+    const { asked } = await openResults({}, {
+      "GET ": () => (isOut ? refusal(401, "UNAUTHENTICATED", "Sign in first.") : json(200, aMigration(ended))),
+    });
+    await waitFor(() => expect(tick()).not.toBeNull());
+    const before = asked("GET ");
+    isOut = true;
+    // The browser keeps the refusal of a download to itself.
+    await userEvent.click(screen.getByRole("link", { name: "Report to print (PDF)" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    expect(router.state.location.state).toEqual({ from: `/migrations/${id}/results` }); // and back to this page
+    expect(asked("GET ")).toBe(before + 1);
+  });
+
+  it("brings a reader who is far down to the reason why the job could not be read", async () => {
+    let isBroken = false;
+    const { snapshot } = await openResults({}, {
+      "GET ": () => (isBroken ? refusal(500, "INTERNAL", "Something went wrong on the server.") : json(200, aMigration(ended))),
+    });
+    await waitFor(() => expect(tick()).not.toBeNull());
+    const log = screen.getByRole("heading", { name: "Message log" });
+    act(() => log.focus());
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    isBroken = true;
+    snapshot("Completed");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    expect(focus.mock.lastCall).toEqual([]); // so that the browser scrolls to it
+    isBroken = false;
+    snapshot("Completed");
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(log).toHaveFocus();
+    // Nobody takes a field away from a person who writes.
+    act(() => screen.getByRole("searchbox").focus());
+    isBroken = true;
+    snapshot("Completed");
+    await screen.findByRole("alert");
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+  });
+
+  it("says what the check cannot know when two old mailboxes went into one new one", async () => {
+    const TWO = "More than one old mailbox went into c@new.com. Compare by hand the messages that more than one of them had, for example mail to both addresses. This check cannot always tell apart messages with the same Message-ID.";
+    const into = [{ ...done, dest: "c@new.com" }, { ...other, dest: "C@new.com" }];
+    await openResults({ job: batch, boxes: [...into, { ...done, id: "b3", source: "d@old.com", dest: "d@new.com" }] });
+    expect(steps()![0]).toBe(TWO);
+    cleanup();
+    // Also when only messages that are too large stay open.
+    await openResults({ job: { ...batch, status: "Partial" }, boxes: into, results: { matched: false, counts: { total: 10, migrated: 9, skipped: 0, failed: 1 }, failures: [tooLarge(1)] } });
+    expect(steps()).toContain(TWO);
+    cleanup();
+    await openResults({ job: batch, boxes: [done, other] });
+    expect(steps()!.join()).not.toContain("Message-ID");
+  });
+
   it("doubts the result also after the first snapshot, and says why the job could not be read", async () => {
     let isBroken = false;
     const { snapshot } = await openResults({}, {
@@ -835,7 +917,7 @@ describe("Results", () => {
       answer(json(200, someResults()));
       await waitFor(() => expect(heading()).toBe(`${what} complete`));
       expect(chip("Finished")).toBeInTheDocument();
-      expect(document.title).toBe(`${what} complete: alice@example.com - EMaigrator`);
+      await waitFor(() => expect(document.title).toBe(`${what} complete: alice@example.com - EMaigrator`)); // it follows the heading
       cleanup();
     }
   });
@@ -1222,7 +1304,6 @@ describe("Results", () => {
       [{}, { matched: false }, `${SIDES} ${NEXT}`],
       [{}, { matched: null }, `${PART} ${NEXT}`],
       [{ ...batch, connections: noSecret }, { matched: false }, `${SIDES} ${NEXT}`],
-      [{}, { matched: null, folders: [] }, PART],
     ];
     for (const [job, results, text] of ways) {
       await openResults({ job: { status: results.folders ? "Completed" : "Partial", ...job }, results });

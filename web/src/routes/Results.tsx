@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, Navigate, useParams } from "react-router-dom";
+import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { AlertTriangle, Check, Download, HelpCircle } from "lucide-react";
 import { ApiError } from "../api/client";
 import { getMailboxes, getMigration, getResults, reportUrl } from "../api/migrations";
@@ -113,7 +113,15 @@ function useOutcome({ id, status, finishedAt, dataDeletedAt }: Migration, isWant
 }
 
 function Page({ first }: { first: Migration }) {
+  const navigate = useNavigate();
   const { job, mailboxes, link, look, isDoubted, unread } = useRun(first);
+  const isHere = useRef(false);
+  useEffect(() => {
+    isHere.current = true;
+    return () => { isHere.current = false; };
+  }, []);
+  // Not from the button: the run can begin before its answer is there, and that takes the button away.
+  const openRun = () => { if (isHere.current) navigate(`/migrations/${job.id}/run`); };
   const isRunning = isLive(job);
   const hasRun = job.status !== "Cancelled" || job.startedAt !== null;
   const { outcome: read, error, retry } = useOutcome(job, !isRunning && hasRun);
@@ -144,6 +152,14 @@ function Page({ first }: { first: Migration }) {
       place.current = null;
     }
   }, [isDoubted]);
+  // The details have no height now, so a reader far below stands somewhere else. The browser scrolls to what gets the focus.
+  const isLost = isDoubted && unread !== null;
+  useEffect(() => {
+    const now = document.activeElement as HTMLElement | null;
+    if (!isLost || now?.matches("input, textarea")) return;
+    if (now !== title.current && now !== document.body) place.current = now;
+    title.current?.focus();
+  }, [isLost]);
 
   const { from, to } = job.connections;
   const sources = useMemo(() => (mailboxes.length > 1 ? new Map(mailboxes.map(({ id, source }) => [id, source])) : null), [mailboxes]);
@@ -192,14 +208,14 @@ function Page({ first }: { first: Migration }) {
       {held ? (
         <div
           ref={details} inert={isDoubted} style={isDoubted ? { visibility: "hidden" } : undefined}
-          hidden={isDoubted && unread !== null} // or a reader far down has an empty screen, and the reason stands above it
+          hidden={isLost} // or a reader far down has an empty screen, and the reason stands above it
           className="space-y-8 [&_button]:transition-colors" // with `visibility` in its transition a button cannot take the focus back
         >
-          <Details {...held} sources={sources} onRefused={look} onShowFailed={showFailed} />
+          <Details {...held} sources={sources} onRefused={look} onStarted={openRun} onShowFailed={showFailed} />
         </div>
       ) : null}
-      {outcome && !isDeleted ? <Downloads {...outcome} /> : null}
-      {hasRun && !isDeleted ? (
+      {outcome && !isDeleted && !isEmpty(outcome) ? <Downloads {...outcome} onAsk={look} /> : null}
+      {hasRun && !isDeleted && !(outcome && isEmpty(outcome)) ? (
         <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
       ) : null}
     </div>
@@ -209,6 +225,7 @@ function Page({ first }: { first: Migration }) {
 const isUnread = ({ error }: { error: Explained | null }) => error?.code === "NOT_CHECKED";
 const hasEnded = ({ status }: MailboxProgress) => status === "Completed" || status === "Partial";
 const isSource = (error: Explained | null) => error?.code === "SOURCE_CHANGED";
+const hasFolderLists = ({ includeFolders, excludeFolders }: Migration) => includeFolders.length + excludeFolders.length > 0;
 /** The filters of the job fit no folder. */
 const isEmpty = ({ job, results }: Outcome) => job.status === "Completed" && !job.dataDeletedAt && results.matched === null && !results.folders.length;
 /** Another run would copy nothing either: no folder that fits came during the run. */
@@ -262,7 +279,9 @@ function factsOf(outcome: Outcome): string {
   const failed = uncopiedOf(results);
   if (job.dataDeletedAt) return `The records of this migration were deleted on ${localDay(job.dataDeletedAt)}.`;
   if (matched) return "Every message that this migration covers is at the destination.";
-  if (isEmpty(outcome)) return "No folder was in the scope of this migration.";
+  if (isEmpty(outcome)) {
+    return staysEmpty(outcome) && hasFolderLists(job) ? `No folder in the old ${mailboxes.length > 1 ? "mailboxes" : "mailbox"} fits the folders that you chose.` : "This migration covered no folder.";
+  }
   if (isByHand(outcome) && failed) return `Not complete: ${count(failed, "message")} ${failed === 1 ? "was" : "were"} too large to copy.`;
   const refused = folders.filter(({ error }) => error).length;
   const missing = missingOf(results);
@@ -308,6 +327,13 @@ function reasonsOf({ job, mailboxes, results }: Outcome) {
   return [...reasons.values()].map(({ error, sources, refused }) => ({
     sources, error: refused.length ? { ...error, diagnosis: `${error.diagnosis} ${refused.length === 1 ? "Folder" : "Folders"}: ${some(refused)}.` } : error,
   }));
+}
+
+/** New mailboxes that got the mail of more than one old mailbox. */
+function sharedOf(mailboxes: MailboxProgress[]) {
+  const seen = new Map<string, number>();
+  for (const { dest } of mailboxes) seen.set(dest.toLowerCase(), (seen.get(dest.toLowerCase()) ?? 0) + 1);
+  return [...seen].filter(([, times]) => times > 1).map(([dest]) => dest);
 }
 
 /** Whose copies are missing, and what brings them back. */
@@ -370,6 +396,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   const isOne = untouched.length === 1;
   const isHand = isByHand(outcome);
   const mayGo = isSafe(outcome) || isHand;
+  const shared = sharedOf(mailboxes);
   const hasNewMailStep = mayGo && !isClosed(job);
   const [old, its] = sources ? ["old mailboxes", "their"] : ["old mailbox", "its"];
   /** Whose it is, when there is more than one. */
@@ -402,12 +429,13 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
         {mayGo ? null : (
           <p>
             <strong className="font-semibold">Keep the {old} for now.</strong>{" "}
-            {staysEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
+            {staysEmpty(outcome) ? `To copy mail, ${hasFolderLists(job) ? "choose other folders in" : "start"} a new migration.` : (
               // First why, then what to do. Without a button to run it again, the reasons have no advice.
               <span className="print:hidden"><JumpLink to={isDeleted ? ["run-again"] : [...(refused.length ? ["folders"] : []), "what-went-wrong", "why-failed", ...(missing ? [] : ["to-compare"]), "run-again"]}>See what to do next</JumpLink></span>
             )}
           </p>
         )}
+        {staysEmpty(outcome) ? <NewJobLink /> : null}
         {isDeleted ? <p>The numbers below stay, but this page can no longer tell whether the mailboxes match. The mail itself was not touched.</p> : null}
         {reasons.length ? <ul className="list-disc space-y-1 pl-5">{reasons.map((text, i) => <li key={i}>{text}</li>)}</ul> : null}
         {untouched.length ? (
@@ -448,6 +476,12 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
                   <span className="print:hidden"><JumpLink to={["to-compare"]}>See how</JumpLink>.{" "}</span>When you have compared {toCompare === 1 ? "it" : "them"} and nothing is missing, this point is done.
                 </li>
               ) : null}
+              {shared.length ? (
+                <li>
+                  More than one old mailbox went into {some(shared)}. Compare by hand the messages that more than one of them had, for example mail to both addresses. This check cannot
+                  always tell apart messages with the same Message-ID.
+                </li>
+              ) : null}
               {hasLimits(job) ? <li>Look at the rest of {its} mail in your mail program, and save what you need. This page says nothing about that mail.</li> : null}
               {/* The deletion takes the folder lists, and leaves the dates. */}
               {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
@@ -471,7 +505,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   );
 }
 
-function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sources & Pick<RunAgainProps, "onRefused"> & { onShowFailed: () => void }) {
+function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Outcome & Sources & Pick<RunAgainProps, "onRefused" | "onStarted"> & { onShowFailed: () => void }) {
   const { job, mailboxes, results } = outcome;
   const { counts, folders, failures } = results;
   const [now] = useState(Date.now);
@@ -505,7 +539,7 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
       <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
       {staysEmpty(outcome) ? null : (
-        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} isHand={isByHand(outcome)} purpose={purposeOf(outcome, now)} onRefused={onRefused} />
+        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} isHand={isByHand(outcome)} purpose={purposeOf(outcome, now)} onRefused={onRefused} onStarted={onStarted} />
       )}
     </>
   );
@@ -527,7 +561,7 @@ function purposeOf(outcome: Outcome, now: number): string {
  * `isRepair`: copies are missing, and only a check and repair brings them back. `needsRun`: a new run can bring mail that is not known to be there.
  * `isHand`: only a person can do the rest. `purpose`: of a new run.
  */
-function Again({ job, mailboxes, isRepair, needsRun, isHand, purpose, onRefused }: { isRepair: boolean; needsRun: boolean; isHand: boolean; purpose: string } & Pick<RunAgainProps, "job" | "mailboxes" | "onRefused">) {
+function Again({ job, mailboxes, isRepair, needsRun, isHand, purpose, onRefused, onStarted }: { isRepair: boolean; needsRun: boolean; isHand: boolean; purpose: string } & Pick<RunAgainProps, "job" | "mailboxes" | "onRefused" | "onStarted">) {
   /** From an answer to one of the buttons, so that the other does not ask for a secret that the server has taken. */
   const [answered, setAnswered] = useState<Migration | null>(null);
   const now = answered ?? job;
@@ -542,7 +576,7 @@ function Again({ job, mailboxes, isRepair, needsRun, isHand, purpose, onRefused 
       </NextStep>
     );
   }
-  const both = { job: now, mailboxes, onAnswer: setAnswered, onRefused };
+  const both = { job: now, mailboxes, onAnswer: setAnswered, onRefused, onStarted };
   const goesOn = job.mode === "reconcile" && job.status !== "Completed"; // the rule of the server
   const hasSteps = canPassAgain(job);
   const choices = [
@@ -613,7 +647,8 @@ function MailboxErrors(outcome: Outcome) {
   );
 }
 
-function Downloads(outcome: Outcome) {
+/** `onAsk`: the browser keeps the refusal of a download to itself, so the page asks too, and goes to sign-in when the session has ended. */
+function Downloads({ onAsk, ...outcome }: Outcome & { onAsk: () => void }) {
   const { job, results: { matched, logDeletesAt } } = outcome;
   const [now] = useState(Date.now);
   const due = dueOf(logDeletesAt, now);
@@ -624,14 +659,14 @@ function Downloads(outcome: Outcome) {
       <p>
         {isProof ? "Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages."
           : `The report has the result of this run and the numbers of each folder ${matched === null ? "that was compared" : "on both sides"}. It does not list single messages.`}
-        {isProof || staysEmpty(outcome) ? "" : " After the next run, download a new report."}
+        {isProof ? "" : " After the next run, download a new report."}
       </p>
       {/* The server can come to it some time after that day. */}
       {due ? <p>Download it {due}. {due === "today" ? "The message log and the folder numbers are deleted here today." : "On that day the message log and the folder numbers are deleted here."}</p> : null}
       <p className="flex flex-wrap gap-x-5 gap-y-1">
         {([["pdf", "Report to print (PDF)"], ["csv", "Report as a table (CSV)"]] as const).map(([format, text]) => (
           // `download`: a refusal does not take the place of the page. The server gives the name of the file.
-          <a key={format} href={reportUrl(job.id, format)} download className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
+          <a key={format} href={reportUrl(job.id, format)} download onClick={onAsk} className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
             <Download size={14} aria-hidden /> {text}
           </a>
         ))}
