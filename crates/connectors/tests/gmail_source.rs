@@ -7,7 +7,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     future::pending,
-    sync::Arc,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -55,6 +59,44 @@ fn tick(ms: u64) {
             sleep(Duration::from_millis(ms)).await;
         }
     });
+}
+
+/// The last wait that a listing wrote into the log, in seconds.
+#[derive(Clone, Default)]
+struct Waits(Arc<AtomicU64>);
+
+impl io::Write for Waits {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let text = str::from_utf8(line).unwrap();
+        if let Some((_, wait)) = text.split_once("a listing waits") {
+            let (_, seconds) = wait.trim_end().split_once("seconds=").unwrap();
+            self.0.store(seconds.parse().unwrap(), Ordering::Relaxed);
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// As `tick(10)`, but the clock jumps to the end of each wait of a listing: 15 minutes in small steps
+/// keep a computer busy for many seconds. Only where the requests come one after another: the jump
+/// would end one that is on the wire. Catches the log for as long as the guard lives.
+fn skip_waits() -> tracing::subscriber::DefaultGuard {
+    let waits = Waits::default();
+    let writer = waits.clone();
+    let log = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone());
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_millis(10)).await;
+            sleep(Duration::from_secs(waits.0.swap(0, Ordering::Relaxed))).await;
+        }
+    });
+    tracing::subscriber::set_default(log.finish())
 }
 
 fn connectors_at(urls: BaseUrls, limits: LimitSettings) -> Arc<Connectors> {
@@ -1642,7 +1684,7 @@ async fn a_token_that_ends_in_the_middle_is_renewed_once() {
 /// A message that Google cannot give is named, and the rest is read.
 #[tokio::test(start_paused = true)]
 async fn one_bad_message_does_not_hold_back_the_others() {
-    tick(10);
+    let _guard = skip_waits();
     let google = FakeGmail::start(USER).await;
     let ids: Vec<_> = (0..4)
         .map(|n| google.add_message(&["INBOX"], MS, &mail(&format!("m{n}"))))
@@ -1675,7 +1717,7 @@ async fn one_bad_message_does_not_hold_back_the_others() {
 /// A server that is away for minutes costs no second look at what was read.
 #[tokio::test(start_paused = true)]
 async fn a_listing_outlives_a_break_of_minutes() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, ids, source, inbox) = inbox_of(3).await;
     let (lists, start) = (count(&google, "maxResults"), Instant::now());
     // Each time the message fails 7 times, and from the fourth time on the profile too: 10 minutes.
@@ -1710,7 +1752,7 @@ async fn a_listing_outlives_a_break_of_minutes() {
 /// A sign-in that fails for a while is a break like any other, and one that is refused is not.
 #[tokio::test(start_paused = true)]
 async fn a_listing_outlives_a_sign_in_server_that_is_away() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, _, source, inbox) = inbox_of(3).await;
     google.before(GET, 1, |google| {
         google.forget_tokens();
@@ -1745,7 +1787,7 @@ async fn a_listing_outlives_a_sign_in_server_that_is_away() {
 /// The class says that the wait is over, so the runner does not wait as long three times more.
 #[tokio::test(start_paused = true)]
 async fn a_listing_ends_with_its_error() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, _, source, inbox) = inbox_of(3).await;
     google.before(GET, 0, |google| {
         google.fault("*", 1_000, Fault::Status(500));
@@ -1765,7 +1807,7 @@ async fn a_listing_ends_with_its_error() {
 /// How long one call of `list_folders` lasts when nobody is there.
 #[tokio::test(start_paused = true)]
 async fn a_list_of_folders_ends_once_when_google_is_away() {
-    tick(10);
+    let _guard = skip_waits();
     let silent = Fault::Delay(Duration::from_hours(100));
     for (fault, code, lasts) in [
         (Fault::Status(500), "gmail:500:backendError", 16..17),
@@ -1786,7 +1828,7 @@ async fn a_list_of_folders_ends_once_when_google_is_away() {
 /// 0 s, 5 s, 30 s, 2 min: a short break costs a short wait.
 #[tokio::test(start_paused = true)]
 async fn the_first_waits_of_a_listing_are_short() {
-    tick(1);
+    let _guard = skip_waits();
     let (google, _, source, inbox) = inbox_of(1).await;
     for (faults, seconds) in [(1, 5), (2, 5 + 30), (3, 5 + 30 + 120)] {
         google.fault(GET, faults, Fault::Status(500));
@@ -1816,7 +1858,7 @@ fn one(id: &str) -> String {
 /// However many messages Google cannot give, the others are read, as long as it gives one of them.
 #[tokio::test(start_paused = true)]
 async fn messages_that_always_fail_never_hold_back_the_others() {
-    tick(10);
+    let _guard = skip_waits();
     for (messages, bad, expected) in [
         // The last one that was read decides.
         (10, 1..6, "ruuuuurrrr"),
@@ -1859,7 +1901,7 @@ fn always_fail<'a>(google: &FakeGmail, ids: impl IntoIterator<Item = &'a String>
 /// The last message of the folder is broken too, but Google has just given the inbox.
 #[tokio::test(start_paused = true)]
 async fn a_message_of_another_folder_shows_that_google_is_there() {
-    tick(10);
+    let _guard = skip_waits();
     let google = FakeGmail::start(USER).await;
     google.add_label("Label_1", "Old");
     google.add_label("Label_2", "Work");
@@ -1886,7 +1928,7 @@ async fn a_message_of_another_folder_shows_that_google_is_there() {
 /// outside it.
 #[tokio::test(start_paused = true)]
 async fn without_a_message_read_before_two_others_are_asked() {
-    tick(10);
+    let _guard = skip_waits();
     for is_there in [true, false] {
         let google = FakeGmail::start(USER).await;
         let sent = put(&google, "SENT", 7);
@@ -1916,7 +1958,7 @@ async fn without_a_message_read_before_two_others_are_asked() {
 /// The right is withdrawn just then. That is neither a bad message nor a server that is away.
 #[tokio::test(start_paused = true)]
 async fn a_refusal_of_the_other_message_keeps_its_class() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, ids, source, inbox) = inbox_of(8).await;
     always_fail(&google, &ids[1..6]);
     let first = one(&ids[0]);
@@ -1934,7 +1976,7 @@ async fn a_refusal_of_the_other_message_keeps_its_class() {
 /// messages, so none is named, and the folder is tried again later.
 #[tokio::test(start_paused = true)]
 async fn a_listing_ends_when_google_gives_no_message_any_more() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, ids, source, inbox) = inbox_of(10).await;
     google.before(GET, 1, |google| {
         google.fault(GET, 6 * 4, Fault::Status(500));
@@ -1954,7 +1996,7 @@ async fn a_listing_ends_when_google_gives_no_message_any_more() {
 /// Google has just answered about a message, so the count begins anew.
 #[tokio::test(start_paused = true)]
 async fn a_deleted_or_refused_message_is_an_answer() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, ids, source, inbox) = inbox_of(12).await;
     for n in [1, 2, 3, 4, 6, 7, 8, 10, 11] {
         google.fault(&one(&ids[n]), 1_000, Fault::Status(500));
@@ -1987,7 +2029,7 @@ async fn a_deleted_or_refused_message_is_an_answer() {
 /// The profile has answered once. A fault right after it says nothing about the message.
 #[tokio::test(start_paused = true)]
 async fn the_profile_is_asked_once_for_a_message_that_fails() {
-    tick(10);
+    let _guard = skip_waits();
     for fault in [
         Fault::DropConnection,
         Fault::Status(503),
@@ -2021,7 +2063,7 @@ async fn a_fault_at_the_name_of_a_label_ends_no_listing() {
 /// only when Google still answers.
 #[tokio::test(start_paused = true)]
 async fn refused_messages_never_end_a_folder() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, ids, source, inbox) = inbox_of(8).await;
     let refuse = || (0..7).for_each(|_| google.refuse(GET, 400, "invalidArgument"));
     refuse();
@@ -2055,7 +2097,7 @@ async fn refused_messages_never_end_a_folder() {
 /// A page of a proxy with status 200 does not say that Google is there.
 #[tokio::test(start_paused = true)]
 async fn only_a_real_profile_blames_the_message() {
-    tick(10);
+    let _guard = skip_waits();
     let (google, _, source, inbox) = inbox_of(1).await;
     google.fault(GET, 4, Fault::Status(500));
     google.answer("GET /profile", 200, "<html>please sign in</html>");
@@ -2284,11 +2326,8 @@ async fn slow_google(id: &str, pieces: u32, ends: bool) -> String {
 async fn a_large_message_may_come_slowly_but_steadily() {
     tick(10);
     let google = FakeGmail::start(USER).await;
-    for (pieces, ends, is_read, took) in [
-        (20, true, true, 20..21),
-        (2, false, false, 4..5),
-        (100, true, false, 30..31),
-    ] {
+    let google = &google;
+    let download = |(pieces, ends, is_read, took)| async move {
         let urls = BaseUrls {
             google: slow_google("m1", pieces, ends).await,
             ..google.urls()
@@ -2307,5 +2346,12 @@ async fn a_large_message_may_come_slowly_but_steadily() {
                 check(&error, "gmail:timeout", transient);
             }
         }
-    }
+    };
+    let cases = [
+        (20, true, true, 20..21),
+        (2, false, false, 4..5),
+        (100, true, false, 30..31),
+    ];
+    // At the same time: half an hour in small steps is work enough for the computer.
+    join_all(cases.map(download)).await;
 }
