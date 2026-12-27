@@ -357,8 +357,14 @@ pub(crate) async fn mailboxes(
     State(app): State<AppState>,
     JobId(id): JobId,
 ) -> Result<Json<Vec<MailboxProgress>>, ApiError> {
-    let all = app.store.mailboxes(access(&user), id).await?;
-    Ok(Json(all.iter().map(wire::mailbox).collect()))
+    let access = access(&user);
+    let own = app.store.own_secrets(access, id).await?;
+    let all = app.store.mailboxes(access, id).await?;
+    let shown = all.iter().map(|row| MailboxProgress {
+        has_secret: Some(own.contains(&row.id)),
+        ..wire::mailbox(row)
+    });
+    Ok(Json(shown.collect()))
 }
 
 /// The body of `PUT scope`: JSON, or a form with a file.

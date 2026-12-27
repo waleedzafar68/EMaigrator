@@ -675,6 +675,8 @@ export interface components {
             error: components["schemas"]["Explained"] | null;
             /** Format: date-time */
             finishedAt: string | null;
+            /** @description A password of its own that can be used. Only in the list of the mailboxes, not in events. */
+            hasSecret?: boolean;
             /** Format: uuid */
             id: string;
             /** Format: int64 */

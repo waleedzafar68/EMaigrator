@@ -726,7 +726,10 @@ async fn the_stream_shows_the_numbers_of_the_other_routes() {
     same(&event["progress"]).await;
     assert_eq!(event["mode"], "reconcile");
     assert_eq!(event["progress"]["reconcile"]["backfilled"], 12);
-    let rows = app.read(&client, &format!("/{job}/mailboxes")).await;
+    let mut rows = app.read(&client, &format!("/{job}/mailboxes")).await;
+    // Only the list says this.
+    let has_secret = rows[1].as_object_mut().unwrap().remove("hasSecret");
+    assert_eq!(has_secret, Some(json!(false)));
     assert_eq!(event["mailbox"], rows[1]);
     assert_eq!(rows[1]["currentFolder"], json!(["A", "\u{fc}/b"]));
 }

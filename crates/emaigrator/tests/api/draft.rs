@@ -917,6 +917,12 @@ async fn a_password_for_a_changed_source_is_refused() {
             .count(),
         1
     );
+    let listed = async || {
+        let all = send(desk.at(Method::GET, "/mailboxes")).await.is(200);
+        let has = all.as_array().unwrap().iter().map(|one| &one["hasSecret"]);
+        json!(has.collect::<Vec<_>>())
+    };
+    assert_eq!(listed().await, json!([false, true]));
     // The password of one mailbox is not the secret of the connection.
     desk.sql("delete from credentials where job_id = $job and mailbox_id is null")
         .await;
@@ -1605,7 +1611,7 @@ async fn a_job_and_its_mailbox_are_shown_with_every_field() {
     let row = json!([{
         "id": all[0]["id"], "source": SOURCE, "dest": DEST, "status": "Failed", "total": 10, "migrated": 1, "skipped": 2,
         "failed": 3, "currentFolder": ["In"], "msgPerMin": 4, "throttledUntil": day(8), "startedAt": day(9),
-        "finishedAt": day(10), "error": null,
+        "finishedAt": day(10), "error": null, "hasSecret": false,
     }]);
     assert_eq!(all, row);
 

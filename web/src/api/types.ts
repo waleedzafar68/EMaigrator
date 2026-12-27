@@ -61,6 +61,7 @@ export interface MailboxProgress extends Counts {
   id: string; source: string; dest: string; status: MailboxStatus;
   currentFolder: FolderPath | null; msgPerMin: number; throttledUntil: string | null;
   startedAt: string | null; finishedAt: string | null; error: Explained | null;
+  hasSecret?: boolean; // a password of its own that can be used; only in the list, not in events
 }
 export interface ReconcileProgress { foldersDone: number; folderTotal: number; copied: number; backfilled: number; skipped: number }
 /** `total`: while a mailbox of the run is not counted yet, at least the number of messages that the scan found. */

@@ -2409,6 +2409,10 @@
                 ],
                 "format": "date-time"
               },
+              "hasSecret": {
+                "type": "boolean",
+                "description": "A password of its own that can be used. Only in the list of the mailboxes, not in events."
+              },
               "id": {
                 "type": "string",
                 "format": "uuid"

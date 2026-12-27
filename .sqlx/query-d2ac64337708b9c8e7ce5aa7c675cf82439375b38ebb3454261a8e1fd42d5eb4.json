@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare own_secrets(uuid)\n-- mailboxes with a password of their own. Without those that the retention loop takes next: the days are the ones of old_secrets\nselect c.mailbox_id from credentials c join jobs j on j.id = c.job_id\nwhere c.job_id = $1 and c.side = 'from' and c.mailbox_id is not null\n  and (j.status in ('Completed','Partial','Failed','Cancelled') and coalesce(j.keep_secrets_until, now()) <= now()\n       and (c.created_at <= j.finished_at or c.created_at < now() - interval '24 hours')) is not true\n  and (j.status in ('Draft','AwaitingApproval') and c.created_at < now() - interval '30 days') is not true\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "credentials",
+            "name": "mailbox_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "d2ac64337708b9c8e7ce5aa7c675cf82439375b38ebb3454261a8e1fd42d5eb4"
+}

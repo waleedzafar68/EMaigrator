@@ -309,7 +309,12 @@ impl Store {
             .await?;
         let kept: HashMap<_, _> = kept
             .into_iter()
-            .map(|row| (row.source.unwrap_or_default(), (row.id, row.sealed)))
+            .map(|row| {
+                (
+                    row.source.unwrap_or_default(),
+                    (row.id, row.sealed, row.created_at),
+                )
+            })
             .collect();
         sqlx::query_file!("src/sql/clear_mailboxes.sql", job)
             .execute(&mut *tx)
@@ -325,7 +330,9 @@ impl Store {
                 .map_err(checked)?;
             if let Some(sealed) = sealed.next().flatten() {
                 put_credential(&mut tx, job, Side::From, Some(id), sealed).await?;
-            } else if let Some((credential, sealed)) = kept.get(&source.to_ascii_lowercase()) {
+            } else if let Some((credential, sealed, created_at)) =
+                kept.get(&source.to_ascii_lowercase())
+            {
                 // With its old id, which is a part of the sealed data.
                 sqlx::query_file!(
                     "src/sql/put_credential.sql",
@@ -333,7 +340,8 @@ impl Store {
                     job,
                     column(Side::From),
                     Some(id),
-                    sealed
+                    sealed,
+                    Some(*created_at)
                 )
                 .execute(&mut *tx)
                 .await?;

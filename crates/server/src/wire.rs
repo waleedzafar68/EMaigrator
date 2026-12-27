@@ -160,6 +160,10 @@ pub struct MailboxProgress {
     pub finished_at: Option<OffsetDateTime>,
     #[schema(required)]
     pub error: Option<Explained>,
+    /// A password of its own that can be used. Only in the list of the mailboxes, not in events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub has_secret: Option<bool>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -611,6 +615,7 @@ pub fn mailbox(row: &Mailbox) -> MailboxProgress {
         started_at: row.started_at,
         finished_at: row.finished_at,
         error: row.error_code.as_ref().map(explained),
+        has_secret: None,
     }
 }
 
@@ -854,6 +859,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             error: None,
+            has_secret: None,
         };
         let connection = ConnectionView {
             provider: ProviderId::Imap,
@@ -955,7 +961,7 @@ mod tests {
         for (name, sent, left_out) in [
             ("ApiErrorBody", to_value(body), 2),
             ("Explained", to_value(explained()), 0),
-            ("MailboxProgress", to_value(mailbox), 0),
+            ("MailboxProgress", to_value(mailbox), 1),
             ("Progress", to_value(some_progress()), 0),
             ("ConnectionView", to_value(connection), 0),
             ("Connections", to_value(&migration.connections), 0),

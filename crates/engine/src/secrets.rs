@@ -2,7 +2,7 @@
 //! No text here carries a key or a secret, and no key type has `Debug`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -21,6 +21,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgConnection, types::Json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -410,7 +411,8 @@ pub(crate) async fn seal_all(
     sealed.try_collect().await
 }
 
-/// `sealed`: from `seal_new`.
+/// `sealed`: from `seal_new`. A new secret for the source connection replaces the one that the list of pairs has for
+/// the same account: the one typed last wins.
 #[doc(hidden)]
 pub async fn put_credential(
     conn: &mut PgConnection,
@@ -425,10 +427,16 @@ pub async fn put_credential(
         job,
         column(side),
         mailbox,
-        sealed
+        sealed,
+        None::<OffsetDateTime>
     )
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    if side == Side::From && mailbox.is_none() {
+        sqlx::query_file!("src/sql/drop_own_secret.sql", job)
+            .execute(conn)
+            .await?;
+    }
     Ok(())
 }
 
@@ -608,6 +616,20 @@ impl Store {
         missing(&mut *self.pool().acquire().await?, &*self.keys, job).await
     }
 
+    /// The pairs with a password of their own that is not over its days.
+    pub async fn own_secrets(
+        &self,
+        access: Access,
+        job: Uuid,
+    ) -> Result<HashSet<Uuid>, StoreError> {
+        // `NotFound` for a job of another tenant. The statement has no tenant of its own.
+        self.job(access, job).await?;
+        let own = sqlx::query_file!("src/sql/own_secrets.sql", job)
+            .fetch_all(self.pool())
+            .await?;
+        Ok(own.into_iter().filter_map(|row| row.mailbox_id).collect())
+    }
+
     /// Finished jobs only, else `InvalidState`; also for a job that was cancelled before its first run. Same connection, new envelope. The status stays.
     pub async fn renew_secret(
         &self,
@@ -626,11 +648,13 @@ impl Store {
         &self,
         access: Access,
         job: Uuid,
-        secrets: Vec<(Side, Option<Account>, SecretString)>,
+        mut secrets: Vec<(Side, Option<Account>, SecretString)>,
     ) -> Result<(), StoreError> {
         // Before the lock: another tenant neither waits for the job nor holds it.
         let found = self.job(access, job).await?;
         takes_new_secret(&found)?;
+        // Those of the connections last, so they win over a list that came with them.
+        secrets.sort_by_key(|(_, mailbox, _)| mailbox.is_none());
         let typed = secrets.iter().map(|(.., secret)| Some(secret));
         let sealed = seal_all(&*self.keys, found.tenant, typed).await?;
         let mut tx = self.pool().begin().await?;

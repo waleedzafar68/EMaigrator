@@ -1282,6 +1282,115 @@ async fn a_new_list_of_pairs_keeps_each_password_with_its_address() {
     assert_eq!(ask(&db, "select count(*) from credentials").await, "2");
 }
 
+/// The password that opens the mailbox of the connection's own account.
+async fn password_of_own(db: &Db, job: Uuid) -> String {
+    let source = imap(A.0);
+    let all = db.store.mailboxes(db.me, job).await.unwrap();
+    let pair = Some((all[0].id, &all[0].source));
+    let method = (&source.spec, source.auth);
+    let found = credential_for(&db.store, db.tenant, job, Side::From, method, pair).await;
+    found.unwrap().1.expose_secret().to_owned()
+}
+
+/// The own account of the connection can have a password in the list too.
+#[tokio::test]
+async fn the_password_typed_last_wins() {
+    let db = db().await;
+    let (store, me) = (&db.store, db.me);
+    let job = ready(&db, &[A, B]).await;
+    let list = async |secret: &str| {
+        let mut scope = scope(&[("A@Old.example.com", A.1), B]);
+        scope.pairs[0].source_secret = Some(secret.into());
+        store.set_scope(me, job, scope).await.unwrap();
+        password_of_own(&db, job).await
+    };
+    assert_eq!(list("list").await, "list");
+    let connect = async |secret: Option<&str>| {
+        let mut connection = imap(A.0);
+        connection.secret = secret.map(Into::into);
+        store.set_connection(me, job, connection).await.unwrap();
+        password_of_own(&db, job).await
+    };
+    // Nothing new was typed.
+    assert_eq!(connect(None).await, "list");
+    assert_eq!(connect(Some("typed")).await, "typed");
+    let others = own_passwords(&db, job).await;
+    let others: Vec<_> = others.iter().map(|(_, _, secret)| secret).collect();
+    assert_eq!(others, [&format!("pw-{}", B.0)]);
+    assert_eq!(list("newer").await, "newer");
+
+    // The secret of the destination is another one.
+    store.set_connection(me, job, graph()).await.unwrap();
+    assert_eq!(password_of_own(&db, job).await, "newer");
+
+    sql(&db, "update jobs set status = 'Completed', run_no = 1").await;
+    let own = || Some(account(A.0));
+    let secret = |mailbox, secret: &str| (Side::From, mailbox, secret.into());
+    let renew = async |secrets| {
+        store.renew_secrets(me, job, secrets).await.unwrap();
+        password_of_own(&db, job).await
+    };
+    assert_eq!(renew(vec![secret(None, "field")]).await, "field");
+    assert_eq!(renew(vec![secret(own(), "file")]).await, "file");
+    // Both in one form.
+    let both = vec![secret(None, "field 2"), secret(own(), "file 2")];
+    assert_eq!(renew(both).await, "field 2");
+}
+
+/// A save of the scope is no new password: the 30 days of the old one go on.
+#[tokio::test]
+async fn a_kept_password_keeps_its_date() {
+    let db = db().await;
+    let job = ready(&db, &[A, B]).await;
+    let dated = "update credentials set created_at = '2026-01-02Z' where mailbox_id is not null";
+    assert_eq!(sql(&db, dated).await, 1);
+    let mut silent = scope(&[A, B]);
+    silent.pairs[1].source_secret = None;
+    db.store.set_scope(db.me, job, silent).await.unwrap();
+    let day = "select (created_at at time zone 'UTC')::date::text from credentials where mailbox_id is not null";
+    assert_eq!(ask(&db, day).await, "2026-01-02");
+}
+
+/// What the retention loop takes next is not shown as saved any more.
+#[tokio::test]
+async fn a_password_over_its_days_is_not_listed() {
+    let db = db().await;
+    let job = ready(&db, &[A, B, C]).await;
+    let listed = async || {
+        let own = db.store.own_secrets(db.me, job).await.unwrap();
+        let all = db.store.mailboxes(db.me, job).await.unwrap();
+        let has = |mailbox: &emaigrator_engine::Mailbox| own.contains(&mailbox.id);
+        all.iter().map(has).collect::<Vec<_>>()
+    };
+    // `a` opens with the secret of the connection.
+    assert_eq!(listed().await, [false, true, true]);
+    let of_b = "where mailbox_id = (select id from mailboxes where position = 2)";
+    let aged =
+        |age: &str| format!("update credentials set created_at = now() - interval '{age}' {of_b}");
+    sql(&db, &aged("29 days")).await;
+    assert_eq!(listed().await, [false, true, true]);
+    sql(&db, &aged("31 days")).await;
+    assert_eq!(listed().await, [false, false, true]);
+
+    sql(
+        &db,
+        "update jobs set status = 'Completed', run_no = 1, finished_at = now(), keep_secrets_until = null",
+    )
+    .await;
+    assert_eq!(listed().await, [false; 3]);
+    sql(
+        &db,
+        "update jobs set keep_secrets_until = now() + interval '1 day'",
+    )
+    .await;
+    assert_eq!(listed().await, [false, true, true]);
+
+    let stranger = common::tenant(&db.pool).await;
+    let stranger = emaigrator_core::Access::Tenant(stranger);
+    let hidden = db.store.own_secrets(stranger, job).await;
+    assert!(matches!(hidden, Err(StoreError::NotFound)));
+}
+
 #[tokio::test]
 async fn a_refused_scope_changes_no_password() {
     let db = db().await;
@@ -1732,6 +1841,7 @@ async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
     let scan = ScannedMailbox {
         mailbox_id: mailbox,
         source: account(A.0),
+        dest: account(A.1),
         caps_missing: [].into(),
         scope_missing: [].into(),
         folders: [&["Projects"], &["a:b"]]
@@ -1776,6 +1886,7 @@ fn a_merge_of_the_folder_above_leaves_the_name_free() {
     let scan = ScannedMailbox {
         mailbox_id: mailbox,
         source: account(A.0),
+        dest: account(A.1),
         caps_missing: [].into(),
         scope_missing: [].into(),
         folders: [archive, below, &["Archive", "Old"]]
@@ -1841,7 +1952,6 @@ async fn a_test_counts_only_for_what_was_tested() {
     let db = db().await;
     let (store, me) = (&db.store, db.me);
     let result = "select test_ok, test_code from connections where side = 'from'";
-        dest: account(A.1),
     let host = Some("imap.other.example.com");
     // What the user saves while the test runs, and whether the result still counts.
     let cases = [
@@ -1886,7 +1996,6 @@ async fn a_test_counts_only_for_what_was_tested() {
     let old = credential(&db, job, &first).await;
     let second = moved(A.0, host, 993, Some("other"));
     store.set_connection(me, job, second.clone()).await.unwrap();
-        dest: account(A.1),
     assert!(tested(&db, job, &second, Ok(())).await);
     let before = snapshot(&db).await;
     let late = Err(code("imap:auth-failed"));
