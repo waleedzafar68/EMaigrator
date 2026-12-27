@@ -1,7 +1,7 @@
 import { WifiOff } from "lucide-react";
 import type { Link } from "../../api/events";
 
-export const LOST = "This page lost its connection to EMaigrator and is trying again. The numbers may be out of date.";
+export const LOST = "This page lost its connection to EMaigrator and is trying again. The status and the numbers may be out of date.";
 
 /** Silent: the `Announcer` of the page says it. */
 export function ReconnectingIndicator({ state }: { state: Link }) {

@@ -59,7 +59,8 @@ describe("router", () => {
     [{ ...ready, status: "Completed" }, "results"],
     [{ ...ready, status: "Partial" }, "results"],
     [{ ...ready, status: "Failed" }, "results"],
-    [{ ...ready, status: "Cancelled" }, "results"],
+    [{ ...ready, status: "Cancelled", startedAt: "2027-01-04T09:10:00Z" }, "results"],
+    [{ ...ready, status: "Cancelled" }, "run"], // it never ran, so it has no results
   ];
 
   it("g60_a_job_address_opens_the_right_step", async () => {

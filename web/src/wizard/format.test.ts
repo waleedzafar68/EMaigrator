@@ -33,7 +33,8 @@ describe("format", () => {
     for (const status of ["Draft", "PreFlight", "AwaitingApproval"] as const) expect(far(status, 0, 0)).toEqual([undefined, undefined]);
     expect(far("Running", 0, 0)).toEqual([0, "Counting the messages"]);
     expect(far("Paused", 0, 0)).toEqual([0, "Not counted yet"]);
-    for (const status of ["Failed", "Cancelled"] as const) expect(far(status, 0, 0)).toEqual([0, "0 of 0 messages"]);
+    for (const status of ["Failed", "Cancelled"] as const) expect(far(status, 0, 0)).toEqual([null, "Not counted"]);
+    expect(far("Partial", 20, 20)).toEqual([null, "Some mail may be missing"]);
     expect(far("Completed", 0, 0)).toEqual([100, "0 of 0 messages"]);
     expect(far("Running", 1, 1)).toEqual([99, "1 of 1 message"]);
     expect(far("Completed", 1, 1)).toEqual([100, "1 of 1 message"]);
@@ -48,7 +49,7 @@ describe("format", () => {
       share({ isBatch: true, mode: "reconcile", progress: aProgress({ reconcile }) }), share({ status: "Partial" }),
       share({ progress: aProgress({ total: 0, migrated: 0 }) }), share({ isBatch: true, status: "Failed", progress: aProgress({ total: 0, migrated: 0 }) }),
     ]).toEqual([
-      "25%", "25% of the messages counted so far", "25% of the messages counted so far", "25%", "50% of the folders counted so far", null, null, "0%",
+      "25%", "25% done (of the messages counted so far)", "25% done (of the messages counted so far)", "25%", "50% done (of the folders counted so far)", null, null, null,
     ]);
   });
   it("says how long a copy still takes, rounded up", () => {

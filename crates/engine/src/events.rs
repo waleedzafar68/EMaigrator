@@ -337,8 +337,9 @@ fn news(before: Option<&Seen>, now: &Seen) -> Vec<Event> {
     let pairs = before.mailboxes.iter().zip(&now.mailboxes);
     let changed = pairs.filter(|(before, now)| before != now);
     let changed: Vec<_> = changed.map(|(_, now)| now).take(MANY + 1).collect();
-    let has_other_news = is_new_run || sums(&before.view) != sums(&now.view);
-    if changed.len() > MANY || changed.is_empty() && has_other_news {
+    let has_other_news = sums(&before.view) != sums(&now.view);
+    // A page can still get the rows of the run before, so after a new run it reads all.
+    if is_new_run || changed.len() > MANY || changed.is_empty() && has_other_news {
         events.push(Event::Progress(Box::new(progress(now, None))));
     } else {
         let each = changed

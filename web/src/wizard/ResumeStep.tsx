@@ -25,8 +25,9 @@ export function stepFor(m: Migration): Step {
     case "Completed":
     case "Partial":
     case "Failed":
-    case "Cancelled":
       return "results";
+    case "Cancelled":
+      return m.startedAt ? "results" : "run"; // one that never ran has no results
     case "Draft":
       if (!m.from || !m.to) return m.wizardStep > 1 ? "from-to" : "mode";
       if (!isReady(m.connections.from)) return "connect/from";

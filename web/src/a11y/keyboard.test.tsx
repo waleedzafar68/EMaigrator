@@ -40,7 +40,7 @@ describe("the run page by keyboard and by ear", () => {
   async function openRun(job: Partial<Migration> = {}) {
     const [stream] = [fakeEventSource()];
     const page = await openStep("run", { ...ready, status: "Running", progress: aProgress(), ...job }, {
-      "GET /mailboxes": () => json(200, [aMailbox(), aMailbox({ id: "b2", source: "b@old.com", status: "Failed" })]),
+      "GET /mailboxes": () => json(200, [aMailbox({ currentFolder: ["Inbox"] }), aMailbox({ id: "b2", source: "b@old.com", status: "Failed" })]),
       "POST /pause": (save) => save({ status: "Paused" }),
       "POST /resume": (save) => save({ status: "Running" }),
       "POST /cancel": (save) => save({ cancelling: true }),
@@ -75,7 +75,7 @@ describe("the run page by keyboard and by ear", () => {
     page.progress({ total: 1000, migrated: 399 });
     expect(await heard()).toEqual([]);
     act(() => page.stream.fail(FakeEventSource.CONNECTING));
-    expect(await heard()).toEqual(["This page lost its connection to EMaigrator and is trying again. The numbers may be out of date."]);
+    expect(await heard()).toEqual(["This page lost its connection to EMaigrator and is trying again. The status and the numbers may be out of date."]);
     act(() => page.stream.fail(FakeEventSource.CONNECTING));
     expect(await heard()).toEqual([]);
     page.snapshot();

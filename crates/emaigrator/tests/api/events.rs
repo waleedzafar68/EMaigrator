@@ -830,6 +830,30 @@ async fn two_opposite_presses_between_two_looks_are_told() {
     assert_eq!(stream.data("status").await["status"], "Paused");
 }
 
+/// A read that is under way can still bring the rows of the run before, so the page has to read all of them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_run_between_two_looks_names_no_single_mailbox() {
+    let app = TestApp::start().await;
+    let client = app.admin().await;
+    let (job, a, _) = app.two(&client).await;
+    let mut stream = app.stream(&client, &only(job)).await;
+    stream.data("snapshot").await;
+    app.change(&format!(
+        "update jobs set status = 'Cancelled', version = version + 1 where id = '{job}';
+         update jobs set status = 'Running', run_no = 2, version = version + 1 where id = '{job}';
+         {}{RING}",
+        copied(a, 0)
+    ))
+    .await;
+    let event = stream.data("progress").await;
+    assert_eq!(of_job(&event), [0, 20]);
+    assert_eq!(event["mailbox"], json!(null));
+    assert_eq!(stream.data("status").await["status"], "Running");
+    // The next count names its mailbox again.
+    app.change(&(copied(a, 1) + RING)).await;
+    assert_eq!(of_mailbox(&stream.data("progress").await), (a, [1, 10]));
+}
+
 /// Mail that was under way at the pause still arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_counts_of_a_paused_job_go_on() {

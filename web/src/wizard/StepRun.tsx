@@ -14,7 +14,7 @@ import { buttonVariants, Button } from "../components/ui/button";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import { useTitle } from "../lib/useTitle";
 import { count, doneOf, howFar, nameOf, timeLeft } from "./format";
-import { MailboxTable, RowLink } from "./MailboxTable";
+import { MailboxTable, RowLink, Waiting } from "./MailboxTable";
 import { isLive, stepFor } from "./ResumeStep";
 import { useRun } from "./useRun";
 import { useWizard } from "./useWizard";
@@ -24,12 +24,17 @@ const ThroughputChart = lazy(() => import("./ThroughputChart"));
 const CANCELLING = "Messages being copied now are finished first. Then the run stops.";
 
 /** How a run ended, and what to do next. */
-function endOf({ status, startedAt }: Migration): [heading: string, next: string] | null {
+function endOf({ status, startedAt, progress }: Migration): [heading: string, next: string] | null {
   switch (status) {
     case "Completed": return ["complete", "Open the results and compare the number of messages in each folder before you stop using the old mailbox."];
-    case "Partial": return ["ended: some mail may be missing", "The results show what is missing and why. There you can run it again."];
-    case "Failed": return ["failed", "The mail that was copied stays. The results show what is missing."];
-    case "Cancelled": return ["cancelled", startedAt ? "The mail that was copied stays. The rest was not copied." : "Nothing was copied."];
+    case "Partial": return ["ended: some mail may be missing", "Keep the old mailbox for now. The results show what is missing and why. There you can run it again."];
+    // "In this run": the page does not know whether an earlier one has copied something.
+    case "Failed": return ["failed", progress?.migrated || progress?.skipped || progress?.reconcile?.backfilled
+      ? "The mail that was copied stays. Correct the problem first, then run it again from the results. Mail that is already there is not copied twice."
+      : "Nothing was copied in this run. Correct the problem first, then run it again from the results."];
+    case "Cancelled": return ["cancelled", startedAt
+      ? "The mail that was copied stays. The rest was not copied, so keep the old mailbox. You can run it again from the results."
+      : "Nothing was copied. To copy this mail, start a new migration."];
     default: return null;
   }
 }
@@ -44,17 +49,21 @@ function headingOf(job: Migration) {
 }
 
 /** What a person who wants to leave has to know. */
-function noteOf({ status, mode, cancelling }: Migration) {
+function noteOf({ status, mode, cancelling }: Migration, isPausing: boolean, isLost: boolean) {
   if (cancelling) return "You can close this page. The run stops by itself.";
+  if (isPausing) return "You can close this page.";
   if (status === "Paused") return "Nothing more is copied until you press Resume. You can close this page.";
+  if (isLost) return "You can close this page. Closing it does not stop the run.";
   return `You can close this page. ${mode === "reconcile" ? "The check" : "Copying"} continues without it.`;
 }
 
 export function StepRun() {
   const { migration, setMigration } = useWizard();
-  const { job, mailboxes, link, act, busy, error } = useRun(migration);
+  const { job, mailboxes, link, act, busy, error, forget } = useRun(migration);
   const { status, mode, isBatch, progress, cancelling, connections: { from, to } } = job;
   const [isAsking, setIsAsking] = useState(false);
+  // Not read from the status: an event can change it before the answer is there.
+  const [pressed, setPressed] = useState("");
   const title = useRef<HTMLHeadingElement>(null);
   const keepFocus = useKeepFocus(title);
 
@@ -64,6 +73,14 @@ export function StepRun() {
   const isRunning = isLive(job);
   const hasControls = isRunning && !cancelling;
   if (isAsking && !hasControls) setIsAsking(false);
+  // What was asked and refused in a run goes with it.
+  const run = isRunning && job.startedAt;
+  const [lastRun, setLastRun] = useState(run);
+  if (run !== lastRun) {
+    setLastRun(run);
+    setIsAsking(false);
+    forget();
+  }
   const isLost = link === "reconnecting";
   const goesOn = status === "Running" && !cancelling;
 
@@ -81,7 +98,14 @@ export function StepRun() {
 
   if (stepFor(job) !== "run" && !end) return <Navigate to={`/migrations/${job.id}/${stepFor(job)}`} replace />;
 
-  const spoken = !far || !isRunning ? "" : isPart ? ` ${complete}.` : ` ${Math.floor(far.percent / 10) * 10} percent.`;
+  const spoken = far?.percent == null || !isRunning ? "" : isPart ? ` ${complete}.` : ` ${Math.floor(far.percent / 10) * 10} percent.`;
+  const waitsUntil = isBatch ? null : mailboxes[0]?.throttledUntil;
+  const slow = (time: string | null) => (
+    <p className="flex items-start gap-2 text-sm">
+      <RotateCcw size={16} aria-hidden className="mt-0.5 shrink-0 text-throttled" />
+      The mail server told us to {time ? `wait until ${time}` : `slow down${isBatch ? " for some mailboxes" : ""}`}. {mode === "reconcile" ? "The work" : "Copying"} continues by itself{time ? " then" : ""}. You do not need to do anything.
+    </p>
+  );
   const numbers = progress && [
     ["Copied", progress.migrated],
     ...(progress.reconcile ? [["Attachments added", progress.reconcile.backfilled]] : []),
@@ -110,22 +134,22 @@ export function StepRun() {
         <div className="space-y-3">
           {status === "Failed" ? <Reason failed={failed} /> : null}
           <p className="text-sm">{end[1]}</p>
-          <Link to={`/migrations/${job.id}/results`} className={buttonVariants()}>See the results</Link>
+          {stepFor(job) === "results" ? <Link to={`/migrations/${job.id}/results`} className={buttonVariants()}>See the results</Link> : null}
         </div>
       ) : null}
 
       {progress && far ? (
-        <div className="space-y-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm">
+        <div className="flex flex-col gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm">
           <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-1">
-            {status === "Partial" ? <span className="text-[length:var(--fs-h2)] font-semibold">{far.text}</span>
+            {far.percent === null ? <span className="text-[length:var(--fs-h2)] font-semibold">{far.text}</span>
               : isPart ? <span className="text-[length:var(--fs-h2)] font-semibold">{complete}</span>
               : <span className="mono text-[length:var(--fs-display)] font-semibold leading-none">{far.percent}%</span>}
             <span className="text-sm text-fg-muted">{isPart ? far.share : isLost ? null : timeLeft(job)}</span>
           </div>
-          <ProgressBar {...far} />
+          {far.percent === null ? null : <ProgressBar {...far} percent={far.percent} />}
           <div className="flex flex-wrap justify-between gap-x-3 text-sm text-fg-muted empty:hidden">
-            {status === "Partial" ? null : <span>{far.text}</span>}
-            {progress.reconcile ? <span>{doneOf(progress).toLocaleString()} of {count(progress.total, "message")}</span> : null}
+            {far.percent === null ? null : <span>{far.text}</span>}
+            {progress.reconcile && (far.percent !== null || status === "Partial") ? <span>{doneOf(progress).toLocaleString()} of {count(progress.total, "message")}</span> : null}
           </div>
           {uncounted ? (
             <p className="text-sm">
@@ -142,12 +166,7 @@ export function StepRun() {
               </span>
             </p>
           ) : null}
-          {goesOn && progress.throttled ? (
-            <p className="flex items-start gap-2 text-sm">
-              <RotateCcw size={16} aria-hidden className="mt-0.5 shrink-0 text-throttled" />
-              The mail server told us to slow down{isBatch ? " for some mailboxes" : ""}. {mode === "reconcile" ? "The work" : "Copying"} continues by itself. You do not need to do anything.
-            </p>
-          ) : null}
+          {goesOn && progress.throttled ? (waitsUntil ? <Waiting key={waitsUntil} until={waitsUntil}>{slow}</Waiting> : slow(null)) : null}
         </div>
       ) : null}
 
@@ -165,12 +184,12 @@ export function StepRun() {
       {isRunning ? (
         // The rest of a double click lands on a text and would take the focus from the button that got it.
         <div className="space-y-2" onMouseDown={(event) => { if (event.detail > 1) event.preventDefault(); }}>
-          {hasControls ? <Controls isPaused={status === "Paused"} act={act} busy={busy} isAsking={isAsking} setIsAsking={setIsAsking} /> : null}
-          {isAsking ? null : <p className="text-sm text-fg-muted max-sm:min-h-10">{noteOf(job)}</p>}
+          {hasControls ? <Controls isPaused={status === "Paused"} {...{ act, busy, pressed, setPressed, isAsking, setIsAsking }} /> : null}
+          {isAsking ? null : <p className="text-sm text-fg-muted max-sm:min-h-10">{noteOf(job, busy && pressed === "Pausing…", isLost)}</p>}
         </div>
       ) : null}
 
-      {error && (hasControls || error.status) ? <ErrorAlert {...errorAlertProps(error)} /> : null}
+      {error && isRunning && (hasControls || error.status) ? <ErrorAlert {...errorAlertProps(error)} /> : null}
 
       {mailboxes.length ? <MailboxTable job={job} mailboxes={[...failed, ...mailboxes.filter((box) => box.status !== "Failed")]} /> : (
         <p className="text-sm text-fg-muted">The mailboxes are not here yet. This page goes on asking.</p>
@@ -193,15 +212,15 @@ function Reason({ failed }: { failed: MailboxProgress[] }) {
   );
 }
 
-function Controls({ isPaused, act, busy, isAsking, setIsAsking }: {
+function Controls({ isPaused, act, busy, pressed, setPressed, isAsking, setIsAsking }: {
   isPaused: boolean;
   act: ReturnType<typeof useRun>["act"];
   busy: boolean;
+  pressed: string;
+  setPressed: (pressed: string) => void;
   isAsking: boolean;
   setIsAsking: (isAsking: boolean) => void;
 }) {
-  // Not read from `isPaused`: an event can change it before the answer is there.
-  const [pressed, setPressed] = useState("");
   const button = (press: () => void) => ({
     type: "button" as const,
     "aria-disabled": busy,

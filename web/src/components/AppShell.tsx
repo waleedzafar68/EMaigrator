@@ -16,7 +16,8 @@ const navClass = ({ isActive }: { isActive: boolean }) =>
   }`;
 
 export function AppShell() {
-  const title = useMatch("/invite") ? "Invite a colleague" : "Migrations";
+  const isInvite = useMatch("/invite") !== null;
+  const title = isInvite ? "Invite a colleague" : "Migrations";
   const navigate = useNavigate();
   const account = useMe();
   const { me, error } = account;
@@ -40,7 +41,10 @@ export function AppShell() {
           EMaigrator
         </div>
         <nav className="flex flex-wrap gap-1 md:flex-col">
-          <NavLink to="/" className={navClass}><LayoutDashboard size={16} aria-hidden /> Migrations</NavLink>
+          {/* Every page but that one is about migrations. */}
+          <Link to="/" aria-current={isInvite ? undefined : "page"} className={navClass({ isActive: !isInvite })}>
+            <LayoutDashboard size={16} aria-hidden /> Migrations
+          </Link>
           {me?.isAdmin ? <NavLink to="/invite" className={navClass}><UserPlus size={16} aria-hidden /> Invite</NavLink> : null}
         </nav>
         <div className="ml-auto flex min-w-0 flex-wrap items-center md:mt-auto md:ml-0 md:flex-col md:items-stretch">

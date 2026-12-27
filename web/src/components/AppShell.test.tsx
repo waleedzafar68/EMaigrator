@@ -25,6 +25,18 @@ describe("AppShell", () => {
     expect(calls.filter(([call]) => call === "GET /auth/me")).toHaveLength(1);
   });
 
+  it("marks Migrations as current on the list and on each page of a migration", async () => {
+    fakeServer({});
+    for (const address of ["/", "/migrations/m1/mode", "/migrations/m1/run", "/migrations/m1/results"]) {
+      const { unmount } = await open(address);
+      const link = screen.getByRole("link", { name: "Migrations" });
+      expect(link, address).toHaveAttribute("aria-current", "page");
+      expect(link, address).toHaveClass("bg-accent-subtle");
+      expect(screen.queryAllByRole("link", { current: "page" }), address).toEqual([link]);
+      unmount();
+    }
+  });
+
   it("reads who is signed in when a hidden tab comes back, and starts anew for another person", async () => {
     let who = () => json(200, admin);
     const calls = fakeServer({ "GET /auth/me": () => who(), "GET /migrations?limit=100": () => json(200, { items: [], nextAfter: null }) });

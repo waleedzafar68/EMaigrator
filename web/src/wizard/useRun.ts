@@ -22,6 +22,7 @@ export function useRun(first: Migration): {
   act: (call: (id: string) => Promise<Migration>) => Promise<void>;
   busy: boolean;
   error: ApiError | null;
+  forget: () => void;
 } {
   const { id } = first;
   const { page: jobs, read: readJob, readSoon: readJobSoon, tell: tellJob, watch, take } =
@@ -29,7 +30,7 @@ export function useRun(first: Migration): {
   const { page: mailboxes, error: unread, read: readMailboxes, readSoon: readMailboxesSoon, tell: tellMailbox } =
     useRows<MailboxProgress>(useCallback(async () => all(await getMailboxes(id)), [id]));
   const [link, setLink] = useState<Link>("connecting");
-  const { run, busy, error, reached } = useAction();
+  const { run, busy, error, reached, forget } = useAction();
 
   const look = useCallback(() => {
     readJobSoon();
@@ -69,5 +70,5 @@ export function useRun(first: Migration): {
     [run, watch, id, readJob, take],
   );
 
-  return { job: jobs!.items[0], mailboxes: mailboxes?.items ?? [], link, act, busy, error };
+  return { job: jobs!.items[0], mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget };
 }
