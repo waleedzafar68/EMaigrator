@@ -308,6 +308,16 @@ describe("Results", () => {
     expect(screen.queryByRole("region", { name: "Folders" })).not.toBeInTheDocument();
   });
 
+  it("offers Run again when the only folder in scope came during the run", async () => {
+    await openResults({ boxes: [{ ...done, error: changed }], results: { matched: null, folders: [], checkedAt: null } });
+    expect(says("No folder was in the scope of this migration.")).toBe(true);
+    expect(says(`${CHANGED} Choose Run again to copy what is new there.`)).toBe(true);
+    expect(page()).not.toContain("choose other folders");
+    await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
+    expect(screen.getByRole("heading", { name: "Run it again" })).toHaveFocus();
+    expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(true);
+  });
+
   it("a_renamed_folder_shows_its_new_name", async () => {
     await openResults({ results: { folders: [aFolder({ source: ["Projects", "a:b"], dest: ["Projects", "a_b"] }), aFolder()] } });
     expect(row("Projects › a:b")).toHaveTextContent("copied to Projects › a_b");

@@ -207,9 +207,11 @@ function Page({ first }: { first: Migration }) {
 const isUnread = ({ error }: { error: Explained | null }) => error?.code === "NOT_CHECKED";
 const hasEnded = ({ status }: MailboxProgress) => status === "Completed" || status === "Partial";
 const isSource = (error: Explained | null) => error?.code === "SOURCE_CHANGED";
-/** The filters of the job fit no folder, so another run would copy nothing either. */
+/** The filters of the job fit no folder. */
 const isEmpty = ({ job, results }: Outcome) => job.status === "Completed" && !job.dataDeletedAt && results.matched === null && !results.folders.length;
-/** The same after the deletion, which leaves no folder to tell it from an empty mailbox. */
+/** Another run would copy nothing either: no folder that fits came during the run. */
+const staysEmpty = (outcome: Outcome) => isEmpty(outcome) && !outcome.mailboxes.some(({ error }) => isSource(error));
+/** The first after the deletion, which leaves no folder to tell it from an empty mailbox. */
 const hasNothing = (outcome: Outcome) =>
   isEmpty(outcome) || (outcome.job.dataDeletedAt !== null && outcome.job.status === "Completed" && !outcome.results.counts.total);
 const isSafe = ({ job, mailboxes, results }: Outcome) =>
@@ -363,7 +365,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
         {mayGo ? null : (
           <p>
             <strong className="font-semibold">Keep the {old} for now.</strong>{" "}
-            {isEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
+            {staysEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
               // First why, then what to do. Without a button to run it again, the reasons have no advice.
               <span className="print:hidden"><JumpLink to={isDeleted ? ["run-again"] : [...(refused.length ? ["folders"] : []), "what-went-wrong", "why-failed", "run-again"]}>See what to do next</JumpLink></span>
             )}
@@ -454,7 +456,7 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
       <MailboxErrors {...outcome} />
       <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
-      {isEmpty(outcome) ? null : (
+      {staysEmpty(outcome) ? null : (
         <Again job={job} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isOnlyTooLarge(outcome)} isInVain={isInVain(outcome)} purpose={purposeOf(outcome)} onRefused={onRefused} />
       )}
     </>
@@ -597,7 +599,7 @@ function Downloads(outcome: Outcome) {
       <p>
         {isProof ? "Your proof of what was copied: the numbers of each folder on both sides. The report does not list single messages."
           : `The report has the result of this run and the numbers of each folder ${matched === null ? "that was compared" : "on both sides"}. It does not list single messages.`}
-        {isProof || isEmpty(outcome) ? "" : " After the next run, download a new report."}
+        {isProof || staysEmpty(outcome) ? "" : " After the next run, download a new report."}
       </p>
       {/* The server can come to it some time after that day. */}
       {due ? <p>Download it {due}. {due === "today" ? "The message log and the folder numbers are deleted here today." : "On that day the message log and the folder numbers are deleted here."}</p> : null}
