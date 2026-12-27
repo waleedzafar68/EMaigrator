@@ -697,12 +697,12 @@ async fn an_answer_that_cannot_be_read_is_a_lost_one() {
 async fn missing_fields_of_a_folder_are_filled_in() {
     let server = scripted(|ask| {
         if is_top_list(ask) {
-            let bare = json!({"id": "n", "displayName": null, "isHidden": null});
+            let bare = json!({"id": "n", "displayName": "", "isHidden": null});
             let full = json!({"id": "f/?#", "displayName": "F", "childFolderCount": 0,
                 "totalItemCount": 5, "isHidden": true});
             return Some((200, json!({"value": [bare, full]})));
         }
-        let below = json!({"value": [{"id": "x", "displayName": "X", "totalItemCount": -1}]});
+        let below = json!({"value": [{"id": "x", "displayName": "X", "totalItemCount": -1}, {"id": "y", "displayName": null}]});
         is_children_of(ask, "n").then_some((200, below))
     })
     .await;
@@ -720,6 +720,7 @@ async fn missing_fields_of_a_folder_are_filled_in() {
             (text("F"), true, Some(5)),
             // No count of children is no proof that there are none.
             (text("(unnamed)/X"), false, None),
+            (text("(unnamed)/(unnamed)"), false, None),
             (text("Inbox"), false, None),
         ]
     );

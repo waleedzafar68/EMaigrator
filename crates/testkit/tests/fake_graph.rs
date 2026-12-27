@@ -728,10 +728,39 @@ async fn a_list_filters_by_key_and_message_id_and_expands_the_key() {
     for pairs in [
         ("$filter", "subject eq 's'"),
         ("$select", "id,size"),
-        ("$orderby", "receivedDateTime"),
+        ("$orderby", "subject"),
         ("$top", "1001"),
     ] {
         assert_eq!(list("junkemail", &[pairs]).await.0, 400, "{pairs:?}");
+    }
+}
+
+/// learn.microsoft.com/graph/api/user-list-messages
+#[tokio::test]
+async fn a_list_in_the_order_of_a_date_begins_its_filter_with_that_date() {
+    let graph = start().await;
+    for (subject, received) in [
+        ("second", "2026-05-02T00:00:00Z"),
+        ("first", "2026-05-01T00:00:00Z"),
+    ] {
+        let raw = message(Some(&format!("<{subject}@contoso.com>")), subject, "m", &[]);
+        graph.fake.add_message(USER, &["Inbox"], &raw, received, 1);
+    }
+    let order = ("$orderby", "receivedDateTime");
+    let url = |pairs: &[(&str, &str)]| format!("/mailFolders/inbox/messages{}", query(pairs));
+    let (_, body) = read(graph.call(Method::GET, &url(&[order]))).await;
+    let subjects = [&body["value"][0]["subject"], &body["value"][1]["subject"]];
+    assert_eq!(subjects, ["first", "second"]);
+
+    let by_id = "internetMessageId eq '<first@contoso.com>'";
+    let since = "receivedDateTime ge 2026-05-01T00:00:00Z";
+    for (filter, status) in [(by_id, 400), (since, 200)] {
+        let pairs = [order, ("$filter", filter)];
+        let (answered, body) = read(graph.call(Method::GET, &url(&pairs))).await;
+        assert_eq!(answered, status, "{filter}: {body}");
+        if status == 400 {
+            assert_eq!(body["error"]["code"], "InefficientFilter");
+        }
     }
 }
 

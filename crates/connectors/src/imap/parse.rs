@@ -258,9 +258,19 @@ pub(crate) fn path_from(
     let mut segments = segments.filter(|segment| !segment.is_empty()).peekable();
     // A name of nothing but separators is one segment as it stands.
     let whole = segments.peek().is_none().then_some(&*text);
+    let mut path = not_too_heavy(whole.into_iter().chain(segments).map(decoded), name);
+    if path == [""] {
+        path = vec![UNREADABLE.into()];
+    }
+    FolderPath(path)
+}
+
+/// The path of these segments, cut when the index cannot take it. `name` tells folders apart whose
+/// paths begin alike.
+pub(crate) fn not_too_heavy(segments: impl Iterator<Item = String>, name: &[u8]) -> Vec<String> {
     let mut path: Vec<String> = Vec::new();
     let mut weight = 0;
-    for segment in whole.into_iter().chain(segments).map(decoded) {
+    for segment in segments {
         weight += segment.len() + SEGMENT;
         path.push(segment);
         if weight > PATH - NUMBER {
@@ -268,10 +278,7 @@ pub(crate) fn path_from(
             break;
         }
     }
-    if path == [""] {
-        path = vec![UNREADABLE.into()];
-    }
-    FolderPath(path)
+    path
 }
 
 /// Keeps whole segments from the start and cuts the last kept one. A hash of the whole name ends
@@ -292,8 +299,9 @@ fn cut(path: &mut Vec<String>, mut weight: usize, name: &[u8]) {
 
 /// `a//b` and `a/b` read the same, and so do two names with different lost letters. The inbox keeps
 /// the path, then a name that can be read, then the first in the order of the bytes. The next ones
-/// get ` (2)`, ` (3)`. So the result does not depend on the order of the server.
-fn part_equal_paths(found: &mut [(Vec<u8>, Folder)]) {
+/// get ` (2)`, ` (3)`. So the result does not depend on the order of the server. Each folder stands
+/// beside the bytes that name it there.
+pub(crate) fn part_equal_paths(found: &mut [(Vec<u8>, Folder)]) {
     let mut taken: HashSet<FolderPath> = found.iter().map(|(_, f)| f.path.clone()).collect();
     let mut last: HashMap<FolderPath, u32> = HashMap::new();
     let mut order: Vec<&mut (Vec<u8>, Folder)> = found.iter_mut().collect();

@@ -2,6 +2,7 @@
 
 mod auth;
 mod folders;
+mod source;
 mod write;
 
 use std::{
@@ -27,10 +28,12 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 pub use auth::Tokens;
+pub(crate) use source::visible;
 
 use self::{auth::SignIn, folders::Tree, write::Drafts};
 use crate::{
     BaseUrls, ConnectionSpec, Endpoint, Pacer,
+    gmail::WHOLE,
     http::{Http, NoAnswer, Reply},
 };
 
@@ -46,6 +49,9 @@ pub struct GraphMailbox {
     /// The folders, once they are read.
     tree: Mutex<Option<Tree>>,
     drafts: StdMutex<Drafts>,
+    /// The last message that a listing of this session read well with a request of its own, from any
+    /// folder.
+    given: StdMutex<Option<String>>,
 }
 
 enum Body {
@@ -87,6 +93,7 @@ impl GraphMailbox {
             mailbox: format!("{}/v1.0/users/{}", urls.graph, encode(at.mailbox.as_str())),
             tree: Mutex::default(),
             drafts: StdMutex::default(),
+            given: StdMutex::default(),
         })
     }
 
@@ -118,6 +125,9 @@ impl GraphMailbox {
         loop {
             let token = self.sign_in.token(refused.as_ref()).await?;
             let mut request = Request::new(method.clone(), url.clone());
+            if path.ends_with("/$value") {
+                *request.timeout_mut() = Some(WHOLE);
+            }
             let headers = request.headers_mut();
             headers.insert(AUTHORIZATION, token.clone());
             let immutable = HeaderValue::from_static("IdType=\"ImmutableId\"");

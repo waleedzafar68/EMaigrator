@@ -197,6 +197,12 @@ impl Mailbox {
         }
     }
 
+    pub fn hide(&mut self, path: &[&str]) -> bool {
+        let id = self.find(path).map(|f| f.id.clone());
+        let folder = self.folders.iter_mut().find(|f| Some(&f.id) == id.as_ref());
+        folder.map(|f| f.hidden = true).is_some()
+    }
+
     pub fn rename(&mut self, role: &str, name: &str) -> bool {
         let folder = self.folders.iter_mut().find(|f| f.role == Some(role));
         folder.map(|f| name.clone_into(&mut f.name)).is_some()
@@ -433,7 +439,7 @@ impl Message {
     /// `Integer 0x0E08` is the size of the message.
     fn property(&self, id: &str) -> Option<String> {
         if id.eq_ignore_ascii_case("Integer 0x0E08") {
-            return Some(self.size.to_string());
+            return (self.size >= 0).then(|| self.size.to_string());
         }
         self.properties
             .iter()
@@ -567,6 +573,12 @@ impl Filter {
                 .collect(),
             _ => None,
         }
+    }
+
+    /// Whether a list with this filter may be put in the order of the received date.
+    pub fn begins_with_received(&self) -> bool {
+        let first = self.0.first();
+        first.is_none_or(|clause| matches!(clause, Clause::From(_) | Clause::Before(_)))
     }
 
     pub fn holds(&self, message: &Message) -> bool {

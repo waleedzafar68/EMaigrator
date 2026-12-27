@@ -71,9 +71,12 @@ pub struct StoredFile {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub struct FakeGraph {
     shared: Arc<Shared>,
 }
+
+type Act = Box<dyn FnOnce(&FakeGraph) + Send>;
 
 struct Shared {
     base: String,
@@ -86,6 +89,7 @@ struct Inner {
     mailboxes: HashMap<String, Mailbox>,
     log: Vec<Entry>,
     faults: Vec<(String, usize, Fault)>,
+    acts: Vec<(String, usize, Act)>,
     tokens: HashSet<String>,
     uploads: HashMap<String, Upload>,
     open: usize,
@@ -247,7 +251,13 @@ impl FakeGraph {
         self.mailbox(address, |mailbox| mailbox.paths())
     }
 
-    /// `size`: what the server reports, in place of the real length.
+    /// No list shows it any more, unless it is asked for hidden folders.
+    pub fn hide(&self, address: &str, path: &[&str]) {
+        let hidden = self.mailbox(address, |mailbox| mailbox.hide(path));
+        sure(hidden.then_some(()), "no such folder");
+    }
+
+    /// `size`: what the server reports, in place of the real length. Below 0 it reports none.
     pub fn add_message(
         &self,
         address: &str,
@@ -327,6 +337,19 @@ impl FakeGraph {
             .push((matching.to_owned(), times, fault));
     }
 
+    /// Takes back the faults that nobody has met yet.
+    pub fn heal(&self) {
+        self.shared.lock().faults.clear();
+    }
+
+    /// Changes the mailbox when a matching request arrives, before its answer. `after`: how many
+    /// matching ones pass first.
+    pub fn before(&self, matching: &str, after: usize, act: impl FnOnce(&Self) + Send + 'static) {
+        let act: Act = Box::new(act);
+        let mut state = self.shared.lock();
+        state.acts.push((matching.to_owned(), after, act));
+    }
+
     pub fn folder(&self, address: &str, path: &[&str]) -> Vec<StoredMessage> {
         self.mailbox(address, |mailbox| {
             let folder = sure(mailbox.find(path), "no such folder");
@@ -401,8 +424,8 @@ impl HttpBody for Answer {
     }
 }
 
-/// Notes the request and takes the next fault that matches it.
-fn note(shared: &Shared, request: &axum::http::request::Parts, body: &[u8]) -> Option<Fault> {
+/// Notes the request, does what a test wants done before it, and takes the next fault that matches it.
+fn note(shared: &Arc<Shared>, request: &axum::http::request::Parts, body: &[u8]) -> Option<Fault> {
     let method = request.method.as_str();
     // Decoded here, once, for the patterns and for the log.
     let path = percent_decode_str(request.uri.path()).decode_utf8_lossy();
@@ -424,6 +447,22 @@ fn note(shared: &Shared, request: &axum::http::request::Parts, body: &[u8]) -> O
         line,
         json,
     });
+    let mut due = Vec::new();
+    for (pattern, after, act) in std::mem::take(&mut state.acts) {
+        match (matches(&pattern, method, &path), after) {
+            (true, 0) => due.push(act),
+            (true, after) => state.acts.push((pattern, after - 1, act)),
+            (false, after) => state.acts.push((pattern, after, act)),
+        }
+    }
+    drop(state);
+    let fake = FakeGraph {
+        shared: Arc::clone(shared),
+    };
+    for act in due {
+        act(&fake);
+    }
+    let mut state = shared.lock();
     let (_, times, fault) = state
         .faults
         .iter_mut()
@@ -861,16 +900,33 @@ async fn list_messages(
     headers: HeaderMap,
     uri: Uri,
 ) -> Reply {
-    options(&query, &["$select", "$top", "$skip", "$filter", "$expand"])?;
+    let known = ["$select", "$top", "$skip", "$filter", "$expand", "$orderby"];
+    options(&query, &known)?;
     let select = Select::parse(&query, &MESSAGE_FIELDS)?;
     let filter = Filter::parse(query.get("$filter"))?;
+    let oldest_first = match query.get("$orderby").map(String::as_str) {
+        None => false,
+        Some("receivedDateTime" | "receivedDateTime asc") => true,
+        Some(_) => return Err(bad("this $orderby is not known")),
+    };
+    // learn.microsoft.com/graph/api/user-list-messages: what `$orderby` names must come first in
+    // `$filter`.
+    if oldest_first && !filter.begins_with_received() {
+        let what = "The restriction or sort order is too complex for this operation.";
+        return Err(oops(400, "InefficientFilter", what));
+    }
     let expand = expanded(&query)?;
     let immutable = immutable(&headers);
     let items = shared.with(&user, |mailbox| {
         let folder = mailbox.folder(&folder)?;
-        Ok(mailbox
-            .messages_in(folder)
-            .filter(|m| filter.holds(m))
+        let found = mailbox.messages_in(folder).filter(|m| filter.holds(m));
+        let mut found: Vec<_> = found.collect();
+        if oldest_first {
+            // The texts are all of one form, so their order is the order of the times.
+            found.sort_by(|a, b| a.received.cmp(&b.received));
+        }
+        Ok(found
+            .into_iter()
             .map(|m| select.keep(m.json(immutable, expand.as_deref())))
             .collect::<Vec<_>>())
     })?;

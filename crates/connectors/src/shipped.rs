@@ -17,14 +17,14 @@ use tokio::time::{Instant, timeout};
 use crate::{
     BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError,
     gmail::GmailSource,
-    graph::{GraphMailbox, Tokens},
+    graph::{GraphMailbox, Tokens, visible},
     http::Http,
     imap,
     spec::unbracketed,
 };
 
 /// One request to Microsoft 365 or to a sign-in server with its whole answer. For a request to
-/// Gmail it is the time without a byte, see `gmail::WHOLE`.
+/// Gmail, and for a whole message of Microsoft 365, it is the time without a byte, see `gmail::WHOLE`.
 const REQUEST: Duration = Duration::from_secs(120);
 /// A test of a connection answers within this.
 const TEST: Duration = Duration::from_secs(60);
@@ -84,9 +84,6 @@ impl Connectors {
         at: &Endpoint,
         limits: imap::Limits,
     ) -> Result<Box<dyn MailSource>, MailError> {
-        if at.spec.provider() != ProviderId::Imap {
-            return Err(unfit(at));
-        }
         let pacer = self.pacer(at, Rates::imap(&self.limits));
         imap::open_with(at, &self.imap, pacer, limits).await
     }
@@ -97,6 +94,11 @@ impl Connectors {
             // It counts without a look at the messages.
             Side::From if at.spec.provider() == ProviderId::Gmail => {
                 return self.gmail(at).await?.probe().await;
+            }
+            Side::From if at.spec.provider() == ProviderId::Graph => {
+                let mailbox = self.graph(at)?;
+                let (folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
+                (visible(folders), all)
             }
             Side::From => {
                 let limits = imap::Limits {
@@ -178,7 +180,8 @@ impl ConnectorFactory for Connectors {
     async fn source(&self, at: &Endpoint) -> Result<Box<dyn MailSource>, MailError> {
         match at.spec.provider() {
             ProviderId::Gmail => Ok(Box::new(self.gmail(at).await?)),
-            _ => self.open(at, imap::Limits::default()).await,
+            ProviderId::Graph => Ok(Box::new(self.graph(at)?)),
+            ProviderId::Imap => self.open(at, imap::Limits::default()).await,
         }
     }
 

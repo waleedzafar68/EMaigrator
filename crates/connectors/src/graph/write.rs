@@ -78,7 +78,7 @@ struct Item {
 }
 
 /// With an empty id the next address would be the one of another call.
-fn filled<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+pub(super) fn filled<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
     let id = String::deserialize(from)?;
     if id.is_empty() {
         return Err(D::Error::custom("an empty id"));
@@ -87,8 +87,8 @@ fn filled<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
 }
 
 #[derive(Deserialize)]
-struct Property {
-    value: String,
+pub(super) struct Property {
+    pub value: String,
 }
 
 impl Item {
@@ -115,11 +115,11 @@ struct Session {
     upload_url: String,
 }
 
-fn messages_of(folder: &str) -> String {
+pub(super) fn messages_of(folder: &str) -> String {
     format!("/mailFolders/{}/messages", encode(folder))
 }
 
-fn message(id: &str) -> String {
+pub(super) fn message(id: &str) -> String {
     format!("/messages/{}", encode(id))
 }
 

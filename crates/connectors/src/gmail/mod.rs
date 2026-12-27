@@ -41,9 +41,9 @@ pub fn cost(call: Call) -> u32 {
     }
 }
 
-/// One request with its whole answer. Google sends a message in one piece, and 50 MB take long on
-/// a slow line.
-const WHOLE: Duration = Duration::from_mins(30);
+/// One request with its whole answer. A message comes in one piece, and 50 MB take long on a slow
+/// line.
+pub(crate) const WHOLE: Duration = Duration::from_mins(30);
 
 /// Signs in, counts units and names the errors. No `Debug`: it holds the key.
 struct Client {

@@ -97,7 +97,7 @@ impl Tree {
     }
 
     /// All but the root.
-    fn folders(&self) -> Vec<Folder> {
+    pub(super) fn folders(&self) -> Vec<Folder> {
         let below = self.nodes[1..].iter();
         below.map(|node| node.folder.clone()).collect()
     }
@@ -108,7 +108,8 @@ impl Tree {
             return known;
         }
         let at = self.nodes.len();
-        let name = item.display_name.unwrap_or_else(|| "(unnamed)".into());
+        let name = item.display_name.filter(|name| !name.is_empty());
+        let name = name.unwrap_or_else(|| "(unnamed)".into());
         // The database refuses U+0000. Before the index, so that the name shown finds its folder.
         let name = name.replace('\0', "\u{FFFD}");
         self.by_id.insert(item.id.clone(), at);
@@ -251,7 +252,7 @@ impl GraphMailbox {
         Ok(kept.insert(tree))
     }
 
-    async fn read_tree(&self, stop: Option<Instant>) -> Result<Tree, MailError> {
+    pub(super) async fn read_tree(&self, stop: Option<Instant>) -> Result<Tree, MailError> {
         match self.walk(stop).await {
             // A folder was deleted during the walk.
             Err(error) if is_lost(&error) => self.walk(stop).await,

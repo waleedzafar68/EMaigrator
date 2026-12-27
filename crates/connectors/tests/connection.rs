@@ -893,17 +893,10 @@ async fn a_side_the_provider_cannot_serve_is_refused() {
     let mut gmail = graph.clone();
     gmail.spec = ConnectionSpec::Gmail { account: None };
     gmail.credential.auth = AuthMethod::GmailServiceAccountDwd;
-    for (side, at, code) in [
-        (Side::From, &graph, "graph:config"),
-        (Side::To, &imap, "imap:config"),
-        (Side::To, &gmail, "gmail:config"),
-    ] {
-        let error = connectors.probe(side, at).await.unwrap_err();
+    for (at, code) in [(&imap, "imap:config"), (&gmail, "gmail:config")] {
+        let error = connectors.probe(Side::To, at).await.unwrap_err();
         check(&error, code, ErrorClass::Fatal);
-        let error = match side {
-            Side::From => connectors.source(at).await.map(drop),
-            Side::To => connectors.destination(at).await.map(drop),
-        };
+        let error = connectors.destination(at).await.map(drop);
         check(&error.unwrap_err(), code, ErrorClass::Fatal);
     }
     assert!(emaigrator_core::explain(&emaigrator_core::ErrorCode::new("gmail:config")).is_some());

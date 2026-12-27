@@ -1,0 +1,1257 @@
+//! A Microsoft 365 mailbox read through the shipped factory, against the fake Microsoft 365 and a
+//! small scripted server.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+mod log;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    ops::Range,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, StatusCode, Uri},
+};
+use emaigrator_connectors::{
+    BaseUrls, ConnectionSpec, ConnectorFactory as _, Connectors, Credential, Endpoint, ImapTls,
+};
+use emaigrator_core::{
+    Account, Attachments, AuthMethod, ErrorClass, ErrorCode, Flags, Folder, FolderPath, FolderRole,
+    GraphSettings, IdentityFields, IdentityKey, ImapSettings, ItemKind, LimitSettings, ListItem,
+    ListQuery, MailError, MailSource, MessageMeta, Probe, Side, SourceRef, Window, explain,
+};
+use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
+use futures_util::{StreamExt as _, future::join_all, stream};
+use log::Log;
+use serde_json::{Value, json};
+use time::macros::datetime;
+use tokio::{
+    net::TcpListener,
+    time::{Instant, sleep},
+};
+
+const USER: &str = "user@old.example.com";
+const INBOX: [&str; 1] = ["Inbox"];
+const RECEIVED: &str = "2026-05-01T09:30:00Z";
+/// The pages of a listing, and the ids that it compares them with.
+const LIST: &str = "GET /mailFolders/*/messages";
+const FILES: &str = "GET /messages/*/attachments";
+const VALUE: &str = "GET /messages/*/$value";
+const TRANSIENT: ErrorClass = ErrorClass::Transient { retry_after: None };
+
+/// For a test with a paused clock, which jumps over the time limits while a request is on the wire.
+/// It moves at most `ms` at a time.
+fn tick(ms: u64) {
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_millis(ms)).await;
+        }
+    });
+}
+
+/// No test waits for the budget of requests.
+fn connectors(urls: BaseUrls) -> Arc<Connectors> {
+    let limits = LimitSettings {
+        graph_requests_per_10_min: 100_000_000,
+        ..LimitSettings::default()
+    };
+    let (imap, graph) = (ImapSettings::default(), GraphSettings::default());
+    Connectors::new(imap, graph, limits, urls).unwrap()
+}
+
+fn endpoint() -> Endpoint {
+    Endpoint {
+        spec: ConnectionSpec::Graph {
+            tenant_id: FakeGraph::TENANT.into(),
+            client_id: FakeGraph::CLIENT.into(),
+            account: None,
+        },
+        credential: Credential {
+            auth: AuthMethod::GraphAppOAuth,
+            secret: FakeGraph::SECRET.into(),
+        },
+        mailbox: Account::parse(USER).unwrap(),
+    }
+}
+
+async fn start() -> FakeGraph {
+    let fake = FakeGraph::start().await;
+    fake.add_mailbox(USER);
+    fake
+}
+
+async fn open(urls: BaseUrls) -> Box<dyn MailSource> {
+    connectors(urls).source(&endpoint()).await.unwrap()
+}
+
+fn mail(id: &str) -> Vec<u8> {
+    message(Some(&format!("<{id}@example.com>")), "s", "text", &[])
+}
+
+fn add(fake: &FakeGraph, folder: &[&str], raw: &[u8]) -> String {
+    fake.add_message(USER, folder, raw, RECEIVED, 9)
+}
+
+/// `n` messages, one each second.
+fn fill(fake: &FakeGraph, folder: &[&str], n: usize) -> Vec<String> {
+    let one = |n: usize| {
+        let at = format!("2026-05-01T09:{:02}:{:02}Z", n / 60, n % 60);
+        fake.add_message(USER, folder, &mail(&format!("m{n}")), &at, 9)
+    };
+    (0..n).map(one).collect()
+}
+
+async fn folder(source: &dyn MailSource, path: &[&str]) -> Folder {
+    let folders = source.list_folders().await.unwrap();
+    let found = folders.into_iter().find(|f| f.path.segments() == path);
+    found.unwrap()
+}
+
+async fn list(
+    source: &dyn MailSource,
+    folder: &Folder,
+    query: ListQuery,
+) -> Vec<Result<ListItem, MailError>> {
+    source.list_messages(folder, query).collect().await
+}
+
+fn meta(item: Result<ListItem, MailError>) -> MessageMeta {
+    match item.unwrap() {
+        ListItem::Message(meta) => *meta,
+        ListItem::Unreadable { error, .. } => panic!("{error:?}"),
+    }
+}
+
+async fn metas(source: &dyn MailSource, folder: &Folder) -> Vec<MessageMeta> {
+    let items = list(source, folder, ListQuery::default()).await;
+    items.into_iter().map(meta).collect()
+}
+
+async fn refs(source: &dyn MailSource, folder: &Folder) -> Vec<String> {
+    let refs = source.list_refs(folder).map(|at| at.unwrap().0);
+    refs.collect().await
+}
+
+/// Message-ID and folder of each message of the mailbox.
+async fn whole(source: &dyn MailSource) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for folder in source.list_folders().await.unwrap() {
+        for meta in metas(source, &folder).await {
+            found.push((meta.message_id.unwrap(), folder.path.to_string()));
+        }
+    }
+    found
+}
+
+const WITH_FILES: ListQuery = ListQuery {
+    window: Window {
+        since: None,
+        before: None,
+    },
+    attachments: true,
+};
+
+fn at(id: &str) -> SourceRef {
+    SourceRef(id.to_owned())
+}
+
+#[track_caller]
+fn check(error: &MailError, code: &str, class: ErrorClass) {
+    assert_eq!((error.code.as_str(), error.class), (code, class));
+    assert!(explain(&error.code).is_some(), "{code} has no rule");
+}
+
+fn count(fake: &FakeGraph, part: &str) -> usize {
+    let requests = fake.requests();
+    requests.iter().filter(|line| line.contains(part)).count()
+}
+
+/// The right to read is enough.
+#[track_caller]
+fn only_reads(fake: &FakeGraph) {
+    let mut requests = fake.requests();
+    requests.retain(|line| !line.starts_with("GET ") && !line.ends_with("/oauth2/v2.0/token"));
+    assert_eq!(requests, [""; 0]);
+}
+
+#[tokio::test]
+async fn g13_nested_folders_are_listed_as_a_source() {
+    let fake = start().await;
+    add(&fake, &["Inbox", "Projects", "2026"], &mail("m1"));
+    let source = open(fake.urls()).await;
+    let folders = source.list_folders().await.unwrap();
+    let nested = FolderPath(["Inbox", "Projects", "2026"].map(str::to_owned).into());
+    let found = folders.iter().find(|folder| folder.path == nested).unwrap();
+    assert_eq!((found.selectable, found.count), (true, Some(1)));
+    let roles = folders
+        .iter()
+        .map(|f| f.role)
+        .filter(|role| *role != FolderRole::None);
+    assert_eq!(roles.count(), 6);
+    let expected = (
+        "m1@example.com".to_owned(),
+        "Inbox/Projects/2026".to_owned(),
+    );
+    assert_eq!(whole(&*source).await, [expected]);
+    only_reads(&fake);
+}
+
+/// The same person at an IMAP server, with the password `pw`.
+async fn open_imap(imap: &FakeImap) -> Box<dyn MailSource> {
+    let settings = ImapSettings {
+        allowed_private_hosts: vec!["localhost".into()],
+        allowed_ports: vec![imap.port()],
+        extra_ca_file: Some(imap.ca_file()),
+    };
+    let (graph, limits) = (GraphSettings::default(), LimitSettings::default());
+    let connectors = Connectors::new(settings, graph, limits, BaseUrls::default()).unwrap();
+    let at = Endpoint {
+        spec: ConnectionSpec::Imap {
+            host: "localhost".into(),
+            port: imap.port(),
+            tls: ImapTls::Implicit,
+            account: None,
+        },
+        credential: Credential {
+            auth: AuthMethod::ImapBasic,
+            secret: "pw".into(),
+        },
+        mailbox: Account::parse(USER).unwrap(),
+    };
+    connectors.source(&at).await.unwrap()
+}
+
+#[tokio::test]
+async fn g40_same_subject_and_second_give_two_keys() {
+    let (fake, imap) = (start().await, FakeImap::start('/').await);
+    imap.add_user(USER, "pw");
+    let mut expected = Vec::new();
+    for body in ["one", "two"] {
+        let raw = format!(
+            "From: Ann <ann@example.com>\r\nTo: bob@example.com\r\nSubject: Report\r\n\r\n{body}\r\n"
+        );
+        add(&fake, &INBOX, raw.as_bytes());
+        imap.append(
+            USER,
+            "INBOX",
+            "",
+            "01-May-2026 09:30:00 +0000",
+            raw.as_bytes(),
+        );
+        let key = IdentityKey::from_fields(&IdentityFields {
+            from: "\"Ann\" <ann@example.com>",
+            to: "bob@example.com",
+            subject: "Report",
+            date: Some(datetime!(2026-05-01 09:30 UTC)),
+            body,
+        });
+        assert!(key.as_str().starts_with("h2:"));
+        expected.push((key, None));
+    }
+    assert_ne!(expected[0], expected[1]);
+    let source = open(fake.urls()).await;
+    let found = metas(&*source, &folder(&*source, &INBOX).await).await;
+    let keys: Vec<_> = found
+        .into_iter()
+        .map(|m| (m.identity, m.message_id))
+        .collect();
+    assert_eq!(keys, expected);
+    let source = open_imap(&imap).await;
+    let inbox = source.list_folders().await.unwrap().remove(0);
+    let found = metas(&*source, &inbox).await;
+    let keys: Vec<_> = found
+        .into_iter()
+        .map(|m| (m.identity, m.message_id))
+        .collect();
+    assert_eq!(keys, expected);
+}
+
+/// Each server gives the header in a form of its own. A key of its own would be a second copy.
+#[tokio::test]
+async fn a_message_id_in_any_form_gives_the_key_of_the_imap_source() {
+    let (fake, imap) = (start().await, FakeImap::start('/').await);
+    imap.add_user(USER, "pw");
+    for id in [
+        "<a@x.example>",
+        "<A@X.example>",
+        "<a\r\n b@x.example>",
+        "<a\r\n\tb@x.example>",
+        "<a\tb@x.example>",
+        "\r\n <a@x.example>",
+        "a b",
+        "<a@x.example> (comment)",
+        "<>",
+        "<a\0b@x.example>",
+    ] {
+        let raw = format!("Message-ID: {id}\r\nSubject: s\r\n\r\ntext");
+        add(&fake, &INBOX, raw.as_bytes());
+        imap.append(
+            USER,
+            "INBOX",
+            "",
+            "01-May-2026 09:30:00 +0000",
+            raw.as_bytes(),
+        );
+    }
+    let mut keys = Vec::new();
+    for source in [open(fake.urls()).await, open_imap(&imap).await] {
+        let folders = source.list_folders().await.unwrap();
+        let inbox = folders.iter().find(|f| f.role == FolderRole::Inbox);
+        let found = metas(&*source, inbox.unwrap()).await;
+        let found = found.into_iter().map(|m| (m.identity, m.message_id));
+        keys.push(found.collect::<Vec<_>>());
+    }
+    assert_eq!(keys[0].len(), 10);
+    assert_eq!(keys[0], keys[1]);
+    // Only the one without an id is read whole.
+    assert_eq!(count(&fake, "/$value"), 1);
+}
+
+#[tokio::test]
+async fn graph_new_14_search_folder_mail_is_listed_once() {
+    let fake = start().await;
+    let id = add(&fake, &INBOX, &mail("m1"));
+    fake.add_search_folder(USER, "Unread", &[&id]);
+    let source = open(fake.urls()).await;
+    let folders = source.list_folders().await.unwrap();
+    assert!(folders.iter().all(|folder| folder.path.name() != "Unread"));
+    let expected = ("m1@example.com".to_owned(), "Inbox".to_owned());
+    assert_eq!(whole(&*source).await, [expected]);
+}
+
+#[tokio::test]
+async fn graph_new_15_listing_asks_for_no_body() {
+    let fake = start().await;
+    let raw = message(Some("<m1@example.com>"), "Hello", "twelve chars", &[]);
+    let id = fake.add_message(USER, &INBOX, &raw, RECEIVED, 5_242_880);
+    // The server reports no size.
+    fake.add_message(USER, &INBOX, &mail("m2"), RECEIVED, -1);
+    let source = open(fake.urls()).await;
+    let found = metas(&*source, &folder(&*source, &INBOX).await).await;
+    let expected = MessageMeta {
+        at: SourceRef(id),
+        identity: IdentityKey::from_message_id("m1@example.com").unwrap(),
+        message_id: Some("m1@example.com".into()),
+        received_at: Some(datetime!(2026-05-01 09:30 UTC)),
+        subject: Some("Hello".into()),
+        flags: Flags::default(),
+        labels: Vec::new(),
+        size: Some(5_242_880),
+        attachments: Attachments::Unknown,
+        kind: ItemKind::Mail,
+    };
+    assert!(found[0] == expected, "{:?}", found[0]);
+    assert_eq!((found.len(), found[1].size), (2, None));
+
+    let requests = fake.requests();
+    let mut lists: Vec<_> = requests
+        .iter()
+        .filter(|l| l.contains("/messages?"))
+        .collect();
+    assert_eq!(
+        lists.remove(0).split_once('?').unwrap().1,
+        "$select=id,internetMessageId,subject,receivedDateTime,sentDateTime,isRead,isDraft,flag,categories&$expand=singleValueExtendedProperties%28%24filter%3Did%20eq%20%27Integer%200x0E08%27%29&$orderby=receivedDateTime%20asc&$top=100"
+    );
+    for line in lists {
+        assert!(line.contains("$select=id&"), "{line}");
+    }
+    assert_eq!(count(&fake, "/$value"), 0);
+    only_reads(&fake);
+}
+
+#[tokio::test]
+async fn graph_source_window_is_exact() {
+    let fake = start().await;
+    let ids = [
+        "2026-01-09T23:59:59Z",
+        "2026-01-10T00:00:00Z",
+        "2026-01-11T23:59:59Z",
+        "2026-01-12T00:00:00Z",
+    ]
+    .map(|date| fake.add_message(USER, &INBOX, &mail(date), date, 9));
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let (since, before) = (
+        datetime!(2026-01-10 0:00 UTC),
+        datetime!(2026-01-12 0:00 UTC),
+    );
+    let half = Duration::from_millis(500);
+    for (since, before, expected) in [
+        (Some(since), Some(before), &ids[1..3]),
+        (Some(since), None, &ids[1..]),
+        (None, Some(before), &ids[..3]),
+        // The same moments at another place on earth.
+        (
+            Some(datetime!(2026-01-10 5:30 +5:30)),
+            Some(datetime!(2026-01-11 19:00 -5)),
+            &ids[1..3],
+        ),
+        // The server counts whole seconds.
+        (Some(since + half), Some(before + half), &ids[2..]),
+        (Some(since - half), Some(before - half), &ids[1..3]),
+    ] {
+        let query = ListQuery {
+            window: Window { since, before },
+            attachments: false,
+        };
+        let found = list(&*source, &inbox, query).await;
+        let found: Vec<_> = found.into_iter().map(|item| meta(item).at.0).collect();
+        assert_eq!(found, expected, "{since:?} {before:?}");
+    }
+    let filter = "&$filter=receivedDateTime%20ge%202026-01-10T00%3A00%3A00Z%20and%20receivedDateTime%20lt%202026-01-12T00%3A00%3A00Z";
+    assert!(count(&fake, filter) >= 2);
+}
+
+/// As a person changes it in Outlook.
+async fn patch(fake: &FakeGraph, id: &str, body: Value) {
+    let client = reqwest::Client::new();
+    let base = fake.urls().graph;
+    let form = format!(
+        "grant_type=client_credentials&scope=https%3A%2F%2Fgraph.microsoft.com%2F.default&client_id={}&client_secret=fake~client%2Bsecret%261%3D",
+        FakeGraph::CLIENT
+    );
+    let token = client
+        .post(format!("{base}/{}/oauth2/v2.0/token", FakeGraph::TENANT))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form);
+    let token = token.send().await.unwrap().bytes().await.unwrap();
+    let token: Value = serde_json::from_slice(&token).unwrap();
+    let answer = client
+        .patch(format!("{base}/v1.0/users/{USER}/messages/{id}"))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .header("prefer", "IdType=\"ImmutableId\"")
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    assert_eq!(answer.send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn graph_source_reads_flags_categories_and_bytes() {
+    let fake = start().await;
+    let raw = mail("m1");
+    let id = add(&fake, &INBOX, &raw);
+    let draft = add(&fake, &["Drafts"], &mail("d"));
+    patch(
+        &fake,
+        &id,
+        json!({ "isRead": true, "flag": { "flagStatus": "flagged" }, "categories": ["Red"] }),
+    )
+    .await;
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let flags = Flags {
+        seen: true,
+        flagged: true,
+        ..Flags::default()
+    };
+    let found = metas(&*source, &inbox).await.remove(0);
+    assert_eq!(
+        (found.flags, &found.labels[..]),
+        (flags, &["Red".to_owned()][..])
+    );
+
+    let opened = source.open(&inbox, &at(&id)).await.unwrap();
+    assert_eq!((opened.flags, opened.labels), (flags, found.labels));
+    assert_eq!(opened.raw.0, raw);
+    // The user moved it since: the id stays.
+    fake.move_message(USER, &id, &["Sent Items"]);
+    assert_eq!(source.open(&inbox, &at(&id)).await.unwrap().raw.0, raw);
+
+    let drafts = folder(&*source, &["Drafts"]).await;
+    let found = metas(&*source, &drafts).await.remove(0);
+    assert!(found.at.0 == draft && found.flags.draft);
+
+    let gone = source.open(&inbox, &at("AAMkNobody=")).await.unwrap_err();
+    check(&gone, "graph:404:ErrorItemNotFound", ErrorClass::Gone);
+    // It goes between the two requests.
+    let there = at(&id);
+    fake.before(VALUE, 0, move |fake| {
+        fake.remove(USER, &["Sent Items"], &id);
+    });
+    let gone = source.open(&inbox, &there).await.unwrap_err();
+    check(&gone, "graph:404:ErrorItemNotFound", ErrorClass::Gone);
+}
+
+/// One part more in a message of `message`.
+fn with_part(raw: Vec<u8>, head: &str, body: &str) -> Vec<u8> {
+    let text = String::from_utf8(raw).unwrap();
+    let (rest, boundary) = text.trim_end().rsplit_once("\r\n--").unwrap();
+    let boundary = boundary.strip_suffix("--").unwrap();
+    let rest = rest.replace("multipart/mixed", "multipart/related");
+    format!("{rest}\r\n--{boundary}\r\n{head}\r\n\r\n{body}\r\n--{boundary}--\r\n").into_bytes()
+}
+
+#[tokio::test]
+async fn graph_source_lists_inline_attachments() {
+    let fake = start().await;
+    let picture = with_part(
+        message(Some("<1@example.com>"), "s", "hello", &[]),
+        "Content-Type: image/png; name=\"logo.png\"\r\nContent-ID: <logo@example.com>\r\nContent-Disposition: inline",
+        "x",
+    );
+    let names: Vec<_> = (1..=12).map(|n| format!("{n}.bin")).collect();
+    let files: Vec<_> = names.iter().map(|name| (name.as_str(), 100)).collect();
+    add(&fake, &INBOX, &picture);
+    add(
+        &fake,
+        &INBOX,
+        &message(Some("<2@example.com>"), "s", "hello", &files),
+    );
+    add(&fake, &INBOX, &mail("3"));
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    for found in metas(&*source, &inbox).await {
+        assert_eq!(found.attachments, Attachments::Unknown);
+    }
+    assert_eq!(count(&fake, "/attachments"), 0);
+    let mut listed = Vec::new();
+    for item in list(&*source, &inbox, WITH_FILES).await {
+        let Attachments::Known(files) = meta(item).attachments else {
+            panic!("the files are not known");
+        };
+        let name = |file: emaigrator_core::AttachmentMeta| file.name.unwrap();
+        listed.push(files.into_iter().map(name).collect::<Vec<_>>());
+    }
+    assert_eq!(listed, [vec!["logo.png".to_owned()], names, vec![]]);
+}
+
+#[test]
+fn the_text_of_a_403_names_both_permissions() {
+    let rule = explain(&ErrorCode::new("graph:403:ErrorAccessDenied")).unwrap();
+    let text = rule.suggestion;
+    assert!(
+        text.contains("Application Mail.Read for a source mailbox"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Application Mail.ReadWrite for a destination mailbox"),
+        "{text}"
+    );
+    assert!(!text.contains("Mail-Advanced"), "{text}");
+}
+
+#[tokio::test]
+async fn a_throttle_in_a_long_listing_repeats_only_its_own_page() {
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 1_000);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    fake.before(LIST, 6, |fake| {
+        // More often than a fault may come: a throttle passes for certain.
+        fake.fault(LIST, 6, Fault::StatusWithRetryAfter(429, "0".into()));
+    });
+    let found = metas(&*source, &inbox).await;
+    let found: Vec<_> = found.into_iter().map(|m| m.at.0).collect();
+    assert_eq!(found, ids);
+    // Each of the ten once, and the one that was throttled six times more.
+    assert_eq!(count(&fake, "&$orderby="), 16);
+}
+
+/// The pages of Microsoft 365 are counted from the start, so mail that leaves the folder moves the
+/// rest to a page that has been read. What is there from before to after is listed once.
+#[tokio::test]
+async fn a_change_at_any_moment_loses_no_message_and_doubles_none() {
+    let run = |event: usize, moment: usize| async move {
+        let fake = start().await;
+        let mut ids = fill(&fake, &INBOX, 250);
+        let other = fake.add_message(USER, &["Other"], &mail("old"), "2026-01-01T00:00:00Z", 9);
+        let act = {
+            let ids = ids.clone();
+            move |fake: &FakeGraph| match event {
+                0 => fake.remove(USER, &INBOX, &ids[0]),
+                1 => ids[..3]
+                    .iter()
+                    .for_each(|id| fake.move_message(USER, id, &["Other"])),
+                2 => fake.remove(USER, &INBOX, &ids[249]),
+                // It stands before all the others.
+                3 => fake.move_message(USER, &other, &INBOX),
+                _ => drop(add(fake, &INBOX, &mail("new"))),
+            }
+        };
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        fake.before(LIST, moment, act);
+        let requests = fake.requests().len();
+        let listed = metas(&*source, &inbox).await;
+        let listed: Vec<_> = listed.into_iter().map(|m| m.at.0).collect();
+        let after_list = fake.requests().len();
+        let refs = refs(&*source, &inbox).await;
+        let after_refs = fake.requests().len();
+        // These may go.
+        match event {
+            0 => drop(ids.drain(..1)),
+            1 => drop(ids.drain(..3)),
+            2 => ids.truncate(249),
+            _ => {}
+        }
+        for (found, name) in [(listed, "list"), (refs, "refs")] {
+            for id in &ids {
+                let times = found.iter().filter(|at| *at == id).count();
+                let place = ids.iter().position(|other| other == id);
+                assert_eq!(times, 1, "{name}, event {event} at {moment}: {place:?}");
+            }
+            let once: BTreeSet<_> = found.iter().collect();
+            assert_eq!(once.len(), found.len(), "{name}, event {event} at {moment}");
+        }
+        (after_list - requests, after_refs - after_list)
+    };
+    let (list, refs) = run(4, 1_000).await;
+    assert!(list > 3, "{list}");
+    let moments = list + refs + 2;
+    let all = (0..5).flat_map(|event| (0..moments).map(move |moment| run(event, moment)));
+    join_all(all).await;
+}
+
+/// The check at the end asks for 1,000 ids at a time. One that it does not see is mail that nobody
+/// hears of.
+#[tokio::test]
+async fn a_deletion_between_two_pages_of_ids_hides_none() {
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 1_001);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let first = ids[0].clone();
+    fake.before(LIST, 1, move |fake| fake.remove(USER, &INBOX, &first));
+    let found: BTreeSet<_> = refs(&*source, &inbox).await.into_iter().collect();
+    assert!(ids[1..].iter().all(|id| found.contains(id)));
+}
+
+/// One fault at each request of a listing in turn: the result is the same as without.
+#[tokio::test(start_paused = true)]
+async fn a_fault_at_any_request_changes_nothing_in_the_listing() {
+    tick(10);
+    let run = |fault: Option<Fault>, moment: usize| async move {
+        let fake = start().await;
+        fill(&fake, &INBOX, 101);
+        // Without an id it is read whole.
+        add(&fake, &INBOX, &message(None, "s", "no id", &[("a.pdf", 5)]));
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        let before = fake.requests().len();
+        if let Some(fault) = fault {
+            fake.before("*", moment, move |fake| fake.fault("*", 1, fault));
+        }
+        let found = list(&*source, &inbox, WITH_FILES).await;
+        let found: Vec<_> = found.into_iter().map(meta).collect();
+        let shown = |m: MessageMeta| (m.identity, m.received_at, m.size, m.attachments);
+        let found: Vec<_> = found.into_iter().map(shown).collect();
+        (
+            found,
+            refs(&*source, &inbox).await.len(),
+            fake.requests().len() - before,
+        )
+    };
+    let (expected, refs, requests) = run(None, 0).await;
+    assert_eq!((expected.len(), refs), (102, 102));
+    let faults = [
+        Fault::StatusWithRetryAfter(429, "0".into()),
+        Fault::StatusWithRetryAfter(503, "0".into()),
+        Fault::Status(500),
+        Fault::Status(504),
+        Fault::Status(401),
+        Fault::DropConnection,
+    ];
+    // All pages, the message that is read whole, and some of the others.
+    let moments = (0..requests)
+        .filter(|n| *n < 4 || *n > 98)
+        .collect::<Vec<_>>();
+    for fault in faults {
+        let runs = moments.iter().map(|&moment| {
+            let fault = fault.clone();
+            async move {
+                (
+                    run(Some(fault.clone()), moment).await,
+                    format!("{fault:?} at {moment}"),
+                )
+            }
+        });
+        for ((found, many, _), what) in join_all(runs).await {
+            assert!(found == expected && many == 102, "{what}: {found:?}");
+        }
+    }
+}
+
+/// `r` for a message that was read, `u` for one that cannot be.
+async fn pattern(
+    source: &dyn MailSource,
+    folder: &Folder,
+    query: ListQuery,
+) -> BTreeMap<String, char> {
+    let items = list(source, folder, query).await;
+    let shown = items.into_iter().map(|item| match item.unwrap() {
+        ListItem::Message(meta) => (meta.at.0, 'r'),
+        ListItem::Unreadable { at, error } => {
+            assert!(explain(&error.code).is_some(), "{error:?}");
+            (at.0, 'u')
+        }
+    });
+    let (many, shown) = shown.fold((0, BTreeMap::new()), |(n, mut all), (id, sign)| {
+        all.insert(id, sign);
+        (n + 1, all)
+    });
+    assert_eq!(many, shown.len(), "a message came twice");
+    shown
+}
+
+fn signs(ids: &[String], shown: &BTreeMap<String, char>) -> String {
+    assert_eq!(ids.len(), shown.len());
+    ids.iter().map(|id| shown[id]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_bad_message_does_not_hold_back_the_others() {
+    tick(10);
+    for status in [500, 400] {
+        // In this place and in every other one, also the last.
+        for bad in 0..3 {
+            let fake = start().await;
+            let ids = fill(&fake, &INBOX, 3);
+            fake.fault(
+                &format!("GET /messages/{}/attachments", ids[bad]),
+                1_000,
+                Fault::Status(status),
+            );
+            let source = open(fake.urls()).await;
+            let inbox = folder(&*source, &INBOX).await;
+            let shown = pattern(&*source, &inbox, WITH_FILES).await;
+            let expected: String = (0..3).map(|n| if n == bad { 'u' } else { 'r' }).collect();
+            assert_eq!(signs(&ids, &shown), expected, "{status}");
+            // Nothing is asked of it when nobody wants its files.
+            assert_eq!(metas(&*source, &inbox).await.len(), 3);
+        }
+    }
+}
+
+/// All of them fail, and the mailbox still answers: they are to blame, and the listing goes on.
+#[tokio::test(start_paused = true)]
+async fn many_bad_messages_do_not_end_the_listing() {
+    tick(10);
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 9);
+    for id in &ids[1..8] {
+        fake.fault(
+            &format!("GET /messages/{id}/attachments"),
+            1_000,
+            Fault::Status(500),
+        );
+    }
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let shown = pattern(&*source, &inbox, WITH_FILES).await;
+    assert_eq!(signs(&ids, &shown), "ruuuuuuur");
+}
+
+/// A break that is longer than the waits of one message blames none of the good ones. The listing
+/// ends with an error, or it gives them all.
+#[tokio::test(start_paused = true)]
+async fn a_break_of_minutes_makes_no_good_message_unreadable() {
+    tick(50);
+    // Everything is away, or only what belongs to one message.
+    let run = |away: &'static str, minutes: u64, good_before: usize| async move {
+        let fake = start().await;
+        let ids = fill(&fake, &INBOX, 7);
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        let mut items = source.list_messages(&inbox, WITH_FILES);
+        for _ in 0..good_before {
+            meta(items.next().await.unwrap());
+        }
+        fake.fault(away, 1_000_000, Fault::Status(500));
+        let healed = fake.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_mins(minutes)).await;
+            healed.heal();
+        });
+        let rest: Vec<_> = items.collect().await;
+        let what = format!("{away}: {minutes} minutes after {good_before}");
+        let mut read = good_before;
+        for item in rest {
+            match item {
+                Ok(ListItem::Message(_)) => read += 1,
+                Ok(ListItem::Unreadable { .. }) => panic!("{what}: a good message is blamed"),
+                Err(error) => {
+                    let class = error.class;
+                    let ends = matches!(
+                        class,
+                        ErrorClass::Transient { .. } | ErrorClass::Unavailable
+                    );
+                    assert!(ends, "{what}: {error:?}");
+                    read = ids.len();
+                }
+            }
+        }
+        assert_eq!(read, ids.len(), "{what}");
+    };
+    let mut cases = Vec::new();
+    for away in ["*", FILES] {
+        for minutes in [1, 2, 3, 5, 8, 13, 20, 40] {
+            cases.extend([0, 1, 3].map(|good| run(away, minutes, good)));
+        }
+    }
+    join_all(cases).await;
+}
+
+/// A right that is missing is the fault of no message. One that was left out for it would be lost.
+#[tokio::test]
+async fn a_refusal_at_one_message_ends_the_listing() {
+    let fake = start().await;
+    fill(&fake, &INBOX, 3);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    fake.before(FILES, 1, |fake| fake.fault(FILES, 1, Fault::Status(403)));
+    let mut items = list(&*source, &inbox, WITH_FILES).await;
+    let error = items.pop().unwrap().unwrap_err();
+    check(&error, "graph:403:ErrorAccessDenied", ErrorClass::Fatal);
+    assert_eq!(items.len(), 1);
+}
+
+/// The list and the folder answer, but nothing about any message. The listing ends after five of
+/// them, and does not wait minutes for each one of a large folder.
+#[tokio::test(start_paused = true)]
+async fn a_listing_ends_when_no_message_is_given_any_more() {
+    tick(50);
+    for good_before in [0, 2] {
+        let fake = start().await;
+        fill(&fake, &INBOX, 50);
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        let mut items = source.list_messages(&inbox, WITH_FILES);
+        for _ in 0..good_before {
+            meta(items.next().await.unwrap());
+        }
+        fake.fault(FILES, 1_000_000, Fault::Status(500));
+        let start = Instant::now();
+        let mut rest: Vec<_> = items.collect().await;
+        let error = rest.pop().unwrap().unwrap_err();
+        let code = "graph:500:InternalServerError";
+        check(&error, code, ErrorClass::Unavailable);
+        assert!(rest.is_empty(), "{good_before}: {}", rest.len());
+        // 155 seconds for each.
+        let minutes = start.elapsed().as_secs() / 60;
+        assert!((12..15).contains(&minutes), "{good_before}: {minutes}");
+    }
+}
+
+/// Folders of four messages: the fifth failure never comes, and the end of a folder is no reason to
+/// blame them while another folder shows that no message is given.
+#[tokio::test(start_paused = true)]
+async fn small_folders_blame_no_message_during_a_break() {
+    tick(50);
+    let fake = start().await;
+    fill(&fake, &INBOX, 1);
+    fill(&fake, &["Small"], 4);
+    let source = open(fake.urls()).await;
+    let (inbox, small) = (
+        folder(&*source, &INBOX).await,
+        folder(&*source, &["Small"]).await,
+    );
+    let read = list(&*source, &inbox, WITH_FILES).await;
+    assert_eq!(read.into_iter().map(meta).count(), 1);
+    fake.fault(FILES, 1_000_000, Fault::Status(500));
+    let mut items = list(&*source, &small, WITH_FILES).await;
+    let error = items.pop().unwrap().unwrap_err();
+    let code = "graph:500:InternalServerError";
+    check(&error, code, ErrorClass::Unavailable);
+    assert_eq!(items.len(), 0);
+}
+
+/// Only a message without an id needs a request here. The others come with the page, so they say
+/// nothing about the server that gives no message now.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_the_page_gives_is_no_answer() {
+    tick(50);
+    let fake = start().await;
+    let no_id = |n: usize| message(None, &format!("s{n}"), "text", &[]);
+    for n in 0..2 {
+        add(&fake, &INBOX, &no_id(n));
+        add(&fake, &INBOX, &mail(&format!("m{n}")));
+    }
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    fake.before(VALUE, 1, |fake| {
+        fake.fault(VALUE, 1_000_000, Fault::Status(500));
+    });
+    let mut items = list(&*source, &inbox, ListQuery::default()).await;
+    let error = items.pop().unwrap().unwrap_err();
+    let code = "graph:500:InternalServerError";
+    check(&error, code, ErrorClass::Unavailable);
+    assert_eq!(items.into_iter().map(meta).count(), 3);
+}
+
+/// The check after the run lists a folder once more. The message that it read well the first time can
+/// be one of those that fail now, and then another one is asked.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_fails_is_not_asked_whether_anybody_is_there() {
+    tick(50);
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 6);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let mut items = source.list_messages(&inbox, WITH_FILES);
+    for _ in 0..5 {
+        meta(items.next().await.unwrap());
+    }
+    drop(items);
+    for id in &ids[..5] {
+        let files = format!("GET /messages/{id}/attachments");
+        fake.fault(&files, 1_000, Fault::Status(500));
+    }
+    let shown = pattern(&*source, &inbox, WITH_FILES).await;
+    assert_eq!(signs(&ids, &shown), "uuuuur");
+}
+
+/// The runner waits then, and no folder needs a wait of its own.
+#[tokio::test(start_paused = true)]
+async fn a_listing_ends_at_once_when_nobody_is_there() {
+    tick(10);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let urls = BaseUrls {
+        graph: base,
+        ..scripted(|_| (200, "{}")).await
+    };
+    let (source, start) = (open(urls).await, Instant::now());
+    let folder = stored("F");
+    let mut items = list(&*source, &folder, ListQuery::default()).await;
+    let error = items.pop().unwrap().unwrap_err();
+    check(&error, "graph:connect-failed", ErrorClass::Unavailable);
+    assert!(items.is_empty() && start.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_ends_with_its_error() {
+    tick(10);
+    for (fault, code, class) in [
+        (403, "graph:403:ErrorAccessDenied", ErrorClass::Fatal),
+        (400, "graph:400:ErrorInvalidRequest", ErrorClass::Rejected),
+        // The folder is gone, and with it what it held.
+        (404, "graph:404:ErrorItemNotFound", ErrorClass::Gone),
+        (500, "graph:500:InternalServerError", TRANSIENT),
+    ] {
+        let fake = start().await;
+        fill(&fake, &INBOX, 101);
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        for page in 0..3 {
+            fake.before(LIST, page, move |fake| {
+                fake.fault(LIST, 4, Fault::Status(fault));
+            });
+            let start = Instant::now();
+            let mut items = list(&*source, &inbox, ListQuery::default()).await;
+            let error = items.pop().unwrap().unwrap_err();
+            check(&error, code, class);
+            assert_eq!(items.len(), [0, 100, 101][page], "{code}");
+            // 5 s, 30 s and 2 min, as the contract says.
+            let waited = start.elapsed().as_secs();
+            assert_eq!(waited / 10, if fault == 500 { 15 } else { 0 }, "{code}");
+            fake.heal();
+        }
+    }
+}
+
+#[tokio::test]
+async fn hidden_folders_are_left_out() {
+    let fake = start().await;
+    add(&fake, &INBOX, &mail("m1"));
+    add(&fake, &["Clutter"], &mail("m2"));
+    fake.hide(USER, &["Clutter"]);
+    let (log, _guard) = Log::start();
+    let source = open(fake.urls()).await;
+    let expected = ("m1@example.com".to_owned(), "Inbox".to_owned());
+    assert_eq!(whole(&*source).await, [expected]);
+    // Its mail stays behind, and the log says so without a name.
+    let text = log.text();
+    let line = text.lines().find(|line| line.contains("hidden folders"));
+    let line = line.unwrap();
+    assert!(
+        line.contains("messages=1") && !line.contains("Clutter"),
+        "{line}"
+    );
+
+    let probe = connectors(fake.urls()).probe(Side::From, &endpoint()).await;
+    let expected = Probe {
+        folders: 6,
+        messages: Some(1),
+    };
+    assert_eq!(probe, Ok(expected));
+    only_reads(&fake);
+}
+
+/// The database has one row for each path, so the mail of the second folder would vanish. And its
+/// index takes about 2,700 bytes.
+#[tokio::test]
+async fn every_folder_has_a_path_of_its_own_that_fits() {
+    let fake = start().await;
+    let long = "\u{e9}".repeat(255);
+    let mut deep = vec![long.as_str(); 8];
+    for last in ["a", "b"] {
+        deep[7] = last;
+        add(&fake, &deep, &mail(last));
+    }
+    fake.rename(USER, "outbox", "Inbox");
+    let source = open(fake.urls()).await;
+    let folders = source.list_folders().await.unwrap();
+    let paths: Vec<_> = folders
+        .iter()
+        .map(|f| (f.path.to_string(), f.role))
+        .collect();
+    assert!(
+        paths.contains(&("Inbox".into(), FolderRole::Inbox)),
+        "{paths:?}"
+    );
+    let own: BTreeSet<_> = folders.iter().map(|f| f.path.segments()).collect();
+    assert_eq!((own.len(), folders.len()), (15, 15));
+    let weight = |path: &&[String]| path.iter().map(|name| name.len() + 8).sum::<usize>();
+    assert!(own.iter().map(weight).max().unwrap() <= 2_000);
+    assert_eq!(whole(&*source).await.len(), 2);
+    assert!(
+        paths.contains(&("Inbox (2)".into(), FolderRole::Outbox)),
+        "{paths:?}"
+    );
+}
+
+/// The check at the end asks for the folders once more: it must see one that is new.
+#[tokio::test]
+async fn every_list_of_folders_is_a_new_one() {
+    let fake = start().await;
+    let source = open(fake.urls()).await;
+    let before = source.list_folders().await.unwrap().len();
+    add(&fake, &["New"], &mail("m1"));
+    let folders = source.list_folders().await.unwrap();
+    assert_eq!(folders.len(), before + 1);
+    let new = folders.iter().find(|f| f.path.name() == "New").unwrap();
+    assert_eq!(new.count, Some(1));
+}
+
+/// Answers what `answer` says to a line `GET /path?query`. It gives a token by itself.
+async fn scripted<B>(answer: impl Fn(&str) -> (u16, B) + Send + Sync + 'static) -> BaseUrls
+where
+    B: Into<Body> + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    scripted_at(listener, answer)
+}
+
+fn scripted_at<B>(
+    listener: TcpListener,
+    answer: impl Fn(&str) -> (u16, B) + Send + Sync + 'static,
+) -> BaseUrls
+where
+    B: Into<Body> + 'static,
+{
+    let answer = Arc::new(answer);
+    let app = Router::new().fallback(async move |method: Method, uri: Uri| {
+        if uri.path().ends_with("/token") {
+            let token = r#"{"access_token":"t","expires_in":3599}"#;
+            return (StatusCode::OK, Body::from(token));
+        }
+        let (status, body) = answer(&format!("{method} {uri}"));
+        (StatusCode::from_u16(status).unwrap(), body.into())
+    });
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    BaseUrls {
+        graph: base.clone(),
+        graph_login: base,
+        ..BaseUrls::default()
+    }
+}
+
+/// A folder as the ledger keeps it.
+fn stored(native: &str) -> Folder {
+    Folder {
+        path: FolderPath(vec!["Work".into()]),
+        native: native.into(),
+        role: FolderRole::None,
+        selectable: true,
+        hidden: false,
+        count: None,
+    }
+}
+
+const MIME: &str = "From: a@b.example\r\nSubject: s\r\n\r\ntext";
+
+#[tokio::test]
+async fn a_message_with_missing_fields_is_listed() {
+    // Microsoft 365 writes MIME anew each time, and can put an id into it that it made up.
+    let urls = scripted(|line| {
+        if line.contains("/$value") {
+            return (200, format!("Message-ID: <{line:p}@invented.example>\r\n{MIME}"));
+        }
+        let nothing = json!({ "id": "A", "internetMessageId": null, "subject": null, "receivedDateTime": null, "flag": null, "categories": null });
+        let sent = json!({ "id": "B", "internetMessageId": "<b@x.example>", "sentDateTime": "2026-05-01T09:30:00Z", "singleValueExtendedProperties": [{ "id": "Integer 0xe08", "value": "no number" }] });
+        (200, json!({ "value": [nothing, sent] }).to_string())
+    })
+    .await;
+    let source = open(urls).await;
+    let found = metas(&*source, &stored("F")).await;
+    let key = IdentityKey::from_fields(&IdentityFields {
+        from: "a@b.example",
+        to: "",
+        subject: "s",
+        date: None,
+        body: "text",
+    });
+    assert_eq!((&found[0].identity, &found[0].message_id), (&key, &None));
+    assert_eq!((found[0].received_at, found[0].size), (None, None));
+    assert_eq!(
+        (found[0].flags, found[0].labels.len()),
+        (Flags::default(), 0)
+    );
+    let sent = Some(datetime!(2026-05-01 09:30 UTC));
+    assert_eq!((found[1].received_at, found[1].size), (sent, None));
+}
+
+/// An answer that does not fit the question is a lost one, and never an empty folder or message.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_does_not_fit_is_not_believed() {
+    tick(50);
+    let (lost, refused) = ("graph:connection-lost", "graph:host-refused");
+    let cases = [
+        (200, "", lost, TRANSIENT),
+        (200, "<html>", lost, TRANSIENT),
+        (200, "{}", lost, TRANSIENT),
+        (200, r#"{"value":[{"id":""}]}"#, lost, TRANSIENT),
+        (200, r#"{"value":[{"subject":"s"}]}"#, lost, TRANSIENT),
+        // A proxy says so, and not Microsoft 365.
+        (404, "not found", lost, TRANSIENT),
+        (302, "", refused, ErrorClass::Fatal),
+        (
+            200,
+            r#"{"value":[],"@odata.nextLink":"https://example.org/v1.0/x"}"#,
+            refused,
+            ErrorClass::Fatal,
+        ),
+    ];
+    let run = |(status, body, code, class)| async move {
+        let source = open(scripted(move |_| (status, body)).await).await;
+        let folder = stored("F");
+        let mut items = list(&*source, &folder, ListQuery::default()).await;
+        check(&items.pop().unwrap().unwrap_err(), code, class);
+        assert_eq!(items.len(), 0, "{body}");
+        let refs: Vec<_> = source.list_refs(&folder).collect().await;
+        check(refs.last().unwrap().as_ref().unwrap_err(), code, class);
+    };
+    join_all(cases.map(run)).await;
+    // An empty message would be copied as one.
+    let source =
+        open(scripted(|line| (200, if line.contains("$value") { "" } else { "{}" })).await);
+    let error = source.await.open(&stored("F"), &at("A")).await.unwrap_err();
+    check(&error, lost, TRANSIENT);
+}
+
+#[tokio::test]
+async fn a_page_that_points_to_itself_ends_the_listing_with_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!("http://{}/again", listener.local_addr().unwrap());
+    let urls = scripted_at(listener, move |_| {
+        let one = json!({ "id": "A", "internetMessageId": "a" });
+        let page = json!({ "value": [one], "@odata.nextLink": link });
+        (200, page.to_string())
+    });
+    let source = open(urls).await;
+    let folder = stored("F");
+    let mut items = list(&*source, &folder, ListQuery::default()).await;
+    let error = items.pop().unwrap().unwrap_err();
+    check(&error, "graph:connection-lost", TRANSIENT);
+    assert_eq!(items.len(), 1);
+    let refs: Vec<_> = source.list_refs(&folder).collect().await;
+    assert!(refs.len() == 1 && refs[0].is_err());
+}
+
+/// 150 MB on a slow line take longer than two minutes. Two minutes without a byte are the end, and
+/// half an hour in all.
+#[tokio::test(start_paused = true)]
+async fn a_large_message_may_come_slowly_but_steadily() {
+    tick(50);
+    let run = |(pieces, ends, is_read, took): (u64, bool, bool, Range<u64>)| async move {
+        let urls = scripted(move |line| {
+            if !line.contains("/$value") {
+                return (200, Body::from("{}"));
+            }
+            let pieces = stream::iter(0..pieces).then(|_| async {
+                sleep(Duration::from_mins(1)).await;
+                Ok::<_, Infallible>("a: b\r\n")
+            });
+            let rest = stream::once(async move {
+                if !ends {
+                    std::future::pending::<()>().await;
+                }
+                Ok("\r\ntext")
+            });
+            (200, Body::from_stream(pieces.chain(rest)))
+        });
+        let (source, start) = (open(urls.await).await, Instant::now());
+        let opened = source.open(&stored("F"), &at("A")).await;
+        let minutes = start.elapsed().as_secs() / 60;
+        assert!(took.contains(&minutes), "{pieces}: {minutes}");
+        match opened {
+            Ok(opened) => assert!(is_read && opened.raw.0.ends_with(b"\r\ntext")),
+            Err(error) => {
+                assert!(!is_read, "{pieces}: {error:?}");
+                check(&error, "graph:timeout", TRANSIENT);
+            }
+        }
+    };
+    let cases = [
+        (20, true, true, 20..21),
+        (2, false, false, 4..5),
+        (100, true, false, 30..31),
+    ];
+    join_all(cases.map(run)).await;
+}
+
+/// One line for each long wait, or an operator cannot tell a throttle from a program that hangs.
+#[tokio::test(start_paused = true)]
+async fn a_long_throttle_stands_in_the_log_once() {
+    tick(10);
+    for (after, times) in [("300", 1), ("20", 9)] {
+        let fake = start().await;
+        fill(&fake, &INBOX, 2);
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        fake.fault(LIST, times, Fault::StatusWithRetryAfter(429, after.into()));
+        let (log, _guard) = Log::start();
+        assert_eq!(metas(&*source, &inbox).await.len(), 2);
+        let text = log.text();
+        let warned = text.lines().filter(|line| line.contains(" WARN ")).count();
+        assert_eq!(warned, 1, "{after}: {text}");
+    }
+}
+
+/// No address, name or token, whatever happens.
+#[tokio::test]
+async fn nothing_secret_reaches_the_log() {
+    let fake = start().await;
+    let raw = message(None, "Salary", "private", &[("contract.pdf", 5)]);
+    let id = add(&fake, &["Doctor"], &raw);
+    add(&fake, &["Doctor"], &mail("m1"));
+    fake.fault(FILES, 1, Fault::Status(400));
+    fake.hide(USER, &["Outbox"]);
+    let (log, _guard) = Log::start();
+    let source = open(fake.urls()).await;
+    let doctor = folder(&*source, &["Doctor"]).await;
+    let items = list(&*source, &doctor, WITH_FILES).await;
+    assert_eq!(items.len(), 2);
+    source.open(&doctor, &at("AAMkNobody=")).await.unwrap_err();
+    let text = log.text();
+    assert!(text.contains("graph:404:ErrorItemNotFound"), "{text}");
+    for secret in [
+        "Salary",
+        "private",
+        "contract",
+        "Doctor",
+        "example.com",
+        "Bearer",
+        "hunter2",
+        &id,
+    ] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+    }
+}
