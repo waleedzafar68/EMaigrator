@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { getMigration, putConnection, reconcile, rerun } from "../api/migrations";
@@ -20,28 +20,44 @@ const missing = ({ connections }: Migration) => SIDES.filter((side) => connectio
 export const needsNewJob = (job: Migration) =>
   (job.isBatch || job.mailboxCount > 1) && job.connections.from?.auth === "ImapBasic" && !job.connections.from.hasSecret;
 
+export const NewJobInstead = () => (
+  <p className="text-sm">
+    This migration needs one password for each mailbox, and they were deleted when the run ended. Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.{" "}
+    <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link>
+  </p>
+);
+
+const isUntested = (refused: unknown) => refused instanceof ApiError && refused.code === "CONNECTION_NOT_TESTED";
+
+export interface RunAgainProps {
+  job: Migration;
+  action: "rerun" | "reconcile";
+  label: string;
+  /** The button that a person needs now. */
+  isMain: boolean;
+  /** The id of the sentence that says what the button does. */
+  describedBy: string;
+  /** The job as the server answered it here, newer than what the page has read. */
+  onAnswer: (job: Migration) => void;
+  /** The job is not as the page shows it. */
+  onRefused: () => void;
+}
+
 /** One button that starts a new run of a job that has ended. It asks for the secrets that were deleted. */
-export function RunAgain({ migration, action, label }: { migration: Migration; action: "rerun" | "reconcile"; label: string }) {
+export function RunAgain({ job, action, label, isMain, describedBy, onAnswer, onRefused }: RunAgainProps) {
   const navigate = useNavigate();
   const { run, busy, error } = useAction();
-  /** From an answer to this button, so it is newer than what the page has read. */
-  const [answered, setAnswered] = useState<Migration | null>(null);
   const [isAsking, setIsAsking] = useState(false);
   const [filled, setFilled] = useState<Record<string, boolean>>({});
+  const isStarting = useRef(false);
+  const button = useId();
   const why = useId();
-  const job = answered ?? migration;
   const { id } = job;
 
-  if (needsNewJob(job)) {
-    return (
-      <p className="text-sm">
-        This migration needs one password for each mailbox, and they were deleted when the run ended. Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice. Mail that you deleted for good in the new mailbox is copied again.{" "}
-        <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link>
-      </p>
-    );
-  }
-
-  const start = () => (action === "rerun" ? rerun : reconcile)(id);
+  const start = () => (action === "rerun" ? rerun : reconcile)(id).catch((refused: unknown) => {
+    onRefused();
+    throw refused;
+  });
   const opens = () => navigate(`/migrations/${id}/run`);
 
   /** `false`: nothing has started, because a secret was deleted since the page was read. */
@@ -50,10 +66,10 @@ export function RunAgain({ migration, action, label }: { migration: Migration; a
       await start();
       return true;
     } catch (refused) {
-      if (!(refused instanceof ApiError) || refused.code !== "CONNECTION_NOT_TESTED") throw refused;
+      if (!isUntested(refused)) throw refused;
       const now = await getMigration(id);
       if (!missing(now).length) throw refused;
-      setAnswered(now);
+      onAnswer(now);
       return false;
     }
   }
@@ -70,9 +86,17 @@ export function RunAgain({ migration, action, label }: { migration: Migration; a
         const { secret, ...others } = refused.fields; // the field has the name of its side here
         throw new ApiError(refused.status, refused.message, { ...refused, fields: { ...others, [side]: secret } });
       }
-      setAnswered(now);
+      onAnswer(now);
     }
-    await start();
+    try {
+      await start();
+    } catch (refused) {
+      if (isUntested(refused)) {
+        onAnswer(await getMigration(id)); // with a field for each secret that is gone again
+        setFilled({});
+      }
+      throw refused;
+    }
   }
 
   const open = missing(job);
@@ -82,15 +106,20 @@ export function RunAgain({ migration, action, label }: { migration: Migration; a
     <div className="space-y-3">
       <Button
         type="button"
-        variant={action === "rerun" && job.status !== "Completed" ? "default" : "outline"}
+        id={button}
+        aria-describedby={describedBy}
+        variant={isMain ? "default" : "outline"}
         aria-disabled={busy}
         aria-expanded={open.length || isAsking ? isAsking : undefined}
         // A held Enter clicks again and again.
         onKeyDown={(event) => { if (event.repeat && event.key === "Enter") event.preventDefault(); }}
         onClick={(event) => {
-          if (event.detail > 1) return; // the rest of a double click
-          if (open.length || isAsking) setIsAsking(!isAsking);
-          else void run(startNow, (hasStarted) => (hasStarted ? opens() : setIsAsking(true)));
+          // The rest of a double click, or a form at work, whose end would lead nowhere without it.
+          if (event.detail > 1 || isStarting.current) return;
+          if (open.length || isAsking) {
+            setIsAsking(!isAsking);
+            setFilled({});
+          } else void run(startNow, (hasStarted) => (hasStarted ? opens() : setIsAsking(true)));
         }}
       >
         {busy ? "Starting…" : label}
@@ -98,7 +127,7 @@ export function RunAgain({ migration, action, label }: { migration: Migration; a
       {error ? <ErrorAlert {...errorAlertProps(error)}>{out(error)}</ErrorAlert> : null}
       {isAsking ? (
         <div
-          className="max-w-md space-y-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)]"
+          className="max-w-md space-y-3 [overflow-wrap:anywhere] rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)]"
           onInput={({ target }) => {
             const { name, value } = target as HTMLInputElement;
             setFilled((last) => ({ ...last, [name]: value !== "" }));
@@ -107,8 +136,11 @@ export function RunAgain({ migration, action, label }: { migration: Migration; a
           <Form
             submit="Start"
             waiting="Starting…"
-            button={{ className: "w-auto", "aria-describedby": isFilled ? undefined : why, ...(isFilled ? {} : { "aria-disabled": true }) }}
-            work={startWith}
+            button={{ className: "w-auto", "aria-describedby": isFilled ? button : `${button} ${why}`, ...(isFilled ? {} : { "aria-disabled": true }) }}
+            work={(secrets) => {
+              isStarting.current = true;
+              return startWith(secrets).finally(() => { isStarting.current = false; });
+            }}
             done={opens}
             wayOut={out}
           >

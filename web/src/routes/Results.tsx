@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
 import { AlertTriangle, Check, Download, HelpCircle } from "lucide-react";
 import { ApiError } from "../api/client";
@@ -14,22 +14,19 @@ import { StatusChip, statusText } from "../components/StatusChip";
 import { Button } from "../components/ui/button";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import { useTitle } from "../lib/useTitle";
-import { count, formatElapsed, nameOf } from "../wizard/format";
+import { count, formatElapsed, localDay, nameOf, repaired, some } from "../wizard/format";
 import { isLive, isOpen } from "../wizard/ResumeStep";
+import { hasLimits, ScopeLines } from "../wizard/ScopeLines";
 import { headingOf, NO_DATA } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
 import { MessageLog } from "./AuditTable";
 import { FailureList } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
-import { needsNewJob, RunAgain } from "./RunAgain";
+import { needsNewJob, NewJobInstead, RunAgain, type RunAgainProps } from "./RunAgain";
 
-const dateOf = (time: string) => new Date(time).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
 const clockOf = (time: string) => new Date(time).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
-/** "A, B, C and 2 more" */
-const some = (names: string[]) => names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${(names.length - 3).toLocaleString()} more` : "");
-
-/** What the last run has done, read in one go so that its parts fit each other. */
+/** What the last run has done. */
 interface Outcome { job: Migration; mailboxes: MailboxProgress[]; results: ResultsData }
 
 /** Each job has a page of its own, so nothing of the job before is shown or clicked. */
@@ -70,12 +67,15 @@ const Unread = ({ error, retry }: { error: unknown; retry: () => void }) => (
   </ErrorAlert>
 );
 
-function useOutcome({ id, finishedAt, dataDeletedAt }: Migration, isWanted: boolean) {
+function useOutcome({ id, status, finishedAt, dataDeletedAt }: Migration, isWanted: boolean) {
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [attempt, setAttempt] = useState(0);
-  // A new run has begun, so these are the numbers of the one before.
-  if (!isWanted && (outcome || error)) {
+  // The status differs when a new run began since. And the page can miss a whole run: its line was cut, or its tab was hidden. The times are not compared for being the same, because the
+  // page does not know when a run ended until it reads the job.
+  const old = outcome?.job;
+  const isOld = old && (old.status !== status || Date.parse(old.finishedAt ?? "") < Date.parse(finishedAt ?? "") || (dataDeletedAt && !old.dataDeletedAt));
+  if ((!isWanted || isOld) && (outcome || error)) {
     setOutcome(null);
     setError(null);
   }
@@ -84,31 +84,37 @@ function useOutcome({ id, finishedAt, dataDeletedAt }: Migration, isWanted: bool
     let active = true;
     Promise.all([getMigration(id), getMailboxes(id), getResults(id)]).then(
       ([job, mailboxes, results]) => {
-        if (!active || isLive(job)) return; // the stream tells that a new run began
+        if (!active) return;
         setOutcome({ job, mailboxes, results });
         setError(null);
       },
       (failure: unknown) => { if (active) setError(failure); },
     );
     return () => { active = false; };
-  }, [id, finishedAt, dataDeletedAt, isWanted, attempt]);
+  }, [id, status, finishedAt, dataDeletedAt, isWanted, attempt]);
   return { outcome, error, retry: () => { setError(null); setAttempt((n) => n + 1); } };
 }
 
 function Page({ first }: { first: Migration }) {
-  const { job, mailboxes, link } = useRun(first);
+  const { job, mailboxes, link, look } = useRun(first);
   const isRunning = isLive(job);
   const hasRun = job.status !== "Cancelled" || job.startedAt !== null;
-  const { outcome, error, retry } = useOutcome(job, !isRunning && hasRun);
+  const { outcome: read, error, retry } = useOutcome(job, !isRunning && hasRun);
+  // The stream tells the end of a run without its time, and without the secrets that went with it.
+  const outcome = useMemo(() => read && withAdvice(job.finishedAt ? { ...read, job } : read), [read, job]);
+  const isNone = outcome !== null && isEmpty(outcome);
+  // The server calls a run complete that has done its work, also when it left something open.
+  const isShort = outcome !== null && job.status === "Completed" && !isSafe(outcome);
+  const shown: Migration = isShort ? { ...job, status: "Partial" } : job;
   const title = useRef<HTMLHeadingElement>(null);
   const keepFocus = useKeepFocus(title);
-  const heading = headingOf(job);
-  useTitle(`${statusText(job)}: ${nameOf(job)}`);
+  const heading = isNone ? "Nothing was copied" : headingOf(shown);
+  useTitle(`${isNone ? heading : statusText(shown)}: ${nameOf(job)}`);
   useEffect(() => { title.current?.focus(); }, []);
 
   const { from, to } = job.connections;
-  const sources = mailboxes.length > 1 ? new Map(mailboxes.map(({ id, source }) => [id, source])) : null;
-  const isDeleted = Boolean((outcome?.job ?? job).dataDeletedAt);
+  const sources = useMemo(() => (mailboxes.length > 1 ? new Map(mailboxes.map(({ id, source }) => [id, source])) : null), [mailboxes]);
+  const isDeleted = Boolean(job.dataDeletedAt);
   return (
     <div className="max-w-[1000px] space-y-8" {...keepFocus}>
       <Announcer link={link} text={outcome ? `${heading}. ${verdictOf(outcome)}` : `${heading}.`} />
@@ -116,11 +122,14 @@ function Page({ first }: { first: Migration }) {
         <div>
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <h2 ref={title} tabIndex={-1} className="text-[length:var(--fs-h1)] font-semibold outline-none!">{heading}</h2>
-            <StatusChip status={job.status} mode={job.mode} cancelling={job.cancelling} />
+            {isShort ? null : <StatusChip status={job.status} mode={job.mode} cancelling={job.cancelling} />}
           </div>
           <div className="mt-1 text-sm text-fg-muted [overflow-wrap:anywhere]">
             <ProviderRoute from={job.from} to={job.to} />
-            <p>{job.isBatch || !from || !to ? count(job.mailboxCount, "mailbox") : `${from.settings.accountEmail} to ${to.settings.accountEmail}`}</p>
+            <p>
+              {job.isBatch || !from || !to ? count(job.mailboxCount, "mailbox") : `${from.settings.accountEmail} to ${to.settings.accountEmail}`}
+              {sources && hasRun && !isRunning ? <>{" "}<Link to={`/migrations/${job.id}/run`} className="text-accent-hover underline">See each mailbox</Link></> : null}
+            </p>
             {outcome?.results.durationSeconds == null ? null : <p>Took {formatElapsed(outcome.results.durationSeconds)}</p>}
           </div>
         </div>
@@ -135,14 +144,16 @@ function Page({ first }: { first: Migration }) {
             Nothing was copied. To copy this mail, start a new migration.{" "}
             <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link>
           </p>
-        ) : outcome ? <Verdict {...outcome} />
+        ) : outcome ? <Verdict {...outcome} sources={sources} />
           : error ? <Unread error={error} retry={retry} />
           : <Skeleton label="Loading the results" />}
       </div>
 
-      {outcome ? <Details {...outcome} /> : null}
-      {hasRun && !isDeleted ? <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} /> : null}
+      {outcome ? <Details {...outcome} sources={sources} onRefused={look} /> : null}
       {outcome && !isDeleted ? <Downloads id={job.id} deletesAt={outcome.results.logDeletesAt} /> : null}
+      {hasRun && !isDeleted ? (
+        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} isProven={outcome !== null && isProven(outcome.results)} />
+      ) : null}
     </div>
   );
 }
@@ -150,25 +161,48 @@ function Page({ first }: { first: Migration }) {
 const isSource = (error: Explained | null) => error?.code === "SOURCE_CHANGED";
 /** The filters of the job fit no folder, so another run would copy nothing either. */
 const isEmpty = ({ job, results }: Outcome) => job.status === "Completed" && !job.dataDeletedAt && results.matched === null && !results.folders.length;
+const isSafe = ({ job, mailboxes, results }: Outcome) =>
+  results.matched === true || (job.dataDeletedAt !== null && job.status === "Completed" && mailboxes.every(({ error }) => !error));
+/** The check has found every copy that the log names. */
+const isProven = ({ matched, folders, counts }: ResultsData) =>
+  matched !== null && folders.reduce((sum, { destFound }) => sum + (destFound ?? 0), 0) === counts.migrated + counts.skipped;
+/** A job that cannot run again shows what went wrong without the advice, which is mostly to run it again. */
+function withAdvice(outcome: Outcome): Outcome {
+  const { job, mailboxes, results } = outcome;
+  if (!job.dataDeletedAt && !needsNewJob(job)) return outcome;
+  const bare = <T extends { error: Explained | null }>(row: T): T => (row.error ? { ...row, error: { ...row.error, suggestion: "" } } : row);
+  return { job, mailboxes: mailboxes.map(bare), results: { ...results, folders: results.folders.map(bare), failures: results.failures.map(bare) } };
+}
 const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissing }) => sum + (destMissing ?? 0), 0);
 
 /** Whether all mail arrived, in one sentence. */
 function verdictOf({ job, mailboxes, results }: Outcome): string {
   const { matched, folders } = results;
-  if (job.dataDeletedAt) return `The records of this migration were deleted on ${dateOf(job.dataDeletedAt)}.`;
+  if (job.dataDeletedAt) return `The records of this migration were deleted on ${localDay(job.dataDeletedAt)}.`;
   if (matched) return "Every message that this migration covers is at the destination.";
-  if (matched === false) return "The two mailboxes do not match yet.";
+  if (matched === false) return mailboxes.length > 1 ? "Not every mailbox matches yet." : "The two mailboxes do not match yet.";
   const refused = folders.filter(({ error }) => error);
   if (refused.length) {
     const of = new Map(mailboxes.map(({ id, source }) => [id, source]));
     const names = refused.map(({ mailboxId, source }) => pathText(source) + (of.size > 1 ? ` (${of.get(mailboxId)})` : ""));
-    return `Not complete: the source refused to open ${some(names)}.`;
+    return `Not complete: ${names.length === 1 ? `the folder ${names[0]} could not be read at the source` : `these folders could not be read at the source: ${some(names)}`}.`;
   }
   if (isEmpty({ job, mailboxes, results })) return "No folder was in the scope of this migration.";
-  return "Not checked: the run ended before every folder was compared.";
+  return "Not checked: not every folder was compared.";
 }
 
-function Verdict(outcome: Outcome) {
+/** In a batch: mailboxes that ended well because the folder lists fit none of their folders. */
+function untouchedOf({ job, mailboxes, results: { folders } }: Outcome) {
+  if (mailboxes.length < 2 || job.dataDeletedAt || !folders.length) return null;
+  const names = mailboxes.filter(({ id, status }) => status === "Completed" && !folders.some(({ mailboxId }) => mailboxId === id)).map(({ source }) => source);
+  if (!names.length) return null;
+  return names.length === 1 ? `${names[0]} has no folder that this migration covers, so nothing was copied from it.`
+    : `${count(names.length, "mailbox")} have no folder that this migration covers, so nothing was copied from them: ${some(names)}.`;
+}
+
+type Sources = { sources: Map<string, string> | null };
+
+function Verdict({ sources, ...outcome }: Outcome & Sources) {
   const { job, mailboxes, results } = outcome;
   const { matched, checkedAt, counts, folders } = results;
   const isDeleted = Boolean(job.dataDeletedAt);
@@ -179,26 +213,34 @@ function Verdict(outcome: Outcome) {
   const reasons = isDeleted || matched ? [] : [
     counts.failed ? `${count(counts.failed, "message")} could not be copied.` : null,
     missing ? `${count(missing, "message")} ${missing === 1 ? "was copied and is" : "were copied and are"} not at the destination any more.${needsNewJob(job) ? "" : ` Check and repair copies ${missing === 1 ? "it" : "them"} again.`}` : null,
-    changed ? `${changed.diagnosis} ${changed.suggestion}` : null,
+    changed ? `${changed.diagnosis} ${changed.suggestion}`.trim() : null,
     waiting ? `${count(waiting, "mailbox")} ${waiting === 1 ? "was" : "were"} not started in this run.` : null,
   ].filter((text) => text !== null);
-  const isSafe = matched || (isDeleted && job.status === "Completed");
+  const untouched = untouchedOf(outcome);
   return (
     <div className="flex items-start gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)]">
       <Icon size={20} aria-hidden data-verdict={isDeleted ? "deleted" : String(matched)} className={`mt-0.5 shrink-0 ${cls}`} />
       <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
         <p className="text-[length:var(--fs-h2)] leading-snug font-semibold">{verdictOf(outcome)}</p>
-        {isDeleted ? <p>The numbers below stay, but nobody can say any more whether the mailboxes match.</p> : null}
+        {isDeleted ? <p>The numbers below stay, but nobody can say any more whether the mailboxes match. The mail itself was not touched.</p> : null}
         {reasons.length ? <ul className="list-disc space-y-1 pl-5">{reasons.map((text) => <li key={text}>{text}</li>)}</ul> : null}
-        {isSafe ? null : (
+        {untouched ? <p>{untouched}</p> : null}
+        {hasLimits(job) ? (
+          <div>
+            <p>This migration was set to copy only a part of the mail. This page says nothing about the rest. Check it before you delete the old mailbox.</p>
+            <div className="mt-1 text-sm text-fg-muted"><ScopeLines {...job} /></div>
+          </div>
+        ) : null}
+        {isSafe(outcome) ? null : (
           <p>
-            Keep the old mailbox for now.{" "}
+            Keep the old {sources ? "mailboxes" : "mailbox"} for now.{" "}
             {isEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
               <a
                 href="#run-again" className="text-accent-hover underline"
                 onClick={(event) => {
                   event.preventDefault(); // the address stays as it is
-                  document.getElementById("run-again")?.focus();
+                  // First why, then what to do.
+                  ["what-went-wrong", "why-failed", "run-again"].map((id) => document.getElementById(id)).find((heading) => heading)?.focus();
                 }}
               >
                 See what to do next
@@ -206,23 +248,25 @@ function Verdict(outcome: Outcome) {
             )}
           </p>
         )}
+        {matched && !isDeleted ? <p className="text-sm">Only mail was copied. Contacts, calendars and mail rules are not part of it.</p> : null}
         {!checkedAt || isDeleted ? null : matched !== null ? (
           <p className="text-sm text-fg-muted">
-            Checked on {dateOf(checkedAt)} at {clockOf(checkedAt)}. Mail that reached the old mailbox later is not in this result.
+            Checked on {localDay(checkedAt)} at {clockOf(checkedAt)}. Mail that reached the old mailbox later is not in this result.
           </p>
         ) : folders.some(({ sourceCount, error }) => sourceCount !== null && !error) ? (
-          <p className="text-sm text-fg-muted">The folders with numbers were compared on {dateOf(checkedAt)} at {clockOf(checkedAt)} or later.</p>
+          <p className="text-sm text-fg-muted">The folders with numbers were compared on {localDay(checkedAt)} at {clockOf(checkedAt)} or later.</p>
         ) : null}
       </div>
     </div>
   );
 }
 
-function Details({ job, mailboxes, results }: Outcome) {
+function Details({ sources, onRefused, ...outcome }: Outcome & Sources & Pick<RunAgainProps, "onRefused">) {
+  const { job, mailboxes, results } = outcome;
   const { counts, folders, failures } = results;
-  const sources = mailboxes.length > 1 ? new Map(mailboxes.map(({ id, source }) => [id, source])) : null;
   const isDone = mailboxes.every(({ status }) => status === "Completed" || status === "Partial");
-  const added = job.progress?.reconcile?.backfilled ?? 0;
+  const repairs = repaired(job);
+  const missing = missingOf(results);
   const numbers: [string, number][] = [["Copied", counts.migrated], ["Already there", counts.skipped], ["Failed", counts.failed], ...(isDone ? [["Total", counts.total] as [string, number]] : [])];
   return (
     <>
@@ -236,21 +280,28 @@ function Details({ job, mailboxes, results }: Outcome) {
             </div>
           ))}
         </dl>
-        {added ? <p className="text-sm">{count(added, "message")} that {added === 1 ? "was" : "were"} already there got {added === 1 ? "its" : "their"} missing attachments.</p> : null}
-        {isDone ? null : <p className="text-sm">This run did not finish. Messages that it had not reached are in none of these numbers.</p>}
+        {repairs ? <p className="text-sm">{repairs}</p> : null}
+        {/* The server does not say which run it was, so the second sentence also stands after a first one. */}
+        {isDone ? null : <p className="text-sm">This run did not finish, so these numbers may not hold every message. They can also hold messages of an earlier run that this run did not look at.</p>}
+        {missing ? <p className="text-sm">Copied and Already there also count the {count(missing, "message")} that {missing === 1 ? "is" : "are"} missing at the destination now.</p> : null}
       </section>
-      <MailboxErrors mailboxes={mailboxes} results={results} />
+      <MailboxErrors {...outcome} />
       <FolderTable folders={folders} sources={sources} />
       <FailureList failures={failures} />
-      <section className="space-y-4">
-        <h3 id="run-again" tabIndex={-1} className="font-semibold outline-none!">{job.dataDeletedAt ? "Copy more mail" : "Run it again"}</h3>
-        <Again job={job} />
-      </section>
+      {isEmpty(outcome) ? null : (
+        <section className="space-y-4">
+          <h3 id="run-again" tabIndex={-1} className="font-semibold outline-none!">{job.dataDeletedAt ? "Copy more mail" : "Run it again"}</h3>
+          <Again job={job} isRepair={missing > 0} onRefused={onRefused} />
+        </section>
+      )}
     </>
   );
 }
 
-function Again({ job }: { job: Migration }) {
+/** `isRepair`: copies are missing, and only a check and repair brings them back. */
+function Again({ job, isRepair, onRefused }: { job: Migration; isRepair: boolean } & Pick<RunAgainProps, "onRefused">) {
+  /** From an answer to one of the buttons, so that the other does not ask for a secret that the server has taken. */
+  const [answered, setAnswered] = useState<Migration | null>(null);
   if (job.dataDeletedAt) {
     return (
       <p className="text-sm">
@@ -259,29 +310,34 @@ function Again({ job }: { job: Migration }) {
       </p>
     );
   }
-  if (needsNewJob(job)) return <RunAgain migration={job} action="rerun" label="Run again" />;
+  const now = answered ?? job;
+  if (needsNewJob(now)) return <NewJobInstead />;
+  const both = { job: now, onAnswer: setAnswered, onRefused };
   const goesOn = job.mode === "reconcile" && job.status !== "Completed"; // the rule of the server
   return (
     <div className="grid gap-6 md:grid-cols-2">
-      <Choice text={`Copies mail that is new and tries failed messages once more.${goesOn ? " It goes on with the check and repair." : ""}`}>
-        <RunAgain migration={job} action="rerun" label="Run again" />
-      </Choice>
-      <Choice text="Compares both mailboxes and copies mail that is missing at the destination. Mail that another tool copied also gets its missing attachments. If that tool put mail into a different folder, the mail is copied again.">
-        <RunAgain migration={job} action="reconcile" label="Check and repair" />
-      </Choice>
+      <Choice
+        {...both} action="rerun" label="Run again" isMain={!isRepair && job.status !== "Completed"}
+        text={`Copies mail that is new and tries failed messages once more.${goesOn ? " It goes on with the check and repair." : ""}`}
+      />
+      <Choice
+        {...both} action="reconcile" label="Check and repair" isMain={isRepair}
+        text="Compares both mailboxes and copies mail that is missing at the destination. Mail that another tool copied also gets its missing attachments. If that tool put mail into a different folder, the mail is copied again."
+      />
     </div>
   );
 }
 
-const Choice = ({ text, children }: { text: string; children: ReactNode }) => (
-  <div className="space-y-3"><p className="text-sm">{text}</p>{children}</div>
-);
+function Choice({ text, ...button }: { text: string } & Omit<RunAgainProps, "describedBy">) {
+  const id = useId();
+  return <div className="space-y-3"><p id={id} className="text-sm">{text}</p><RunAgain {...button} describedBy={id} /></div>;
+}
 
 /** Why mailboxes did not end well, one entry for each reason. What the verdict or the folder table says is left out. */
-function MailboxErrors({ mailboxes, results }: { mailboxes: MailboxProgress[]; results: ResultsData }) {
+function MailboxErrors({ job, mailboxes, results }: Outcome) {
   const { matched, folders } = results;
   const isSaid = ({ id, error }: MailboxProgress) =>
-    (matched !== true && isSource(error)) || (error?.code === "MISSING_AT_DESTINATION" && missingOf(results) > 0)
+    (!job.dataDeletedAt && matched !== true && isSource(error)) || (error?.code === "MISSING_AT_DESTINATION" && missingOf(results) > 0)
     || folders.some((folder) => folder.mailboxId === id && folder.error?.detail === error?.detail);
   const reasons = new Map<string, { error: Explained; sources: string[] }>();
   for (const box of mailboxes) {
@@ -293,7 +349,7 @@ function MailboxErrors({ mailboxes, results }: { mailboxes: MailboxProgress[]; r
   if (!reasons.size) return null;
   return (
     <section className="space-y-3">
-      <h3 className="font-semibold">What went wrong</h3>
+      <h3 id="what-went-wrong" tabIndex={-1} className="font-semibold outline-none!">What went wrong</h3>
       <ul className="space-y-3">
         {[...reasons.values()].map(({ error, sources }) => (
           <li key={error.detail} className="space-y-1">
@@ -316,6 +372,6 @@ const Downloads = ({ id, deletesAt }: { id: string; deletesAt: string | null }) 
         </a>
       ))}
     </p>
-    {deletesAt ? <p className="text-sm text-fg-muted">The message log and the folder numbers are deleted on {dateOf(deletesAt)}.</p> : null}
+    {deletesAt ? <p className="text-sm text-fg-muted">The message log and the folder numbers are deleted on {localDay(deletesAt)}.</p> : null}
   </section>
 );

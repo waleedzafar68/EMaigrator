@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { FolderPath, FolderResult } from "../api/types";
-import { HelpLink } from "../components/ErrorAlert";
+import { ExplainedAlert } from "../components/ErrorAlert";
 import { Button } from "../components/ui/button";
 import { count } from "../wizard/format";
 
@@ -13,7 +13,7 @@ export const pathText = (path: FolderPath) => path.join(" › ");
 export const newName = (source: FolderPath, dest: FolderPath) =>
   source.length === dest.length && source.every((name, i) => name === dest[i]) ? null : pathText(dest);
 
-const hasProblem = ({ error, destMissing, failed }: FolderResult) => Boolean(error || destMissing || failed);
+const hasProblem = ({ error, sourceCount, destMissing, failed }: FolderResult) => Boolean(error || sourceCount === null || destMissing || failed);
 
 /** `sources`: the address of each mailbox, when there is more than one. */
 export function FolderTable({ folders, sources }: { folders: FolderResult[]; sources: Map<string, string> | null }) {
@@ -49,8 +49,8 @@ export function FolderTable({ folders, sources }: { folders: FolderResult[]; sou
           </thead>
           <tbody ref={body}>
             {rows.slice(0, shown).map((folder) => {
-              const { mailboxId, source, dest, sourceCount, destFound, destMissing, failed, error } = folder;
-              const name = newName(source, dest);
+              const { mailboxId, source, dest, migrated, skipped, sourceCount, destFound, destMissing, failed, error } = folder;
+              const name = migrated + skipped ? newName(source, dest) : null;
               const isChecked = sourceCount !== null && destFound !== null && destMissing !== null;
               const cell = "mono text-right max-sm:hidden";
               return (
@@ -59,17 +59,17 @@ export function FolderTable({ folders, sources }: { folders: FolderResult[]; sou
                     <span dir="auto">{pathText(source)}</span>
                     {name ? <span className="block text-xs font-normal text-fg-muted">copied to <span dir="auto">{name}</span></span> : null}
                     {sources ? <span className="block text-xs font-normal text-fg-muted">{sources.get(mailboxId)}</span> : null}
-                    <span className="block font-normal sm:hidden">
-                      {error ? <Refusal error={error} />
+                    <div className="font-normal sm:hidden">
+                      {error ? <ExplainedAlert error={error} isQuiet />
                         : isChecked ? <>
                             <span className="block">{sourceCount.toLocaleString()} in source now, {destFound.toLocaleString()} found at destination</span>
                             {destMissing ? <span className="block text-error">{destMissing.toLocaleString()} missing at destination</span> : null}
                           </>
                         : "Not checked"}
                       {failed ? <span className="block text-error">{failed.toLocaleString()} failed</span> : null}
-                    </span>
+                    </div>
                   </th>
-                  {error ? <td colSpan={3} className="max-sm:hidden"><Refusal error={error} /></td>
+                  {error ? <td colSpan={3} className="max-sm:hidden"><ExplainedAlert error={error} isQuiet /></td>
                     : isChecked ? <>
                         <td className={cell}>{sourceCount.toLocaleString()}</td>
                         <td className={cell}>{destFound.toLocaleString()}</td>
@@ -90,11 +90,3 @@ export function FolderTable({ folders, sources }: { folders: FolderResult[]; sou
     </section>
   );
 }
-
-const Refusal = ({ error }: { error: NonNullable<FolderResult["error"]> }) => (
-  <>
-    <span className="block">{error.diagnosis}</span>
-    <span className="block">{error.suggestion}</span>
-    {error.helpUrl ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
-  </>
-);

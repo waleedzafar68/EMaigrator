@@ -33,7 +33,7 @@ export function AppShell() {
   return (
     <div className="flex min-h-screen flex-col bg-bg text-fg md:flex-row">
       <aside
-        className="flex shrink-0 flex-wrap items-center gap-x-2 border-b border-border bg-surface p-3 md:w-[230px] md:flex-col md:flex-nowrap md:items-stretch md:border-r md:border-b-0 md:p-4"
+        className="flex shrink-0 flex-wrap items-center gap-x-2 print:hidden border-b border-border bg-surface p-3 md:w-[230px] md:flex-col md:flex-nowrap md:items-stretch md:border-r md:border-b-0 md:p-4"
         aria-label="Primary"
       >
         <div className="flex items-center gap-2 px-1 font-semibold tracking-tight md:mb-6">
@@ -60,7 +60,7 @@ export function AppShell() {
         </div>
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="z-10 flex min-h-[58px] flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border bg-bg/80 px-4 py-2 backdrop-blur md:sticky md:top-0 md:px-6">
+        <header className="z-10 print:hidden flex min-h-[58px] flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border bg-bg/80 px-4 py-2 backdrop-blur md:sticky md:top-0 md:px-6">
           <h1 ref={heading} tabIndex={-1} className="text-[length:var(--fs-h2)] font-semibold outline-none!">{title}</h1>
           <div className="flex flex-wrap items-center gap-3">
             <Link to="/migrations/new" className={buttonVariants({ size: "sm" })}>

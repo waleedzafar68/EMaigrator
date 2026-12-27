@@ -23,20 +23,26 @@ export function useRun(first: Migration): {
   busy: boolean;
   error: ApiError | null;
   forget: () => void;
+  /** Reads the job now: it is not as this page shows it. */
+  look: () => void;
 } {
   const { id } = first;
-  const { page: jobs, read: readJob, readSoon: readJobSoon, tell: tellJob, watch, take } =
+  const { page: jobs, error: jobUnread, read: readJob, readSoon: readJobSoon, tell: tellJob, watch, take } =
     useRows<Migration>(useCallback(async () => all([await getMigration(id)]), [id]), all([first]));
   const { page: mailboxes, error: unread, read: readMailboxes, readSoon: readMailboxesSoon, tell: tellMailbox } =
     useRows<MailboxProgress>(useCallback(async () => all(await getMailboxes(id)), [id]));
   const [link, setLink] = useState<Link>("connecting");
   const { run, busy, error, reached, forget } = useAction();
 
-  const look = useCallback(() => {
+  const lookSoon = useCallback(() => {
     readJobSoon();
     readMailboxesSoon();
   }, [readJobSoon, readMailboxesSoon]);
-  useReturn(look);
+  useReturn(lookSoon);
+  const look = useCallback(() => {
+    void readJob();
+    readMailboxesSoon();
+  }, [readJob, readMailboxesSoon]);
 
   const job = jobs!.items[0];
   const isRunning = isLive(job);
@@ -52,13 +58,14 @@ export function useRun(first: Migration): {
 
   useEffect(() => { void readMailboxes(); }, [readMailboxes]);
   useEffect(() => { if (unread) readMailboxesSoon(); }, [unread, readMailboxesSoon]);
+  useEffect(() => { if (jobUnread) readJobSoon(); }, [jobUnread, readJobSoon]);
   useEffect(
     () => openEvents([id], {
       link: setLink,
-      poll: look,
+      poll: lookSoon,
       snapshot: ({ migrations }) => {
         tellJob(migrations.map((job) => [job.id, job]));
-        readMailboxesSoon(); // a snapshot does not have them
+        look(); // a snapshot has no mailboxes, and does not tell that a whole run was missed
         reached();
       },
       progress: (news) => {
@@ -68,7 +75,7 @@ export function useRun(first: Migration): {
       },
       status: ({ status }) => tellJob([[id, byStatus(status)]]),
     }),
-    [id, look, tellJob, tellMailbox, readMailboxesSoon, reached],
+    [id, look, lookSoon, tellJob, tellMailbox, readMailboxesSoon, reached],
   );
 
   const act = useCallback(
@@ -83,5 +90,5 @@ export function useRun(first: Migration): {
     [run, watch, id, readJob, take],
   );
 
-  return { job, mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget };
+  return { job, mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget, look };
 }

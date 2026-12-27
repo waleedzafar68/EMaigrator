@@ -13,7 +13,7 @@ import { StatusChip, statusText } from "../components/StatusChip";
 import { buttonVariants, Button } from "../components/ui/button";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import { useTitle } from "../lib/useTitle";
-import { count, doneOf, howFar, nameOf, timeLeft } from "./format";
+import { count, doneOf, howFar, nameOf, repaired, timeLeft } from "./format";
 import { MailboxTable, RowLink, Waiting } from "./MailboxTable";
 import { isLive, stepFor } from "./ResumeStep";
 import { useRun } from "./useRun";
@@ -100,6 +100,7 @@ export function StepRun() {
 
   const heading = headingOf(job);
   const end = endOf(job);
+  const wasLate = status === "Cancelled" && mailboxes.length > 0 && mailboxes.every((box) => box.status === "Completed");
   const far = howFar(job);
   useTitle(`${statusText(job)}: ${nameOf(job)}`);
 
@@ -113,11 +114,11 @@ export function StepRun() {
       The mail server told us to {time ? `wait until ${time}` : `slow down${isBatch ? " for some mailboxes" : ""}`}. {mode === "reconcile" ? "The work" : "Copying"} continues by itself{time ? " then" : ""}. You do not need to do anything.
     </p>
   );
+  const repairs = repaired(job);
   const rate = progress?.msgPerMin.toLocaleString();
   const numbers = progress && [
     ["Copied", progress.migrated],
-    ...(progress.reconcile ? [["Attachments added", progress.reconcile.backfilled]] : []),
-    ["Already there", progress.reconcile?.skipped ?? progress.skipped],
+    ["Already there", progress.skipped],
     ["Failed messages", progress.failed],
     ...(isRunning && !isLost ? [["Messages a minute", goesOn && !progress.msgPerMin && job.startedAt
       // Not 0: it looks like a standstill beside the first messages.
@@ -144,7 +145,7 @@ export function StepRun() {
       {end ? (
         <div className="space-y-3">
           {status === "Failed" ? <Reason failed={failed} /> : null}
-          <p className="text-sm">{end[1]}</p>
+          <p className="text-sm">{wasLate ? `Every mailbox had ended when the cancel arrived.${job.dataDeletedAt ? "" : " The results show whether everything is there."}` : end[1]}</p>
           {stepFor(job) === "results" ? <Link to={`/migrations/${job.id}/results`} className={buttonVariants()}>See the results</Link> : null}
         </div>
       ) : null}
@@ -191,6 +192,7 @@ export function StepRun() {
           ))}
         </dl>
       ) : null}
+      {repairs ? <p className="text-sm">{repairs}</p> : null}
 
       {isRunning ? (
         // The rest of a double click lands on a text and would take the focus from the button that got it.

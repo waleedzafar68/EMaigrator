@@ -9,6 +9,20 @@ export const count = (n: number, thing: string) =>
 export const day = (time: string) =>
   new Date(time).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
 
+/** The same, in the time zone of the person. */
+export const localDay = (time: string) =>
+  new Date(time).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+
+/** "A, B, C and 2 more" */
+export const some = (names: string[]) => names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${(names.length - 3).toLocaleString()} more` : "");
+
+/** What a check and repair did to messages that it did not copy. `null` when there are none. */
+export function repaired({ progress }: Migration): string | null {
+  const n = progress?.reconcile?.backfilled;
+  if (!n) return null;
+  return `${count(n, "message")} that ${n === 1 ? "was" : "were"} already there got ${n === 1 ? "its" : "their"} missing attachments.`;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
@@ -25,14 +39,13 @@ export function formatDuration(seconds: number): string {
   return `~${h}h ${m}m`;
 }
 
-// Exact elapsed time for a finished run (Results.durationSeconds): mm:ss, or h:mm:ss past an hour.
+/** Exact, for a run that has ended: "12 min 34 s", "1 h 0 min 5 s". */
 export function formatElapsed(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  return `${h ? `${h} h ` : ""}${h || m ? `${m} min ` : ""}${s} s`;
 }
 
 /** Which job it is, in the words of the person who made it. */

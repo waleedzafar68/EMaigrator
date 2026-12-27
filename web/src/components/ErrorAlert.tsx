@@ -68,7 +68,7 @@ export function ExplainedAlert({ error, guide, children, isQuiet }: { error: Exp
   const href = error.helpUrl ?? guide;
   return (
     <ErrorAlert message={error.diagnosis} technicalDetail={`${error.code} ${error.detail}`} isQuiet={isQuiet}>
-      <p>{error.suggestion}</p>
+      {error.suggestion ? <p>{error.suggestion}</p> : null}
       {href ? <HelpLink href={href}>Read the guide</HelpLink> : null}
       {children}
     </ErrorAlert>

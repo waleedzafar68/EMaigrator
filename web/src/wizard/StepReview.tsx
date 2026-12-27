@@ -3,14 +3,15 @@ import { Link, Navigate } from "react-router-dom";
 import { CheckCircle2, Loader2, TriangleAlert } from "lucide-react";
 import { ApiError } from "../api/client";
 import { approve, getMigration, getPreflight, startPreflight } from "../api/migrations";
-import type { FolderPath, IssueType, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
+import type { IssueType, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
 import { ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
 import { Field, Form, SelectField } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { Button } from "../components/ui/button";
 import { useAction } from "../lib/useAction";
-import { count, day, formatBytes, formatDuration } from "./format";
+import { count, formatBytes, formatDuration, some } from "./format";
 import { stepFor } from "./ResumeStep";
+import { ScopeLines } from "./ScopeLines";
 import { useWizard } from "./useWizard";
 import { wayOut } from "./wayOut";
 
@@ -27,8 +28,6 @@ const FIX: Partial<Record<IssueType, Partial<Record<RemediationAction, string>>>
 };
 /** An entry of the lists is written as it was typed. */
 const nameOf = ({ path, issueType }: PreflightIssue) => path.join(issueType === "ScopeNotFound" ? "/" : " › ") || "The whole mailbox";
-const some = (names: string[]) => names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${names.length - 3} more` : "");
-const folders = (paths: FolderPath[]) => some(paths.map((path) => path.join("/")));
 
 interface Answer { action: RemediationAction; newName: string }
 
@@ -185,7 +184,7 @@ function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer
   onChanged: () => void;
 }) {
   const { migration, setMigration } = useWizard();
-  const { isBatch, connections: { from, to }, since, before, includeFolders, excludeFolders } = migration;
+  const { isBatch, connections: { from, to } } = migration;
   const open = issues.filter((issue) => issue.options.length > 0);
   const isEmpty = estimate.folderCount === 0;
   const [each, change] = issues.length === 1 ? ["It", "it"] : [open.length === issues.length ? "Each" : "Each choice", "an answer"];
@@ -210,10 +209,7 @@ function Plan({ plan: { scanNo, issues, estimate }, answerTo, missing, setAnswer
     >
       <div className="space-y-1 rounded-[var(--radius)] border border-border bg-surface p-3 text-sm [overflow-wrap:anywhere]">
         {!isBatch && from && to ? <p className="font-medium">From {from.settings.accountEmail} to {to.settings.accountEmail}</p> : null}
-        {since ? <p>Only mail since {day(since)}</p> : null}
-        {before ? <p>Only mail before {day(before)}</p> : null}
-        {includeFolders.length ? <p>Only these folders: {folders(includeFolders)}</p> : null}
-        {excludeFolders.length ? <p>Not these folders: {folders(excludeFolders)}</p> : null}
+        <ScopeLines {...migration} />
         <ul className="flex flex-wrap gap-x-5 gap-y-1">
           <li>{count(estimate.mailboxCount, "mailbox")}</li>
           <li>{count(estimate.folderCount, "folder")}</li>

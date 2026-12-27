@@ -91,13 +91,16 @@ describe("RunAgain", () => {
       expect(field(SOURCE)).toHaveFocus();
       const start = button("Start");
       expect(start).toHaveAttribute("aria-disabled", "true");
-      expect(start).toHaveAccessibleDescription("Fill in the 2 fields to start.");
+      expect(start).toHaveAccessibleDescription(`${name} Fill in the 2 fields to start.`);
       await userEvent.type(field(SOURCE)!, "pw-1");
       expect(start).toHaveAttribute("aria-disabled", "true");
       await userEvent.click(start);
       expect(sent()).toEqual([]);
       await userEvent.type(field(DEST)!, "cs-1");
       expect(start).not.toHaveAttribute("aria-disabled", "true");
+      expect(start).toHaveAccessibleDescription(name);
+      expect(field(SOURCE)).toHaveAccessibleDescription("For the source");
+      expect(field(DEST)).toHaveAccessibleDescription("For the destination");
       for (const label of [SOURCE, DEST]) {
         expect(field(label)).toHaveAttribute("type", "password");
         expect(field(label)).toHaveAttribute("autocomplete", "new-password");
@@ -118,7 +121,7 @@ describe("RunAgain", () => {
     const { sent, step } = await openEnded({ ...ended, connections: { from: workmail, to } });
     await press("Run again");
     expect(field(SOURCE)).not.toBeInTheDocument();
-    expect(button("Start")).toHaveAccessibleDescription("Fill in the field to start.");
+    expect(button("Start")).toHaveAccessibleDescription("Run again Fill in the field to start.");
     await userEvent.type(field(DEST)!, "cs-1{Enter}");
     await waitFor(() => expect(step()).toBe("run"));
     expect(sent()).toEqual([["PUT /connection/to", bodyOf(to, "cs-1")], ["POST /rerun", undefined]]);
@@ -130,6 +133,7 @@ describe("RunAgain", () => {
     await press("Run again");
     await userEvent.type(field("Password")!, "pw-1");
     fireEvent.input(field("Service account JSON")!, { target: { value: "{}" } });
+    expect(field("Service account JSON")).toHaveAttribute("autocomplete", "off");
     await press("Start");
     await waitFor(() => expect(sent()).toHaveLength(3));
     expect(sent()[1]).toEqual(["PUT /connection/to", bodyOf(key, "{}")]);
@@ -147,6 +151,7 @@ describe("RunAgain", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("This is not possible now.");
     expect(sent().map(([call]) => call)).toEqual(["PUT /connection/from", "PUT /connection/to"]);
     expect(step()).toBe("results");
+    expect(within(screen.getByRole("alert")).getByRole("link", { name: "See where this migration is now" })).toBeInTheDocument();
     expect(field(SOURCE)).not.toBeInTheDocument();
     isRefused = false;
     await press("Start");
@@ -175,9 +180,74 @@ describe("RunAgain", () => {
     await press("Start");
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
     expect(document.querySelector("main input[type=password]")).toBeNull();
+    // The other button knows it too.
+    expect(button("Check and repair")).not.toHaveAttribute("aria-expanded");
     isRefused = false;
     await press("Start");
     await waitFor(() => expect(step()).toBe("run"));
+  });
+
+  it("says at each button what it does", async () => {
+    await openEnded(ended);
+    expect(button("Run again")).toHaveAccessibleDescription(/^Copies /);
+    expect(button("Check and repair")).toHaveAccessibleDescription(/destination/);
+  });
+
+  it("asks anew after its fields were closed", async () => {
+    const { sent } = await openEnded(deleted);
+    await press("Run again");
+    await userEvent.type(field(SOURCE)!, "pw-1");
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Run again");
+    expect(field(SOURCE)).not.toBeInTheDocument();
+    await press("Run again");
+    expect(field(SOURCE)).toHaveValue("");
+    expect(button("Start")).toHaveAttribute("aria-disabled", "true");
+    expect(sent()).toEqual([]);
+  });
+
+  it("asks again for a secret that was deleted between the two calls", async () => {
+    const { sent, step } = await openEnded(deleted, {
+      "POST /rerun": async (save) => {
+        await waitFor(() => expect(field(SOURCE)).not.toBeInTheDocument()); // a real answer is slower than the page
+        save({ connections: { from, to: m365 } });
+        return refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.");
+      },
+    });
+    await press("Run again");
+    await userEvent.type(field(SOURCE)!, "pw-1");
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(field(SOURCE)).toHaveValue(""));
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Test the connection first.");
+    expect(within(alert).queryByRole("link")).not.toBeInTheDocument(); // the field is here
+    expect(field(DEST)).not.toBeInTheDocument();
+    expect(button("Start")).toHaveAttribute("aria-disabled", "true");
+    expect(step()).toBe("results");
+    expect(sent()).toHaveLength(3);
+  });
+
+  it("opens the run also when its button is pressed while it starts", async () => {
+    let begin = () => {};
+    const { step } = await openEnded(deleted, {
+      "POST /rerun": (save) => new Promise((resolve) => { begin = () => resolve(save({ status: "Running", finishedAt: null })); }),
+    });
+    await press("Run again");
+    await userEvent.type(field(SOURCE)!, "pw-1");
+    await userEvent.type(field(DEST)!, "cs-1");
+    await press("Start");
+    await waitFor(() => expect(document.querySelector("main input[type=password]")).toBeNull());
+    await press("Run again");
+    expect(button("Run again")).toHaveAttribute("aria-expanded", "true");
+    begin();
+    await waitFor(() => expect(step()).toBe("run"));
+  });
+
+  it("asks for one secret in a batch that signs in with one", async () => {
+    await openEnded({ ...deleted, mailboxCount: 3, connections: { from: { ...from, auth: "GmailServiceAccountDwd", provider: "gmail" }, to: m365 } });
+    await press("Run again");
+    expect(field("Service account JSON")).toHaveFocus();
   });
 
   it("asks for the secrets that were deleted while the page was open", async () => {
@@ -191,6 +261,13 @@ describe("RunAgain", () => {
     await waitFor(() => expect(field(SOURCE)).toHaveFocus());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(sent()).toHaveLength(1);
+  });
+
+  it("shows a refusal for which it has no field", async () => {
+    await openEnded(ended, { "POST /rerun": () => refusal(409, "CONNECTION_NOT_TESTED", "Test the connection first.") });
+    await press("Run again");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Test the connection first.");
+    expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
   });
 
   it.each<[string, Partial<Migration>]>([["three mailboxes", { mailboxCount: 3 }], ["a batch of one", { isBatch: true }]])(

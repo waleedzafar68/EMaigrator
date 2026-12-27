@@ -380,6 +380,21 @@ describe("StepRun", () => {
     expect(screen.getByText("The data of this migration was deleted, so the results no longer show the numbers of each folder.")).toBeInTheDocument();
   });
 
+  it("does not say that mail was not copied when the cancel came too late", async () => {
+    const ended = { ...a, status: "Completed" as const };
+    const late = "Every mailbox had ended when the cancel arrived.";
+    const page = await openRun({ ...running, status: "Cancelled" }, {}, [ended]);
+    expect(screen.getByText(`${late} The results show whether everything is there.`)).toBeInTheDocument();
+    expect(page.container).not.toHaveTextContent(/was not copied/);
+    page.unmount();
+    const deleted = await openRun({ ...running, status: "Cancelled", dataDeletedAt: "2027-04-04T10:00:00Z" }, {}, [ended]);
+    expect(screen.getByText(late)).toBeInTheDocument();
+    deleted.unmount();
+    await openRun({ ...running, status: "Cancelled" }, {}, [ended, { ...b, status: "Cancelled" }]);
+    expect(says(late)).toBe(false);
+    expect(screen.getByText(/The rest was not copied, so keep the old mailbox\./)).toBeInTheDocument();
+  });
+
   it("says that nothing was copied by a run that never began", async () => {
     await openRun({ ...running, status: "Cancelled", startedAt: null, progress: aProgress({ total: 0, migrated: 0 }) });
     expect(screen.getByText("Nothing was copied. To copy this mail, start a new migration.")).toBeInTheDocument();
@@ -470,8 +485,10 @@ describe("StepRun", () => {
     expect(screen.getByText("649 of 650 folders checked, 1 message failed")).toBeInTheDocument();
     expect(screen.getByText("3,171 of 4,000 messages")).toBeInTheDocument();
     expect(tiles()).toEqual({
-      Copied: "318", "Attachments added": "12", "Already there": "2,840", "Failed messages": "1", "Messages a minute": "0",
+      Copied: "318", "Already there": "2,852", "Failed messages": "1", "Messages a minute": "0",
     });
+    // As on the results page: a repaired message was already there, so it is in that number.
+    expect(says("12 messages that were already there got their missing attachments.")).toBe(true);
     expect(page.container).not.toHaveTextContent(/reconcil|backfill|throughput|migrat(e|ing)\b/i);
   });
 
@@ -669,10 +686,11 @@ describe("StepRun", () => {
       "GET ": () => json(200, aMigration(job)),
       "POST /pause": () => refusal(409, "INVALID_STATE", "This is not possible at this point of the migration."),
     });
-    const before = page.asked("GET ");
+    const [before, boxes] = [page.asked("GET "), page.asked("GET /mailboxes")];
     job = { ...running, startedAt: "2027-01-04T11:00:00Z" };
     page.status("Running");
     await waitFor(() => expect(page.asked("GET ")).toBe(before + 1)); // the stream does not tell when it began
+    expect(page.asked("GET /mailboxes")).toBe(boxes + 1);
     await press("Pause");
     expect(await screen.findByRole("alert")).toHaveTextContent("This is not possible at this point of the migration.");
     await waitFor(() => expect(page.asked("GET ")).toBe(before + 2)); // after the refusal

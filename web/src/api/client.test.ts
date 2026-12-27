@@ -117,6 +117,16 @@ describe("apiFetch", () => {
     expect(ended.mock.calls[0]?.[0]).toMatchObject({ status: 0, message: "The server cannot be reached." });
   });
 
+  it("also works in a browser that cannot join two signals", async () => {
+    vi.stubGlobal("AbortSignal", { timeout: AbortSignal.timeout.bind(AbortSignal) });
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response("{}", { status: 200 })));
+    vi.stubGlobal("fetch", fetchMock);
+    const { signal } = new AbortController();
+    await expect(apiFetch("/x")).resolves.toEqual({});
+    await expect(apiFetch("/x", { signal })).resolves.toEqual({});
+    expect((fetchMock.mock.lastCall?.[1] as RequestInit).signal).toBe(signal);
+  });
+
   it("passes an abort of the caller on as it is", async () => {
     vi.stubGlobal("fetch", vi.fn((_: string, init: RequestInit) => {
       init.signal?.throwIfAborted();

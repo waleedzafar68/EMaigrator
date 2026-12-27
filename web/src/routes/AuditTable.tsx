@@ -1,5 +1,5 @@
 import { Check, Circle, type LucideIcon, MinusCircle, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { getAudit } from "../api/migrations";
 import type { AuditEntry, Migration, PageOf } from "../api/types";
@@ -9,14 +9,14 @@ import { Skeleton } from "../components/states/Skeleton";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { useAction } from "../lib/useAction";
-import { count, day } from "../wizard/format";
+import { count, localDay } from "../wizard/format";
 import { isLive } from "../wizard/ResumeStep";
 import { newName, pathText } from "./FolderTable";
 
-/** What became of a message. An earlier run may have copied it, so the text is about where it is, not about who brought it. */
-function fateOf({ status, error }: AuditEntry, isRunning: boolean, isMissing: boolean): [text: string, Icon: LucideIcon, cls: string] {
+/** What became of a message. "Copied" can be the work of an earlier run, and says nothing about where the message is now. */
+function fateOf({ status, error }: AuditEntry, isRunning: boolean, isProven: boolean): [text: string, Icon: LucideIcon, cls: string] {
   switch (status) {
-    case "Migrated": return [isMissing ? "Copied" : "At the destination", Check, "text-success"];
+    case "Migrated": return [isProven ? "At the destination" : "Copied", Check, "text-success"];
     case "Skipped": return error ? [error.diagnosis, MinusCircle, "text-fg-muted"] : ["Already there", Check, "text-success"];
     case "Failed": return ["Failed", X, "text-error"];
     case "Pending": return [isRunning ? "Not copied yet" : "Not reached", Circle, "text-fg-muted"];
@@ -32,11 +32,12 @@ export interface AuditTableProps {
   hasSubjects?: boolean;
   /** The address of each mailbox, when there is more than one. */
   sources?: Map<string, string> | null;
-  /** Some copied messages are not at the destination any more. Nobody knows which, so no row may say that it is there. */
-  isMissing?: boolean;
+  /** The last check has found every copy, so a row may say that its message is there. */
+  isProven?: boolean;
 }
 
-export function AuditTable({ entries, isRunning = false, hasSubjects = true, sources = null, isMissing = false }: AuditTableProps) {
+/** `memo`: thousands of rows, and a search field beside them. */
+export const AuditTable = memo(function AuditTable({ entries, isRunning = false, hasSubjects = true, sources = null, isProven = false }: AuditTableProps) {
   return (
     <div role="region" aria-label="Message log" tabIndex={0} className="overflow-x-auto rounded-[var(--radius)] border border-border bg-surface-raised">
       <table className="w-full text-left text-sm">
@@ -51,7 +52,7 @@ export function AuditTable({ entries, isRunning = false, hasSubjects = true, sou
         <tbody>
           {entries.map((entry) => {
             const { id, mailboxId, subject, messageId, date, sourceFolder, destFolder, status, error } = entry;
-            const [text, Icon, cls] = fateOf(entry, isRunning, isMissing);
+            const [text, Icon, cls] = fateOf(entry, isRunning, isProven);
             const name = status === "Migrated" ? newName(sourceFolder, destFolder) : null;
             return (
               <tr key={id} tabIndex={-1} className="border-b border-border align-top last:border-0 max-sm:block max-sm:py-2 [&>*]:px-3 max-sm:[&>*]:block max-sm:[&>*]:py-0.5 sm:[&>*]:py-2">
@@ -68,7 +69,7 @@ export function AuditTable({ entries, isRunning = false, hasSubjects = true, sou
                   {name ? <span className="block text-xs text-fg-muted">copied to <span dir="auto">{name}</span></span> : null}
                   {sources ? <span className="block text-xs text-fg-muted">{sources.get(mailboxId)}</span> : null}
                 </td>
-                <td className="whitespace-nowrap text-fg-muted">{date ? day(date) : "No date"}</td>
+                <td className="whitespace-nowrap text-fg-muted">{date ? localDay(date) : "No date"}</td>
               </tr>
             );
           })}
@@ -76,26 +77,40 @@ export function AuditTable({ entries, isRunning = false, hasSubjects = true, sou
       </table>
     </div>
   );
+});
+
+export interface MessageLogProps {
+  job: Migration;
+  sources: Map<string, string> | null;
+  /** Copied messages that the last check did not find. */
+  missing: number;
+  isProven?: boolean;
 }
 
 /** Every message of a job. It is read again from its start when a run begins or ends, because rows can appear behind a page that was read. */
-export function MessageLog({ job, sources, missing }: { job: Migration; sources: Map<string, string> | null; missing: number }) {
+export function MessageLog({ job, sources, missing, isProven = false }: MessageLogProps) {
   const { id, finishedAt, storeSubjects } = job;
   const isRunning = isLive(job);
   const [text, setText] = useState("");
   const [failuresOnly, setFailuresOnly] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  // The page shows folder levels as "A › B", and the server knows them as "A/B".
+  // The page shows folder levels as "A › B", and the server knows them as "A/B". A name or subject with " › " in itself is not found.
   const q = text.trim().replaceAll(" › ", "/");
   const wish = `${failuresOnly} ${q}`;
   const [read, setRead] = useState<{ wish: string; page: PageOf<AuditEntry> } | null>(null);
   const [failed, setFailed] = useState<{ wish: string; error: unknown } | null>(null);
-  const more = useAction();
+  const { run: runMore, busy: isLoading, error: moreError, forget } = useAction();
+  /** Of the list that is shown. It ends with a new search, and when a run begins or ends. */
+  const signal = useRef<AbortSignal | null>(null);
+  // Kept while a search finds nothing, which is when these two are needed.
+  const [seen, setSeen] = useState({ copied: false, noSubject: false });
   const list = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const stop = new AbortController();
+    signal.current = stop.signal;
+    forget();
     // A search without a hit reads every row, so it waits until the person has typed it, and the one before is dropped.
     const timer = setTimeout(() => {
       getAudit(id, { q, failuresOnly }, stop.signal).then(
@@ -111,15 +126,24 @@ export function MessageLog({ job, sources, missing }: { job: Migration; sources:
       clearTimeout(timer);
       stop.abort();
     };
-  }, [id, q, failuresOnly, wish, isRunning, finishedAt, attempt]);
+  }, [id, q, failuresOnly, wish, isRunning, finishedAt, attempt, forget]);
 
   const { items = [], nextAfter = null } = read?.page ?? {};
   const error = failed?.wish === wish ? failed.error : null;
   const isOld = read?.wish !== wish;
+  const copied = seen.copied || items.some(({ status }) => status === "Migrated");
+  const noSubject = seen.noSubject || items.some(({ subject }) => !subject);
+  if (copied !== seen.copied || noSubject !== seen.noSubject) setSeen({ copied, noSubject });
 
   function loadMore() {
-    void more.run(() => getAudit(id, { q, failuresOnly, after: nextAfter! }), (next) => {
-      flushSync(() => setRead((last) => (last?.wish === wish ? { wish, page: { ...next, items: [...last.page.items, ...next.items] } } : last)));
+    const mine = signal.current!;
+    const work = () => getAudit(id, { q, failuresOnly, after: nextAfter! }, mine).catch((failure: unknown) => {
+      if (mine.aborted) return null;
+      throw failure;
+    });
+    void runMore(work, (next) => {
+      if (!next || mine.aborted) return;
+      flushSync(() => setRead((last) => last && { wish, page: { ...next, items: [...last.page.items, ...next.items] } }));
       list.current?.querySelectorAll<HTMLElement>("tbody tr")[items.length]?.focus(); // the button is far below now, or gone
     });
   }
@@ -140,6 +164,9 @@ export function MessageLog({ job, sources, missing }: { job: Migration; sources:
           {isRunning ? " Messages that are copied from now on appear here when the run ends." : ""}
           {missing ? ` ${missing.toLocaleString()} of the copied messages ${missing === 1 ? "is" : "are"} not at the destination any more. The log cannot tell which.` : ""}
         </p>
+        {isRunning || isProven || missing || !copied ? null : (
+          <p className="text-sm text-fg-muted">Copied: by this run or an earlier one. It does not say that the message is still there.</p>
+        )}
       </div>
       <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
         <div className="w-full space-y-1.5 sm:w-80">
@@ -151,6 +178,9 @@ export function MessageLog({ job, sources, missing }: { job: Migration; sources:
           Only failed messages
         </label>
       </div>
+      {storeSubjects && noSubject ? (
+        <p className="text-sm text-fg-muted">Subjects are deleted before the rest of the log. A search by subject finds only messages that still have one.</p>
+      ) : null}
       <p role="status" className="text-sm text-fg-muted empty:hidden">{says}</p>
       {error ? (
         <ErrorAlert {...errorAlertProps(error)}>
@@ -167,12 +197,12 @@ export function MessageLog({ job, sources, missing }: { job: Migration; sources:
         </ErrorAlert>
       ) : !read ? <Skeleton label="Loading the message log" /> : items.length ? (
         <div ref={list} aria-busy={isOld} className={isOld ? "opacity-60" : undefined}>
-          <AuditTable entries={items} isRunning={isRunning} hasSubjects={storeSubjects} sources={sources} isMissing={missing > 0} />
+          <AuditTable entries={items} isRunning={isRunning} hasSubjects={storeSubjects} sources={sources} isProven={isProven} />
         </div>
       ) : null}
-      {more.error ? <ErrorAlert {...errorAlertProps(more.error)} /> : null}
+      {moreError ? <ErrorAlert {...errorAlertProps(moreError)} /> : null}
       {nextAfter && !isOld && !error ? (
-        <Button type="button" variant="outline" size="sm" aria-disabled={more.busy} onClick={loadMore}>{more.busy ? "Loading…" : "Load more"}</Button>
+        <Button type="button" variant="outline" size="sm" aria-disabled={isLoading} onClick={loadMore}>{isLoading ? "Loading…" : "Load more"}</Button>
       ) : null}
     </section>
   );
