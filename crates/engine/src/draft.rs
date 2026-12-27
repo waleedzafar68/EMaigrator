@@ -1,5 +1,7 @@
 //! The edits of a job before its approval. Each one is a transaction that begins with `lock_job`.
 
+use std::collections::HashMap;
+
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
     Access, Account, Action, AuthMethod, ErrorCode, FolderPath, JobStatus, Mode, ProviderId, Side,
@@ -252,7 +254,27 @@ impl Store {
         Ok(true)
     }
 
-    /// Replaces the mailboxes, and with them the passwords of the pairs.
+    /// Source accounts that need no new password: the connection's own and those of `kept_secrets`.
+    /// `None`: nothing to check, because one secret opens every mailbox or the source is not connected yet.
+    pub async fn accounts_with_secret(&self, access: Access, job: Uuid) -> R<Option<Vec<Account>>> {
+        // `NotFound` for a job of another tenant. The statements have no tenant of their own.
+        self.job(access, job).await?;
+        let mut conn = self.pool().acquire().await?;
+        let source = stored(&mut conn, job, Side::From).await?;
+        let Some((spec, _)) = source.filter(|(_, auth)| auth.one_secret_per_mailbox()) else {
+            return Ok(None);
+        };
+        let mut accounts: Vec<_> = spec.default_account().cloned().into_iter().collect();
+        for kept in sqlx::query_file!("src/sql/kept_secrets.sql", job)
+            .fetch_all(&mut *conn)
+            .await?
+        {
+            accounts.push(word(kept.source.unwrap_or_default())?);
+        }
+        Ok(Some(accounts))
+    }
+
+    /// Replaces the mailboxes. A pair without a new password keeps the one that is stored for its source address.
     pub async fn set_scope(&self, access: Access, job: Uuid, mut scope: Scope) -> R<Job> {
         // Sealed before the lock. `begin` looks at the state once more.
         let found = self.job(access, job).await?;
@@ -291,6 +313,14 @@ impl Store {
         .execute(&mut *tx)
         .await
         .map_err(checked)?;
+        // The passwords go with the rows of the mailboxes.
+        let kept = sqlx::query_file!("src/sql/kept_secrets.sql", job)
+            .fetch_all(&mut *tx)
+            .await?;
+        let kept: HashMap<_, _> = kept
+            .into_iter()
+            .map(|row| (row.source.unwrap_or_default(), (row.id, row.sealed)))
+            .collect();
         sqlx::query_file!("src/sql/clear_mailboxes.sql", job)
             .execute(&mut *tx)
             .await?;
@@ -305,6 +335,18 @@ impl Store {
                 .map_err(checked)?;
             if let Some(sealed) = sealed.next().flatten() {
                 put_credential(&mut tx, job, Side::From, Some(id), sealed).await?;
+            } else if let Some((credential, sealed)) = kept.get(&source.to_ascii_lowercase()) {
+                // With its old id, which is a part of the sealed data.
+                sqlx::query_file!(
+                    "src/sql/put_credential.sql",
+                    credential,
+                    job,
+                    column(Side::From),
+                    Some(id),
+                    sealed
+                )
+                .execute(&mut *tx)
+                .await?;
             }
         }
         edited(tx, access, job, 3).await

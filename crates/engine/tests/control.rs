@@ -1191,18 +1191,198 @@ async fn an_approval_needs_every_secret() {
 async fn a_pair_without_its_password_stops_the_scan() {
     let db = db().await;
     let job = ready(&db, &[A, B]).await;
-    let mut without = scope(&[A, B]);
+    // A new address: the password of `b` would be kept.
+    let mut without = scope(&[A, C]);
     without.pairs[1].source_secret = None;
     db.store.set_scope(db.me, job, without).await.unwrap();
     let before = snapshot(&db).await;
     not_ready(db.store.start_preflight(db.me, job).await, NO_CONNECTION);
     assert_eq!(snapshot(&db).await, before);
     db.store
-        .set_scope(db.me, job, scope(&[A, B]))
+        .set_scope(db.me, job, scope(&[A, C]))
         .await
         .unwrap();
     let scanning = db.store.start_preflight(db.me, job).await.unwrap();
     assert_eq!(scanning.status, JobStatus::PreFlight);
+}
+
+/// The id of each secret of a pair with the address and the password that it opens to.
+async fn own_passwords(db: &Db, job: Uuid) -> Vec<(Uuid, String, String)> {
+    let source = imap(A.0);
+    let mut all = Vec::new();
+    for mailbox in db.store.mailboxes(db.me, job).await.unwrap() {
+        let pair = Some((mailbox.id, &mailbox.source));
+        let method = (&source.spec, source.auth);
+        let own = "select id::text from credentials where mailbox_id = ";
+        if ask(db, &format!("{own}'{}'", mailbox.id)).await == "-" {
+            continue;
+        }
+        let found = credential_for(&db.store, db.tenant, job, Side::From, method, pair).await;
+        let (id, secret) = found.unwrap();
+        let secret = secret.expose_secret().to_owned();
+        all.push((id, mailbox.source.as_str().to_owned(), secret));
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_new_list_of_pairs_keeps_each_password_with_its_address() {
+    let db = db().await;
+    let (store, me) = (&db.store, db.me);
+    let job = ready(&db, &[A, B, C]).await;
+    let first = own_passwords(&db, job).await;
+    let pw = |address: &str| (address.to_owned(), format!("pw-{address}"));
+    let named = |all: &[(Uuid, String, String)]| {
+        let all = all
+            .iter()
+            .map(|(_, address, pw)| (address.clone(), pw.clone()));
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(named(&first), [pw(B.0), pw(C.0)]);
+
+    // Another order, other letters, other destinations, and `d` in the place of `a`. No password is typed.
+    let silent = |pairs: &[(&str, &str)]| {
+        let mut scope = scope(pairs);
+        for pair in &mut scope.pairs {
+            pair.source_secret = None;
+        }
+        scope.typed_for = None;
+        scope
+    };
+    let changed = [
+        ("C@Old.example.com", B.1),
+        ("d@old.example.com", A.1),
+        (B.0, C.1),
+    ];
+    store.set_scope(me, job, silent(&changed)).await.unwrap();
+    let kept = own_passwords(&db, job).await;
+    let upper = ("C@Old.example.com".to_owned(), pw(C.0).1);
+    assert_eq!(named(&kept), [upper, pw(B.0)]);
+    // The id is a part of the sealed data.
+    assert_eq!([kept[0].0, kept[1].0], [first[1].0, first[0].0]);
+    let missing = store.missing_secrets(me, job).await.unwrap();
+    let missing: Vec<_> = missing.iter().map(|m| m.mailbox.clone().unwrap()).collect();
+    assert_eq!(missing, [account("d@old.example.com")]);
+
+    // A new password wins, a pair that leaves takes its password along, also when it comes back.
+    let mut typed = scope(&[A, B]);
+    typed.pairs[1].source_secret = Some("new".into());
+    store.set_scope(me, job, typed).await.unwrap();
+    let now = own_passwords(&db, job).await;
+    assert_eq!(named(&now), [(B.0.to_owned(), "new".to_owned())]);
+    assert_eq!(ask(&db, "select count(*) from credentials").await, "3");
+    store.set_scope(me, job, silent(&[A, B, C])).await.unwrap();
+    assert_eq!(own_passwords(&db, job).await, now);
+
+    // Another server gets none of them.
+    let host = Some("imap.other.example.com");
+    let other = moved(A.0, host, 993, Some("other"));
+    store.set_connection(me, job, other).await.unwrap();
+    store.set_scope(me, job, silent(&[A, B, C])).await.unwrap();
+    assert_eq!(ask(&db, "select count(*) from credentials").await, "2");
+}
+
+#[tokio::test]
+async fn a_refused_scope_changes_no_password() {
+    let db = db().await;
+    let job = ready(&db, &[A, B]).await;
+    let before = snapshot(&db).await;
+    let mut twice = scope(&[A, B, B]);
+    twice.pairs[1].source_secret = None;
+    let refused = db.store.set_scope(db.me, job, twice).await;
+    not_ready(refused, "VALIDATION_FAILED");
+    assert_eq!(snapshot(&db).await, before);
+}
+
+#[tokio::test]
+async fn accounts_with_a_password_are_known_before_the_scope_is_saved() {
+    let db = db().await;
+    let (store, me) = (&db.store, db.me);
+    let job = store.create_job(db.tenant, None).await.unwrap().id;
+    let known = async |job| {
+        let known = store.accounts_with_secret(me, job).await.unwrap();
+        known.map(|all| {
+            let mut all: Vec<_> = all.iter().map(|one| one.as_str().to_owned()).collect();
+            all.sort();
+            all
+        })
+    };
+    assert_eq!(known(job).await, None);
+    let (from, to) = (ProviderId::Imap, ProviderId::Graph);
+    store.set_providers(me, job, from, to).await.unwrap();
+    store.set_connection(me, job, graph()).await.unwrap();
+    assert_eq!(known(job).await, None);
+    store.set_connection(me, job, imap(A.0)).await.unwrap();
+    assert_eq!(known(job).await, Some(vec![A.0.to_owned()]));
+    store.set_scope(me, job, scope(&[A, B])).await.unwrap();
+    assert_eq!(known(job).await, Some(vec![A.0.to_owned(), B.0.to_owned()]));
+
+    // One secret opens every mailbox.
+    let mut admin = imap(A.0);
+    admin.auth = AuthMethod::GmailServiceAccountDwd;
+    store.set_connection(me, job, admin).await.unwrap();
+    assert_eq!(known(job).await, None);
+
+    let stranger = common::tenant(&db.pool).await;
+    let stranger = emaigrator_core::Access::Tenant(stranger);
+    let hidden = store.accounts_with_secret(stranger, job).await;
+    assert!(matches!(hidden, Err(StoreError::NotFound)));
+}
+
+/// `total` of the job, and those of its mailboxes.
+async fn totals(db: &Db, job: Uuid) -> (i32, Vec<i32>) {
+    let shown = db.store.view(db.me, job).await.unwrap();
+    let all = db.store.mailboxes(db.me, job).await.unwrap();
+    let all = all.iter().map(|mailbox| mailbox.counts.total);
+    (shown.counts.total, all.collect())
+}
+
+#[tokio::test]
+async fn the_total_is_the_one_of_the_scan_until_each_mailbox_is_counted() {
+    let db = db().await;
+    let job = ready(&db, &[A, B]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let scan = claim(&db).await.unwrap();
+    let mut plan = Plan::default();
+    plan.estimate.message_count = 33;
+    let mut conn = db.pool.acquire().await.unwrap();
+    let stored = control::finish_preflight(&mut conn, job, 1, Ok(&plan)).await;
+    assert!(stored.unwrap());
+    queue::complete(&mut conn, &scan).await.unwrap().unwrap();
+    drop(conn);
+    assert_eq!(totals(&db, job).await, (0, vec![0, 0]));
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+    assert_eq!(totals(&db, job).await, (33, vec![0, 0]));
+
+    let count = async |position: i32, total: i32| {
+        let set = format!(
+            "update mailboxes set total = {total}, enumerated_run = 1 where position = {position}"
+        );
+        assert_eq!(sql(&db, &set).await, 1);
+    };
+    count(1, 3).await;
+    assert_eq!(totals(&db, job).await, (33, vec![3, 0]));
+    // More mail than the scan found.
+    count(1, 40).await;
+    assert_eq!(totals(&db, job).await, (40, vec![40, 0]));
+    count(1, 3).await;
+    // Every mailbox is counted: the scan says nothing any more.
+    count(2, 5).await;
+    assert_eq!(totals(&db, job).await, (8, vec![3, 5]));
+
+    // Counted in an earlier run only.
+    sql(&db, "update jobs set run_no = 2").await;
+    assert_eq!(totals(&db, job).await.0, 33);
+    sql(&db, "update jobs set status = 'Paused'").await;
+    assert_eq!(totals(&db, job).await.0, 33);
+    // A mailbox that failed or was cancelled before its count is not waited for.
+    sql(&db, "update mailboxes set status = 'Failed'").await;
+    assert_eq!(totals(&db, job).await.0, 8);
+    sql(&db, "update mailboxes set status = 'Pending'").await;
+    sql(&db, "update jobs set status = 'Cancelled'").await;
+    assert_eq!(totals(&db, job).await.0, 8);
+    sql(&db, "update jobs set status = 'Running', plan = null").await;
+    assert_eq!(totals(&db, job).await.0, 8);
 }
 
 #[tokio::test]
@@ -1281,7 +1461,8 @@ async fn a_scan_needs_two_good_tests_and_a_mailbox() {
     store.set_scope(me, job, none).await.unwrap();
     refused("NO_MAILBOXES").await;
 
-    let mut without = scope(&[A, B]);
+    // A new address: the password of `b` would be kept.
+    let mut without = scope(&[A, C]);
     without.pairs[1].source_secret = None;
     store.set_scope(me, job, without).await.unwrap();
     refused(NO_CONNECTION).await;
@@ -1550,6 +1731,7 @@ async fn a_name_that_is_taken_can_be_corrected_before_the_run() {
     let mailbox = db.store.mailboxes(db.me, job).await.unwrap()[0].id;
     let scan = ScannedMailbox {
         mailbox_id: mailbox,
+        source: account(A.0),
         caps_missing: [].into(),
         scope_missing: [].into(),
         folders: [&["Projects"], &["a:b"]]
@@ -1593,6 +1775,7 @@ fn a_merge_of_the_folder_above_leaves_the_name_free() {
     let (archive, below) = (&["Archive"][..], &["Archive", "2019: Q1"][..]);
     let scan = ScannedMailbox {
         mailbox_id: mailbox,
+        source: account(A.0),
         caps_missing: [].into(),
         scope_missing: [].into(),
         folders: [archive, below, &["Archive", "Old"]]

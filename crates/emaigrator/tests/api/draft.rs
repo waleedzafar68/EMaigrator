@@ -935,7 +935,13 @@ async fn a_password_for_a_changed_source_is_refused() {
     scope["pairs"][1]["sourceSecret"] = json!("");
     scope.as_object_mut().unwrap().remove("sourceConnection");
     desk.put("/scope", &scope).await.is(200);
-    assert_eq!(desk.secrets().await.len(), 1);
+    // The one that was typed before is still there, with its id.
+    let kept = desk.secrets().await;
+    let of_pair = |all: &[(Uuid, String, Option<Uuid>)]| {
+        let found = all.iter().find(|(_, _, mailbox)| mailbox.is_some());
+        found.unwrap().0
+    };
+    assert_eq!((kept.len(), of_pair(&kept)), (2, of_pair(&own)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

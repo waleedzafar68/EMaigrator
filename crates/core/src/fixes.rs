@@ -477,7 +477,7 @@ mod tests {
 
     use super::{FolderFix, flatten, resolve_destinations, resolve_with, sanitize};
     use crate::{
-        Folder, FolderPath, FolderRole, Issue, IssueType, Limits, Plan, ProviderId,
+        Account, Folder, FolderPath, FolderRole, Issue, IssueType, Limits, Plan, ProviderId,
         RemediationAction::{
             self, FlattenFolder, MergeFolder, RenameFolder, SanitizeFolderName, SkipMessage,
         },
@@ -519,6 +519,7 @@ mod tests {
     fn mailbox(id: u128, folders: Vec<ScannedFolder>) -> ScannedMailbox {
         ScannedMailbox {
             mailbox_id: Uuid::from_u128(id),
+            source: Account::parse(&format!("user{id}@old.example.com")).unwrap(),
             caps_missing: BTreeSet::new(),
             scope_missing: BTreeSet::new(),
             folders,
@@ -1360,7 +1361,7 @@ mod tests {
         );
 
         let mut one = named(&["Inbox"]);
-        one.scope_missing = [path("Old"), path("Tmp")].into();
+        one.scope_missing = [path("Old")].into();
         let mut two = mailbox(2, vec![scanned("Tmp", 0, 0)]);
         two.scope_missing = [path("Old")].into();
         only(
@@ -1369,6 +1370,55 @@ mod tests {
             Severity::Warning,
             path("Old"),
             "No folder has the name \"Old\". Check the folder list: mail may be left out or copied by mistake.",
+        );
+    }
+
+    /// One line for each name, however many mailboxes lack it.
+    #[test]
+    fn a_folder_that_some_mailboxes_lack_is_named_with_them() {
+        let lacks = |id: u128, names: &[&str]| ScannedMailbox {
+            scope_missing: names.iter().map(|name| path(name)).collect(),
+            ..mailbox(id, vec![scanned("Inbox", 0, 0)])
+        };
+        let plan = analyze(
+            ProviderId::Imap,
+            ProviderId::Graph,
+            &[
+                lacks(1, &["All"]),
+                lacks(2, &["All", "Many", "One"]),
+                lacks(3, &["All", "Many"]),
+                lacks(4, &["All", "Many"]),
+                lacks(5, &["All", "Many"]),
+            ],
+        );
+        let found: Vec<_> = plan
+            .issues
+            .iter()
+            .map(|issue| {
+                assert_eq!(issue.issue_type, IssueType::ScopeNotFound);
+                assert_eq!(issue.options, []);
+                (issue.mailbox_id.as_u128(), issue.description.as_str())
+            })
+            .collect();
+        let end = "Check the folder list: mail may be left out or copied by mistake.";
+        assert_eq!(
+            found,
+            [
+                (1, &*format!("No folder has the name \"All\". {end}")),
+                (
+                    2,
+                    &*format!(
+                        "No folder has the name \"Many\" in 4 of 5 mailboxes: user2@old.example.com, \
+                         user3@old.example.com, user4@old.example.com and 1 more. {end}"
+                    )
+                ),
+                (
+                    2,
+                    &*format!(
+                        "No folder has the name \"One\" in 1 of 5 mailboxes: user2@old.example.com. {end}"
+                    )
+                ),
+            ]
         );
     }
 

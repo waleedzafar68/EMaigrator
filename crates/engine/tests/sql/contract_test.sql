@@ -34,6 +34,14 @@ select pg_temp.ok(:ROW_COUNT = 0, 'a password is not given out for a connection 
 insert into credentials (id, job_id, side, mailbox_id, sealed) values (gen_random_uuid(), :J, 'from', :M2, '\x02');
 execute missing_secrets(:J, '{ImapBasic}', '{}');
 select pg_temp.ok(:ROW_COUNT = 0, 'nothing is missing once each mailbox has its password');
+execute kept_secrets(:J) \gset s_
+select pg_temp.ok(:ROW_COUNT = 1 and :'s_source' = 'b@old.example' and :'s_sealed' = '\x02', 'a new list of pairs keeps the password of the second mailbox, not the one of the connection');
+
+-- the end of a scan: a code for each pair that failed
+update mailboxes set error_code = 'imap:old' where id = :M1;
+execute note_mailbox_errors(:J, array[:M1, :M2]::uuid[], array[null, 'imap:auth-failed']);
+select pg_temp.ok((select error_code is null from mailboxes where id = :M1) and (select error_code = 'imap:auth-failed' from mailboxes where id = :M2), 'a scan notes the error of one mailbox and clears the one of the other');
+update mailboxes set error_code = null;
 
 -- start: only from an allowed status
 begin; execute start_run(:J, 'migrate', '{Draft}'); rollback;

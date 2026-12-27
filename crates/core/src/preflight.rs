@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Folder, FolderPath, Limits, ProviderId, RemediationAction, Severity, destination_limits,
+    Account, Folder, FolderPath, Limits, ProviderId, RemediationAction, Severity,
+    destination_limits,
     fixes::{collision, folder_issues, planned_owners},
 };
 
@@ -95,6 +96,7 @@ pub struct ScannedFolder {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ScannedMailbox {
     pub mailbox_id: Uuid,
+    pub source: Account,
     pub caps_missing: BTreeSet<&'static str>,
     /// Entries of the include and exclude lists that are the path of no folder here.
     pub scope_missing: BTreeSet<FolderPath>,
@@ -143,7 +145,8 @@ pub(crate) fn analyze_with(
     mailboxes: &[ScannedMailbox],
 ) -> Plan {
     let mut plan = Plan::default();
-    for (index, mailbox) in mailboxes.iter().enumerate() {
+    let of_scope = scope_issues(mailboxes);
+    for mailbox in mailboxes {
         let messages = mailbox.folders.iter().map(|folder| folder.messages).sum();
         let bytes = mailbox.folders.iter().map(|folder| folder.bytes).sum();
         let seconds = duration(from, to, messages, bytes);
@@ -159,9 +162,8 @@ pub(crate) fn analyze_with(
         estimate.estimated_duration_seconds += seconds;
 
         let mut issues = mailbox_issues(mailbox, seconds);
-        if index == 0 {
-            issues.extend(scope_issues(mailboxes));
-        }
+        let own = |issue: &&Issue| issue.mailbox_id == mailbox.mailbox_id;
+        issues.extend(of_scope.iter().filter(own).cloned());
         issues.extend(all_folder_issues(limits, &mailbox.folders));
         for issue in &mut issues {
             issue.mailbox_id = mailbox.mailbox_id;
@@ -207,22 +209,36 @@ fn mailbox_issues(mailbox: &ScannedMailbox, seconds: u64) -> Vec<Issue> {
     issues
 }
 
-/// A filter entry that one mailbox lacks is normal in a batch. One that all lack is a typing error.
-fn scope_issues(mailboxes: &[ScannedMailbox]) -> impl Iterator<Item = Issue> {
-    let first = mailboxes.first().into_iter();
-    first
-        .flat_map(|mailbox| &mailbox.scope_missing)
-        .filter(|entry| {
-            mailboxes
-                .iter()
-                .all(|mailbox| mailbox.scope_missing.contains(entry))
-        })
-        .map(|entry| {
-            let text = format!(
-                "No folder has the name \"{entry}\". Check the folder list: mail may be left out or copied by mistake."
-            );
-            Issue::new(IssueType::ScopeNotFound, entry, &[], text)
-        })
+/// One for each filter entry that a mailbox lacks, at the first mailbox without it. An entry that all lack is most
+/// likely a typing error. In a large batch the text names three mailboxes, so that it stays one line.
+fn scope_issues(mailboxes: &[ScannedMailbox]) -> Vec<Issue> {
+    let mut lacking = BTreeMap::<_, Vec<_>>::new();
+    for mailbox in mailboxes {
+        for entry in &mailbox.scope_missing {
+            lacking.entry(entry).or_default().push(mailbox);
+        }
+    }
+    let issues = lacking.into_iter().map(|(entry, without)| {
+        let place = if without.len() < mailboxes.len() {
+            let named = without.iter().take(3).map(|mailbox| mailbox.source.as_str());
+            let named = named.collect::<Vec<_>>().join(", ");
+            let more = match without.len().saturating_sub(3) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(" in {} of {} mailboxes: {named}{more}", without.len(), mailboxes.len())
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "No folder has the name \"{entry}\"{place}. Check the folder list: mail may be left out or copied by mistake."
+        );
+        Issue {
+            mailbox_id: without[0].mailbox_id,
+            ..Issue::new(IssueType::ScopeNotFound, entry, &[], text)
+        }
+    });
+    issues.collect()
 }
 
 fn all_folder_issues(limits: &Limits, folders: &[ScannedFolder]) -> Vec<Issue> {

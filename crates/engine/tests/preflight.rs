@@ -913,6 +913,165 @@ async fn a_mailbox_that_ends_the_scan_is_named_in_the_log() {
     }
 }
 
+/// The error of each mailbox, in the order of the pairs.
+async fn errors(db: &Db, job: Uuid) -> Vec<Option<String>> {
+    let all = db.store.mailboxes(db.me, job).await.unwrap();
+    let codes = all.into_iter().map(|mailbox| mailbox.error_code);
+    codes
+        .map(|code| code.map(|code| code.as_str().to_owned()))
+        .collect()
+}
+
+fn failing(class: ErrorClass, code: &'static str) -> MailError {
+    MailError {
+        class,
+        code: ErrorCode::new(code),
+    }
+}
+
+const C: (&str, &str) = ("c@old.example.com", "z@new.example.com");
+const D: (&str, &str) = ("d@old.example.com", "w@new.example.com");
+
+#[tokio::test]
+async fn a_failed_pair_does_not_stop_the_scan_of_the_others() {
+    let (db, fake) = (db().await, Fake::new());
+    for (n, (source, _)) in (1..).zip([A, B, C, D]) {
+        fake.put(source, &["Inbox"], vec![msg(n)]);
+    }
+    // The second pair fails last: the code of the job is that of the first one in the list.
+    let slow = fake.block(&format!("source {}", B.0));
+    fake.fail(
+        &format!("source {}", B.0),
+        1,
+        failing(ErrorClass::Rejected, "imap:command-no"),
+    );
+    fake.fail(
+        &format!("destination {}", C.1),
+        1,
+        failing(ErrorClass::Fatal, "graph:token:invalid_client"),
+    );
+    let job = ready(&db, &[A, B, C, D]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let log = Log::default();
+    let guard = log.catch();
+    let running = start(engine(&db, &fake));
+    until("the last pair", async || {
+        called(&fake, "list_messages Inbox") == 2
+    })
+    .await;
+    drop(slow);
+    let found = ended(&db, job).await;
+    running.stop().await;
+    drop(guard);
+    assert_eq!(found.status, JobStatus::Draft);
+    assert_eq!(code(&found), Some("imap:command-no"));
+    assert!(found.plan.is_none());
+    let refused = Some("imap:command-no".to_owned());
+    let secret = Some("graph:token:invalid_client".to_owned());
+    assert_eq!(errors(&db, job).await, [None, refused, secret, None]);
+    assert_eq!(items(&db, job).await, "done 1");
+    assert_eq!(lines(&log, "WARN").len(), 2, "{}", log.text());
+    assert_eq!(lines(&log, "ERROR").len(), 1);
+
+    // Both are repaired: the next scan forgets the errors.
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    assert_eq!(found.plan.unwrap().estimate.message_count, 4);
+    assert_eq!(errors(&db, job).await, [None, None, None, None]);
+}
+
+#[tokio::test]
+async fn the_scan_opens_only_so_many_pairs_at_once() {
+    let (db, fake) = (db().await, Fake::new());
+    for (n, (source, _)) in (1..).zip([A, B, C, D]) {
+        fake.put(source, &["Inbox"], vec![msg(n)]);
+    }
+    let job = ready(&db, &[A, B, C, D]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let blocks = [A, B].map(|(source, _)| fake.block(&format!("source {source}")));
+    let settings = EngineSettings {
+        max_mailboxes: 2,
+        ..EngineSettings::default()
+    };
+    let running = start(engine_on(&db.store, &fake, settings, FAST));
+    for block in &blocks {
+        block.reached().await;
+    }
+    sleep(ms(300)).await;
+    let mut opened: Vec<_> = fake.sign_ins().into_iter().map(|(user, _)| user).collect();
+    opened.sort_unstable(); // both begin at once
+    assert_eq!(opened, [A.0, B.0]);
+    let [first, second] = blocks;
+    // One that ends makes a place, while the other one still waits.
+    drop(second);
+    until("the last pair", async || fake.sign_ins().len() == 4).await;
+    drop(first);
+    let found = ended(&db, job).await;
+    running.stop().await;
+    assert_eq!(found.status, JobStatus::AwaitingApproval);
+    // The plan has the order of the pairs, not that of the answers.
+    let boxes = db.store.mailboxes(db.me, job).await.unwrap();
+    let mut named = found.plan.unwrap().issues;
+    named.dedup_by_key(|issue| issue.mailbox_id);
+    let named: Vec<_> = named.iter().map(|issue| issue.mailbox_id).collect();
+    let boxes: Vec<_> = boxes.iter().map(|mailbox| mailbox.id).collect();
+    assert_eq!(named, boxes);
+}
+
+#[tokio::test]
+async fn a_pair_whose_server_is_away_is_named_at_the_last_try() {
+    let (db, fake) = (db().await, Fake::new());
+    for (source, _) in [A, B] {
+        fake.put(source, &["Inbox"], vec![msg(1)]);
+    }
+    let away = failing(ErrorClass::Unavailable, "imap:unavailable");
+    fake.fail(&format!("source {}", B.0), 3, away);
+    let job = ready(&db, &[A, B]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    let running = start(engine(&db, &fake));
+    let found = ended(&db, job).await;
+    running.stop().await;
+    assert_eq!(code(&found), Some("imap:unavailable"));
+    assert_eq!(items(&db, job).await, "dead 3");
+    let away = Some("imap:unavailable".to_owned());
+    assert_eq!(errors(&db, job).await, [None, away]);
+}
+
+/// Another scan began meanwhile, or the job was cancelled: the errors of the old one name nobody.
+#[tokio::test]
+async fn a_late_error_of_an_old_scan_is_dropped() {
+    let (db, fake) = (db().await, Fake::new());
+    let call = format!("source {}", A.0);
+    let block = fake.block(&call);
+    fake.fail(&call, 1, failing(ErrorClass::Fatal, "imap:auth-failed"));
+    let job = ready(&db, &[A]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    // No look at the job comes before the answer.
+    let timing = Timing {
+        poll: Duration::from_secs(60),
+        ..FAST
+    };
+    let running = start(engine_on(
+        &db.store,
+        &fake,
+        EngineSettings::default(),
+        timing,
+    ));
+    block.reached().await;
+    change(&db, job, "update jobs set preflight_no = 2 where id = $1").await;
+    drop(block);
+    until("the end of the item", async || {
+        items(&db, job).await == "done 1"
+    })
+    .await;
+    running.stop().await;
+    assert_eq!(errors(&db, job).await, [None]);
+    assert_eq!(job_of(&db, job).await.status, JobStatus::PreFlight);
+}
+
 /// `Rejected` and `Gone` mean an empty or a refused folder only for the listing of one folder.
 #[tokio::test]
 async fn a_refused_sign_in_or_folder_list_ends_the_scan() {

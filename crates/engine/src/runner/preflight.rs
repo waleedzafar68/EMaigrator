@@ -1,14 +1,17 @@
 //! The scan before a run: the folders and the size of every message of every mailbox of a job. It
 //! only reads, and keeps nothing but sums.
 
-use std::{collections::BTreeSet, slice::from_ref};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    slice::from_ref,
+};
 
 use emaigrator_core::{
     Access, ErrorClass, Folder, Limits, ListItem, ListQuery, MailError, MailSource, Plan,
     ProviderId, ScannedFolder, ScannedMailbox, Side, SourceCaps, Window, analyze,
     destination_limits, in_scope,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -112,7 +115,7 @@ impl Engine {
 
     /// One transaction: the end of the scan in the job, and the end of its work item. Without the
     /// lease nothing of it stays.
-    async fn end_scan(&self, lease: &Leased, scanned: &Result<Plan, MailError>) -> R<()> {
+    async fn end_scan(&self, lease: &Leased, scanned: &Scanned) -> R<()> {
         let job = lease.job;
         let mut tx = self.store.pool().begin().await?;
         // `lock_job`, before the work item (CONTRACTS section 5).
@@ -120,7 +123,7 @@ impl Engine {
             .fetch_optional(&mut *tx)
             .await?;
         // `result`: what the job gets, `None` when the scan is tried again. `held`: the lease.
-        let (result, held) = match scanned {
+        let (result, held) = match &scanned.plan {
             // A server or the database is away: `again` made this of the fourth passing fault.
             Err(error) if matches!(error.class, ErrorClass::Unavailable) => {
                 let waits = &self.timing.unit_waits;
@@ -146,6 +149,12 @@ impl Engine {
             Some(result) => control::finish_preflight(&mut tx, job, lease.run_no, result).await?,
             None => false,
         };
+        if stored {
+            let (ids, codes): (Vec<_>, Vec<_>) = scanned.errors.iter().cloned().unzip();
+            sqlx::query_file!("src/sql/note_mailbox_errors.sql", job, &ids, &codes as _)
+                .execute(&mut *tx)
+                .await?;
+        }
         ring(&mut tx, "em_events", &job.to_string()).await?;
         tx.commit().await?;
         if let Some(Err(code)) = result
@@ -157,30 +166,72 @@ impl Engine {
     }
 }
 
+/// What a scan found.
+pub(super) struct Scanned {
+    /// The error is that of the first failed pair, or of a server that is away.
+    plan: Result<Plan, MailError>,
+    /// The code of each mailbox of the job. `None`: nothing is known against it.
+    errors: Vec<(Uuid, Option<String>)>,
+}
+
 /// Reads every mailbox of the job and says what a run would do. Writes nothing.
-pub(crate) async fn scan(engine: &Engine, lease: &Leased) -> Result<Plan, MailError> {
+async fn scan(engine: &Engine, lease: &Leased) -> Scanned {
+    let scanned = scan_pairs(engine, lease).await;
+    scanned.unwrap_or_else(|error| Scanned {
+        plan: Err(error),
+        errors: Vec::new(),
+    })
+}
+
+/// At most `max_mailboxes` pairs at once. `Err`: none was opened.
+async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailError> {
     let store = &engine.store;
     let job = engine.in_lease(store.job(Access::System, lease.job)).await;
-    let job = job.map_err(database)?;
+    let job = &job.map_err(database)?;
     let known = |side: Option<ProviderId>| {
         side.ok_or_else(|| database(sqlx::Error::Decode("no provider".into())))
     };
     let (from, to) = (known(job.from)?, known(job.to)?);
     let mailboxes = store.mailboxes(Access::System, lease.job);
-    let mailboxes = engine.in_lease(mailboxes).await;
-    let limits = destination_limits(to);
-    let mut scanned = Vec::new();
-    for mailbox in mailboxes.map_err(database)? {
-        let id = mailbox.id;
-        let found = scan_mailbox(engine, &job, &limits, mailbox).await;
-        // The job gets the code only: this line says which pair it was.
-        let found = found.inspect_err(|error| {
-            let (job, code) = (lease.job, &error.code);
-            tracing::warn!(%job, mailbox = %id, %code, "a mailbox ends the scan");
-        });
-        scanned.push(found?);
+    let mailboxes = engine.in_lease(mailboxes).await.map_err(database)?;
+    let limits = &destination_limits(to);
+    let mut errors: Vec<_> = mailboxes.iter().map(|mailbox| (mailbox.id, None)).collect();
+    let pairs = (0..)
+        .zip(mailboxes)
+        .map(|(at, mailbox)| async move { (at, scan_mailbox(engine, job, limits, mailbox).await) });
+    let mut pairs = stream::iter(pairs).buffer_unordered(engine.settings.max_mailboxes);
+    let (mut scanned, mut failed) = (BTreeMap::new(), BTreeMap::new());
+    while let Some((at, found)) = pairs.next().await {
+        let error = match found {
+            Ok(found) => {
+                scanned.insert(at, found);
+                continue;
+            }
+            Err(error) => error,
+        };
+        // The job gets one code only: this line says which pair it was.
+        let (id, note): &mut (Uuid, Option<String>) = &mut errors[at];
+        let (job, code) = (lease.job, &error.code);
+        tracing::warn!(%job, mailbox = %id, %code, "the scan of a mailbox failed");
+        *note = Some(code.as_str().to_owned());
+        if matches!(error.class, ErrorClass::Unavailable) {
+            // The whole scan is tried again, so the other pairs are not waited for.
+            return Ok(Scanned {
+                plan: Err(error),
+                errors,
+            });
+        }
+        failed.insert(at, error);
     }
-    Ok(analyze(from, to, &scanned))
+    let plan = match failed.pop_first() {
+        Some((_, first)) => Err(first),
+        None => Ok(analyze(
+            from,
+            to,
+            &scanned.into_values().collect::<Vec<_>>(),
+        )),
+    };
+    Ok(Scanned { plan, errors })
 }
 
 /// Runs a call again after a throttle or a passing fault: neither costs the scan an attempt
@@ -200,20 +251,26 @@ where
     }
 }
 
-/// The source of one pair. Its session is closed on return: a test of the connection waits for it.
+/// Both ends of one pair. Their sessions are closed on return: a test of the connection waits for them.
 async fn scan_mailbox(
     engine: &Engine,
     job: &Job,
     limits: &Limits,
     mailbox: Mailbox,
 ) -> Result<ScannedMailbox, MailError> {
-    let pair = (mailbox.id, &mailbox.source);
-    let at = endpoint(&engine.store, job.tenant, job.id, Side::From, pair);
-    // It may ask a key service, within the time of a query.
-    let at = engine.in_lease(async { Ok(at.await) }).await;
-    let at = at.map_err(database)??;
+    let at = async |side, account| {
+        let pair = (mailbox.id, account);
+        let at = endpoint(&engine.store, job.tenant, job.id, side, pair);
+        // It may ask a key service, within the time of a query.
+        let at = engine.in_lease(async { Ok(at.await) }).await;
+        at.map_err(database)?
+    };
+    let from = at(Side::From, &mailbox.source).await?;
+    let to = at(Side::To, &mailbox.dest).await?;
     let timing = &engine.timing;
-    let source = again(timing, || engine.connectors.source(&at)).await?;
+    let source = again(timing, || engine.connectors.source(&from)).await?;
+    // Only opened: what is wrong with it is known before the run.
+    drop(again(timing, || engine.connectors.destination(&to)).await?);
     let listed = again(timing, || source.list_folders()).await?;
 
     let scope_missing = job
@@ -267,6 +324,7 @@ async fn scan_mailbox(
     }
     Ok(ScannedMailbox {
         mailbox_id: mailbox.id,
+        source: mailbox.source,
         caps_missing: missing(source.caps(), sized),
         scope_missing,
         folders,
