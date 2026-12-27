@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare went_on(uuid, uuid)\n-- $1 id, $2 token. Both mailboxes answered and good work was done, but no ledger row turned Migrated: the day of retry_later begins anew. attempt stays,\n-- so max_attempts ends a mailbox that never comes to its end. Its own statement, as made_progress.\nupdate work set failing_since = null where id = $1 and lease_token = $2 and failing_since is not null\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e164da54dc22bc266d70919499181b05098761bc2158ad9510ba241c85729eba"
+}

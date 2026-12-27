@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare claim(uuid, text, double precision, uuid)\n-- $1 token, $2 owner, $3 lease seconds, $4 only this job (or null). An expired lease of a paused job is claimable: read the wish first.\n-- failing_since moves on by the time in which the item was due and nobody worked on it: the program was off, or its lane was taken.\n-- Mail only for one job: a mail server that does not answer must not take the place of a mailbox.\nwith next as materialized (\n    select w.id from work w\n    where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))\n      and w.attempt < w.max_attempts\n      and (w.job_id = $4 or ($4::uuid is null and w.kind <> 'email'))\n      and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)\n    order by w.priority, w.run_at\n    for update skip locked limit 1\n)\nupdate work w\nset state = 'leased', lease_token = $1, lease_owner = $2,\n    lease_until = now() + make_interval(secs => $3), attempt = w.attempt + 1,\n    failing_since = w.failing_since + (now() - case when w.state = 'leased' then w.lease_until else w.run_at end)\nfrom next where w.id = next.id\nreturning w.id, w.kind, w.lane, w.job_id, w.mailbox_id, w.run_no, w.attempt, w.lease_token\n",
+  "query": "-- prepare claim(uuid, text, double precision, uuid)\n-- $1 token, $2 owner, $3 lease seconds, $4 only this job (or null). An expired lease of a paused job is claimable: read the wish first.\n-- failing_since moves on by the time in which the item was due and nobody worked on it: the program was off, or its lane was taken.\n-- release and free_lane leave run_at as it was, so the end of the last lease counts too.\n-- Mail only for one job: a mail server that does not answer must not take the place of a mailbox.\nwith next as materialized (\n    select w.id from work w\n    where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))\n      and w.attempt < w.max_attempts\n      and (w.job_id = $4 or ($4::uuid is null and w.kind <> 'email'))\n      and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)\n    order by w.priority, w.run_at\n    for update skip locked limit 1\n)\nupdate work w\nset state = 'leased', lease_token = $1, lease_owner = $2,\n    lease_until = now() + make_interval(secs => $3), attempt = w.attempt + 1,\n    failing_since = w.failing_since + greatest(now() - greatest(w.run_at, w.lease_until), interval '0')\nfrom next where w.id = next.id\nreturning w.id, w.kind, w.lane, w.job_id, w.mailbox_id, w.run_no, w.attempt, w.lease_token\n",
   "describe": {
     "columns": [
       {
@@ -111,5 +111,5 @@
       true
     ]
   },
-  "hash": "3e9de7954fe262cde784367d566d8ad0875e186796ce37cb7c63245cfccc6093"
+  "hash": "e814e5e5f2232b57ec66935bfaf4b970f9cf259c684660d92ab88153da0958fe"
 }

@@ -221,7 +221,7 @@ delete from work where lane = 'one-lane'; delete from jobs where id = '22222222-
 -- worker that dies for good
 begin; execute start_run(:J, 'migrate', '{Cancelled}') \gset r_
 execute reset_mailboxes(:J); execute enqueue_run(:J, :r_run_no); commit;
-update work set attempt = 299 where state = 'ready' and kind = 'mailbox';
+update work set attempt = 999 where state = 'ready' and kind = 'mailbox';
 execute claim(:A, 'w1', 60, null);
 update work set lease_until = now() - interval '1 second' where state = 'leased';
 execute claim(:B, 'w2', 60, null);

@@ -1040,7 +1040,8 @@ async fn numbers_older_than_an_hour_are_counted_again() {
         let passes = times(&fake, "list_folders");
         db.store.resume(db.me, job).await.unwrap();
         ends(&db, &fake, job, how, why).await;
-        assert_eq!(times(&fake, "list_folders") - passes, 1, "{why:?}");
+        // One at the beginning of the claim, and one pass of the check.
+        assert_eq!(times(&fake, "list_folders") - passes, 2, "{why:?}");
         assert_eq!(row(&db, job, &["A"]).await, numbers, "{why:?}");
         assert_eq!(row(&db, job, &["B"]).await, "2 2 0", "{why:?}");
         let again = times(&fake, "list_messages A") - asked;

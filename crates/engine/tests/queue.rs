@@ -329,13 +329,13 @@ async fn a_dead_item_blocks_its_lane_until_bury() {
     let db = db().await;
     let pool = db.store.pool();
     let (job, _) = job(&db, &accounts(&["x", "X"])).await;
-    sqlx::query("update work set attempt = 299")
+    sqlx::query("update work set attempt = 999")
         .execute(pool)
         .await
         .unwrap();
 
     let first = claim(pool, "a", ms(100)).await.unwrap();
-    assert_eq!(first.attempt, 300);
+    assert_eq!(first.attempt, 1000);
     assert_eq!(queue::bury(pool).await.unwrap(), 0);
     sleep(ms(200)).await;
     assert!(claim(pool, "b", LEASE).await.is_none());
@@ -409,7 +409,7 @@ async fn giving_back_skips_the_row_a_frozen_worker_holds() {
     let (one, _) = job(&db, &accounts(&["x", "y"])).await;
     let (two, _) = job(&db, &accounts(&["x", "y"])).await;
     let (last, _) = job(&db, &accounts(&["z", "w"])).await;
-    sqlx::query("update work set attempt = 299 where job_id = $1")
+    sqlx::query("update work set attempt = 999 where job_id = $1")
         .bind(last)
         .execute(pool)
         .await

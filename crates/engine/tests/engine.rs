@@ -196,7 +196,8 @@ async fn a_new_claim_lists_only_what_is_missing() {
     );
     let times = |name| journal.iter().filter(|call| *call == name).count();
     assert_eq!(times("source a@old.example.com"), 3);
-    assert_eq!(times("list_folders"), 2);
+    // Each claim first asks whether both mailboxes are there.
+    assert_eq!(times("list_folders"), 3);
     assert_eq!(times("list_messages Inbox"), 1);
     assert_eq!(times("list_messages Projects"), 2);
     assert_eq!(rows(&db, job).await, ["Migrated"; 2]);

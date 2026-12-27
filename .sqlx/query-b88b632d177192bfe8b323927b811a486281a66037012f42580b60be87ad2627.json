@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare unhold(uuid)\nupdate work set state = 'ready', run_at = now(), attempt = 0, failing_since = null where job_id = $1 and state = 'held'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b88b632d177192bfe8b323927b811a486281a66037012f42580b60be87ad2627"
+}

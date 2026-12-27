@@ -204,6 +204,14 @@ pub async fn made_progress(pool: &PgPool, l: &Leased) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Not inside a fenced transaction either.
+pub async fn went_on(pool: &PgPool, l: &Leased) -> sqlx::Result<()> {
+    sqlx::query_file!("src/sql/went_on.sql", l.id, l.token)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn bury(pool: &PgPool) -> sqlx::Result<u64> {
     let buried = sqlx::query_file!("src/sql/bury.sql")
         .fetch_all(pool)

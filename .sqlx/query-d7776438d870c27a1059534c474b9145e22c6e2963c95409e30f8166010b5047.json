@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare enqueue_run(uuid, int)\n-- $1 job, $2 run. Same transaction as start_run.\ninsert into work (id, kind, lane, job_id, mailbox_id, run_no, max_attempts)\nselect gen_random_uuid(), 'mailbox', 'dest:' || j.to_provider || ':' || encode(sha256(convert_to(lower(m.dest_account collate \"C\"), 'UTF8')), 'hex'),\n       j.id, m.id, $2, 1000\nfrom mailboxes m join jobs j on j.id = m.job_id where j.id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d7776438d870c27a1059534c474b9145e22c6e2963c95409e30f8166010b5047"
+}

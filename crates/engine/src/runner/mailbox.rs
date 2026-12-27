@@ -52,6 +52,9 @@ type R<T> = Result<T, MailError>;
 
 /// Listed messages that one transaction stores.
 pub(super) const CHUNK: usize = 1000;
+/// So many of the longest waits between two claims: an hour. A claim that lasts longer did good work. One that
+/// always fails at the same folder ends within minutes, after the tries of `call`.
+const GOOD_WORK: u32 = 12;
 /// Counted for a message whose size nobody knows.
 const UNKNOWN_SIZE: u64 = 35 * 1024 * 1024;
 
@@ -183,6 +186,10 @@ pub(super) struct Hold {
     pub(super) progress: Mutex<Progress>,
     /// This claim made a row Migrated.
     copied: AtomicBool,
+    /// Since when both mailboxes answer in this claim.
+    answered: OnceLock<Instant>,
+    /// This claim began the day of `retry_later` anew.
+    went_on: AtomicBool,
     ended: CancellationToken,
 }
 
@@ -208,6 +215,8 @@ impl Hold {
                 throttled_until: None,
             }),
             copied: AtomicBool::new(false),
+            answered: OnceLock::new(),
+            went_on: AtomicBool::new(false),
             ended: CancellationToken::new(),
         }
     }
@@ -349,6 +358,11 @@ impl Hold {
                 () = self.ended.cancelled() => return,
                 () = sleep(self.timing().progress) => {}
             }
+            let answered = self.answered.get().map(Instant::elapsed);
+            if answered.is_some_and(|time| time > self.timing().unit_waits[3] * GOOD_WORK) {
+                // An error is in the log, and the next round tries again.
+                _ = self.went_on().await;
+            }
             let shown = self.shown();
             if shown == stored {
                 continue;
@@ -408,6 +422,17 @@ impl Hold {
         Ok(())
     }
 
+    /// After good work that brings no new message: a folder is listed, or this claim lasts for long and both
+    /// mailboxes answered at its beginning. While one of them is away, no claim comes so far, so a mailbox that
+    /// answers is never given up for two short failures that are a day apart, and one that is away always is.
+    async fn went_on(&self) -> R<()> {
+        if !self.went_on.load(Ordering::Relaxed) {
+            self.db(queue::went_on(self.pool(), &self.lease)).await?;
+            self.went_on.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Stores what happened to one message.
     async fn finish_row(&self, row: i64, outcome: Outcome<'_>) -> R<()> {
         let mut added = Counts::default();
@@ -456,7 +481,7 @@ pub(super) struct Unit<'h> {
     /// Mode `Reconcile`: the attachments of each source message, by row of `folders`. Only in memory. A folder
     /// that this claim did not list, or that cannot hold mail, is not there.
     pub(super) names: Mutex<HashMap<i64, Names>>,
-    /// Filled by the first folder that this claim did not list.
+    /// As they were at the beginning of this claim.
     pub(super) source_folders: OnceCell<Vec<Folder>>,
 }
 
@@ -537,9 +562,15 @@ async fn work(hold: &Hold) -> R<()> {
         names: Mutex::default(),
         source_folders: OnceCell::new(),
     };
+    // To open a mailbox may ask nobody. Before any work: while one side is away the other one still answers, and
+    // what it brings must not look like progress.
+    hold.call(|| unit.to.list_folders()).await?;
+    let folders = hold.call(|| unit.from.list_folders()).await?;
+    _ = unit.source_folders.set(folders.clone());
+    _ = hold.answered.set(Instant::now());
     let mut dests = HashMap::new();
     if unit.settings.enumerated_run != Some(hold.run_no()) {
-        unit.list(&mut dests).await?;
+        unit.list(folders, &mut dests).await?;
     }
     unit.copy(&mut dests).await?;
     verify_mailbox(&unit, &dests).await
@@ -615,10 +646,9 @@ pub(super) fn wanted(meta: &MessageMeta, window: Window) -> bool {
 
 /// Step 2: folders and messages.
 impl Unit<'_> {
-    /// Fills `dests`: the destination folder of each row of `folders`.
-    async fn list(&self, dests: &mut HashMap<i64, Folder>) -> R<()> {
+    /// `folders`: all of the source. Fills `dests`: the destination folder of each row of `folders`.
+    async fn list(&self, mut folders: Vec<Folder>, dests: &mut HashMap<i64, Folder>) -> R<()> {
         let (hold, run) = (self.hold, self.hold.run_no());
-        let mut folders = hold.call(|| self.from.list_folders()).await?;
         let JobSettings {
             include, exclude, ..
         } = &self.settings;
@@ -661,6 +691,7 @@ impl Unit<'_> {
                 }
                 listed => listed?,
             }
+            hold.went_on().await?;
         }
         let mut tx = hold.fenced().await?;
         hold.db(ledger::mailbox_listed(&mut tx, hold.mailbox, run))
