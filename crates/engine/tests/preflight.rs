@@ -1062,10 +1062,10 @@ async fn a_destination_that_does_not_exist_is_named_by_the_scan() {
     assert_eq!(code(&found), lost.as_deref());
     let named = errors(&world.db, job).await;
     assert_eq!(named, [None, None, lost, None, None]);
-    // What a good pair costs at the destination: its seven standard folders by name, and the list of all.
+    // What a good pair costs at the destination: its seven standard folders and Clutter by name, and the list of all.
     let requests = world.graph.requests();
     let of_a = requests[before..].iter().filter(|line| line.contains(A.1));
-    assert_eq!(of_a.count(), 8, "{requests:?}");
+    assert_eq!(of_a.count(), 9, "{requests:?}");
 }
 
 /// The limit of one mailbox says nothing about the others.
