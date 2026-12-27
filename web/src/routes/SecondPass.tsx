@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Migration } from "../api/types";
 import { day } from "../wizard/format";
-import { RunAgain, type RunAgainProps } from "./RunAgain";
+import { hasEverySecret, RunAgain, type RunAgainProps } from "./RunAgain";
 
 /** A copy that has ended can be the first pass of a switch. A check and repair is not, and neither is a run that stopped. */
 export const canPassAgain = ({ mode, status, dataDeletedAt }: Migration) => mode === "migrate" && (status === "Completed" || status === "Partial") && !dataDeletedAt;
@@ -19,11 +19,12 @@ export const SWITCH = "switch";
 export const switchTitle = ({ mailboxCount }: Migration) => `How to switch to the new ${mailboxCount > 1 ? "mailboxes" : "mailbox"}`;
 
 /** What happens to the passwords after the first pass, and when the second one asks for them. */
-function passwordText({ keepSecretsUntil, connections: { from, to } }: Migration, now: number) {
+function passwordText(job: Migration, mailboxes: RunAgainProps["mailboxes"], now: number) {
+  const { keepSecretsUntil } = job;
   if (keepSecretsUntil === null) return "The second pass asks for the passwords again, because no day was chosen until which to keep them.";
   if (Date.parse(keepSecretsUntil) <= now) return "The second pass asks for the passwords again, because the day until which they were kept is over.";
   const last = day(keepSecretsUntil);
-  return from?.hasSecret && to?.hasSecret ? `The passwords are deleted by themselves on ${last}. After that, a second pass asks for them again.`
+  return hasEverySecret(job, mailboxes) ? `The passwords are deleted by themselves on ${last}. After that, a second pass asks for them again.`
     : `A second pass asks for each password that is gone. The others are deleted by themselves on ${last}.`;
 }
 
@@ -70,7 +71,7 @@ export function SecondPass({ lead, purpose, isByHand, ...button }: Props) {
           Some days before the switch, open the DNS settings of your domain at the company that manages it. Find the MX record: it says where new mail goes. Set its TTL to 3,600 seconds or
           less. The TTL says how long other mail servers remember the old record.
         </li>
-        <li>Run the migration once. You have done this. {passwordText(job, now)}</li>
+        <li>Run the migration once. You have done this. {passwordText(job, button.mailboxes, now)}</li>
         <li>{job.to === "graph" ? "In" : "At"} {place}, create every alias, group and shared mailbox. After the switch, mail to an address that does not exist there is refused.</li>
         <li>Change the MX record to the value that {place} gives you for your domain. New mail now starts to arrive in the new {boxes}.</li>
         <li>From now on, work only in the new {boxes}. Wait at least 72 hours. Then check that no new mail arrives in the old {boxes} any more.</li>

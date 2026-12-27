@@ -14,11 +14,11 @@ const ended: Partial<Migration> = {
 const { from, to } = ready.connections!;
 const noSecret = { from: { ...from!, hasSecret: false }, to: { ...to!, hasSecret: false } };
 
-async function open(job: Partial<Migration> = {}, results: Partial<Results> = {}) {
+async function open(job: Partial<Migration> = {}, results: Partial<Results> = {}, boxes = [aMailbox({ status: "Completed", startedAt: START })]) {
   fakeEventSource();
   const start = (save: (change: Partial<Migration>) => Response) => save({ status: "Running", finishedAt: null });
   const page = await openStep("results", { ...ended, ...job }, {
-    "GET /mailboxes": () => json(200, [aMailbox({ status: "Completed", startedAt: START })]),
+    "GET /mailboxes": () => json(200, boxes),
     "GET /results": () => json(200, someResults(results)),
     "GET /audit": () => json(200, { items: [], nextAfter: null }),
     "POST /rerun": start,
@@ -79,6 +79,19 @@ describe("SecondPass", () => {
       expect(within(card()).getByLabelText("Password for alice@example.com")).toBeInTheDocument();
       expect(within(card()).getByLabelText("Client secret of the Microsoft 365 app")).toBeInTheDocument();
       expect(sent()).toEqual([]);
+      cleanup();
+    }
+  });
+
+  it("does not promise the password of one mailbox of a batch when only that one is gone", async () => {
+    for (const [hasSecret, text] of [
+      [true, "The passwords are deleted by themselves on 10 January 2027. After that, a second pass asks for them again."],
+      [false, "A second pass asks for each password that is gone. The others are deleted by themselves on 10 January 2027."],
+    ] as const) {
+      // The first one is that of the connection, which has the password.
+      const boxes = ["alice", "b"].map((user, i) => aMailbox({ id: user, source: `${user}@example.com`, dest: `${user}@example.org`, status: "Completed", hasSecret: i > 0 && hasSecret }));
+      await open({ isBatch: true, mailboxCount: 2 }, {}, boxes);
+      expect(steps()[1]).toBe(`Run the migration once. You have done this. ${text}`);
       cleanup();
     }
   });

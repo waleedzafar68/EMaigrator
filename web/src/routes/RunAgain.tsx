@@ -20,6 +20,12 @@ const missing = ({ connections }: Migration) => SIDES.filter((side) => connectio
 
 const isPasswordBatch = (job: Migration) => (job.isBatch || job.mailboxCount > 1) && hasOwnPasswords(job.connections.from);
 
+/** Its own password is gone. The mailbox of the connection opens with that of the connection. */
+const isPasswordGone = (box: MailboxProgress, job: Migration) => !box.hasSecret && !isSameAddress(job.connections.from!.settings.accountEmail, box.source);
+
+export const hasEverySecret = (job: Migration, mailboxes: MailboxProgress[]) =>
+  !missing(job).length && !(isPasswordBatch(job) && mailboxes.some((box) => isPasswordGone(box, job)));
+
 /** What a batch with a password for each mailbox asks for, as it was when its fields opened: a try that fails takes nothing away. */
 interface Asked {
   job: Migration; sides: ConnectionSide[]; others: MailboxProgress[];
