@@ -1371,12 +1371,21 @@ async fn a_password_over_its_days_is_not_listed() {
     assert_eq!(listed().await, [false, true, true]);
     sql(&db, &aged("31 days")).await;
     assert_eq!(listed().await, [false, false, true]);
+    // The same while the job waits for its approval.
+    sql(&db, "update jobs set status = 'AwaitingApproval'").await;
+    assert_eq!(listed().await, [false, false, true]);
+    sql(&db, &aged("29 days")).await;
+    assert_eq!(listed().await, [false, true, true]);
 
+    // Renewed after the run: `b` two days ago, `c` just now.
     sql(
         &db,
-        "update jobs set status = 'Completed', run_no = 1, finished_at = now(), keep_secrets_until = null",
+        "update jobs set status = 'Completed', run_no = 1, finished_at = now() - interval '3 days', keep_secrets_until = null",
     )
     .await;
+    sql(&db, &aged("2 days")).await;
+    assert_eq!(listed().await, [false, false, true]);
+    sql(&db, "update jobs set finished_at = now()").await;
     assert_eq!(listed().await, [false; 3]);
     sql(
         &db,

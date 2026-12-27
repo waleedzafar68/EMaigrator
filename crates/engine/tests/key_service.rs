@@ -623,7 +623,7 @@ async fn a_password_of_its_own_that_no_key_opens_is_not_replaced_by_the_one_of_t
     let job = ready(&db, &[A]).await;
     let mut own = scope(&[A]);
     own.pairs[0].source_secret = Some("own".into());
-    db.store.set_scope(db.me, job, own).await.unwrap();
+    db.store.set_scope(db.me, job, own.clone()).await.unwrap();
     assert_eq!(db.store.missing_secrets(db.me, job).await.unwrap(), []);
     let other = store_on(&db, keys(OTHER_KEY, &[]).await).await;
     for side in [Side::From, Side::To] {
@@ -634,12 +634,59 @@ async fn a_password_of_its_own_that_no_key_opens_is_not_replaced_by_the_one_of_t
         };
         other.set_connection(db.me, job, connection).await.unwrap();
     }
+    // The connection was typed last, and it opens the same mailbox.
+    assert_eq!(other.missing_secrets(db.me, job).await.unwrap(), []);
+    // Now its own one is the last, and the key is another one.
+    db.store.set_scope(db.me, job, own).await.unwrap();
     let missing = other.missing_secrets(db.me, job).await.unwrap();
     let missing: Vec<_> = missing.into_iter().map(|m| (m.side, m.mailbox)).collect();
     assert_eq!(missing, [(Side::From, Some(account(A.0)))]);
     // The connections have theirs.
     let sides = other.view(db.me, job).await.unwrap().connections;
     assert!(sides.iter().all(|side| side.has_secret));
+}
+
+/// What the page of the mailboxes shows, and what a new list of pairs may keep.
+#[tokio::test]
+async fn the_password_of_a_mailbox_that_no_key_opens_is_asked_for_and_stays() {
+    let db = db().await;
+    let job = ready(&db, &[A, B]).await;
+    // The own account of the connection has one in the list too.
+    let mut all = scope(&[A, B]);
+    all.pairs[0].source_secret = Some("own".into());
+    db.store.set_scope(db.me, job, all).await.unwrap();
+    let other = store_on(&db, keys(OTHER_KEY, &[]).await).await;
+    let seen = async |store: &Store| {
+        let own = store.own_secrets(db.me, job).await.unwrap().len();
+        let known = store.accounts_with_secret(db.me, job).await.unwrap();
+        let known = known.unwrap();
+        let mut known: Vec<_> = known.iter().map(|one| one.as_str().to_owned()).collect();
+        known.sort();
+        known.dedup();
+        (own, known)
+    };
+    let both = (2, vec![A.0.to_owned(), B.0.to_owned()]);
+    assert_eq!(seen(&db.store).await, both);
+    assert_eq!(seen(&other).await, (0, vec![]));
+
+    // A new list takes the old bytes along, whoever saves it.
+    let stored = "select string_agg(id::text || created_at || encode(sealed, 'hex'), ',' order by id) from credentials";
+    let stored = async || {
+        let read = sqlx::query_scalar::<_, String>(stored);
+        read.fetch_one(&db.pool).await.unwrap()
+    };
+    let before = stored().await;
+    let mut kept = scope(&[A, B]);
+    kept.pairs[1].source_secret = None;
+    other.set_scope(db.me, job, kept).await.unwrap();
+    assert_eq!(stored().await, before);
+    assert_eq!(seen(&other).await, (0, vec![]));
+    assert_eq!(seen(&db.store).await, both);
+
+    // A damaged row stops no question.
+    let damaged = "update credentials set sealed = '\\x' where mailbox_id is not null";
+    sqlx::query(damaged).execute(&db.pool).await.unwrap();
+    db.store.own_secrets(db.me, job).await.unwrap();
 }
 
 /// Before the first run too: a password that no key opens is not there, and nothing is deleted.

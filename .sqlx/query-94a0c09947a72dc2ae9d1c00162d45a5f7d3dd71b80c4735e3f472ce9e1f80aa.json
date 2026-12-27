@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare own_secrets(uuid, bytea[])\n-- $1 job, $2 how the envelopes begin that no key fits (as in missing_secrets). Mailboxes with a password of their own that still counts.\n-- Left out: what no key fits, what old_secrets takes next from a finished job, and what is older than 30 days before the first run.\n-- Not looked at: the 30 days of a paused job and of a program that was killed, after which old_secrets takes them too\nselect c.mailbox_id from credentials c join jobs j on j.id = c.job_id\nwhere c.job_id = $1 and c.side = 'from' and c.mailbox_id is not null\n  and case when octet_length(c.sealed) > 2 then substring(c.sealed for 2 + get_byte(c.sealed, 1)) = any($2) else false end is not true\n  and (j.status in ('Completed','Partial','Failed','Cancelled') and coalesce(j.keep_secrets_until, now()) <= now()\n       and (c.created_at <= j.finished_at or c.created_at < now() - interval '24 hours')) is not true\n  and (j.status in ('Draft','AwaitingApproval') and c.created_at < now() - interval '30 days') is not true\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "credentials",
+            "name": "mailbox_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "ByteaArray"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "94a0c09947a72dc2ae9d1c00162d45a5f7d3dd71b80c4735e3f472ce9e1f80aa"
+}

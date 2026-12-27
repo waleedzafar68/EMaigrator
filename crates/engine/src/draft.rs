@@ -1,6 +1,6 @@
 //! The edits of a job before its approval. Each one is a transaction that begins with `lock_job`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
@@ -252,7 +252,8 @@ impl Store {
         Ok(true)
     }
 
-    /// Source accounts that need no new password: the connection's own and those of `kept_secrets`.
+    /// Source accounts that need no new password: the connection's own and those of `kept_secrets`, without those that no
+    /// key opens.
     /// `None`: nothing to check, because one secret opens every mailbox or the source is not connected yet.
     pub async fn accounts_with_secret(&self, access: Access, job: Uuid) -> R<Option<Vec<Account>>> {
         // `NotFound` for a job of another tenant. The statements have no tenant of their own.
@@ -269,6 +270,13 @@ impl Store {
         {
             accounts.push(word(kept.source.unwrap_or_default())?);
         }
+        // Such a password stays for the day its key is back, but nothing opens with it now.
+        let lost = missing(&mut conn, &*self.keys, job).await?.into_iter();
+        let lost = lost.filter(|one| one.side == Side::From);
+        let lost: HashSet<_> = lost
+            .filter_map(|one| Some(one.mailbox?.as_str().to_ascii_lowercase()))
+            .collect();
+        accounts.retain(|one| !lost.contains(&one.as_str().to_ascii_lowercase()));
         Ok(Some(accounts))
     }
 

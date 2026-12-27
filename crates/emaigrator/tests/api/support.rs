@@ -84,6 +84,23 @@ impl TestApp {
         }
     }
 
+    /// The server again on the same database, with another key for the passwords. Cookies stay good.
+    pub async fn with_key(self, key: &str) -> Self {
+        let mut settings = (*self.state.settings).clone();
+        settings.secrets.master_key = Some(key.into());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        let state = build(settings, self.graph.urls()).await.unwrap();
+        let stop = CancellationToken::new();
+        tokio::spawn(serve(state.clone(), listener, stop.clone()));
+        Self {
+            url,
+            state,
+            _stop: stop.drop_guard(),
+            ..self
+        }
+    }
+
     /// Keeps cookies.
     #[expect(clippy::unused_self, reason = "every test calls it like `admin`")]
     pub fn client(&self) -> reqwest::Client {

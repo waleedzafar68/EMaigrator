@@ -36,6 +36,12 @@ execute missing_secrets(:J, '{ImapBasic}', '{}');
 select pg_temp.ok(:ROW_COUNT = 0, 'nothing is missing once each mailbox has its password');
 execute kept_secrets(:J) \gset s_
 select pg_temp.ok(:ROW_COUNT = 1 and :'s_source' = 'b@old.example' and :'s_sealed' = '\x02', 'a new list of pairs keeps the password of the second mailbox, not the one of the connection');
+update credentials set sealed = '\x026161' where mailbox_id = :M2;
+execute own_secrets(:J, '{}');
+select pg_temp.ok(:ROW_COUNT = 1, 'the second mailbox has a password of its own');
+execute own_secrets(:J, '{"\\x026161"}');
+select pg_temp.ok(:ROW_COUNT = 0, 'a password that no key fits does not count');
+update credentials set sealed = '\x02' where mailbox_id = :M2;
 
 -- the end of a scan: a code for each pair that failed
 update mailboxes set error_code = 'imap:old' where id = :M1;

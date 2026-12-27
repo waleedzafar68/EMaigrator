@@ -11,6 +11,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::{
+    common::TEST_KEY,
     control::{Answer, Desk},
     draft::{batch, form, pair},
     support::TestApp,
@@ -282,6 +283,87 @@ async fn g63_new_passwords_reach_a_finished_batch() {
     let counts = ["migrated", "skipped"].map(|key| ended["progress"][key].clone());
     assert_eq!(counts, [json!(0), json!(6)]);
     assert_eq!(arrived(&app, "a").len(), 3);
+}
+
+/// Whether each mailbox has a password of its own, in the order of the pairs.
+async fn own_passwords(desk: &Desk<'_>) -> Vec<bool> {
+    let all = ask(desk, Method::GET, "/mailboxes", &json!(null)).await;
+    let all = all.is(200);
+    let all = all.as_array().unwrap().iter();
+    all.map(|mailbox| mailbox["hasSecret"].as_bool().unwrap())
+        .collect()
+}
+
+/// The base64 of 32 bytes `42`.
+const OTHER_KEY: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_asks_again_for_a_password_that_no_key_opens_and_keeps_it() {
+    let app = TestApp::start().await;
+    let (desk, source) = connected(&app).await;
+    let first = [of("a", None), of("b", Some("pw-b"))];
+    scope(&desk, &typed(&source, &first)).await.is(200);
+    assert_eq!(own_passwords(&desk).await, [false, true]);
+    let all = "select string_agg(id::text || created_at || encode(sealed, 'hex'), ',' order by id) from credentials";
+    let stored = desk.value(all).await;
+    let (client, id) = (desk.client.clone(), desk.id);
+
+    let app = app.with_key(OTHER_KEY).await;
+    let app_desk = Desk {
+        app: &app,
+        client: client.clone(),
+        id,
+    };
+    assert_eq!(own_passwords(&app_desk).await, [false, false]);
+    let kept = batch(&[of("a", None), of("b", None)]);
+    let refused = scope(&app_desk, &kept).await;
+    let refused = refused.names(400, "VALIDATION_FAILED", &["pairs"]);
+    let text = "No password for 'b@old.example.com' at row 2.";
+    assert_eq!(refused["fields"]["pairs"], json!([text]));
+    assert_eq!(app_desk.value(all).await, stored);
+
+    let app = &app.with_key(TEST_KEY).await;
+    let desk = Desk { app, client, id };
+    assert_eq!(own_passwords(&desk).await, [false, true]);
+    scope(&desk, &kept).await.is(200);
+    assert_eq!(desk.value(all).await, stored);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_batch_runs_again_with_another_key() {
+    let app = TestApp::start().await;
+    let (desk, source) = finished(&app).await;
+    let again = async |desk: &Desk<'_>| {
+        connect(desk, "from", &source).await;
+        connect(desk, "to", &TestApp::graph_side(&new("a"))).await;
+        let two = [of("b", Some("pw-b")), of("c", Some("pw-c"))];
+        scope(desk, &typed(&source, &two)).await.is(200);
+    };
+    again(&desk).await;
+    assert_eq!(own_passwords(&desk).await, [false, true, true]);
+    let (client, id) = (desk.client.clone(), desk.id);
+
+    let app = &app.with_key(OTHER_KEY).await;
+    let desk = Desk { app, client, id };
+    assert_eq!(own_passwords(&desk).await, [false; 3]);
+    let refused = async || {
+        let answer = desk.post("/rerun").await;
+        answer.refused(409, "CONNECTION_NOT_TESTED");
+    };
+    refused().await;
+    assert_eq!(desk.value(SECRETS).await, "4");
+    connect(&desk, "from", &source).await;
+    connect(&desk, "to", &TestApp::graph_side(&new("a"))).await;
+    refused().await;
+    let one = typed(&source, &[of("b", Some("pw-b"))]);
+    scope(&desk, &one).await.is(200);
+    assert_eq!(own_passwords(&desk).await, [false, true, false]);
+    refused().await;
+    again(&desk).await;
+    assert_eq!(own_passwords(&desk).await, [false, true, true]);
+    desk.post("/rerun").await.is(200);
+    desk.until("Completed").await;
+    assert_eq!(desk.value("select run_no from jobs").await, "2");
 }
 
 /// What a refused request changes: nothing.

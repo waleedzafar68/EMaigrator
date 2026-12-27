@@ -501,6 +501,16 @@ async fn other_keys(
     Ok(other.collect())
 }
 
+/// How the envelopes of this job begin that no key fits: they count as missing, and are never deleted for that.
+async fn lost_heads(
+    conn: &mut PgConnection,
+    keys: &dyn KeyWrapper,
+    job: Uuid,
+) -> Result<Vec<Vec<u8>>, StoreError> {
+    let other = other_keys(conn, keys, Some(job)).await?;
+    Ok(other.into_iter().map(|(head, ..)| head).collect())
+}
+
 /// `Store::missing_secrets` for a caller that already holds the lock of the job (03.5).
 #[doc(hidden)]
 pub async fn missing(
@@ -521,9 +531,8 @@ pub async fn missing(
         // The stored word of a method is the name of its variant.
         .map(|auth| format!("{auth:?}"))
         .collect();
-    let other = other_keys(&mut *conn, keys, Some(job)).await?.into_iter();
-    let other: Vec<_> = other.map(|(head, ..)| head).collect();
-    let rows = sqlx::query_file!("src/sql/missing_secrets.sql", job, &per_mailbox, &other)
+    let lost = lost_heads(&mut *conn, keys, job).await?;
+    let rows = sqlx::query_file!("src/sql/missing_secrets.sql", job, &per_mailbox, &lost)
         .fetch_all(conn)
         .await?;
     let missing = rows.into_iter().map(|row| {
@@ -616,7 +625,7 @@ impl Store {
         missing(&mut *self.pool().acquire().await?, &*self.keys, job).await
     }
 
-    /// The pairs with a password of their own that is not over its days.
+    /// The pairs with a password of their own that a key fits and that is not over its days.
     pub async fn own_secrets(
         &self,
         access: Access,
@@ -624,8 +633,10 @@ impl Store {
     ) -> Result<HashSet<Uuid>, StoreError> {
         // `NotFound` for a job of another tenant. The statement has no tenant of its own.
         self.job(access, job).await?;
-        let own = sqlx::query_file!("src/sql/own_secrets.sql", job)
-            .fetch_all(self.pool())
+        let mut conn = self.pool().acquire().await?;
+        let lost = lost_heads(&mut conn, &*self.keys, job).await?;
+        let own = sqlx::query_file!("src/sql/own_secrets.sql", job, &lost)
+            .fetch_all(&mut *conn)
             .await?;
         Ok(own.into_iter().filter_map(|row| row.mailbox_id).collect())
     }
