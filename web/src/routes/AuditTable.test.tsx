@@ -106,6 +106,22 @@ describe("MessageLog", () => {
     return all;
   }
 
+  it("says why it can have more messages than the numbers above", async () => {
+    const REST = "This also counts messages that this run did not reach, or that are no longer in the old mailbox.";
+    const { items } = page(["1", "2"]);
+    const gone = { code: "SOURCE_MESSAGE_GONE", detail: "engine:source-gone", diagnosis: "It is gone.", suggestion: "", helpUrl: null };
+    for (const [row, change, text] of [
+      [{ status: "Pending" }, {}, `2 messages. ${REST}`], [{ status: "Skipped", error: gone }, {}, `2 messages. ${REST}`],
+      [{ status: "Skipped" }, {}, "2 messages."], [{ status: "Failed", error: gone }, {}, "2 messages."],
+      [{ status: "Pending" }, { status: "Running" }, "2 messages."], // they are still to come
+    ] as const) {
+      getAudit.mockResolvedValue({ items: [items[0], { ...items[1], ...row }], nextAfter: null });
+      const { unmount } = await open(change);
+      expect(said()).toBe(text);
+      unmount();
+    }
+  });
+
   it("waits until the person stops typing, and drops the search before it", async () => {
     await open();
     expect(getAudit).toHaveBeenCalledTimes(1);

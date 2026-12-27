@@ -160,11 +160,13 @@ export function MessageLog({ job, sources, missing, hasToCompare = false, isProv
     });
   }
 
+  const hasRest = !isRunning && items.some(({ status, error }) => status === "Pending" || status === "Writing" || (status === "Skipped" && error));
   const nothing = q ? `No ${failuresOnly ? "failed " : ""}message fits this search.`
     : failuresOnly ? "No message failed."
     : isRunning ? "No message is in the log yet."
     : "No message is in the log.";
-  const says = error || (isOld && !read) ? "" : isOld ? "Searching…" : items.length ? `${nextAfter ? "The first " : ""}${count(items.length, "message")}.` : nothing;
+  const says = error || (isOld && !read) ? "" : isOld ? "Searching…" : items.length ? `${nextAfter ? "The first " : ""}${count(items.length, "message")}.${
+    hasRest ? " This also counts messages that this run did not reach, or that are no longer in the old mailbox." : ""}` : nothing;
 
   return (
     <section className="space-y-3">
