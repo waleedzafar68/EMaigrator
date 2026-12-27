@@ -105,6 +105,12 @@ impl Engine {
         };
         let [copied, already, failed] =
             [facts.migrated, facts.skipped, facts.failed].map(Option::unwrap_or_default);
+        let compare = facts.to_compare.unwrap_or_default();
+        let failed = (failed - compare).max(0);
+        let compare = match compare {
+            0 => String::new(),
+            some => format!("To compare by hand: {some}\n"),
+        };
         let url = &self.public_url;
         let unfinished = match (facts.unfinished, facts.mailboxes) {
             (Some(some @ 1..), Some(all)) => format!("Mailboxes not finished: {some} of {all}\n"),
@@ -125,7 +131,7 @@ impl Engine {
             subject: format!("Your {from} → {to} migration {end}"),
             text: format!(
                 "Your migration from {from} to {to} {end}.\n\n\
-                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n{changed}\n\
+                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n{compare}{changed}\n\
                  Results and report: {url}/migrations/{job}/results\n"
             ),
         }))

@@ -389,6 +389,8 @@ pub struct FolderResult {
     pub dest: FolderPath,
     #[serde(flatten)]
     pub counts: Counts,
+    /// Of `failed`: the message is there, and a person has to compare it with its copy.
+    pub to_compare: i64,
     /// The three are `null` until the folder is verified.
     #[schema(required)]
     pub source_count: Option<i64>,
@@ -626,6 +628,7 @@ impl From<emaigrator_engine::FolderResult> for FolderResult {
             source: row.source,
             dest: row.dest,
             counts: row.counts.into(),
+            to_compare: row.to_compare.into(),
             source_count: row.source_count.map(Into::into),
             dest_found: row.dest_found.map(Into::into),
             dest_missing: row.dest_missing.map(Into::into),
@@ -902,6 +905,7 @@ mod tests {
             source: path(),
             dest: path(),
             counts: COUNTS,
+            to_compare: 0,
             source_count: None,
             dest_found: None,
             dest_missing: None,

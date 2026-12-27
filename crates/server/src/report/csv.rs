@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     NO_TOTAL, check, covered, dates, new_address, run_name, status, table_notes,
-    verdict::{MAIL_ONLY, whose},
+    verdict::{MAIL_ONLY, not_copied, whose},
 };
 use crate::routes::results::RunResult;
 
@@ -155,7 +155,7 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
         .collect();
     lines.push(String::new());
     lines.push(
-        "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row,Check"
+        "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row,Check,To compare by hand"
             .to_owned(),
     );
     let addresses = mailboxes.iter().map(|row| {
@@ -168,14 +168,15 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
         let live = [row.source_count, row.dest_found, row.dest_missing];
         let [at_source, found, missing] = live.map(|count| or_empty(count.map(i64::from)));
         lines.push(format!(
-            "{},{},{},{},{},{},{at_source},{found},{missing},{number},{}",
+            "{},{},{},{},{},{},{at_source},{found},{missing},{number},{},{}",
             cell(&row.source.to_string()),
             row.counts.migrated,
             row.counts.skipped,
-            row.counts.failed,
+            not_copied(row),
             addresses.get(&row.mailbox).map_or("", String::as_str),
             cell(&row.dest.to_string()),
             check(row).unwrap_or("compared"),
+            row.to_compare,
         ));
     }
     let counts = results.counts;
@@ -187,8 +188,11 @@ pub(crate) fn verification_csv(run: &RunResult, [from, to]: [&str; 2]) -> String
     let check = if totals.contains(&None) { NO_TOTAL } else { "" };
     let [at_source, found, missing] = totals.map(or_empty);
     lines.push(format!(
-        "TOTAL,{},{},{},,,{at_source},{found},{missing},,{check}",
-        counts.migrated, counts.skipped, counts.failed,
+        "TOTAL,{},{},{},,,{at_source},{found},{missing},,{check},{}",
+        counts.migrated,
+        counts.skipped,
+        run.not_copied(),
+        run.to_compare(),
     ));
     lines.push(String::new());
     let notes = table_notes(run);
@@ -356,12 +360,29 @@ mod tests {
                 "Migration,0193e7a0-0000-7000-8000-000000000001",
             ]
         );
-        let names = "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row,Check";
-        let inbox = "Inbox,2180,12,3,a@example.com,Inbox,2195,2192,0,1,compared";
-        let projects = "Projects/2026,1000,6,0,a@example.com,Projects/2026,1006,1006,0,2,compared";
-        let total = "TOTAL,3180,18,3,,,3201,3198,0,,";
+        let names = "Folder,Copied,Already there,Failed,Mailbox,Destination folder,In source,Found at destination,Missing at destination,Row,Check,To compare by hand";
+        let inbox = "Inbox,2180,12,3,a@example.com,Inbox,2195,2192,0,1,compared,0";
+        let projects =
+            "Projects/2026,1000,6,0,a@example.com,Projects/2026,1006,1006,0,2,compared,0";
+        let total = "TOTAL,3180,18,3,,,3201,3198,0,,,0";
         let failed = "Failed messages are not counted under Missing at destination.";
         assert_eq!(table, [names, inbox, projects, total, "", failed]);
+
+        // Their copies are at the destination.
+        job.results.folders[0].to_compare = 2;
+        let (_, shown) = parts(&job);
+        assert_eq!(
+            shown[1..],
+            [
+                "Inbox,2180,12,1,a@example.com,Inbox,2195,2192,0,1,compared,2",
+                projects,
+                "TOTAL,3180,18,1,,,3201,3198,0,,,2",
+                "",
+                failed,
+                "2 messages to compare by hand are not counted under Failed.",
+            ]
+        );
+        job.results.folders[0].to_compare = 0;
 
         job.results.folders.push(refused("Shared"));
         job.results.folders.push(folder("Sent", [0; 3], None));
@@ -379,9 +400,9 @@ mod tests {
         assert_eq!(
             table[3..6],
             [
-                "Shared,0,0,0,a@example.com,Shared,,,,3,could not be read",
-                "Sent,0,0,0,a@example.com,Sent,,,,4,not checked",
-                "TOTAL,3180,18,3,,,,,,,no total: not all compared"
+                "Shared,0,0,0,a@example.com,Shared,,,,3,could not be read,0",
+                "Sent,0,0,0,a@example.com,Sent,,,,4,not checked,0",
+                "TOTAL,3180,18,3,,,,,,,no total: not all compared,0"
             ]
         );
     }
@@ -393,21 +414,21 @@ mod tests {
             job.results.matched = matched;
             parts(&job).1.swap_remove(3)
         };
-        assert_eq!(numbers(Some(true)), "TOTAL,3180,18,3,,,3201,3198,0,,");
+        assert_eq!(numbers(Some(true)), "TOTAL,3180,18,3,,,3201,3198,0,,,0");
         // Folders of another mailbox can be missing in the table.
-        let none = "TOTAL,3180,18,3,,,,,,,no total: not all compared";
+        let none = "TOTAL,3180,18,3,,,,,,,no total: not all compared,0";
         assert_eq!(numbers(None), none);
         let mut job = partial();
         job.results.folders[1].dest_found = None;
         assert_eq!(
             parts(&job).1[3],
-            "TOTAL,3180,18,3,,,3201,,0,,no total: not all compared"
+            "TOTAL,3180,18,3,,,3201,,0,,no total: not all compared,0"
         );
         let mut big = partial();
         for row in &mut big.results.folders {
             row.source_count = Some(i32::MAX);
         }
-        assert_eq!(parts(&big).1[3], "TOTAL,3180,18,3,,,4294967294,3198,0,,");
+        assert_eq!(parts(&big).1[3], "TOTAL,3180,18,3,,,4294967294,3198,0,,,0");
     }
 
     #[test]

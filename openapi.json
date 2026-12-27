@@ -2172,6 +2172,7 @@
               "mailboxId",
               "source",
               "dest",
+              "toCompare",
               "sourceCount",
               "destFound",
               "destMissing",
@@ -2220,6 +2221,11 @@
                 ],
                 "format": "int64",
                 "description": "The three are `null` until the folder is verified."
+              },
+              "toCompare": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Of `failed`: the message is there, and a person has to compare it with its copy."
               }
             }
           }

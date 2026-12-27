@@ -326,6 +326,29 @@ async fn api_new_2_counts_are_for_the_whole_job() {
     assert_eq!(desk.page(job).await, [8, 2, 3]);
 }
 
+/// Their copies are there, so "Failed" would send a person after mail that is not lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_to_compare_by_hand_have_their_line() {
+    let server = FakeSmtp::start(&[]).await;
+    let desk = Desk::start(server.port(), SmtpTls::None).await;
+    desk.hold_mails().await;
+    let job = desk.over("Partial", &[[5, 0, 3]]).await;
+    desk.sql(
+        "update mailboxes set started_at = now();
+         insert into ledger (mailbox_id, folder_id, identity_key, source_ref, status, run_no, error_code)
+             select mailbox_id, id, code, 'r', 'Failed', 1, code from folders,
+                 unnest(array['engine:same-message-id', 'engine:attachments-differ', 'graph:500']) code",
+    )
+    .await;
+    desk.let_go().await;
+    desk.mail_is_over(job).await;
+    let (_, _, text) = read(&server.mails()[0]);
+    assert!(
+        text.contains("\nFailed: 1\nTo compare by hand: 2\n\nResults"),
+        "{text}"
+    );
+}
+
 /// "Complete" alone would let a person delete the old mailbox with the new mail in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn new_mail_at_the_source_has_its_line() {

@@ -28,7 +28,7 @@ use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo, bidi_class};
 use super::{
     COMMAND, NO_TOTAL, check, columns, covered, dates, few, grouped, new_address, run_name, status,
     steps, table_notes,
-    verdict::{MAIL_ONLY, Verdict, signed, whose},
+    verdict::{MAIL_ONLY, Verdict, not_copied, signed, whose},
 };
 use crate::routes::results::{RunResult, moment};
 
@@ -412,7 +412,7 @@ impl Paper {
         let counts = [
             folder.counts.migrated,
             folder.counts.skipped,
-            folder.counts.failed,
+            not_copied(folder),
         ];
         self.numbers(counts.map(i64::from), live.map(|live| live.map(i64::from)));
         self.y = top + height;
@@ -790,9 +790,13 @@ fn totals(paper: &mut Paper, run: &RunResult) {
         run.total(|row| row.dest_missing),
     );
     let counts = run.results.counts;
-    let counts = [counts.migrated, counts.skipped, counts.failed];
+    let counts = [
+        counts.migrated.into(),
+        counts.skipped.into(),
+        run.not_copied(),
+    ];
     let live = live.ok_or((NO_TOTAL, false));
-    paper.numbers(counts.map(i64::from), live);
+    paper.numbers(counts, live);
     paper.y += ROW + 2.0;
 }
 

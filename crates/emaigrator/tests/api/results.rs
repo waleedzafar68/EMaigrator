@@ -165,6 +165,7 @@ async fn g22_failures_carry_a_diagnosis_and_a_suggestion() {
         ("migrated", json!(3)),
         ("skipped", json!(0)),
         ("failed", json!(1)),
+        ("toCompare", json!(0)),
         ("sourceCount", json!(14)),
         ("destFound", json!(12)),
         ("destMissing", json!(2)),
@@ -176,6 +177,26 @@ async fn g22_failures_carry_a_diagnosis_and_a_suggestion() {
     let (log, _) = desk.audit("?limit=1").await;
     assert_eq!(log[0]["sourceFolder"], json!(["INBOX"]));
     assert_eq!(log[0]["destFolder"], json!(["Post"]));
+
+    // The copy is there, and a person has to compare it. The number of failed messages stays as it is.
+    for code in [
+        "engine:same-message-id",
+        "engine:attachments-differ",
+        "engine:attachment-unreadable",
+        "engine:message-crashed",
+    ] {
+        desk.sql(&format!(
+            "update ledger set error_code = '{code}' where error_code like 'engine:%'"
+        ))
+        .await;
+        let sent = &desk.results().await["folders"][1];
+        let compare = i32::from(code != "engine:message-crashed");
+        assert_eq!(
+            (&sent["failed"], &sent["toCompare"]),
+            (&json!(1), &json!(compare)),
+            "{code}"
+        );
+    }
 
     // Nobody has compared the folders: no number, above all no "0 missing", and no moment.
     desk.sql("update folders set verified_run = null").await;

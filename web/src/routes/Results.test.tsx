@@ -1283,6 +1283,73 @@ describe("Results", () => {
     }
   });
 
+  describe("messages to compare by hand", () => {
+    const same = anExplained({ code: "SAME_MESSAGE_ID", detail: "engine:same-message-id", diagnosis: "Nobody can tell.", suggestion: "Compare the messages." });
+    const DONE = (them: string) => `When you have compared ${them} and nothing is missing, this point is done.`;
+    /** `n` to compare, `large` too large and `more` that failed for another reason, all in one folder. */
+    const some = (n: number, large = 0, more = 0, change?: Partial<Results>): Partial<Results> => {
+      const failed = n + large + more;
+      return {
+        matched: false, counts: { total: 10, migrated: 10 - failed, skipped: 0, failed }, folders: [aFolder({ migrated: 10 - failed, failed, toCompare: n, destFound: 10 - failed })],
+        failures: [{ error: same, count: n }, ...(large ? [tooLarge(large)] : []), ...(more ? [{ error: refused, count: more }] : [])], ...change,
+      };
+    };
+    const partial: Partial<Migration> = { status: "Partial", mode: "reconcile" };
+
+    it("are not called failed copies, and have an end of their own", async () => {
+      await openResults({ job: partial, results: some(3), boxes: [{ ...done, status: "Partial", failed: 3 }] });
+      expect(says("Not complete: 3 messages to compare by hand.")).toBe(true);
+      expect(page()).not.toMatch(/could not be copied|Why messages failed/);
+      expect(numbers()).toMatchObject({ Failed: "0", "To compare by hand": "3" });
+      expect(cells("INBOX").at(-1)).toBe("0");
+      expect(row("INBOX")).toHaveTextContent("3 messages to compare by hand");
+      expect(says("Keep the old mailbox until you have done these steps:")).toBe(true);
+      expect(steps()![0]).toBe(`Compare the 3 messages by hand. See how. ${DONE("them")}`);
+      expect(section("Messages to compare by hand")).toHaveTextContent(`3 messages: Nobody can tell.Compare the messages.${DONE("them")}`);
+      // A new run ends the same way.
+      expect(isFilled(screen.getByRole("button", { name: "Run again" }))).toBe(false);
+      await userEvent.click(screen.getByRole("link", { name: "See how" }));
+      expect(screen.getByRole("heading", { name: "Messages to compare by hand" })).toHaveFocus();
+      cleanup();
+      await openResults({ job: partial, results: some(1) });
+      expect(says("Not complete: 1 message to compare by hand.")).toBe(true);
+      expect(steps()![0]).toBe(`Compare the message by hand. See how. ${DONE("it")}`);
+    });
+
+    it("stand apart from those that failed", async () => {
+      await openResults({ job: partial, results: some(2, 1) });
+      expect(says("Not complete: 1 message was too large to copy. 2 messages to compare by hand.")).toBe(true);
+      expect(steps()!.slice(0, 2)).toEqual(["Save the message that was too large to copy. See which one", `Compare the 2 messages by hand. See how. ${DONE("them")}`]);
+      cleanup();
+      await openResults({ job: { ...batch, ...partial }, results: some(2, 0, 4), boxes: [{ ...done, failed: 6 }, other] });
+      expect(says("Not complete: 4 messages could not be copied. 2 messages to compare by hand.")).toBe(true);
+      expect(points()).toEqual([
+        "The messages that could not be copied are from a@old.com. The section Why messages failed says what to do about them.",
+        `The messages to compare by hand are from a@old.com. The section Messages to compare by hand says how to compare them. ${DONE("them")}`,
+      ]);
+      expect(steps()).toBeNull();
+      expect(section("Why messages failed")).not.toHaveTextContent("Nobody can tell.");
+      expect(screen.getByRole("checkbox", { name: "Only failed messages and messages to compare" })).toBeInTheDocument();
+      cleanup();
+      // Another mailbox has the failed one.
+      const folders = [aFolder({ failed: 1, toCompare: 1 }), aFolder({ mailboxId: "b2", failed: 1 })];
+      await openResults({ job: { ...batch, ...partial }, results: some(1, 0, 1, { folders }), boxes: [{ ...done, failed: 1 }, { ...other, failed: 1 }] });
+      expect(points()[0]).toBe("The message that could not be copied is from b@old.com. The section Why messages failed says what to do about it.");
+      expect(points()[1]).toMatch(/^The message to compare by hand is from a@old\.com\./);
+    });
+
+    it("have a word of their own in the log", async () => {
+      const entry: AuditEntry = { id: "1", mailboxId: "b1", subject: null, messageId: "x@old.com", date: null, sourceFolder: ["INBOX"], destFolder: ["INBOX"], status: "Failed", sizeBytes: 1, error: same };
+      await openResults({ job: partial, results: some(1) }, { "GET /audit": () => json(200, { items: [entry], nextAfter: null }) });
+      expect(await screen.findByRole("cell", { name: /^To compare by hand/ })).toHaveTextContent("Nobody can tell.");
+    });
+
+    it("are not told apart after the deletion", async () => {
+      await openResults({ job: { ...partial, dataDeletedAt: "2027-03-27T12:00:00Z" }, results: { matched: null, folders: [], failures: [], counts: { total: 10, migrated: 7, skipped: 0, failed: 3 } } });
+      expect(numbers()).toMatchObject({ "Failed or to compare": "3" });
+    });
+  });
+
   it("tells when the only open points are messages that are too large", async () => {
     const NEVER = "Run again does not help here.";
     const RAISED = "Run again does not help here, unless the size limit of the new mailbox was raised.";

@@ -59,7 +59,7 @@ export function anExplained(change?: Partial<Explained>): Explained {
 
 export function aFolder(change?: Partial<FolderResult>): FolderResult {
   return {
-    mailboxId: "b1", source: ["INBOX"], dest: ["INBOX"], total: 10, migrated: 10, skipped: 0, failed: 0,
+    mailboxId: "b1", source: ["INBOX"], dest: ["INBOX"], total: 10, migrated: 10, skipped: 0, failed: 0, toCompare: 0,
     sourceCount: 10, destFound: 10, destMissing: 0, error: null, ...change,
   };
 }

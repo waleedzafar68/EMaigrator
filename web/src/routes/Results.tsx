@@ -20,7 +20,7 @@ import { hasLimits, scopeLines } from "../wizard/ScopeLines";
 import { headingOf } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
 import { MessageLog } from "./AuditTable";
-import { FailureList, isTooLarge } from "./FailureList";
+import { FailureList, isToCompare, isTooLarge } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
 
@@ -198,7 +198,7 @@ function Page({ first }: { first: Migration }) {
       ) : null}
       {outcome && !isDeleted ? <Downloads {...outcome} /> : null}
       {hasRun && !isDeleted ? (
-        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
+        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome.results)} asked={asked} />
       ) : null}
     </div>
   );
@@ -228,11 +228,14 @@ function withAdvice(outcome: Outcome): Outcome {
   const failures = results.failures.map((row) => (isTooLarge(row) ? row : bare(row)));
   return { job, mailboxes: mailboxes.map(bare), results: { ...results, folders: results.folders.map(bare), failures } };
 }
-const areAllTooLarge = ({ counts, failures }: ResultsData) =>
-  counts.failed > 0 && failures.filter(isTooLarge).reduce((sum, { count: messages }) => sum + messages, 0) === counts.failed;
-/** A new run fails on the same messages, so a person has to save them. */
-const isOnlyTooLarge = ({ mailboxes, results }: Outcome) =>
-  results.matched === false && !missingOf(results) && areAllTooLarge(results) && mailboxes.every(({ error }) => !error);
+/** Failed messages that are there: a person has to compare them with their copies. */
+const compareOf = ({ folders }: Pick<ResultsData, "folders">) => folders.reduce((sum, { toCompare }) => sum + toCompare, 0);
+/** The other failed ones. */
+const uncopiedOf = (results: ResultsData) => results.counts.failed - compareOf(results);
+const tooLargeOf = ({ failures }: ResultsData) => failures.filter(isTooLarge).reduce((sum, { count: messages }) => sum + messages, 0);
+/** Nothing is open but messages that a person has to save or to compare: a new run ends the same way. */
+const isByHand = ({ mailboxes, results }: Outcome) =>
+  results.matched === false && !missingOf(results) && results.counts.failed > 0 && tooLargeOf(results) === uncopiedOf(results) && mailboxes.every(({ error }) => !error);
 /** The last day of the mail to copy was over before the run listed any folder, so no other run finds new mail. */
 const isClosed = ({ before, startedAt }: Migration) => before !== null && startedAt !== null && Date.parse(before) <= Date.parse(startedAt);
 const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissing }) => sum + (destMissing ?? 0), 0);
@@ -240,14 +243,25 @@ const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissi
 /** "a, b and c" */
 const joined = (parts: string[]) => [parts.slice(0, -1).join(", "), ...parts.slice(-1)].filter(Boolean).join(" and ");
 
-/** Whether all mail arrived, in one sentence with every fact that holds. The report has the same one. */
+/** Whether all mail arrived, with every fact that holds. The report says the same. What a person has to compare was copied, so it stands by itself. */
 function verdictOf(outcome: Outcome): string {
+  const said = factsOf(outcome);
+  const toCompare = compareOf(outcome.results);
+  if (!toCompare || outcome.job.dataDeletedAt) return said;
+  const text = `${count(toCompare, "message")} to compare by hand.`;
+  return said === NOT_COMPLETE ? `Not complete: ${text}` : `${said} ${text}`;
+}
+
+const NOT_COMPLETE = "Not complete.";
+
+function factsOf(outcome: Outcome): string {
   const { job, mailboxes, results } = outcome;
-  const { matched, folders, counts: { failed } } = results;
+  const { matched, folders } = results;
+  const failed = uncopiedOf(results);
   if (job.dataDeletedAt) return `The records of this migration were deleted on ${localDay(job.dataDeletedAt)}.`;
   if (matched) return "Every message that this migration covers is at the destination.";
   if (isEmpty(outcome)) return "No folder was in the scope of this migration.";
-  if (isOnlyTooLarge(outcome)) return `Not complete: ${count(failed, "message")} ${failed === 1 ? "was" : "were"} too large to copy.`;
+  if (isByHand(outcome) && failed) return `Not complete: ${count(failed, "message")} ${failed === 1 ? "was" : "were"} too large to copy.`;
   const refused = folders.filter(({ error }) => error).length;
   const missing = missingOf(results);
   const facts: string[] = [];
@@ -259,7 +273,7 @@ function verdictOf(outcome: Outcome): string {
   const changed = mailboxes.filter(({ error }) => isSource(error)).length;
   if (!facts.length && changed) facts.push(`${mailboxes.length > 1 ? count(changed, "old mailbox") : "the old mailbox"} changed during the run`);
   if (facts.length) return `${matched === null && !refused && facts.length === 1 ? "Not checked" : "Not complete"}: ${joined(facts)}.`;
-  return "Not complete."; // the server always has a reason
+  return NOT_COMPLETE; // the server always has a reason
 }
 
 /**
@@ -298,18 +312,27 @@ function lostText(missing: number, owners: string | null) {
 }
 
 /** Whose messages failed, and where the reasons stand. */
-function failedText({ counts: { failed }, failures }: ResultsData, owners: string | null, areLarge: boolean) {
+function failedText(results: ResultsData, owners: string | null) {
+  const failed = uncopiedOf(results);
+  const areLarge = tooLargeOf(results) === failed;
   const [messages, are, them] = failed === 1 ? ["message", "is", "it"] : ["messages", "are", "them"];
   const what = `${messages} that could not be copied`;
   const said = [
     owners ? `The ${what} ${are} from ${owners}.` : null,
     areLarge ? `${owners ? (failed === 1 ? "It" : "They") : `The ${what}`} ${are} too large.` : null,
   ].filter((text) => text !== null);
-  if (failures.length) {
+  if (results.failures.length) {
     const all = failed === 1 ? messages : count(failed, "message");
     said.push(`The section Why messages failed says what to do about ${said.length ? them : `the ${all} that could not be copied`}.`);
   }
   return said.join(" ");
+}
+
+/** Whose messages have to be compared, and when that is done. */
+function compareText(toCompare: number, owners: string | null) {
+  const [messages, are, them] = toCompare === 1 ? ["message", "is", "it"] : ["messages", "are", "them"];
+  return `${owners ? `The ${messages} to compare by hand ${are} from ${owners}. ` : ""}The section Messages to compare by hand says how to compare ${
+    owners ? them : `the ${messages}`}. When you have compared ${them} and nothing is missing, this point is done.`;
 }
 
 /** The day on which the records go: "today", "before 27 March 2027". `null` when it is over or unknown. */
@@ -322,12 +345,16 @@ type Sources = { sources: Map<string, string> | null };
 
 function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { onShowFailed: () => void }) {
   const { job, mailboxes, results } = outcome;
-  const { matched, checkedAt, counts, folders, logDeletesAt } = results;
+  const { matched, checkedAt, folders, logDeletesAt } = results;
   const [now] = useState(Date.now);
   const due = dueOf(logDeletesAt, now);
   const isDeleted = Boolean(job.dataDeletedAt);
   const missing = missingOf(results);
-  const failing = sources && some(mailboxes.filter(({ failed }) => failed).map(({ source }) => source));
+  const uncopied = uncopiedOf(results);
+  const toCompare = compareOf(results);
+  const compareIn = ({ id }: MailboxProgress) => compareOf({ folders: folders.filter(({ mailboxId }) => mailboxId === id) });
+  const failing = sources && some(mailboxes.filter((box) => box.failed > compareIn(box)).map(({ source }) => source));
+  const comparing = sources && some(mailboxes.filter(compareIn).map(({ source }) => source));
   const lossy = mailboxes.filter(({ id }) => folders.some(({ mailboxId, destMissing }) => mailboxId === id && destMissing));
   const changed = mailboxes.filter(({ error }) => isSource(error));
   // One error for each mailbox: another one can hide this one.
@@ -335,8 +362,8 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   const waiting = mailboxes.filter(({ startedAt }) => !startedAt).map(({ source }) => source);
   const untouched = untouchedOf(outcome);
   const isOne = untouched.length === 1;
-  const isLarge = isOnlyTooLarge(outcome);
-  const mayGo = isSafe(outcome) || isLarge;
+  const isHand = isByHand(outcome);
+  const mayGo = isSafe(outcome) || isHand;
   const hasNewMailStep = mayGo && !isClosed(job);
   const [old, its] = sources ? ["old mailboxes", "their"] : ["old mailbox", "its"];
   /** Whose it is, when there is more than one. */
@@ -347,8 +374,9 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   // The headline has the numbers.
   const reasons: ReactNode[] = isDeleted || matched ? [] : [
     refused.length ? `${refused.length === 1 ? "Folder" : "Folders"} that could not be read: ${some(refused)}. The table Folders says what to do.` : null,
-    counts.failed && !isLarge ? failedText(results, failing, areAllTooLarge(results)) : null,
+    uncopied && !isHand ? failedText(results, failing) : null,
     missing ? lostText(missing, sources && some(lossy.map(({ source }) => source))) : null,
+    toCompare && !isHand ? compareText(toCompare, comparing) : null,
     ...why.slice(0, 3).map(({ error, sources: names }) => of(names) + error.diagnosis),
     why.length > 3 ? `and ${count(why.length - 3, "more reason")} below` : null,
     unread.length ? `${of(unread.map(({ source }) => source))}A folder of the new mailbox could not be read, so nobody knows whether every copy is there.` : null,
@@ -370,7 +398,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
             <strong className="font-semibold">Keep the {old} for now.</strong>{" "}
             {staysEmpty(outcome) ? <>To copy mail, choose other folders in a new migration. <Link to="/migrations/new" className="text-accent-hover underline">Start a new migration</Link></> : (
               // First why, then what to do. Without a button to run it again, the reasons have no advice.
-              <span className="print:hidden"><JumpLink to={isDeleted ? ["run-again"] : [...(refused.length ? ["folders"] : []), "what-went-wrong", "why-failed", "run-again"]}>See what to do next</JumpLink></span>
+              <span className="print:hidden"><JumpLink to={isDeleted ? ["run-again"] : [...(refused.length ? ["folders"] : []), "what-went-wrong", "why-failed", ...(missing ? [] : ["to-compare"]), "run-again"]}>See what to do next</JumpLink></span>
             )}
           </p>
         )}
@@ -398,14 +426,20 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
         ) : null}
         {mayGo ? (
           <div>
-            <p>{isLarge ? <strong className="font-semibold">Keep the {old} until you have done these steps:</strong> : `Before you delete the ${old}:`}</p>
+            <p>{isHand ? <strong className="font-semibold">Keep the {old} until you have done these steps:</strong> : `Before you delete the ${old}:`}</p>
             {/* What a person can only press is not on paper. */}
             <ol className="list-decimal space-y-1 pl-5">
-              {isLarge ? (
+              {isHand && uncopied ? (
                 <li>
-                  Save the {counts.failed === 1 ? "message that was" : "messages that were"} too large to copy.
-                  {failing ? ` ${counts.failed === 1 ? "It is" : "They are"} from ${failing}.` : ""}
-                  <span className="print:hidden">{" "}<button type="button" onClick={onShowFailed} className="text-accent-hover underline">See which {counts.failed === 1 ? "one" : "ones"}</button></span>
+                  Save the {uncopied === 1 ? "message that was" : "messages that were"} too large to copy.
+                  {failing ? ` ${uncopied === 1 ? "It is" : "They are"} from ${failing}.` : ""}
+                  <span className="print:hidden">{" "}<button type="button" onClick={onShowFailed} className="text-accent-hover underline">See which {uncopied === 1 ? "one" : "ones"}</button></span>
+                </li>
+              ) : null}
+              {isHand && toCompare ? (
+                <li>
+                  Compare {toCompare === 1 ? "the message" : `the ${count(toCompare, "message")}`} by hand.{comparing ? ` ${toCompare === 1 ? "It is" : "They are"} from ${comparing}.` : ""}{" "}
+                  <span className="print:hidden"><JumpLink to={["to-compare"]}>See how</JumpLink>.{" "}</span>When you have compared {toCompare === 1 ? "it" : "them"} and nothing is missing, this point is done.
                 </li>
               ) : null}
               {hasLimits(job) ? <li>Look at the rest of {its} mail in your mail program, and save what you need. This page says nothing about that mail.</li> : null}
@@ -437,7 +471,11 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
   const isDone = mailboxes.every(hasEnded);
   const repairs = repaired(job);
   const missing = missingOf(results);
-  const numbers: [string, number][] = [["Copied", counts.migrated], ["Already there", counts.skipped], ["Failed", counts.failed], ...(isDone ? [["Total", counts.total] as [string, number]] : [])];
+  const toCompare = compareOf(results);
+  // The deletion takes the folders, and with them how many of these a person has to compare.
+  const isMixed = job.dataDeletedAt !== null && job.mode === "reconcile" && counts.failed > 0;
+  const numbers: [string, number][] = [["Copied", counts.migrated], ["Already there", counts.skipped], [isMixed ? "Failed or to compare" : "Failed", uncopiedOf(results)],
+    ...(toCompare ? [["To compare by hand", toCompare] as [string, number]] : []), ...(isDone ? [["Total", counts.total] as [string, number]] : [])];
   return (
     <>
       <section className="space-y-3">
@@ -460,7 +498,7 @@ function Details({ sources, onRefused, onShowFailed, ...outcome }: Outcome & Sou
       <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
       {staysEmpty(outcome) ? null : (
-        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isOnlyTooLarge(outcome)} purpose={purposeOf(outcome)} onRefused={onRefused} />
+        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} purpose={purposeOf(outcome)} onRefused={onRefused} />
       )}
     </>
   );
@@ -471,8 +509,7 @@ function purposeOf(outcome: Outcome): string {
   const { job, mailboxes, results: { matched } } = outcome;
   if (matched === null) return "It copies the mail that was not copied yet and tries failed messages once more.";
   const outside = isClosed(job) ? `Mail from ${day(job.before!)} on is outside this migration.` : "";
-  const isLarge = isOnlyTooLarge(outcome);
-  if (isLarge) return outside || "Use this for new mail."; // the limit for large messages can have been raised
+  if (isByHand(outcome)) return outside || "Use this for new mail."; // the limit for large messages can have been raised
   if (outside && matched) return `There is nothing more to copy now. ${outside}`;
   if (outside && !mailboxes.some(({ error }) => isSource(error))) return `Use this for messages that failed. It tries them once more. ${outside}`;
   return "Use this for new mail and for messages that failed. It copies mail that is new and tries failed messages once more.";
@@ -571,7 +608,7 @@ function Downloads(outcome: Outcome) {
   const { job, results: { matched, logDeletesAt } } = outcome;
   const [now] = useState(Date.now);
   const due = dueOf(logDeletesAt, now);
-  const isProof = isSafe(outcome) || isOnlyTooLarge(outcome);
+  const isProof = isSafe(outcome) || isByHand(outcome);
   return (
     <section className="space-y-2 print:hidden">
       <h3 id="download" tabIndex={-1} className="font-semibold outline-none!">Download the report</h3>

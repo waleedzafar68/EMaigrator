@@ -102,6 +102,11 @@ fn is_unread(row: &FolderResult) -> bool {
     row.error.is_none() && row.source_count.is_none()
 }
 
+/// The failed messages of a folder that are not at the destination.
+pub(super) fn not_copied(row: &FolderResult) -> i32 {
+    (row.counts.failed - row.to_compare).max(0)
+}
+
 pub(super) fn has_new_mail(mailbox: &Mailbox) -> bool {
     let code = mailbox.error_code.as_ref();
     code.is_some_and(|code| code.as_str() == SOURCE_CHANGED)
@@ -164,6 +169,16 @@ impl RunResult {
         self.sum(|row| row.dest_missing.unwrap_or_default())
     }
 
+    /// Failed messages that are there: a person has to compare them.
+    pub fn to_compare(&self) -> i64 {
+        self.sum(|row| row.to_compare)
+    }
+
+    /// The other failed ones.
+    pub fn not_copied(&self) -> i64 {
+        (i64::from(self.results.counts.failed) - self.to_compare()).max(0)
+    }
+
     /// The sum of one of the live counts. `None` when a folder has no such number, or when folders are not in the list.
     pub fn total(&self, of: impl Fn(&FolderResult) -> Option<i32>) -> Option<i64> {
         self.results.matched?;
@@ -171,10 +186,10 @@ impl RunResult {
         numbers.map(|row| of(row).map(i64::from)).sum()
     }
 
-    /// "The failed messages are in rows 1, 2, 3, 4, 5 and 7 more."
+    /// "The failed messages are in rows 1, 2, 3, 4, 5 and 7 more." The two stand around "message".
     fn where_are(
         &self,
-        which: &str,
+        [before, after]: [&str; 2],
         count: i64,
         has: impl Fn(&FolderResult) -> bool,
     ) -> Option<String> {
@@ -185,13 +200,12 @@ impl RunResult {
             0 => String::new(),
             more => format!(" and {} more", grouped(size(more))),
         };
-        let messages = if count == 1 {
-            "message is"
-        } else {
-            "messages are"
-        };
+        let (end, are) = if count == 1 { ("", "is") } else { ("s", "are") };
         let of = if rows.len() == 1 { "row" } else { "rows" };
-        let text = format!("The {which} {messages} in {of} {}{more}.", named.join(", "));
+        let text = format!(
+            "The {before}message{end}{after} {are} in {of} {}{more}.",
+            named.join(", ")
+        );
         (!rows.is_empty()).then_some(text)
     }
 
@@ -213,30 +227,45 @@ impl RunResult {
         named.collect()
     }
 
-    /// Nothing else is open, and a new run would fail on the same messages. The rule of the page.
-    fn is_only_too_large(&self) -> bool {
+    /// Nothing is open but messages that a person has to save or to compare: a new run ends the same way. The rule of the
+    /// page.
+    fn is_by_hand(&self) -> bool {
         let results = &self.results;
-        let failed = i64::from(results.counts.failed);
         let is_large = |code: &ErrorCode| explained(code).code.ends_with("MESSAGE_TOO_LARGE");
         let large = results.failures.iter().filter(|(code, _)| is_large(code));
         results.matched == Some(false)
-            && failed > 0
-            && large.map(|(_, count)| count).sum::<i64>() == failed
+            && results.counts.failed > 0
+            && large.map(|(_, count)| count).sum::<i64>() == self.not_copied()
             && self.missing() == 0
             && self.mailboxes.iter().all(|row| row.error_code.is_none())
     }
 
     fn answer(&self, refused: usize) -> String {
+        let facts = self.facts(refused);
+        match (self.to_compare(), &*facts) {
+            (0, _) => facts,
+            (count, "Not complete.") => {
+                format!(
+                    "Not complete: {} to compare by hand.",
+                    some(count, "message")
+                )
+            }
+            (count, _) => format!("{facts} {} to compare by hand.", some(count, "message")),
+        }
+    }
+
+    /// Without the messages to compare: they are at the destination.
+    fn facts(&self, refused: usize) -> String {
         const PART: &str = "not every folder was compared";
         let (matched, missing) = (self.results.matched, self.missing());
-        let failed = i64::from(self.results.counts.failed);
+        let failed = self.not_copied();
         if matched == Some(true) {
             return "Every message that this migration covers is at the destination.".to_owned();
         }
         if matched.is_none() && self.is_empty() {
             return "No folder was in the scope of this migration.".to_owned();
         }
-        if self.is_only_too_large() {
+        if self.is_by_hand() && failed > 0 {
             let were = if failed == 1 { "was" } else { "were" };
             let messages = some(failed, "message");
             return format!("Not complete: {messages} {were} too large to copy.");
@@ -297,8 +326,8 @@ impl RunResult {
     ) -> Verdict {
         let refused = self.refused(&name, folder);
         let is_safe = self.results.matched == Some(true);
-        let is_large = self.is_only_too_large();
-        let may_go = is_safe || is_large;
+        let is_by_hand = self.is_by_hand();
+        let may_go = is_safe || is_by_hand;
         let (old, them) = if self.is_batch() {
             ("old mailboxes", "them")
         } else {
@@ -333,26 +362,45 @@ impl RunResult {
             answer: self.answer(refused.len()),
             only_part: (is_part && may_go)
                 .then(|| format!("Only a part of the mail is covered. {rest}")),
-            keep: if is_large {
-                let messages = if self.results.counts.failed == 1 {
-                    "message that was"
-                } else {
-                    "messages that were"
+            keep: if is_by_hand {
+                let save = match self.not_copied() {
+                    0 => None,
+                    1 => Some("saved the message that was too large to copy".to_owned()),
+                    _ => Some("saved the messages that were too large to copy".to_owned()),
                 };
+                let compare = match self.to_compare() {
+                    0 => None,
+                    1 => Some("compared the message by hand and nothing is missing".to_owned()),
+                    more => Some(format!(
+                        "compared the {} messages by hand and nothing is missing",
+                        grouped(more)
+                    )),
+                };
+                let work: Vec<_> = save.into_iter().chain(compare).collect();
                 Some(format!(
-                    "Keep the {old} until you have saved the {messages} too large to copy."
+                    "Keep the {old} until you have {}.",
+                    work.join(", and until you have ")
                 ))
             } else {
                 (!is_safe).then(|| format!("Keep the {old} for now."))
             },
-            next: (!may_go).then_some(
-                "The results page in the program names the next step. Do it, then make a new report.",
-            ),
+            next: if !may_go {
+                Some(
+                    "The results page in the program names the next step. Do it, then make a new report.",
+                )
+            } else if self.to_compare() > 0 {
+                Some("The results page in the program says how to compare.")
+            } else {
+                None
+            },
             reasons: self.reasons(refused.len()),
-            untouched: self.untouched(&name, &count).filter(|_| may_go).map(|open| Untouched {
-                these: open.these.filter(|_| is_safe),
-                ..open
-            }),
+            untouched: self
+                .untouched(&name, &count)
+                .filter(|_| may_go)
+                .map(|open| Untouched {
+                    these: open.these.filter(|_| is_safe),
+                    ..open
+                }),
             count,
             look,
             checked,
@@ -386,7 +434,7 @@ impl RunResult {
 
     fn reasons(&self, refused: usize) -> Vec<String> {
         let mut said = Vec::new();
-        let failed = i64::from(self.results.counts.failed);
+        let failed = self.not_copied();
         if self.results.matched == Some(true) {
             let live = [
                 self.total(|row| row.source_count),
@@ -408,13 +456,18 @@ impl RunResult {
             }
             return said;
         }
-        if failed > 0 {
-            let mut text = self
-                .where_are("failed", failed, |row| row.counts.failed > 0)
-                .unwrap_or_default();
+        let compare = self.to_compare();
+        let failing = self.where_are(["failed ", ""], failed, |row| not_copied(row) > 0);
+        let comparing = ["", " to compare by hand"];
+        let comparing = self.where_are(comparing, compare, |row| row.to_compare > 0);
+        for (count, text) in [(failed, failing), (compare, comparing)] {
+            if count == 0 {
+                continue;
+            }
+            let mut text = text.unwrap_or_default();
             if let Some(at) = self.records_go_at {
                 let day = at.to_offset(UtcOffset::UTC).date();
-                let it = if failed == 1 { "it" } else { "them" };
+                let it = if count == 1 { "it" } else { "them" };
                 _ = write!(
                     text,
                     " The message log in the program lists {it} until the next run, at most until {} {} {}.",
@@ -425,8 +478,15 @@ impl RunResult {
             }
             said.push(text.trim_start().to_owned());
         }
+        // Else the advice to keep the mailbox says it.
+        if compare > 0 && !self.is_by_hand() {
+            let it = if compare == 1 { "it" } else { "them" };
+            said.push(format!(
+                "When you have compared {it} and nothing is missing, this point is done."
+            ));
+        }
         let missing = self.missing();
-        said.extend(self.where_are("missing", missing, |row| row.dest_missing > Some(0)));
+        said.extend(self.where_are(["missing ", ""], missing, |row| row.dest_missing > Some(0)));
         // In a batch the list of the mailboxes says it.
         if let [one] = self.mailboxes.as_slice() {
             if has_new_mail(one) {
@@ -458,6 +518,7 @@ impl RunResult {
             refused: usize,
             unread: usize,
             failed: i64,
+            compare: i64,
             missing: i64,
         }
         if !self.is_batch() {
@@ -469,10 +530,11 @@ impl RunResult {
             open.rows += 1;
             open.refused += usize::from(row.error.is_some());
             open.unread += usize::from(is_unread(row));
-            open.failed += i64::from(row.counts.failed);
+            open.failed += i64::from(not_copied(row));
+            open.compare += i64::from(row.to_compare);
             open.missing += i64::from(row.dest_missing.unwrap_or_default());
         }
-        let is_large = self.is_only_too_large();
+        let is_large = self.is_by_hand();
         let mut found = Vec::new();
         for mailbox in &self.mailboxes {
             let of = open.remove(&mailbox.id).unwrap_or_default();
@@ -507,6 +569,8 @@ impl RunResult {
                     let messages = some(of.missing, "message");
                     format!("{messages} {at_destination} missing at the destination")
                 }),
+                (of.compare > 0)
+                    .then(|| format!("{} to compare by hand", some(of.compare, "message"))),
                 has_new_mail(mailbox).then(|| {
                     "changed after this run had read its list of messages, for example by new mail"
                         .to_owned()
@@ -845,6 +909,62 @@ mod tests {
                 .iter()
                 .any(|text| text.starts_with("This migration covers"))
         );
+    }
+
+    /// Their copies are at the destination, so nobody reads that they could not be copied.
+    #[test]
+    fn messages_to_compare_by_hand_are_no_failed_copies() {
+        let look = format!(
+            "{} Look for new mail there before you delete it.",
+            checked("old mailbox")
+        );
+        let mut job = partial();
+        job.results.folders[0].to_compare = 3;
+        job.results.failures = vec![(ErrorCode::new("engine:same-message-id"), 3)];
+        let answer = "Not complete: 3 messages to compare by hand.";
+        let keep = "Keep the old mailbox until you have compared the 3 messages by hand and nothing is missing.";
+        let how = "The results page in the program says how to compare.";
+        let rows = "The messages to compare by hand are in row 1.";
+        assert_eq!(said(&job), [answer, keep, how, rows, &look]);
+        assert_eq!(
+            again(&job),
+            "Result: not complete. 3 messages to compare by hand."
+        );
+        job.results.counts.failed = 1;
+        job.results.folders[0].counts.failed = 1;
+        job.results.folders[0].to_compare = 1;
+        let answer = "Not complete: 1 message to compare by hand.";
+        let keep = "Keep the old mailbox until you have compared the message by hand and nothing is missing.";
+        let row = "The message to compare by hand is in row 1.";
+        assert_eq!(said(&job), [answer, keep, how, row, &look]);
+
+        // Beside one that is too large, a person has two things to do.
+        let mut both = partial();
+        both.results.folders[0].to_compare = 2;
+        both.results.failures = vec![
+            (ErrorCode::new("engine:attachments-differ"), 2),
+            (ErrorCode::new("graph:413"), 1),
+        ];
+        let answer =
+            "Not complete: 1 message was too large to copy. 2 messages to compare by hand.";
+        let keep = "Keep the old mailbox until you have saved the message that was too large to copy, and until you have compared the 2 messages by hand and nothing is missing.";
+        let failed = "The failed message is in row 1.";
+        assert_eq!(said(&both), [answer, keep, how, failed, rows, &look]);
+
+        // Beside one that was not copied, the mailbox stays for that one.
+        both.results.failures[1].0 = ErrorCode::new("graph:500");
+        both.results.folders[1].dest_missing = Some(1);
+        let answer = "Not complete: 1 message could not be copied and 1 is missing at the destination. 2 messages to compare by hand.";
+        let done = "When you have compared them and nothing is missing, this point is done.";
+        let missing = "The missing message is in row 2.";
+        let checked = checked("old mailbox");
+        assert_eq!(
+            said(&both),
+            [answer, KEEP, NEXT, failed, rows, done, missing, &checked]
+        );
+        both.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
+        let line = "a@example.com: 1 message could not be copied, 1 message is missing at the destination, 2 messages to compare by hand";
+        assert!(said(&both).contains(&line.to_owned()), "{:?}", said(&both));
     }
 
     #[test]

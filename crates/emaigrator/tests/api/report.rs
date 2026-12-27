@@ -109,8 +109,8 @@ async fn api_new_18_report_and_results_agree() {
         "Run,1 of this migration (Copy)",
         "Started (UTC),2027-01-31 08:00",
         "Finished (UTC),2027-01-31 08:01:31",
-        &format!("Inbox,3,0,0,{SOURCE} to alice@dest.com,Inbox,3,3,0,1,compared"),
-        "\"'=1+1/a\",2,2,1,b@old.example.com to b@new.example.com,Post,5,3,1,2,compared",
+        &format!("Inbox,3,0,0,{SOURCE} to alice@dest.com,Inbox,3,3,0,1,compared,0"),
+        "\"'=1+1/a\",2,2,1,b@old.example.com to b@new.example.com,Post,5,3,1,2,compared,0",
     ] {
         assert!(lines.contains(&line), "{line}: {text}");
     }
@@ -140,15 +140,16 @@ async fn api_new_18_report_and_results_agree() {
     };
     let counts = &shown["counts"];
     let totals = format!(
-        "TOTAL,{},{},{},,,{},{},{},,",
+        "TOTAL,{},{},{},,,{},{},{},,,{}",
         counts["migrated"],
         counts["skipped"],
         counts["failed"],
         live("sourceCount"),
         live("destFound"),
-        live("destMissing")
+        live("destMissing"),
+        live("toCompare")
     );
-    assert_eq!(totals, "TOTAL,5,2,1,,,8,6,1,,");
+    assert_eq!(totals, "TOTAL,5,2,1,,,8,6,1,,,0");
     assert!(lines.contains(&totals.as_str()), "{text}");
     for query in ["?format=CSV", "?format=csv"] {
         assert_eq!(desk.report(query).await.bytes, csv.bytes, "{query}");

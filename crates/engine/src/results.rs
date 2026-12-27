@@ -16,6 +16,8 @@ pub struct FolderResult {
     pub source: FolderPath,
     pub dest: FolderPath,
     pub counts: Counts,
+    /// Of `counts.failed`: the message is there, and a person has to compare it with its copy.
+    pub to_compare: i32,
     /// The three are `None` until this run has checked the folder.
     pub source_count: Option<i32>,
     pub dest_found: Option<i32>,
@@ -102,6 +104,7 @@ impl Store {
                     skipped: row.skipped,
                     failed: row.failed,
                 },
+                to_compare: row.to_compare,
                 source_count: row.source_count,
                 dest_found: row.dest_found,
                 dest_missing: row.dest_missing,

@@ -637,6 +637,11 @@ export interface components {
              * @description The three are `null` until the folder is verified.
              */
             sourceCount: number | null;
+            /**
+             * Format: int64
+             * @description Of `failed`: the message is there, and a person has to compare it with its copy.
+             */
+            toCompare: number;
         };
         Health: {
             status: string;

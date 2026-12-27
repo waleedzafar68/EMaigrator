@@ -69,7 +69,8 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
           </thead>
           <tbody ref={body}>
             {rows.slice(0, shown).map((folder) => {
-              const { mailboxId, source, dest, migrated, skipped, sourceCount, destFound, destMissing, failed, error } = folder;
+              const { mailboxId, source, dest, migrated, skipped, sourceCount, destFound, destMissing, toCompare, error } = folder;
+              const failed = folder.failed - toCompare;
               const path = migrated + skipped ? newPath(source, dest) : null;
               const isChecked = sourceCount !== null && destFound !== null && destMissing !== null;
               const cell = "mono text-right max-sm:hidden";
@@ -79,6 +80,7 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
                     <PathName path={source} />
                     {path ? <span className="block text-xs font-normal text-fg-muted">copied to <PathName path={path} /></span> : null}
                     {sources ? <span className="block text-xs font-normal text-fg-muted">{sources.get(mailboxId)}</span> : null}
+                    {toCompare ? <span className="block font-normal text-warning">{count(toCompare, "message")} to compare by hand</span> : null}
                     <div className="font-normal sm:hidden">
                       {error ? <ExplainedAlert error={error} isQuiet />
                         : isChecked ? <>
@@ -104,7 +106,7 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates }: Props) {
         </table>
       </div>
       {rows.length > shown ? <Button type="button" variant="outline" size="sm" className="print:hidden" onClick={showMore}>Show more folders</Button> : null}
-      {folders.some(({ destMissing, failed }) => destMissing || failed) ? (
+      {folders.some(({ destMissing, failed, toCompare }) => destMissing || failed > toCompare) ? (
         <p className="text-sm text-fg-muted">
           Missing at destination: messages that were copied and are not there any more. Messages that could not be copied are under Failed.
         </p>

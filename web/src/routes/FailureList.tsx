@@ -1,4 +1,4 @@
-import type { Results } from "../api/types";
+import type { Explained, Results } from "../api/types";
 import { ExplainedAlert } from "../components/ErrorAlert";
 import { count } from "../wizard/format";
 
@@ -6,6 +6,9 @@ import { count } from "../wizard/format";
 export const isTooLarge = ({ error }: Results["failures"][number]) => error.code.endsWith("MESSAGE_TOO_LARGE");
 /** The admin of the new mailbox can raise this limit, and none of the others. */
 const isRaisable = ({ error }: Results["failures"][number]) => error.code === "GRAPH_MESSAGE_TOO_LARGE" && error.detail !== "graph:too-large";
+
+/** Its copy is at the destination, and only a person can tell whether something of it is missing. The codes that the server counts in `toCompare`. */
+export const isToCompare = ({ error }: { error: Explained | null }) => ["SAME_MESSAGE_ID", "ATTACHMENTS_DIFFER", "ATTACHMENT_UNREADABLE"].includes(error?.code ?? "");
 
 interface Props {
   failures: Results["failures"];
@@ -15,23 +18,40 @@ interface Props {
   onShow: () => void;
 }
 
-/** Why messages failed, one entry for each reason. */
+/** Why messages failed, one entry for each reason, and apart from them those that a person has to compare. */
 export function FailureList({ failures, total, onShow }: Props) {
-  if (!failures.length) return null;
+  const toCompare = failures.filter(isToCompare);
+  const failed = failures.filter((failure) => !isToCompare(failure));
+  return (
+    <>
+      {failed.length ? (
+        <Reasons id="why-failed" heading="Why messages failed" show={total === null || toCompare.length ? "Show the failed messages" : `Show the ${count(total, "failed message")}`} onShow={onShow} failures={failed} />
+      ) : null}
+      {toCompare.length ? <Reasons id="to-compare" heading="Messages to compare by hand" show="Show them in the message log" onShow={onShow} failures={toCompare} /> : null}
+    </>
+  );
+}
+
+/** What the page itself adds to the advice of the server. */
+function adviceFor(failure: Results["failures"][number]) {
+  if (isToCompare(failure)) return <p>When you have compared {failure.count === 1 ? "it" : "them"} and nothing is missing, this point is done.</p>;
+  if (!isTooLarge(failure)) return null;
+  return <p>Run again does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p>;
+}
+
+function Reasons({ id, heading, show, onShow, failures }: { id: string; heading: string; show: string } & Pick<Props, "failures" | "onShow">) {
   return (
     <section className="space-y-3">
       <div>
-        <h3 id="why-failed" tabIndex={-1} className="font-semibold outline-none!">Why messages failed</h3>
-        <button type="button" onClick={onShow} className="min-h-6 text-sm text-accent-hover underline print:hidden">
-          Show the {total === null ? "failed messages" : count(total, "failed message")}
-        </button>
+        <h3 id={id} tabIndex={-1} className="font-semibold outline-none!">{heading}</h3>
+        <button type="button" onClick={onShow} className="min-h-6 text-sm text-accent-hover underline print:hidden">{show}</button>
       </div>
       <ul className="space-y-3">
         {failures.map((failure) => (
           <li key={failure.error.detail}>
             <ExplainedAlert
               error={{ ...failure.error, diagnosis: `${count(failure.count, "message")}: ${failure.error.diagnosis}` }} isQuiet
-              advice={isTooLarge(failure) ? <p>Run again does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p> : null}
+              advice={adviceFor(failure)}
             />
           </li>
         ))}

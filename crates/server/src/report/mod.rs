@@ -159,9 +159,17 @@ fn steps(job: &Job) -> Vec<&'static str> {
 /// What the reader needs who compares two columns of this table.
 fn table_notes(run: &RunResult) -> Vec<String> {
     let mut notes = Vec::new();
-    if run.results.counts.failed > 0 {
+    if run.not_copied() > 0 {
         let text = "Failed messages are not counted under Missing at destination.";
         notes.push(text.to_owned());
+    }
+    match run.to_compare() {
+        0 => {}
+        1 => notes.push("1 message to compare by hand is not counted under Failed.".to_owned()),
+        more => notes.push(format!(
+            "{} messages to compare by hand are not counted under Failed.",
+            grouped(more)
+        )),
     }
     if run.mailboxes.iter().any(has_new_mail) {
         let text = "Mail that arrived after this run had read the list of messages is not counted under Missing at destination.";
@@ -245,6 +253,7 @@ pub(crate) mod sample {
                 skipped,
                 failed,
             },
+            to_compare: 0,
             source_count: live.map(|live| live[0]),
             dest_found: live.map(|live| live[1]),
             dest_missing: live.map(|live| live[2]),

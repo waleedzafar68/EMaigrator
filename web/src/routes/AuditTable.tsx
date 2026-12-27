@@ -1,4 +1,4 @@
-import { Check, Circle, type LucideIcon, MinusCircle, X } from "lucide-react";
+import { AlertTriangle, Check, Circle, type LucideIcon, MinusCircle, X } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { getAudit } from "../api/migrations";
@@ -11,6 +11,7 @@ import { Input } from "../components/ui/input";
 import { useAction } from "../lib/useAction";
 import { count, localDay } from "../wizard/format";
 import { isLive } from "../wizard/ResumeStep";
+import { isToCompare } from "./FailureList";
 import { newPath, PathName } from "./FolderTable";
 
 /** What became of a message. "Copied" can be the work of an earlier run, and says nothing about where the message is now. */
@@ -19,7 +20,7 @@ function fateOf({ status, error }: AuditEntry, isRunning: boolean, isProven: boo
     // A tick only for what the check has found.
     case "Migrated": return isProven ? ["At the destination", Check, "text-success"] : ["Copied", Circle, "text-fg-muted"];
     case "Skipped": return error ? [error.diagnosis, MinusCircle, "text-fg-muted"] : ["Already there", ...(isProven ? [Check, "text-success"] as const : [Circle, "text-fg-muted"] as const)];
-    case "Failed": return ["Failed", X, "text-error"];
+    case "Failed": return isToCompare({ error }) ? ["To compare by hand", AlertTriangle, "text-warning"] : ["Failed", X, "text-error"];
     case "Pending": return [isRunning ? "Not copied yet" : "Not reached", Circle, "text-fg-muted"];
     case "Writing": return [isRunning ? "Copying" : "Not reached", Circle, "text-fg-muted"];
     default: return [status, Circle, "text-fg-muted"]; // of a server that is newer than this page
@@ -85,13 +86,15 @@ export interface MessageLogProps {
   sources: Map<string, string> | null;
   /** Copied messages that the last check did not find. */
   missing: number;
+  /** Among the failed ones are messages that a person has to compare. */
+  hasToCompare?: boolean;
   isProven?: boolean;
   /** Counts how often the page asked for the failed messages. */
   asked?: number;
 }
 
 /** Every message of a job. It is read again from its start when a run begins or ends, because rows can appear behind a page that was read. */
-export function MessageLog({ job, sources, missing, isProven = false, asked = 0 }: MessageLogProps) {
+export function MessageLog({ job, sources, missing, hasToCompare = false, isProven = false, asked = 0 }: MessageLogProps) {
   const { id, finishedAt, storeSubjects } = job;
   const isRunning = isLive(job);
   const [text, setText] = useState("");
@@ -185,7 +188,7 @@ export function MessageLog({ job, sources, missing, isProven = false, asked = 0 
         </div>
         <label className="flex min-h-9 items-center gap-2 text-sm">
           <input type="checkbox" checked={failuresOnly} onChange={(event) => setFailuresOnly(event.target.checked)} className="size-4 accent-accent-hover" />
-          Only failed messages
+          Only failed messages{hasToCompare ? " and messages to compare" : ""}
         </label>
       </div>
       {storeSubjects && noSubject ? (

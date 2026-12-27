@@ -5,6 +5,7 @@ select f.mailbox_id, f.source_path, f.dest_path, f.error_code, count(l.id)::int 
        (count(l.id) filter (where l.status = 'Migrated' and l.run_no = j.run_no))::int as "migrated!",
        (count(l.id) filter (where l.status = 'Skipped' or (l.status = 'Migrated' and l.run_no < j.run_no)))::int as "skipped!",
        (count(l.id) filter (where l.status = 'Failed'))::int as "failed!",
+       (count(l.id) filter (where l.status = 'Failed' and l.error_code in ('engine:same-message-id', 'engine:attachments-differ', 'engine:attachment-unreadable')))::int as "to_compare!",
        case when f.verified_run = j.run_no then f.source_count end as source_count,
        case when f.verified_run = j.run_no then f.dest_found end as dest_found,
        case when f.verified_run = j.run_no then f.dest_missing end as dest_missing
