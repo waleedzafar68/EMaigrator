@@ -564,6 +564,8 @@ async fn another_tenants_id_is_404_on_every_route() {
         ("post", "/reconcile", json!(null), 200),
         ("get", "/results", json!(null), 200),
         ("get", "/audit", json!(null), 200),
+        // Its own job is not finished.
+        ("delete", "/data", json!(null), 409),
         // Its own job has had no run.
         ("get", "/report", json!(null), 409),
     ];

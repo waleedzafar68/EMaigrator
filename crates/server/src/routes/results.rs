@@ -1,9 +1,12 @@
-//! What a job has done: the numbers of its last run, and the message log.
+//! What a job has done: the numbers of its last run, the message log, and their deletion.
 
 use axum::{
     Json,
     extract::{Query, State},
-    http::header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+    http::{
+        StatusCode,
+        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+    },
     response::IntoResponse,
 };
 use emaigrator_connectors::{ConnectionSpec, FieldErrors};
@@ -206,6 +209,21 @@ pub(crate) async fn report(
     let name = format!("attachment; filename=\"emaigrator-report-{id}.{end}\"");
     let head = [(CONTENT_TYPE, kind.to_owned()), (CONTENT_DISPOSITION, name)];
     Ok((head, file))
+}
+
+/// "Delete my data", for a job that has ended: folder names, the folder filter, message ids, subjects and stored
+/// passwords go. The job, its mailboxes and its counts stay. Final: the job cannot run again.
+#[utoipa::path(delete, path = "/api/v1/migrations/{id}/data", params(("id" = Uuid, Path)), responses(
+    (status = 204), (status = 401, body = ApiErrorBody), (status = 404, body = ApiErrorBody),
+    (status = 409, body = ApiErrorBody),
+))]
+pub(crate) async fn delete_data(
+    SignedIn { user, .. }: SignedIn,
+    State(app): State<AppState>,
+    JobId(id): JobId,
+) -> Result<StatusCode, ApiError> {
+    app.store.delete_data(access(&user), id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// As text, so that a wrong one has a name.

@@ -5,6 +5,7 @@ mod batch;
 #[path = "../common/mod.rs"]
 mod common;
 mod control;
+mod data;
 mod draft;
 mod events;
 mod finish_mail;

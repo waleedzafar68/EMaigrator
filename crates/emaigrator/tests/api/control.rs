@@ -337,6 +337,7 @@ async fn g62_every_action_in_a_wrong_status_is_409_and_changes_nothing() {
             &none,
             &["Draft", "Completed", "Partial", "Failed", "Cancelled"],
         ),
+        (Method::DELETE, "/data", &none, FINISHED),
         (
             Method::DELETE,
             "",
@@ -368,7 +369,7 @@ async fn g62_every_action_in_a_wrong_status_is_409_and_changes_nothing() {
             }
         }
     }
-    assert_eq!(refused, 75);
+    assert_eq!(refused, 80);
     let mut taken = 0;
     for (method, path, body, allowed) in table {
         for status in allowed {
@@ -380,7 +381,7 @@ async fn g62_every_action_in_a_wrong_status_is_409_and_changes_nothing() {
             taken += 1;
         }
     }
-    assert_eq!(taken, 42);
+    assert_eq!(taken, 46);
 }
 
 /// Only another cancel is taken until the mailbox stops.

@@ -924,6 +924,53 @@
         }
       }
     },
+    "/api/v1/migrations/{id}/data": {
+      "delete": {
+        "summary": "\"Delete my data\", for a job that has ended: folder names, the folder filter, message ids, subjects and stored\npasswords go. The job, its mailboxes and its counts stay. Final: the job cannot run again.",
+        "operationId": "delete_data",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/migrations/{id}/endpoints": {
       "patch": {
         "operationId": "set_endpoints",
