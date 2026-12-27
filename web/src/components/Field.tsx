@@ -51,7 +51,7 @@ export function Field({ label, hint, isRule, isWrong, type, ...input }: Componen
           spellCheck={false}
           {...aria}
           {...input}
-          className={type === "password" ? "pr-10" : undefined}
+          className={cn(type === "password" && "pr-10", isWrong && "border-destructive")}
         />
         {type === "password" ? (
           <button

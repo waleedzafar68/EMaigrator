@@ -531,8 +531,9 @@ describe("StepScope", () => {
 
   it("shows the refused mailboxes first, with the reason of the scan, until the list is saved again", async () => {
     let list = [
-      mailbox("a", { hasSecret: true }), mailbox("b", { hasSecret: true, error: authFailed }),
+      mailbox("a", { hasSecret: true }),
       mailbox("c", { hasSecret: true, error: { ...authFailed, code: "GRAPH_NOT_FOUND", diagnosis: "The mailbox was not found." } }),
+      mailbox("b", { hasSecret: true, error: authFailed }),
     ];
     const page = await openStep("scope", { ...ready, isBatch: true }, {
       "GET /mailboxes": () => json(200, list),
@@ -543,7 +544,14 @@ describe("StepScope", () => {
     expect(passwordOf("b")).not.toHaveAttribute("placeholder");
     // Its password is not what is wrong.
     expect(passwordOf("c")).toHaveAccessibleDescription("Password saved. Type only to change it.");
-    expect(screen.getByRole("cell", { name: /^c@old\.com/ })).toHaveTextContent("The mailbox was not found.");
+    // It is about the new mailbox.
+    expect(screen.getByRole("cell", { name: /c@new\.com/ })).toHaveTextContent("The mailbox was not found.");
+    expect(screen.getByRole("cell", { name: /^c@old\.com/ })).toHaveTextContent(/^c@old\.com$/);
+    expect(screen.getByText("The mail server refused 1 mailbox. It stands first.")).toHaveClass("text-error");
+    expect(passwordOf("b")).toHaveClass("border-destructive");
+    expect(passwordOf("b")).not.toHaveAttribute("aria-invalid");
+    expect(passwordOf("b")).not.toHaveFocus();
+    expect(passwordOf("c")).not.toHaveClass("border-destructive");
     // The old reason does not take the focus from the field that is refused now.
     await userEvent.click(next());
     await waitFor(() => expect(passwordOf("c")).toHaveFocus());
@@ -551,8 +559,49 @@ describe("StepScope", () => {
 
     list = list.map((box) => ({ ...box, error: null })); // as the server has it after a save
     await openStep("scope", { ...ready, isBatch: true }, { "GET /mailboxes": () => json(200, list) });
-    await waitFor(() => expect(sources()).toEqual(["a@old.com", "b@old.com", "c@old.com"]));
-    expect(screen.queryByText(/refused the sign-in|was not found/)).not.toBeInTheDocument();
+    await waitFor(() => expect(sources()).toEqual(["a@old.com", "c@old.com", "b@old.com"]));
+    expect(screen.queryByText(/refused|was not found/)).not.toBeInTheDocument();
+  });
+
+  it("puts a reason at the old mailbox when it is not one of the new provider alone", async () => {
+    const bad = (code: string) => [mailbox("a", { error: { ...authFailed, code, diagnosis: "Not found." } })];
+    const imap = { from: { ...workmail, auth: "WorkMailImpersonation" as const }, to: { ...workmail } };
+    for (const [connections, code] of [[ready.connections!, "IMAP_UNAVAILABLE"], [ready.connections!, "UNKNOWN_ERROR"], [imap, "IMAP_FOLDER_NOT_FOUND"]] as const) {
+      const page = await openStep("scope", { ...ready, isBatch: true, mailboxCount: 1, connections }, { "GET /mailboxes": () => json(200, bad(code)) });
+      expect(await screen.findByRole("cell", { name: /^a@old\.com/ })).toHaveTextContent("Not found.");
+      expect(screen.getAllByText("Not found.")).toHaveLength(1);
+      page.unmount();
+    }
+  });
+
+  it("hides the list while a file is chosen, and brings back what was typed", async () => {
+    const list = [mailbox("a"), mailbox("b")];
+    const page = await openStep("scope", { ...ready, isBatch: true, mailboxCount: 2 }, { "GET /mailboxes": () => json(200, list) });
+    await waitFor(() => expect(passwordOf("a")).toBeVisible());
+    await userEvent.type(passwordOf("a")!, "pw-a");
+    await userEvent.type(screen.getByLabelText("Source mailbox"), "half@old.com");
+    const file = screen.getByLabelText("CSV file");
+    const hidden = () => [screen.getByLabelText("Source mailbox"), screen.getByLabelText("Destination mailbox"), passwordOf("a")!, screen.getByText("Add pair")];
+    await userEvent.upload(file, csv());
+    const says = await screen.findByText("pairs.csv replaces the 2 pairs of the saved list when you press Read the file.");
+    expect(says).toHaveAttribute("role", "status");
+    for (const part of hidden()) expect(part).not.toBeVisible();
+    expect(file).toHaveFocus();
+    await userEvent.click(file); // as a browser does it when the choice is cancelled
+    for (const part of hidden()) expect(part).toBeVisible();
+    expect(says).toBeEmptyDOMElement();
+    expect(passwordOf("a")).toHaveValue("pw-a");
+    expect(screen.getByLabelText("Source mailbox")).toHaveValue("half@old.com");
+    await userEvent.clear(screen.getByLabelText("Source mailbox"));
+    await addPair("c");
+    await userEvent.upload(file, csv());
+    expect(await screen.findByText("pairs.csv replaces the 3 pairs of the list when you press Read the file.")).toBeInTheDocument(); // one is not saved
+    page.unmount();
+
+    await openStep("scope", ready);
+    await many();
+    await userEvent.upload(screen.getByLabelText("CSV file"), csv());
+    expect(await screen.findByText("The pairs of pairs.csv appear here when you press Read the file.")).toBeInTheDocument();
   });
 
   it("takes the source connection of another window before the passwords are typed again", async () => {

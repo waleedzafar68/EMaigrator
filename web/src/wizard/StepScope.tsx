@@ -98,7 +98,8 @@ export function StepScope() {
   const readPairs = useCallback(
     () => run(() => getMailboxes(id), (all) => {
       // First what has to be corrected, or it could have no field.
-      const sorted = [...all.filter((box) => box.error), ...all.filter((box) => !box.error)];
+      const rank = ({ error }: MailboxProgress) => (!error ? 2 : isRefused(error) ? 0 : 1);
+      const sorted = [...all].sort((a, b) => rank(a) - rank(b));
       setPairs(sorted.map(({ source, dest, error }) => ({ key: ++lastKey.current, sourceMailbox: source, destMailbox: dest, error })));
       setSaved(withPassword(all));
     }),
@@ -107,6 +108,8 @@ export function StepScope() {
   useEffect(() => { if (!pairs) void readPairs(); }, [pairs, readPairs]);
 
   const upload = isBatch ? file : null;
+  const listed = pairs?.length ?? (migration.isBatch ? migration.mailboxCount : 0);
+  const refused = (pairs ?? []).filter((pair) => pair.error && isRefused(pair.error)).length;
   const isHalfTyped = Boolean(typed.sourceMailbox.trim() || typed.destMailbox.trim());
   const missing = !isBatch || upload ? null
     : !pairs ? "The saved pairs are not read yet."
@@ -178,6 +181,14 @@ export function StepScope() {
     return started;
   }
 
+  /** What the scan found stands at the mailbox that it is about. With one provider on both sides nobody can know which it is. */
+  const reasonAt = (side: "from" | "to", { error }: Row) => {
+    const to = connections.to?.provider;
+    if (!error || (needsPasswords && isRefused(error))) return null; // that one stands at the password
+    const isOfDest = to !== undefined && to !== source?.provider && error.code.startsWith(`${to.toUpperCase()}_`);
+    return isOfDest === (side === "to") ? <p className="text-error">{error.diagnosis}</p> : null;
+  };
+
   /** What an empty field says about itself. */
   function stateOf({ sourceMailbox, error }: Row): { hint?: string; placeholder?: string; isWrong?: boolean } {
     if (error && isRefused(error)) return { hint: `${error.diagnosis} Type the right password.`, isWrong: true };
@@ -241,92 +252,104 @@ export function StepScope() {
 
         {isBatch ? (
           <div className="space-y-4 rounded-[var(--radius)] border border-border p-3">
-            <CsvField
-              ref={fileInput} hasPasswords={needsPasswords}
-              hint={`Up to 5 MiB and 10,000 pairs. The file replaces the whole list below${needsPasswords ? ", with the passwords typed there" : ""}.`}
-              onFile={(chosen) => {
-                setFile(chosen);
-                if (chosen) setNotice(undefined);
-              }}
-            />
+            <div>
+              <CsvField
+                ref={fileInput} hasPasswords={needsPasswords}
+                hint={`Up to 5 MiB and 10,000 pairs. The file replaces the whole list below${needsPasswords ? ", with the passwords typed there" : ""}.`}
+                onFile={(chosen) => {
+                  setFile(chosen);
+                  if (chosen) setNotice(undefined);
+                }}
+              />
+              <p role="status" className="text-sm not-empty:mt-4 [overflow-wrap:anywhere]">
+                {!file ? null : listed
+                  ? `${file.name} replaces the ${count(listed, "pair")} of the ${migration.isBatch && listed === migration.mailboxCount ? "saved " : ""}list when you press Read the file.`
+                  : `The pairs of ${file.name} appear here when you press Read the file.`}
+              </p>
+            </div>
             {needsPasswords ? (
               <p className="text-sm">Each source mailbox signs in with its own password. <span>Passwords are kept encrypted and deleted when the run ends.</span></p>
             ) : null}
-            <div className="grid items-end gap-3 sm:grid-cols-[1fr_1fr_auto]">
-              {pairInput("sourceMailbox", "Source mailbox")}
-              {pairInput("destMailbox", "Destination mailbox")}
-              <Button type="button" variant="outline" disabled={!pairs} onClick={addPair}>Add pair</Button>
-            </div>
-            {error ? (
-              <ErrorAlert {...errorAlertProps(error)}>
-                <Button type="button" variant="outline" size="sm" onClick={() => void readPairs()}>Try again</Button>
-              </ErrorAlert>
-            ) : !pairs ? <Skeleton label="Loading the pairs" /> : null}
-            {pairs ? (
-              <div className="space-y-1 text-sm text-fg-muted">
-                <div role="status">
-                  {removed ? <p>{removed} removed.</p> : null}
-                  {pairs.length > MOST_FIELDS ? <p>The first {MOST_FIELDS} of {count(pairs.length, "pair")}. All are part of the migration.</p>
-                    : pairs.length ? <p>{count(pairs.length, "pair")}</p> : null}
-                  {marked ? (
-                    <p className="text-error">
-                      {/* The server names no more than 100. */}
-                      {marked >= 100 ? "At least " : ""}{marked === 1 ? "1 mailbox has no password. Its field is" : `${count(marked, "mailbox")} have no password. Their fields are`} marked below.
-                    </p>
-                  ) : null}
+            {/* Hidden, not gone: what was typed is back when the choice of the file is cancelled. */}
+            <div hidden={file !== null} className="space-y-4">
+              <div className="grid items-end gap-3 sm:grid-cols-[1fr_1fr_auto]">
+                {pairInput("sourceMailbox", "Source mailbox")}
+                {pairInput("destMailbox", "Destination mailbox")}
+                <Button type="button" variant="outline" disabled={!pairs} onClick={addPair}>Add pair</Button>
+              </div>
+              {error ? (
+                <ErrorAlert {...errorAlertProps(error)}>
+                  <Button type="button" variant="outline" size="sm" onClick={() => void readPairs()}>Try again</Button>
+                </ErrorAlert>
+              ) : !pairs ? <Skeleton label="Loading the pairs" /> : null}
+              {pairs ? (
+                <div className="space-y-1 text-sm text-fg-muted">
+                  <div role="status">
+                    {removed ? <p>{removed} removed.</p> : null}
+                    {pairs.length > MOST_FIELDS ? <p>The first {MOST_FIELDS} of {count(pairs.length, "pair")}. All are part of the migration.</p>
+                      : pairs.length ? <p>{count(pairs.length, "pair")}</p> : null}
+                    {refused ? <p className="text-error">The mail server refused {count(refused, "mailbox")}. {refused === 1 ? "It stands" : "They stand"} first.</p> : null}
+                    {marked ? (
+                      <p className="text-error">
+                        {/* The server names no more than 100. */}
+                        {marked >= 100 ? "At least " : ""}{marked === 1 ? "1 mailbox has no password. Its field is" : `${count(marked, "mailbox")} have no password. Their fields are`} marked below.
+                      </p>
+                    ) : null}
+                  </div>
+                  {needsPasswords && pairs.length > MOST_FIELDS ? <p>The passwords of the others can only come from a CSV file.</p> : null}
                 </div>
-                {needsPasswords && pairs.length > MOST_FIELDS ? <p>The passwords of the others can only come from a CSV file.</p> : null}
-              </div>
-            ) : null}
-            {pairs?.length ? (
-              // The room at both sides is for the focus ring of a field.
-              <div className="-mx-1 overflow-x-auto px-1">
-                <table className="w-full text-sm">
-                  <thead className={needsPasswords ? "max-sm:sr-only" : undefined}>
-                    <tr className="border-b border-border text-left text-xs text-fg-muted">
-                      <th className="py-2 pr-3">Source mailbox</th><th className="py-2 pr-3">Destination mailbox</th>
-                      {needsPasswords ? <th className="py-2 pr-3">Password of the source mailbox</th> : null}
-                      <th><span className="sr-only">Remove</span></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pairs.slice(0, MOST_FIELDS).map((pair) => (
-                      <tr key={pair.key} className={`border-b border-border last:border-0 ${needsPasswords ? "align-top max-sm:relative max-sm:block max-sm:py-2 max-sm:pr-10 max-sm:*:block" : ""}`}>
-                        <td className={`py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>
-                          <Address>{pair.sourceMailbox}</Address>
-                          {pair.error && !(needsPasswords && isRefused(pair.error)) ? <p className="text-error">{pair.error.diagnosis}</p> : null}
-                        </td>
-                        <td className={`py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>
-                          {needsPasswords ? <span className="text-xs text-fg-muted sm:hidden">to </span> : null}<Address>{pair.destMailbox}</Address>
-                        </td>
-                        {needsPasswords ? (
-                          <td className="py-1 pr-3 sm:w-64 sm:[&_label]:sr-only">
-                            <Field
-                              name={passwordOf(pair)} label="Password of the source mailbox" aria-label={`Password for ${pair.sourceMailbox}`} type="password"
-                              autoComplete="new-password" required={false} {...stateOf(pair)}
-                            />
-                          </td>
-                        ) : null}
-                        <td className={`text-right ${needsPasswords ? "py-1 max-sm:absolute max-sm:top-1 max-sm:right-0" : ""}`}>
-                          <Button
-                            type="button" variant="ghost" size="icon-sm" aria-label={`Remove ${pair.sourceMailbox}`}
-                            onClick={(event) => {
-                              const row = event.currentTarget.closest("tr")!;
-                              const beside = (row.nextElementSibling ?? row.previousElementSibling)?.querySelector<HTMLElement>("td:last-child button");
-                              (beside ?? firstInput.current)?.focus();
-                              setPairs(pairs.filter(({ key }) => key !== pair.key));
-                              setRemoved(pair.sourceMailbox);
-                            }}
-                          >
-                            <Trash2 aria-hidden />
-                          </Button>
-                        </td>
+              ) : null}
+              {pairs?.length ? (
+                // The room at both sides is for the focus ring of a field.
+                <div className="-mx-1 overflow-x-auto px-1">
+                  <table className="w-full text-sm">
+                    <thead className={needsPasswords ? "max-sm:sr-only" : undefined}>
+                      <tr className="border-b border-border text-left text-xs text-fg-muted">
+                        <th className="py-2 pr-3">Source mailbox</th><th className="py-2 pr-3">Destination mailbox</th>
+                        {needsPasswords ? <th className="py-2 pr-3">Password of the source mailbox</th> : null}
+                        <th><span className="sr-only">Remove</span></th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
+                    </thead>
+                    <tbody>
+                      {pairs.slice(0, MOST_FIELDS).map((pair) => (
+                        <tr key={pair.key} className={`border-b border-border last:border-0 ${needsPasswords ? "align-top max-sm:relative max-sm:block max-sm:py-2 max-sm:pr-10 max-sm:*:block" : ""}`}>
+                          <td className={`py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>
+                            <Address>{pair.sourceMailbox}</Address>
+                            {reasonAt("from", pair)}
+                          </td>
+                          <td className={`py-1 pr-3 [overflow-wrap:anywhere] ${needsPasswords ? "sm:pt-2.5" : ""}`}>
+                            {needsPasswords ? <span className="text-xs text-fg-muted sm:hidden">to </span> : null}<Address>{pair.destMailbox}</Address>
+                            {reasonAt("to", pair)}
+                          </td>
+                          {needsPasswords ? (
+                            <td className="py-1 pr-3 sm:w-64 sm:[&_label]:sr-only">
+                              <Field
+                                name={passwordOf(pair)} label="Password of the source mailbox" aria-label={`Password for ${pair.sourceMailbox}`} type="password"
+                                autoComplete="new-password" required={false} {...stateOf(pair)}
+                              />
+                            </td>
+                          ) : null}
+                          <td className={`text-right ${needsPasswords ? "py-1 max-sm:absolute max-sm:top-1 max-sm:right-0" : ""}`}>
+                            <Button
+                              type="button" variant="ghost" size="icon-sm" aria-label={`Remove ${pair.sourceMailbox}`}
+                              onClick={(event) => {
+                                const row = event.currentTarget.closest("tr")!;
+                                const beside = (row.nextElementSibling ?? row.previousElementSibling)?.querySelector<HTMLElement>("td:last-child button");
+                                (beside ?? firstInput.current)?.focus();
+                                setPairs(pairs.filter(({ key }) => key !== pair.key));
+                                setRemoved(pair.sourceMailbox);
+                              }}
+                            >
+                              <Trash2 aria-hidden />
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </div>
           </div>
         ) : null}
 
