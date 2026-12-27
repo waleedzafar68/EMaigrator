@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare made_progress(uuid, uuid)\n-- $1 id, $2 token. After any ledger row turns Migrated. Its own statement after the commit: inside a fenced transaction two of them deadlock.\nupdate work set attempt = 0, failing_since = null where id = $1 and lease_token = $2 and attempt <> 0\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1de5fb553ae4ea95a74e0f8c1976e91d8d61f0b70e52207114d5aa5e111fa56d"
+}

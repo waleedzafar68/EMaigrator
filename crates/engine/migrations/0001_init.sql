@@ -191,6 +191,7 @@ create table work (
     run_at       timestamptz not null default now(),
     attempt      int  not null default 0,
     max_attempts int  not null,
+    failing_since timestamptz,                         -- the first failure in a row. Without the time in which nobody tried
     lease_token  uuid,
     lease_owner  text,
     lease_until  timestamptz,
