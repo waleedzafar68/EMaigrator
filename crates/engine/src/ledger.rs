@@ -67,6 +67,23 @@ pub struct OpenRow {
     pub subject: Option<String>,
 }
 
+/// The one way to build it from a row of a query.
+macro_rules! open_row {
+    ($row:expr) => {
+        $crate::ledger::OpenRow {
+            id: $row.id,
+            identity: IdentityKey::stored($row.identity_key),
+            occurrence: $crate::ledger::occurrence($row.occurrence)?,
+            at: SourceRef($row.source_ref),
+            message_id: $row.message_id,
+            size: $crate::ledger::size($row.size_bytes),
+            date: $row.message_date,
+            subject: $row.subject,
+        }
+    };
+}
+pub(crate) use open_row;
+
 pub enum Outcome<'a> {
     Migrated(&'a DestId),
     Skipped(&'a ErrorCode),
@@ -462,18 +479,7 @@ pub async fn open_rows(
         .fetch_all(c)
         .await?
         .into_iter()
-        .map(|row| {
-            Ok(OpenRow {
-                id: row.id,
-                identity: IdentityKey::stored(row.identity_key),
-                occurrence: occurrence(row.occurrence)?,
-                at: SourceRef(row.source_ref),
-                message_id: row.message_id,
-                size: size(row.size_bytes),
-                date: row.message_date,
-                subject: row.subject,
-            })
-        })
+        .map(|row| Ok(open_row!(row)))
         .collect()
 }
 

@@ -111,6 +111,8 @@ pub struct DestEntry {
     pub id: DestId,
     pub message_id: Option<String>,
     pub key: Option<MigrationKey>,
+    /// Another tool may have set the time of its copy instead.
+    pub received_at: Option<OffsetDateTime>,
     pub attachments: Attachments,
 }
 

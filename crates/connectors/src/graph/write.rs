@@ -23,6 +23,7 @@ use serde::{
     de::{DeserializeOwned, Error as _},
 };
 use serde_json::json;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 
 use super::{
@@ -72,6 +73,7 @@ struct Item {
     parent_folder_id: Option<String>,
     created_date_time: Option<String>,
     internet_message_id: Option<String>,
+    received_date_time: Option<String>,
     single_value_extended_properties: Option<Vec<Property>>,
 }
 
@@ -518,7 +520,7 @@ impl GraphMailbox {
         attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         let first = format!(
-            "{}?$top=1000&$select=id,internetMessageId&$expand={}",
+            "{}?$top=1000&$select=id,internetMessageId,receivedDateTime&$expand={}",
             messages_of(&folder.native),
             with_key()
         );
@@ -556,6 +558,9 @@ impl GraphMailbox {
             key: item.key().and_then(parse_key),
             id: DestId(item.id),
             message_id: item.internet_message_id,
+            received_at: item
+                .received_date_time
+                .and_then(|date| OffsetDateTime::parse(&date, &Rfc3339).ok()),
             attachments,
         })
     }

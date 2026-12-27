@@ -295,6 +295,7 @@ impl MailDestination for Mailbox {
                 Ok(DestEntry {
                     id: DestId(id),
                     message_id: None,
+                    received_at: None,
                     key: Some(MigrationKey(key.try_into().unwrap())),
                     attachments: Attachments::Unknown,
                 })

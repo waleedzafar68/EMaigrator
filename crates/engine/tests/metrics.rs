@@ -80,6 +80,18 @@ async fn g47_counters_move_with_the_ledger() {
         .unwrap();
     assert_eq!(run_to_end(&second, &fake, job).await, JobStatus::Completed);
     assert_eq!(counts(), [4, 2, 1, 1]);
+
+    // A repair that fails is parked too.
+    let (third, fake) = (db().await, Fake::new());
+    let source = msg(1).with("a.pdf", "application/pdf", b"%PDF-1.7");
+    fake.put(A.0, &["Inbox"], vec![source]);
+    fake.put(A.1, &["Inbox"], vec![msg(1)]);
+    let refused = error(ErrorClass::Rejected);
+    fake.fail("add_attachments 1", 1, refused);
+    let job = ready(&third, &[A]).await;
+    third.store.reconcile(third.me, job).await.unwrap();
+    assert_eq!(run_to_end(&third, &fake, job).await, JobStatus::Partial);
+    assert_eq!(counts(), [4, 2, 2, 1]);
 }
 
 /// An approved job of one message.

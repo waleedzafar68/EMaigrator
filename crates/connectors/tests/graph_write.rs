@@ -1763,6 +1763,8 @@ async fn list_entries_reads_every_page() {
     assert_eq!(calls(&setup.requests(before)), ["GET messages"; 2]);
     assert_eq!(listed[0].message_id.as_deref(), Some(MID));
     assert_eq!(listed[0].id.0, setup.target()[0].id);
+    let received = |entry: &DestEntry| entry.received_at.map(OffsetDateTime::unix_timestamp);
+    assert!(listed.iter().all(|e| received(e) == Some(1_777_627_800)));
     assert!(
         listed
             .iter()

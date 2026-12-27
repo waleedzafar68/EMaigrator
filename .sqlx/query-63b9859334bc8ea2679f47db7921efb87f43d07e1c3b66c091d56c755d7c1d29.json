@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare note_copies(bigint, bigint[], text[])\n-- $1 folder, $2 ledger ids, $3 the copies of another tool. Only in rows that were never written: there `dest_id` is no draft. The rows stay open.\nupdate ledger l set dest_id = u.dest_id, updated_at = now()\nfrom unnest($2::bigint[], $3::text[]) as u(id, dest_id)\nwhere l.id = u.id and l.folder_id = $1 and l.status = 'Pending' and l.attempts = 0 and l.dest_id is null\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "63b9859334bc8ea2679f47db7921efb87f43d07e1c3b66c091d56c755d7c1d29"
+}

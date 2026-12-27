@@ -65,6 +65,8 @@ SECRET_UNREADABLE: engine:secret-unreadable
 KEY_SERVICE_FAILED: engine:key-service
 MESSAGE_CRASHED: engine:message-crashed
 ATTACHMENT_UNREADABLE: engine:attachment-unreadable
+ATTACHMENTS_DIFFER: engine:attachments-differ
+SAME_MESSAGE_ID: engine:same-message-id
 MAIL_NOT_SENT: smtp:451 smtp:550 smtp:unreachable
 ";
 
@@ -343,6 +345,15 @@ fn mail_new_7_common_failures_have_their_own_codes() {
     for code in ["imap:connection-lost", "gmail:500:backendError"] {
         let action = rule(code).map(|rule| rule.action);
         assert_eq!(action, Some(RemediationAction::RetryWithBackoff), "{code}");
+    }
+    // Here another run ends the same way: a person has to look.
+    for code in [
+        "engine:attachment-unreadable",
+        "engine:attachments-differ",
+        "engine:same-message-id",
+    ] {
+        let action = rule(code).map(|rule| rule.action);
+        assert_eq!(action, Some(RemediationAction::SkipMessage), "{code}");
     }
 }
 

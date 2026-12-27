@@ -396,13 +396,16 @@ impl Msg {
     }
 }
 
+/// An attachment as the destination shows it, and its bytes.
+type Stored = (AttachmentMeta, Vec<u8>);
+
 /// A message where it lies. `id`, `key` and `files`: only at a destination.
 #[derive(Clone)]
 struct Held {
     msg: Msg,
     id: DestId,
     key: Option<MigrationKey>,
-    files: Vec<AttachmentMeta>,
+    files: Vec<Stored>,
 }
 
 /// A message at the destination, as `Fake::everything_at` shows it.
@@ -412,6 +415,8 @@ pub struct Copy {
     pub id: String,
     pub message_id: Option<String>,
     pub files: Vec<Option<String>>,
+    /// The content of each of `files`.
+    pub bytes: Vec<Vec<u8>>,
 }
 
 struct Place {
@@ -497,23 +502,38 @@ impl World {
             Held {
                 id: DestId(format!("put-{}", self.puts)),
                 key: None,
-                files: self.stored(msg.files()),
+                files: self.stored(&msg),
                 msg,
             }
         };
         messages.into_iter().map(held).collect()
     }
 
-    /// What the destination makes of these attachments.
-    fn stored(&self, mut files: Vec<AttachmentMeta>) -> Vec<AttachmentMeta> {
-        if let Some(change) = &self.stores_attachments_as {
-            files.iter_mut().for_each(change);
-        }
-        files
+    /// What the destination makes of the attachments of this message. A damaged one has no bytes.
+    fn stored(&self, msg: &Msg) -> Vec<Stored> {
+        let raw = RawMessage(msg.raw.clone().into());
+        let files = mime::attachments(&raw).into_iter().enumerate();
+        let files = files.map(|(at, file)| {
+            let bytes = mime::parts(&raw, &[at]).pop();
+            self.stored_file(
+                file,
+                bytes.map_or_else(Vec::new, |part| part.bytes.to_vec()),
+            )
+        });
+        files.collect()
     }
 
-    /// The message with this id, in whatever folder.
-    /// Not found in another folder: a destination without fixed ids needs the right one.
+    /// The size is a little more than that of the bytes, as Microsoft 365 has it.
+    fn stored_file(&self, mut file: AttachmentMeta, bytes: Vec<u8>) -> Stored {
+        file.size = file.size.map(|size| size + size / 20 + 100);
+        if let Some(change) = &self.stores_attachments_as {
+            change(&mut file);
+        }
+        (file, bytes)
+    }
+
+    /// The message with this id in this folder. In another folder it is not found, because a destination
+    /// without fixed ids needs the right one.
     fn message(
         &mut self,
         account: &str,
@@ -642,6 +662,15 @@ impl Fake {
         self.world().place(account, to).held.push(held);
     }
 
+    /// The user makes a second one, with the same key. It lies before the first one.
+    pub fn duplicate(&self, account: &str, folder: &[&str], n: u32) {
+        let first = self.take(account, folder, n);
+        let mut second = first.clone();
+        second.id = DestId(format!("second {}", first.id.0));
+        let mut world = self.world();
+        world.place(account, folder).held.extend([second, first]);
+    }
+
     pub fn fail(&self, call: &str, times: usize, error: MailError) {
         self.world().faults.insert(call.to_owned(), (times, error));
     }
@@ -688,25 +717,59 @@ impl Fake {
         let mut world = self.world();
         let held = &world.place(account, folder).held;
         let held = held.iter().find(|held| held.msg.n == n).unwrap();
-        held.files.iter().map(|file| file.name.clone()).collect()
+        held.files.iter().map(|file| file.0.name.clone()).collect()
     }
 
     /// The first message n of the folder has no attachments any more.
     pub fn drop_files(&self, account: &str, folder: &[&str], n: u32) {
+        self.keep_files(account, folder, n, |_| false);
+    }
+
+    /// The first message n of the folder keeps the attachments that `keeps` names by their place.
+    pub fn keep_files(
+        &self,
+        account: &str,
+        folder: &[&str],
+        n: u32,
+        keeps: impl Fn(usize) -> bool,
+    ) {
         let mut world = self.world();
         let held = &mut world.place(account, folder).held;
         let held = held.iter_mut().find(|held| held.msg.n == n).unwrap();
-        held.files.clear();
+        let files = std::mem::take(&mut held.files).into_iter().enumerate();
+        held.files = files
+            .filter(|(at, _)| keeps(*at))
+            .map(|(_, file)| file)
+            .collect();
     }
 
-    /// Id and attachment names of every message, by folder.
+    /// The first message n of the folder has another name for its first attachment, if it has one.
+    pub fn rename_file(&self, account: &str, folder: &[&str], n: u32, name: &str) {
+        let mut world = self.world();
+        let held = &mut world.place(account, folder).held;
+        let held = held.iter_mut().find(|held| held.msg.n == n).unwrap();
+        if let Some(file) = held.files.first_mut() {
+            file.0.name = Some(name.to_owned());
+        }
+    }
+
+    /// No fault is left.
+    pub fn heal(&self) {
+        let mut world = self.world();
+        world.faults.clear();
+        world.stops_adding_after = None;
+        world.after_writes.clear();
+    }
+
+    /// Id and attachments of every message, by folder.
     pub fn everything_at(&self, account: &str) -> Vec<(String, Vec<Copy>)> {
         let world = self.world();
         let copy = |held: &Held| Copy {
             n: held.msg.n,
             id: held.id.0.clone(),
             message_id: held.msg.message_id.clone(),
-            files: held.files.iter().map(|file| file.name.clone()).collect(),
+            files: held.files.iter().map(|file| file.0.name.clone()).collect(),
+            bytes: held.files.iter().map(|file| file.1.clone()).collect(),
         };
         let places = world.accounts.get(account).into_iter().flatten();
         let folder = |place: &Place| {
@@ -849,7 +912,12 @@ impl Open {
                 continue;
             }
             let attachments = if attachments {
-                Attachments::Known(msg.files())
+                // The size of the encoded file, as IMAP gives it.
+                let mut files = msg.files();
+                for file in &mut files {
+                    file.size = file.size.map(|size| size * 4 / 3);
+                }
+                Attachments::Known(files)
             } else {
                 Attachments::Unknown
             };
@@ -899,9 +967,10 @@ impl Open {
         let entry = |held: &Held| DestEntry {
             id: held.id.clone(),
             message_id: held.msg.message_id.clone(),
+            received_at: Some(held.msg.received),
             key: held.key,
             attachments: if shows {
-                Attachments::Known(held.files.clone())
+                Attachments::Known(held.files.iter().map(|file| file.0.clone()).collect())
             } else {
                 Attachments::Unknown
             },
@@ -1007,10 +1076,16 @@ impl MailDestination for Open {
         let key = Some(request.key);
         let id = {
             let mut world = self.fake.world();
-            if let Attempt::Repeat { .. } = request.attempt {
+            if let Attempt::Repeat { draft } = &request.attempt {
                 let place = world.native(&self.account, &to.native).unwrap();
                 if let Some(there) = place.held.iter().find(|held| held.key == key) {
                     return Ok(Written::AlreadyThere(there.id.clone()));
+                }
+                // As the connector does with half a message: it lies in Drafts and has no key.
+                if let Some(drafts) = world.native(&self.account, "Drafts") {
+                    let is_half =
+                        |held: &Held| held.key.is_none() && Some(&held.id) == draft.as_ref();
+                    drafts.held.retain(|held| !is_half(held));
                 }
             }
             world.ids += 1;
@@ -1032,7 +1107,7 @@ impl MailDestination for Open {
         );
         let count = {
             let mut world = self.fake.world();
-            let files = world.stored(msg.files());
+            let files = world.stored(&msg);
             let place = world.native(&self.account, &to.native).unwrap();
             place.held.push(Held {
                 msg,
@@ -1063,6 +1138,7 @@ impl MailDestination for Open {
         attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         stream::once(async move {
+            assert!(!attachments, "one request for each message");
             let name = format!("list_entries {}", folder.path);
             self.fake.call(name).await?;
             self.entries(folder, attachments)
@@ -1096,8 +1172,8 @@ impl MailDestination for Open {
                     size: Some(part.bytes.len() as u64),
                     content_type: Some(part.content_type),
                 };
-                let file = world.stored(vec![file]);
-                world.message(&self.account, folder, at)?.files.extend(file);
+                let file = world.stored_file(file, part.bytes.to_vec());
+                world.message(&self.account, folder, at)?.files.push(file);
             }
             stops
         };
@@ -1119,8 +1195,10 @@ impl MailDestination for Open {
         if world.hides_attachments {
             return Ok(Attachments::Unknown);
         }
-        let files = world.message(&self.account, folder, at)?.files.clone();
-        Ok(Attachments::Known(files))
+        let files = &world.message(&self.account, folder, at)?.files;
+        Ok(Attachments::Known(
+            files.iter().map(|file| file.0.clone()).collect(),
+        ))
     }
 }
 

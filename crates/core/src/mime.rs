@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use mail_parser::{ContentType, Encoding, Message, MessageParser, MessagePart, PartFlags, PartId};
 
-use crate::{AttachmentMeta, Part, RawMessage, message::attachment_key};
+use crate::{AttachmentMeta, Part, RawMessage};
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitError {
@@ -45,8 +45,7 @@ pub fn split(raw: &RawMessage, max: usize) -> Result<(Bytes, Vec<Part>), SplitEr
         .parse(bytes)
         .ok_or(SplitError::NotMime)?;
     let root = msg.root().root_part();
-    let sealed = |p: MessagePart<'_>| SEALED.iter().any(|(t, s)| p.is_content_type(t, s));
-    if msg.root().parts().any(sealed) || is_sealed_file(&root) {
+    if is_sealed_message(&msg) {
         return Err(SplitError::Sealed);
     }
     let boundaries = trusted_boundaries(&msg).ok_or(SplitError::StillTooLarge)?;
@@ -82,36 +81,43 @@ pub fn attachments(raw: &RawMessage) -> Vec<AttachmentMeta> {
         .collect()
 }
 
-/// The named attachments with their decoded bytes, for a reconcile repair.
+/// The files at these places of `attachments`, with their decoded bytes, for a reconcile repair.
 ///
 /// It can return fewer parts than wanted, and the caller must count that as a failed repair. From
 /// a message whose structure is damaged it returns none, so that no broken file is uploaded.
-pub fn parts(raw: &RawMessage, wanted: &[AttachmentMeta]) -> Vec<Part> {
+pub fn parts(raw: &RawMessage, positions: &[usize]) -> Vec<Part> {
     let Some(msg) = MessageParser::new().parse(&raw.0[..]) else {
         return Vec::new();
     };
     let Some(boundaries) = trusted_boundaries(&msg) else {
         return Vec::new();
     };
-    let mut left: HashMap<String, usize> = HashMap::new();
-    for meta in wanted {
-        *left.entry(attachment_key(meta)).or_default() += 1;
-    }
     msg.root()
         .parts()
         .filter(is_file)
+        .enumerate()
+        .filter(|(at, _)| positions.contains(at))
+        .map(|(_, p)| p)
         // A file that `split` would not cut out may be shorter than it was.
         .filter(|p| p.parent().is_none() || cut_range(&raw.0, p, &boundaries).is_some())
-        .filter_map(|p| {
-            let count = left.get_mut(&attachment_key(&meta(&p)))?;
-            if *count == 0 {
-                return None;
-            }
-            let file = part(&p)?;
-            *count -= 1;
-            Some(file)
-        })
+        .filter_map(|p| part(&p))
         .collect()
+}
+
+/// Signed or encrypted: `split` does not cut it, and a repair must not change it.
+pub fn is_sealed(raw: &RawMessage) -> bool {
+    let msg = MessageParser::new().parse(&raw.0[..]);
+    msg.is_some_and(|msg| is_sealed_message(&msg))
+}
+
+/// A bounce or a receipt.
+pub fn is_report(raw: &RawMessage) -> bool {
+    let msg = MessageParser::new().parse(&raw.0[..]);
+    msg.is_some_and(|msg| {
+        msg.root()
+            .root_part()
+            .is_content_type("multipart", "report")
+    })
 }
 
 /// Decoded text body, else HTML body, else empty.
@@ -168,6 +174,11 @@ fn trusted_boundaries<'m>(msg: &'m Message<'_>) -> Option<Boundaries<'m>> {
 /// A type without a subtype says nothing, so it counts as no type: `text/plain`.
 fn declared_type<'m>(p: &MessagePart<'m>) -> Option<ContentType<'m>> {
     p.content_type().filter(|c| c.subtype().is_some())
+}
+
+fn is_sealed_message(msg: &Message<'_>) -> bool {
+    let sealed = |p: MessagePart<'_>| SEALED.iter().any(|(t, s)| p.is_content_type(t, s));
+    msg.root().parts().any(sealed) || is_sealed_file(&msg.root().root_part())
 }
 
 /// Encrypted or signed mail sent as a plain file, when it is the whole message (RFC 8551, 3.10).

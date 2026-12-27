@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare begin_write(bigint)\n-- $1 ledger id. attempts > 1 means a repeat: the destination must look before it writes. 0 rows: already done.\nupdate ledger set status = 'Writing', attempts = attempts + 1, updated_at = now()\nwhere id = $1 and status in ('Pending','Writing')\nreturning attempts, dest_id\n",
+  "query": "-- prepare begin_write(bigint)\n-- $1 ledger id. attempts > 1 means a repeat: the destination must look before it writes, and it takes `dest_id` for our draft.\n-- In a row that was never written `dest_id` is the copy of another tool, so it is forgotten here. 0 rows: already done.\nupdate ledger set status = 'Writing', attempts = attempts + 1, dest_id = case when attempts > 0 then dest_id end, updated_at = now()\nwhere id = $1 and status in ('Pending','Writing')\nreturning attempts, dest_id\n",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       true
     ]
   },
-  "hash": "bf6d788f20cf2efe4eb57fe5e782b51494e990abcf20cbeab038e22446fab653"
+  "hash": "6820dd5458b5db5221f447e24df18429f29f5d8b20d4aa1e251e5541c790fc91"
 }

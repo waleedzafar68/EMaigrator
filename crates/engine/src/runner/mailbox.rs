@@ -15,11 +15,11 @@ use std::{
 use async_trait::async_trait;
 use emaigrator_connectors::{Credential, Endpoint};
 use emaigrator_core::{
-    Account, AttachmentMeta, Attachments, Attempt, DestId, ErrorClass, ErrorCode, Folder,
-    FolderFix, FolderPath, FolderRole, IdentityKey, IssueType, ItemKind, ListItem, ListQuery,
-    MailDestination, MailError, MailSource, MessageMeta, MigrationKey, Mode, Opened, ProviderId,
-    Side, SourceRef, TenantId, Window, WriteJournal, WriteRequest, Written, destination_limits,
-    in_scope, resolve_destinations,
+    Account, Attachments, Attempt, DestId, ErrorClass, ErrorCode, Folder, FolderFix, FolderPath,
+    FolderRole, IdentityKey, IssueType, ItemKind, ListItem, ListQuery, MailDestination, MailError,
+    MailSource, MessageMeta, MigrationKey, Mode, Opened, ProviderId, Side, SourceRef, TenantId,
+    Window, WriteJournal, WriteRequest, Written, destination_limits, in_scope,
+    resolve_destinations,
 };
 use futures_util::{FutureExt, StreamExt, future::join, stream};
 use sqlx::{PgPool, PgTransaction, types::JsonValue};
@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use super::{
     Engine, LeaseGuard, Rate, Timing,
-    reconcile::{reconcile_folder, to_add},
+    reconcile::{note_copies, reconcile_folder},
     retry_wait, server_away, sql_state,
     verify::verify_mailbox,
 };
@@ -442,15 +442,16 @@ pub(super) struct Unit<'h> {
     pub(super) dest: Endpoint,
     pub(super) settings: JobSettings,
     /// Filled by the first call of `find_moved`.
-    moved: OnceCell<Vec<(Folder, Entries)>>,
-    /// Mode `Reconcile`: the attachments of each source message that has some, by row of `folders`. Only in
-    /// memory. A folder that this claim did not list, or that cannot hold mail, is not there.
+    moved: OnceCell<Moved>,
+    /// Mode `Reconcile`: the attachments of each source message, by row of `folders`. Only in memory. A folder
+    /// that this claim did not list, or that cannot hold mail, is not there.
     pub(super) names: Mutex<HashMap<i64, Names>>,
     /// Filled by the first folder that this claim did not list.
     pub(super) source_folders: OnceCell<Vec<Folder>>,
 }
 
-pub(super) type Names = HashMap<SourceRef, Vec<AttachmentMeta>>;
+/// A message that the listing did not show is not there: nobody knows its attachments.
+pub(super) type Names = HashMap<SourceRef, Attachments>;
 
 pub(super) struct JobSettings {
     tenant: TenantId,
@@ -476,6 +477,14 @@ pub(super) struct Route {
 pub(super) struct Entries {
     pub(super) keys: HashMap<MigrationKey, DestId>,
     pub(super) others: HashSet<DestId>,
+}
+
+/// `Entries` of all folders together, each with its place in `folders`. The later look wins.
+#[derive(Default)]
+struct Moved {
+    folders: Vec<Folder>,
+    keys: HashMap<MigrationKey, (usize, DestId)>,
+    others: HashMap<DestId, usize>,
 }
 
 async fn work(hold: &Hold) -> R<()> {
@@ -753,15 +762,20 @@ impl Unit<'_> {
         Ok(())
     }
 
-    /// Keeps the attachments of a listed message, when a repair could add any.
+    /// Keeps the attachments of a listed message. Without their sizes: a listing gives those of the encoded files.
     pub(super) fn keep_names(&self, folder: i64, meta: &MessageMeta) {
-        if let Attachments::Known(files) = &meta.attachments
-            && !to_add(files, &Attachments::Known(Vec::new())).is_empty()
-        {
-            let mut names = lock(&self.names);
-            let names = names.entry(folder).or_default();
-            names.insert(meta.at.clone(), files.clone());
+        if self.settings.mode != Mode::Reconcile {
+            return;
         }
+        let mut files = meta.attachments.clone();
+        if let Attachments::Known(files) = &mut files {
+            for file in files {
+                file.size = None;
+            }
+        }
+        let mut names = lock(&self.names);
+        let names = names.entry(folder).or_default();
+        names.insert(meta.at.clone(), files);
     }
 
     async fn seed(
@@ -803,7 +817,11 @@ impl Unit<'_> {
     async fn copy(&self, dests: &mut HashMap<i64, Folder>) -> R<()> {
         let hold = self.hold;
         lock(&hold.progress).rate = Rate::new(Instant::now());
-        for row in self.folders().await? {
+        let folders = self.folders().await?;
+        if self.settings.mode == Mode::Reconcile {
+            note_copies(self, &folders, dests).await?;
+        }
+        for row in folders {
             if self.settings.mode == Mode::Reconcile {
                 reconcile_folder(self, row, dests).await?;
             } else {
@@ -825,7 +843,7 @@ impl Unit<'_> {
     /// Makes the destination folder when it is not there.
     pub(super) async fn route(
         &self,
-        folder: FolderRow,
+        folder: &FolderRow,
         dests: &mut HashMap<i64, Folder>,
     ) -> R<Route> {
         let hold = self.hold;
@@ -840,8 +858,8 @@ impl Unit<'_> {
         };
         Ok(Route {
             source: Folder {
-                path: folder.source,
-                native: folder.native,
+                path: folder.source.clone(),
+                native: folder.native.clone(),
                 role: folder.role,
                 selectable: true,
                 hidden: false,
@@ -857,7 +875,7 @@ impl Unit<'_> {
         if rows.is_empty() {
             return Ok(());
         }
-        let route = self.route(folder, dests).await?;
+        let route = self.route(&folder, dests).await?;
         // Another job may have copied into it since the last claim.
         let here = if route.dest.count == Some(0) {
             Entries::default()
@@ -940,8 +958,8 @@ impl Unit<'_> {
     }
 
     /// `entries` of every destination folder that may hold a message of ours.
-    async fn all_entries(&self) -> R<Vec<(Folder, Entries)>> {
-        let mut all = Vec::new();
+    async fn all_entries(&self) -> R<Moved> {
+        let mut all = Moved::default();
         if self.settings.mode != Mode::Reconcile {
             self.add_entries(&*self.to, false, &mut all).await?;
             return Ok(all);
@@ -956,18 +974,18 @@ impl Unit<'_> {
         Ok(all)
     }
 
-    async fn add_entries(
-        &self,
-        to: &dyn MailDestination,
-        others: bool,
-        all: &mut Vec<(Folder, Entries)>,
-    ) -> R<()> {
+    async fn add_entries(&self, to: &dyn MailDestination, others: bool, all: &mut Moved) -> R<()> {
         let hold = self.hold;
         for folder in hold.call(|| to.list_folders()).await? {
             if may_hold_moved(&folder) {
                 let found = hold.call(|| entries(to, &folder, others));
                 let found = or_gone(found.await)?;
-                all.push((folder, found));
+                let at = all.folders.len();
+                all.folders.push(folder);
+                let keys = found.keys.into_iter();
+                all.keys.extend(keys.map(|(key, id)| (key, (at, id))));
+                all.others
+                    .extend(found.others.into_iter().map(|id| (id, at)));
             }
         }
         Ok(())
@@ -1002,23 +1020,19 @@ pub(super) fn may_hold_moved(folder: &Folder) -> bool {
     folder.selectable && folder.count != Some(0) && folder.role != FolderRole::Drafts
 }
 
-/// Where the destination has this migration key or, for a done row, this id, when its own folder does not have it: the user moved the message.
-/// The first call reads `list_entries` of every destination folder that holds mail, `Drafts` left out, and keeps the entries with a key and, in mode `Reconcile`, the id of every other entry.
-/// Later calls of the same claim use the same map. The copy step passes `None` for `held`, because the id of an open row may be a draft. 06.2 calls it too.
+/// Where the destination has this migration key or this id, when the own folder of the row does not have it: the user moved the message.
+/// The first call reads `list_entries` of every destination folder that holds mail, `Drafts` left out, in mode `Reconcile` twice. Later calls of the same claim use what it found.
+/// `held`: the copy of another tool that the row had. The copy step passes `None`, because the id of an open row may be a draft.
 pub(super) async fn find_moved(
     unit: &Unit<'_>,
     key: MigrationKey,
     held: Option<&DestId>,
 ) -> Result<Option<(Folder, DestId)>, MailError> {
     let all = unit.moved.get_or_try_init(|| unit.all_entries()).await?;
-    // The second look at a folder is the newer one.
-    let mut all = all.iter().rev();
-    let by_key = all
-        .clone()
-        .find_map(|(folder, there)| Some((folder, there.keys.get(&key)?)));
-    let by_id = || all.find_map(|(folder, there)| Some((folder, there.others.get(held?)?)));
+    let by_key = all.keys.get(&key).map(|(at, id)| (*at, id));
+    let by_id = || held.and_then(|id| Some((*all.others.get(id)?, id)));
     let found = by_key.or_else(by_id);
-    Ok(found.map(|(folder, id)| (folder.clone(), id.clone())))
+    Ok(found.map(|(at, id)| (all.folders[at].clone(), id.clone())))
 }
 
 /// Copies one message and stores what happened to it. `Err`: the whole claim ends, and the row stays open.

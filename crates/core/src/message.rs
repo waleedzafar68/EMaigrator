@@ -99,7 +99,7 @@ pub struct Part {
 }
 
 /// What makes two attachments the same one: trimmed lowercase name + NUL + content type.
-pub(crate) fn attachment_key(meta: &AttachmentMeta) -> String {
+fn attachment_key(meta: &AttachmentMeta) -> String {
     let part = |text: &Option<String>| lower(text.as_deref().unwrap_or_default().trim());
     format!("{}\0{}", part(&meta.name), part(&meta.content_type))
 }

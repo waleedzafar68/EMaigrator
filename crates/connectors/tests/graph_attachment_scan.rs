@@ -135,5 +135,10 @@ async fn attachments_of_shows_what_a_lost_answer_left() {
         let files = to.attachments_of(&inbox, &id).await.unwrap();
         let first = ("a.pdf".to_owned(), "application/pdf".to_owned());
         assert_eq!(shown(&files), [first], "{faults:?}");
+        // Without a size nobody can tell two files with one name apart.
+        let Attachments::Known(files) = files else {
+            unreachable!("shown")
+        };
+        assert!(files[0].size.is_some_and(|size| size >= 1_000));
     }
 }

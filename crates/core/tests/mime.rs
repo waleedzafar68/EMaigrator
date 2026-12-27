@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
 use bytes::Bytes;
-use emaigrator_core::mime::{SplitError, attachments, body_text, parts, split};
+use emaigrator_core::mime::{
+    SplitError, attachments, body_text, is_report, is_sealed, parts, split,
+};
 use emaigrator_core::{AttachmentMeta, Part, RawMessage};
 
 const TEXT: &str = "Content-Type: text/plain; charset=utf-8\r\n\r\nHello";
@@ -151,6 +153,7 @@ fn graph_new_8_sealed_mail_is_found_at_any_depth() {
             "{message}"
         );
         assert_eq!(cut(message, message.len()).0, *message);
+        assert!(is_sealed(&raw(message)), "{message}");
     }
 
     let attached = format!(
@@ -160,6 +163,16 @@ fn graph_new_8_sealed_mail_is_found_at_any_depth() {
     let (rest, cut_parts) = cut(&mixed(&[TEXT, &attached]), 1000);
     assert_eq!(rest, mixed(&[TEXT]));
     assert_eq!(cut_parts[0].name, "inner");
+    assert!(!is_sealed(&raw(&mixed(&[TEXT, &attached]))));
+}
+
+#[test]
+fn a_bounce_is_a_report_and_a_message_that_holds_one_is_not() {
+    let report = mixed(&[TEXT]).replace("multipart/mixed", "Multipart/Report");
+    assert!(is_report(&raw(&report)));
+    let inner = report.replace("b1", "b2");
+    let forwarded = format!("Content-Type: message/rfc822\r\n\r\n{inner}");
+    assert!(!is_report(&raw(&mixed(&[TEXT, &forwarded]))));
 }
 
 #[test]
@@ -258,14 +271,9 @@ fn other_vectors() {
 
     // parts
     let message = mixed(&[&pdf("a.pdf", 3), &pdf("a.pdf", 4), &pdf("b.pdf", 5)]);
-    let wanted = ["A.pdf", "gone.pdf"].map(|name| AttachmentMeta {
-        name: Some(name.into()),
-        content_type: Some("application/pdf".into()),
-        size: None,
-    });
-    let found = parts(&raw(&message), &wanted);
-    assert_eq!(found.len(), 1);
-    assert_eq!((found[0].name.as_str(), found[0].bytes.len()), ("a.pdf", 3));
+    let found = parts(&raw(&message), &[1, 2, 3]);
+    let found = found.iter().map(|p| (p.name.as_str(), p.bytes.len()));
+    assert_eq!(found.collect::<Vec<_>>(), [("a.pdf", 4), ("b.pdf", 5)]);
 }
 
 #[test]
@@ -349,8 +357,7 @@ fn a_damaged_file_is_not_decoded() {
             Some(SplitError::StillTooLarge),
             "{body}"
         );
-        let wanted = attachments(&raw(&message));
-        assert!(parts(&raw(&message), &wanted).is_empty(), "{body}");
+        assert!(parts(&raw(&message), &[0]).is_empty(), "{body}");
     }
 
     let whole = [
@@ -378,20 +385,21 @@ fn graph_new_8_sealed_mail_sent_as_a_plain_file_is_found_at_the_top() {
             "x".repeat(3000)
         );
         assert_eq!(failure(&file, 1000), Some(SplitError::Sealed), "{name}");
+        assert!(is_sealed(&raw(&file)), "{name}");
         let (_, cut_parts) = cut(&mixed(&[TEXT, &file]), 1000);
         assert_eq!(cut_parts[0].name, name);
     }
 }
 
 #[test]
-fn a_wanted_file_is_used_up_only_by_a_part_that_can_be_read() {
+fn a_file_that_cannot_be_read_is_not_replaced_by_the_next_one() {
     let broken = pdf("a.pdf", 3).replace(
         "\r\n\r\n",
         "\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n",
     );
     let message = mixed(&[&broken, &pdf("a.pdf", 4)]);
-    let wanted = attachments(&raw(&message));
-    let found = parts(&raw(&message), &wanted[..1]);
+    assert!(parts(&raw(&message), &[0]).is_empty());
+    let found = parts(&raw(&message), &[0, 1]);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].bytes.len(), 4);
 }
@@ -456,7 +464,7 @@ fn a_part_with_a_doubled_mime_field_is_not_cut() {
         let (rest, cut_parts) = cut(&message, 1000);
         assert_eq!(rest, format!("{head}{}", mixed(&[TEXT])));
         assert_eq!(cut_parts[0].bytes, pdf_bytes.as_bytes());
-        let found = parts(&raw(&message), &attachments(&raw(&message)));
+        let found = parts(&raw(&message), &[0]);
         assert_eq!(found[0].bytes, pdf_bytes.as_bytes());
     }
 }
@@ -493,9 +501,9 @@ fn parts_gives_nothing_that_a_damaged_structure_could_have_broken() {
     let many = mixed(&many.iter().map(String::as_str).collect::<Vec<_>>());
 
     for message in [&shortened, &closed_early, &undecoded, &many] {
-        let wanted = attachments(&raw(message));
-        assert_ne!(wanted, []);
-        let found = parts(&raw(message), &wanted);
+        let files = attachments(&raw(message)).len();
+        assert_ne!(files, 0);
+        let found = parts(&raw(message), &(0..files).collect::<Vec<_>>());
         let bytes: Vec<_> = found.iter().map(|part| &part.bytes).collect();
         assert!(bytes.is_empty(), "{bytes:?}");
     }
