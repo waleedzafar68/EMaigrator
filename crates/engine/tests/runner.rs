@@ -749,8 +749,11 @@ async fn an_open_mailbox_says_why_it_waits_and_until_when() {
     assert_eq!(set("run_at = now()").await, (None, None));
     assert_eq!(set(&format!("state = 'held', {later}")).await, (None, None));
     // "Several times" is not true after the first time.
-    let crashed = set("state = 'ready', last_error = 'engine:worker-gave-up'").await;
-    assert_eq!(crashed, (None, None));
+    // And after an error of the database nobody has "stopped trying".
+    for code in ["engine:worker-gave-up", "engine:unreachable"] {
+        let shown = set(&format!("state = 'ready', last_error = '{code}'")).await;
+        assert_eq!(shown, (None, None), "{code}");
+    }
 }
 
 /// Nothing of the mailbox is copied, and only the name of the folder tells a person what to do.
