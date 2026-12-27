@@ -220,20 +220,22 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
     let mut errors: Vec<_> = mailboxes.iter().map(|mailbox| (mailbox.id, None)).collect();
     let pairs = (0..).zip(mailboxes).map(|(at, mut mailbox)| async move {
         // An earlier try of this scan has noted it.
-        let found = match mailbox.error_code.take() {
+        let noted = mailbox.error_code.take();
+        let is_noted = noted.is_some();
+        let found = match noted {
             Some(code) => Err(MailError {
                 class: ErrorClass::Fatal,
                 code,
             }),
             None => scan_mailbox(engine, job, limits, mailbox).await,
         };
-        (at, found)
+        (at, is_noted, found)
     });
     let mut pairs = stream::iter(pairs).buffer_unordered(engine.settings.max_mailboxes);
     let (mut scanned, mut failed) = (BTreeMap::new(), BTreeMap::new());
     // The last code of `Unavailable`, and how many pairs in a row ended with it.
     let mut away = (None, 0);
-    while let Some((at, found)) = pairs.next().await {
+    while let Some((at, is_noted, found)) = pairs.next().await {
         let error = match found {
             Ok(found) => {
                 scanned.insert(at, found);
@@ -250,6 +252,8 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
         let is_server = is_away(&error) && code.as_str() != LIMIT;
         let last = is_server.then(|| error.code.clone());
         away = match last {
+            // Nobody asked the server.
+            _ if is_noted => away,
             Some(code) if away.0.as_ref() == Some(&code) => (Some(code), away.1 + 1),
             last => (last, 1),
         };

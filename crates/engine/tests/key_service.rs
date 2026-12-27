@@ -22,7 +22,10 @@ use common::{
 };
 use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{EngineSettings, ErrorCode, JobStatus, Mode, Side};
-use emaigrator_engine::{KeyWrapper, SecretError, Store, StoreError, secrets::credential_for};
+use emaigrator_engine::{
+    KeyWrapper, SecretError, Store, StoreError,
+    secrets::{credential_for, seal_new},
+};
 use secrecy::ExposeSecret;
 use sqlx::AssertSqlSafe;
 use tokio::{
@@ -641,9 +644,10 @@ async fn a_password_of_its_own_that_no_key_opens_is_not_replaced_by_the_one_of_t
     let missing = other.missing_secrets(db.me, job).await.unwrap();
     let missing: Vec<_> = missing.into_iter().map(|m| (m.side, m.mailbox)).collect();
     assert_eq!(missing, [(Side::From, Some(account(A.0)))]);
-    // The connections have theirs.
+    // That of the connection still opens, but not this mailbox: so it is asked for again. The destination has its own.
     let sides = other.view(db.me, job).await.unwrap().connections;
-    assert!(sides.iter().all(|side| side.has_secret));
+    let shown: Vec<_> = sides.iter().map(|one| (one.side, one.has_secret)).collect();
+    assert_eq!(shown, [(Side::From, false), (Side::To, true)]);
 }
 
 /// What the page of the mailboxes shows, and what a new list of pairs may keep.
@@ -682,6 +686,36 @@ async fn the_password_of_a_mailbox_that_no_key_opens_is_asked_for_and_stays() {
     assert_eq!(stored().await, before);
     assert_eq!(seen(&other).await, (0, vec![]));
     assert_eq!(seen(&db.store).await, both);
+
+    // The same for an account in capitals.
+    let capitals = "update connections set settings = jsonb_set(settings, '{account}', '\"A@OLD.example.com\"') where side = 'from'";
+    let done = sqlx::query(capitals).execute(&db.pool).await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    assert_eq!(seen(&other).await, (0, vec![]));
+
+    // The secret of the connection opens again, but the list has another one for its account.
+    let secret = "update credentials set sealed = $1 where mailbox_id is null and side = 'from'";
+    let of_other = keys(OTHER_KEY, &[]).await;
+    let (_, sealed) = seal_new(&*of_other, db.tenant, &"pw".into()).await.unwrap();
+    sqlx::query(secret)
+        .bind(sealed)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let has_secret = async |store: &Store| {
+        let view = store.view(db.me, job).await.unwrap();
+        view.connections
+            .iter()
+            .find(|one| one.side == Side::From)
+            .unwrap()
+            .has_secret
+    };
+    assert!(!has_secret(&other).await);
+    let own =
+        "delete from credentials where mailbox_id = (select id from mailboxes where position = 1)";
+    sqlx::query(own).execute(&db.pool).await.unwrap();
+    // Only the password of `b` is lost now.
+    assert!(has_secret(&other).await);
 
     // A damaged row stops no question.
     let damaged = "update credentials set sealed = '\\x' where mailbox_id is not null";

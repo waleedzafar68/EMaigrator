@@ -193,9 +193,16 @@ async fn secrets(
     let mut sources: Vec<_> = mailboxes.into_iter().map(|one| one.source).collect();
     sources.extend(account.cloned());
 
-    let (own, shared): (Vec<_>, Vec<_>) = missing
+    let (mut own, shared): (Vec<_>, Vec<_>) = missing
         .into_iter()
         .partition(|one| one.side == Side::From && one.auth.one_secret_per_mailbox());
+    // The password of the connection also takes the place of the one that the list has for the same account.
+    if own.iter().any(|one| one.mailbox.is_none()) {
+        let is_account = |mailbox: &Account| {
+            account.is_some_and(|own| own.as_str().eq_ignore_ascii_case(mailbox.as_str()))
+        };
+        own.retain(|one| !one.mailbox.as_ref().is_some_and(is_account));
+    }
     let mut secrets = Vec::new();
     if let Some(first) = own.first() {
         let how = (first.provider, first.auth);

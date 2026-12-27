@@ -189,6 +189,33 @@ async fn g69_a_second_run_needs_every_password() {
     assert!(reconciled.out.contains("migrated=0"), "{reconciled:?}");
 }
 
+/// The connection and the list each have a password for `a`, and no key fits one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mailbox_with_two_lost_passwords_is_asked_for_once() {
+    let fakes = batch(&[("a", 1), ("b", 1)]).await;
+    let id = with(&fakes, &["run"], &["a", "b"]).exits(0).id();
+    // One envelope with the key id "aa" for each of them.
+    let lost = |mailbox: &str| {
+        format!(
+            "insert into credentials (id, job_id, side, mailbox_id, sealed)
+             select gen_random_uuid(), j.id, 'from', {mailbox}, '\\x02026161' from jobs j;"
+        )
+    };
+    let of_a = "(select id from mailboxes where position = 1)";
+    fakes
+        .change(&format!(
+            "update jobs set keep_secrets_until = now() + interval '1 day'; {} {}",
+            lost("null"),
+            lost(of_a)
+        ))
+        .await;
+    let resume = ["resume", "--id", &id];
+    let refused = cli(&fakes, &resume, &[(FROM, "")]).exits(7);
+    let named = "No password for a@old.example.com, b@old.example.com.";
+    assert!(refused.err.contains(named), "{refused:?}");
+    with(&fakes, &resume, &["a", "b"]).exits(0);
+}
+
 /// Most likely a mistake in typing, and then a mailbox is without its password.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_that_does_not_fit_the_pairs_exits_7_and_shows_nothing_of_it() {

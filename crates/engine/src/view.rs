@@ -1,7 +1,7 @@
 //! What a page shows of a job: the row, the sums over its mailboxes and folders, and its connections.
 
 use emaigrator_connectors::ConnectionSpec;
-use emaigrator_core::{Access, AuthMethod, ErrorCode, JobStatus, Side};
+use emaigrator_core::{Access, Account, AuthMethod, ErrorCode, JobStatus, Side};
 use serde::Deserialize;
 use sqlx::PgConnection;
 use time::{OffsetDateTime, serde::rfc3339};
@@ -134,10 +134,16 @@ impl Store {
         let mut conn = self.pool().acquire().await?;
         let mut view = read_views(&mut conn, &[job]).await?;
         let mut view = view.pop().ok_or(StoreError::NotFound)?;
-        // A password that no key opens has to be typed again, as one that is gone.
+        // A password that no key opens has to be typed again, as one that is gone. That of the connection opens its own
+        // account only while the list has none for it.
         for gone in missing(&mut conn, &*self.keys, job).await? {
             for side in &mut view.connections {
-                side.has_secret &= side.side != gone.side || gone.mailbox.is_some();
+                let own = side.spec.default_account().map(Account::as_str);
+                let is_other = |mailbox: &Account| {
+                    own.is_none_or(|own| !own.eq_ignore_ascii_case(mailbox.as_str()))
+                };
+                side.has_secret &=
+                    side.side != gone.side || gone.mailbox.as_ref().is_some_and(is_other);
             }
         }
         Ok(view)

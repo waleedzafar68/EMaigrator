@@ -1244,6 +1244,36 @@ async fn a_refused_password_is_sent_once_in_each_scan() {
     assert_eq!(errors(&db, job).await, named);
 }
 
+/// A mailbox that is left out says nothing about the server, neither good nor bad.
+#[tokio::test]
+async fn refused_mailboxes_between_dead_ones_do_not_keep_a_scan_going() {
+    let all = many(100);
+    let pairs: Vec<_> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    for (at_once, most) in [(1, 5), (8, 12)] {
+        let (db, fake) = (db().await, Fake::new());
+        for (source, _) in &pairs {
+            let dead = failing(ErrorClass::Unavailable, "imap:unavailable");
+            fake.fail(&format!("source {source}"), 1000, dead);
+        }
+        let job = ready(&db, &pairs).await;
+        db.store.start_preflight(db.me, job).await.unwrap();
+        // As the first try left it: every second password was refused.
+        let refused = "update mailboxes set error_code = 'imap:auth-failed' where job_id = $1 and position % 2 = 0";
+        change(&db, job, refused).await;
+        let settings = EngineSettings {
+            max_mailboxes: at_once,
+            ..EngineSettings::default()
+        };
+        let running = start(engine_on(&db.store, &fake, settings, FAST));
+        let found = ended(&db, job).await;
+        running.stop().await;
+        assert_eq!(code(&found), Some("imap:unavailable"));
+        let is_asked = |pair: &&(&str, &str)| called(&fake, &format!("source {}", pair.0)) > 0;
+        let asked = pairs.iter().filter(is_asked).count();
+        assert!((5..=most).contains(&asked), "{at_once} at once: {asked}");
+    }
+}
+
 /// The scan was started anew while an older one was on its way.
 #[tokio::test]
 async fn a_late_try_of_an_old_scan_refuses_nobody() {
