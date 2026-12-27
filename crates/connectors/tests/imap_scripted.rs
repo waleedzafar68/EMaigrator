@@ -917,6 +917,39 @@ async fn a_broken_envelope_gives_one_item_and_the_stream_goes_on() {
     }
 }
 
+/// The envelope and the header block give one key, also when the server leaves the line break inside
+/// the id.
+#[tokio::test(start_paused = true)]
+async fn a_folded_message_id_gives_one_key_in_both_forms() {
+    for id in [
+        "<a\r\n b@x.example>",
+        "<a\r\n\tb@x.example>",
+        "<a\tb@x.example>",
+    ] {
+        let envelope = format!(
+            "* 1 FETCH (UID 5 FLAGS () INTERNALDATE \"05-Jan-2026 10:00:00 +0000\" RFC822.SIZE 10 \
+             ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL {{{}}}\r\n{id}))\r\n",
+            id.len()
+        );
+        let set = [envelope, broken(2, 6)].concat() + "{tag} OK done\r\n";
+        let header = format!("Message-ID: {id}\r\n\r\n");
+        let alone = format!(
+            "* 2 FETCH (UID 6 BODY[HEADER] {{{}}}\r\n{header})\r\n{{tag}} OK done\r\n",
+            header.len()
+        );
+        let steps = signed_in([
+            examine(2),
+            search(" 5 6"),
+            cmd("UID FETCH 5:6 ", &set),
+            cmd(ALONE, &alone),
+        ]);
+        let source = Servers::new(vec![steps]).open().await.unwrap();
+        let found = list(&*source).await;
+        let keys: Vec<_> = found.iter().map(|m| meta(m).identity.as_str()).collect();
+        assert_eq!(keys, ["mid:a b@x.example"; 2], "{id:?}");
+    }
+}
+
 const ALONE: &str = "UID FETCH 6 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])";
 
 /// Asked for alone, the message has no line. Only the search can say that it was deleted.

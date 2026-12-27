@@ -30,7 +30,7 @@ use tokio::{
 use super::{Call, Client, mail_error, no_answer};
 use crate::{
     BaseUrls, Endpoint, Pacer,
-    content_key::{Head, content_key, files_of, head, is_outside, one_line},
+    content_key::{content_key, files_of, head, is_outside, one_line, unfolded},
     graph::encode,
     http::{Http, NoAnswer, Reply},
     imap::path_from,
@@ -166,26 +166,13 @@ fn decode(text: &str) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// A folded value on one line.
-fn unfolded(value: &str) -> Vec<u8> {
-    one_line(value.replace(['\r', '\n'], "").as_bytes())
-}
-
-/// The id on one line, so that the headers and the whole message give the same key.
-fn head_of(read: &Read) -> Head {
-    let mut head = head(&read.text.0);
-    let id = head.message_id.as_deref().map(unfolded);
-    head.message_id = id.map(|id| String::from_utf8_lossy(&id).into_owned());
-    head
-}
-
 /// A header block that the shared parser reads.
 fn block(headers: &[Header]) -> Vec<u8> {
     let mut out = Vec::new();
     for Header { name, value } in headers {
         out.extend(one_line(name.as_bytes()));
         out.extend_from_slice(b": ");
-        out.extend(unfolded(value));
+        out.extend(unfolded(value.as_bytes()));
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -551,13 +538,13 @@ impl GmailSource {
         if is_outside(query.window, read.received_at) {
             return Ok(None);
         }
-        let mut head = head_of(&read);
+        let mut head = head(&read.text.0);
         let of = |id: &Option<String>| id.as_deref().and_then(IdentityKey::from_message_id);
         let mut identity = of(&head.message_id);
         if identity.is_none() && call == Call::Metadata {
             call = Call::Raw;
             read = self.patient(|| self.read(call, id)).await?;
-            head = head_of(&read);
+            head = self::head(&read.text.0);
             identity = of(&head.message_id);
         }
         let received_at = read.received_at.or(head.date);

@@ -490,7 +490,8 @@ async fn a_stop_of_the_program_ends_the_wait_of_a_listing() {
     a_waiting_listing_ends_at_once(End::Stop).await;
 }
 
-/// Many messages that Google refuses leave the rest of their folder to be copied.
+/// Five messages side by side that Google refuses are five failed rows, and the rest of their folder
+/// is copied.
 #[tokio::test]
 async fn refused_messages_do_not_hold_back_their_folder() {
     let world = world().await;
@@ -498,13 +499,22 @@ async fn refused_messages_do_not_hold_back_their_folder() {
     let job = world.job(|scope| scope).await;
     world.scan(job).await;
     world.approve(job).await;
-    for id in &ids[..6] {
+    for id in &ids[1..6] {
         let one = format!("GET /messages/{id}");
         world.google.refuse(&one, 400, "invalidArgument");
     }
     let (status, _) = world.copy(job).await;
     assert_eq!(status, JobStatus::Partial);
-    assert_eq!(world.arrived(), arrived(&[("Inbox", 2)]));
+    assert_eq!(world.arrived(), arrived(&[("Inbox", 3)]));
+    let rows = "select string_agg(concat_ws(' ', l.source_ref, l.status, l.error_code), ', ' order by l.source_ref)
+                from ledger l join mailboxes m on m.id = l.mailbox_id where m.job_id = $1 and l.status = 'Failed'";
+    let rows = sqlx::query_scalar::<_, String>(rows).bind(job);
+    let failed = |id: &String| format!("{id} Failed gmail:400:invalidArgument");
+    let failed: Vec<_> = ids[1..6].iter().map(failed).collect();
+    assert_eq!(
+        rows.fetch_one(&world.db.pool).await.unwrap(),
+        failed.join(", ")
+    );
     world.db.store.rerun(world.db.me, job).await.unwrap();
     assert_eq!(world.copy(job).await, (JobStatus::Completed, None));
     assert_eq!(world.arrived(), arrived(&[("Inbox", 8)]));

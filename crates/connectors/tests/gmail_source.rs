@@ -314,6 +314,7 @@ async fn both_forms_of_a_message_give_the_same_key() {
         "<a@x.example>\r\n ",
         "a\r\n b",
         "<A@X.example>",
+        "<a\0b@x.example>",
     ];
     for (n, id) in (0..).zip(ids) {
         let raw = format!("Message-ID: {id}\r\nSubject: s\r\n\r\ntext");
@@ -334,6 +335,8 @@ async fn both_forms_of_a_message_give_the_same_key() {
     assert_eq!(count(&google, "format=raw"), ids.len());
     assert_eq!((keys[0].len(), &keys[0]), (ids.len(), &keys[1]));
     assert_eq!(keys[0][0].0.as_str(), "mid:a b@x.example");
+    // U+0000 goes, and no blank takes its place.
+    assert_eq!(keys[0][8].0.as_str(), "mid:ab@x.example");
 }
 
 /// Google can leave out the date and the size.
@@ -400,6 +403,10 @@ async fn a_message_gets_the_same_key_from_gmail_and_from_imap() {
         bare("From: \"A, B\" <a@b.example>, c@d.example\r\nTo: e@f.example\r\n\r\ntext\r\n"),
         bare("Message-ID: \r\n\r\ntext"),
         bare("Message-ID: <>\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\n\r\n"),
+        // Folded inside the id, and a tab in it.
+        bare("Message-ID: <a\r\n b@x.example>\r\n\r\ntext"),
+        bare("Message-ID: <c\r\n\td@x.example>\r\n\r\ntext"),
+        bare("Message-ID: <e\tf@x.example>\r\n\r\ntext"),
         b"Content-Type: text/html\r\n\r\n<p>only html</p>".to_vec(),
         b"no header at all".to_vec(),
     ];
@@ -440,6 +447,13 @@ async fn a_message_gets_the_same_key_from_gmail_and_from_imap() {
     assert_eq!(keys[0], keys[1]);
     let distinct: BTreeSet<_> = keys[0].iter().map(|key| &key.0).collect();
     assert_eq!(distinct.len(), mails.len());
+    for key in [
+        "mid:a b@x.example",
+        "mid:c d@x.example",
+        "mid:e f@x.example",
+    ] {
+        assert!(distinct.contains(&key.to_owned()), "{key}: {distinct:?}");
+    }
 }
 
 #[tokio::test]

@@ -13,6 +13,13 @@ pub fn one_line(value: &[u8]) -> Vec<u8> {
     value.iter().map(clean).collect()
 }
 
+/// The value of a header field without its line breaks, so that every form in which a server gives it
+/// is the same. U+0000 goes too (CORE-3).
+pub fn unfolded(value: &[u8]) -> Vec<u8> {
+    let kept = value.iter().copied().filter(|b| !b"\0\r\n".contains(b));
+    one_line(&kept.collect::<Vec<_>>())
+}
+
 /// What the listing needs of a header.
 #[derive(Default)]
 pub struct Head {
@@ -31,7 +38,8 @@ pub fn head(header: &[u8]) -> Head {
         Some(String::from_utf8_lossy(field.raw_value()).into_owned())
     };
     let id = message.message_id().map(str::to_owned).or_else(written);
-    let id = id.and_then(|id| bracketed_message_id(&id));
+    let id = id.map(|id| unfolded(id.as_bytes()));
+    let id = id.and_then(|id| bracketed_message_id(&String::from_utf8_lossy(&id)));
     Head {
         message_id: id.map(|id| id[1..id.len() - 1].to_owned()),
         subject: message.subject().map(str::to_owned),

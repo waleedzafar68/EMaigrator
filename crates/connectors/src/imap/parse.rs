@@ -33,7 +33,7 @@ use io_imap::{
 use sha2::{Digest as _, Sha256};
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::content_key::one_line;
+use crate::content_key::{one_line, unfolded};
 
 /// What a line may begin with that has nothing to do with the command. Most of them also begin with
 /// a number.
@@ -537,7 +537,7 @@ fn field(out: &mut Vec<u8>, name: &str, value: &NString<'_>) {
     if let Some(value) = &value.0 {
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
-        out.extend(one_line(value.as_ref()));
+        out.extend(unfolded(value.as_ref()));
         out.extend_from_slice(b"\r\n");
     }
 }
