@@ -12,6 +12,11 @@
 #   for (const c of JSON.parse(fs.readFileSync(0)).packages.filter((c) => c.name.startsWith("aws-lc-")))
 #     console.log(`\n${"-".repeat(78)}\nThe licence file of ${c.name} ${c.version}\n\n${fs.readFileSync(c.manifest_path.replace("Cargo.toml", "LICENSE"), "utf8")}`);
 #   ' >> THIRD-PARTY-LICENSES
+# # Code of others in a crate. Its second half is about fonts that are only in its tests.
+# cargo metadata --format-version 1 --locked | node -e '
+#   const crate = JSON.parse(fs.readFileSync(0)).packages.find((c) => c.name === "subsetter");
+#   console.log(`\n${"-".repeat(78)}\nThe notice of ${crate.name} ${crate.version}\n\n${fs.readFileSync(crate.manifest_path.replace("Cargo.toml", "NOTICE"), "utf8").split("\n# Fonts")[0]}`);
+#   ' >> THIRD-PARTY-LICENSES
 # (cd web && npm query ':root *.prod, #tailwindcss, #tw-animate-css') | node -e '
 #   const mit = fs.readFileSync("web/node_modules/react-remove-scroll/LICENSE", "utf8").replace(/^[^]*?(?=Permission)/, "");
 #   for (const p of JSON.parse(fs.readFileSync(0)).sort((a, b) => (a.location < b.location ? -1 : 1))) {
@@ -39,9 +44,7 @@
 #   cat "$musl/COPYRIGHT"
 #   rm -rf "$musl"
 # ) >> THIRD-PARTY-LICENSES
-#
-# When task 06.4 has brought the fonts, also:
-# cat crates/server/assets/fonts/LICENCES.md >> THIRD-PARTY-LICENSES
+# { printf '\n%s\n' "$(printf %78s | tr ' ' -)"; cat crates/server/assets/fonts/LICENCES.md; } >> THIRD-PARTY-LICENSES
 
 # The same list as licenses.allow in deny.toml.
 accepted = ["Apache-2.0", "MIT", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Zlib", "Unicode-3.0", "CDLA-Permissive-2.0", "0BSD"]

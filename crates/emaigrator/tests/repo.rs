@@ -205,7 +205,14 @@ fn the_licences_name_the_holders() {
     for template in ["<year>", "<owner>", "<copyright holders>"] {
         assert!(!licences.contains(template), "{template} is not filled in");
     }
-    for holder in ["OpenSSL Project", "Eric Young"] {
+    let holders = [
+        "OpenSSL Project",
+        "Eric Young",
+        "Just van Rossum",
+        "The Noto Project Authors",
+        "NHN Corporation",
+    ];
+    for holder in holders {
         assert!(licences.contains(holder), "{holder} is not named");
     }
 }
