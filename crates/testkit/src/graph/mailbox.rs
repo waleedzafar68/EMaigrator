@@ -14,7 +14,8 @@ use super::{Oops, StoredFile, StoredMessage, bad, missing};
 
 const MIGRATION_KEY: &str = "String {3b74794e-38b4-45dd-850a-9732dc65db17} Name MigrationKey";
 
-/// The folders of a new mailbox, with their fixed names. `archive` is not one.
+/// The folders of a new mailbox, with their fixed names. `archive` and
+/// `clutter` are not among them.
 const FIXED: [(&str, &str); 6] = [
     ("inbox", "Inbox"),
     ("sentitems", "Sent Items"),
@@ -181,9 +182,11 @@ impl Mailbox {
                 continue;
             }
             at = self.push_folder(&at, name, false);
-            let top_archive = depth == 0 && name.eq_ignore_ascii_case("archive");
-            if let Some(folder) = self.folders.last_mut().filter(|_| top_archive) {
-                folder.role = Some("archive");
+            let known = ["archive", "clutter"]
+                .into_iter()
+                .find(|known| depth == 0 && name.eq_ignore_ascii_case(known));
+            if let Some(folder) = self.folders.last_mut().filter(|_| known.is_some()) {
+                folder.role = known;
             }
         }
         at

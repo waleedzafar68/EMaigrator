@@ -8,7 +8,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     ops::Range,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -754,7 +757,8 @@ async fn a_break_of_minutes_makes_no_good_message_unreadable() {
     // Everything is away, or only what belongs to one message.
     let run = |away: &'static str, minutes: u64, good_before: usize| async move {
         let fake = start().await;
-        let ids = fill(&fake, &INBOX, 7);
+        // Five that fail and ten others: with fewer nobody can tell a break from bad messages.
+        let ids = fill(&fake, &INBOX, 15);
         let source = open(fake.urls()).await;
         let inbox = folder(&*source, &INBOX).await;
         let mut items = source.list_messages(&inbox, WITH_FILES);
@@ -905,6 +909,424 @@ async fn a_message_that_fails_is_not_asked_whether_anybody_is_there() {
     assert_eq!(signs(&ids, &shown), "uuuuur");
 }
 
+/// `n` messages that need `/$value`, because they have no Message-ID. Older than those of `fill`.
+fn fill_without_id(fake: &FakeGraph, folder: &[&str], n: usize) -> Vec<String> {
+    let one = |n: usize| {
+        let at = format!("2026-05-01T08:{:02}:{:02}Z", n / 60, n % 60);
+        let raw = message(None, &format!("s{n}"), "text", &[]);
+        fake.add_message(USER, folder, &raw, &at, 9)
+    };
+    (0..n).map(one).collect()
+}
+
+/// The two requests that a listing makes for one message, the messages that need them, and the
+/// question of the listing.
+const REQUESTS: [(&str, ListQuery); 2] = [
+    ("attachments", WITH_FILES),
+    (
+        "$value",
+        ListQuery {
+            window: Window {
+                since: None,
+                before: None,
+            },
+            attachments: false,
+        },
+    ),
+];
+
+/// Bad messages at the beginning of the first folder of a session: nothing was read well before.
+/// The other ones are read, however the bad ones lie.
+#[tokio::test(start_paused = true)]
+async fn bad_messages_at_the_beginning_stop_nothing() {
+    tick(50);
+    // Bad ones first, then good ones, then bad ones, and how many are in another folder.
+    let run = |bad: usize, good: usize, last: usize, other: usize, what: usize, status: u16| async move {
+        let (request, query) = REQUESTS[what];
+        let fake = start().await;
+        let mut ids = fill_without_id(&fake, &INBOX, bad);
+        ids.extend(fill(&fake, &INBOX, good + last));
+        fill(&fake, &["Other"], other);
+        for id in ids[..bad].iter().chain(&ids[bad + good..]) {
+            let request = format!("GET /messages/{id}/{request}");
+            fake.fault(&request, 1_000_000, Fault::Status(status));
+        }
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        let shown = pattern(&*source, &inbox, query).await;
+        let expected = ["u".repeat(bad), "r".repeat(good), "u".repeat(last)].concat();
+        let case = format!("{bad} {good} {last} {other} {request} {status}");
+        assert_eq!(signs(&ids, &shown), expected, "{case}");
+    };
+    let mut cases = Vec::new();
+    for (bad, good, last, other) in [
+        (6, 100, 0, 0),
+        (20, 80, 0, 0),
+        (5, 40, 1, 0),
+        // The whole folder is bad, and another one is not.
+        (6, 0, 0, 1),
+        (20, 0, 0, 1),
+        // There is no other message to ask, and the folder answers.
+        (3, 0, 0, 0),
+    ] {
+        // Those of `fill` need no `/$value`, so the last one cannot be bad then.
+        for what in 0..if last > 0 { 1 } else { 2 } {
+            cases.extend([500, 400].map(|status| run(bad, good, last, other, what, status)));
+        }
+    }
+    join_all(cases).await;
+}
+
+/// The list and the folder answer, and one kind of request fails for every message: that is an
+/// outage. A message that needs only another request is no proof of the opposite.
+#[tokio::test(start_paused = true)]
+async fn only_the_request_that_failed_shows_that_somebody_is_there() {
+    tick(50);
+    for (query, second_look) in [
+        (WITH_FILES, false),
+        (ListQuery::default(), false),
+        (ListQuery::default(), true),
+    ] {
+        let fake = start().await;
+        let ids = fill(&fake, &INBOX, 101);
+        fill_without_id(&fake, &["Small"], 3);
+        let source = open(fake.urls()).await;
+        let (inbox, small) = (
+            folder(&*source, &INBOX).await,
+            folder(&*source, &["Small"]).await,
+        );
+        if second_look {
+            // One message is then read by its id alone.
+            let first = ids[0].clone();
+            fake.before(LIST, 1, move |fake| fake.remove(USER, &INBOX, &first));
+        }
+        assert!(list(&*source, &inbox, query).await.len() > 99);
+        fake.fault(VALUE, 1_000_000, Fault::Status(500));
+        let requests = fake.requests().len();
+        let mut items = list(&*source, &small, query).await;
+        let error = items.pop().unwrap().unwrap_err();
+        let code = "graph:500:InternalServerError";
+        check(&error, code, ErrorClass::Unavailable);
+        assert!(items.is_empty(), "{items:?}");
+        // Four for each of the three, ten other messages, and the lists of some folders.
+        let requests = fake.requests().len() - requests;
+        assert!(requests < 40, "{requests}");
+    }
+}
+
+/// A gate in front of Microsoft 365 that refuses everything for a while. No message is to blame, and
+/// the class is not the one with which the runner would leave the whole folder out.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_every_message_blames_none() {
+    tick(50);
+    for (status, code) in [
+        (400, "graph:400:ErrorInvalidRequest"),
+        (410, "graph:410:UnknownError"),
+    ] {
+        for good_before in [0, 3] {
+            let fake = start().await;
+            fill(&fake, &INBOX, 20);
+            let source = open(fake.urls()).await;
+            let inbox = folder(&*source, &INBOX).await;
+            let mut items = source.list_messages(&inbox, WITH_FILES);
+            for _ in 0..good_before {
+                meta(items.next().await.unwrap());
+            }
+            fake.fault(FILES, 1_000_000, Fault::Status(status));
+            let mut rest: Vec<_> = items.collect().await;
+            let error = rest.pop().unwrap().unwrap_err();
+            check(&error, code, ErrorClass::Unavailable);
+            assert!(rest.is_empty(), "{status} after {good_before}: {rest:?}");
+        }
+    }
+}
+
+/// A server that fails now and then must not make a good message unreadable.
+#[tokio::test(start_paused = true)]
+async fn a_held_message_is_read_again_with_patience() {
+    tick(50);
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 3);
+    // Four times at first, and twice more after another message was read well.
+    let files = format!("GET /messages/{}/attachments", ids[1]);
+    fake.fault(&files, 4 + 2, Fault::Status(500));
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let shown = pattern(&*source, &inbox, WITH_FILES).await;
+    assert_eq!(signs(&ids, &shown), "rrr");
+}
+
+/// 155 seconds for each of 50 would be more than two hours.
+#[tokio::test(start_paused = true)]
+async fn after_five_bad_messages_the_next_ones_cost_less() {
+    tick(50);
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 200);
+    for id in &ids[..50] {
+        let files = format!("GET /messages/{id}/attachments");
+        fake.fault(&files, 1_000_000, Fault::Status(500));
+    }
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let start = Instant::now();
+    let shown = pattern(&*source, &inbox, WITH_FILES).await;
+    let expected = ["u".repeat(50), "r".repeat(150)].concat();
+    assert_eq!(signs(&ids, &shown), expected);
+    let minutes = start.elapsed().as_secs() / 60;
+    assert!((12..40).contains(&minutes), "{minutes}");
+}
+
+/// It is deleted after the page and before its files are read.
+#[tokio::test]
+async fn a_message_that_is_deleted_before_its_files_are_read_is_no_bad_one() {
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 3);
+    let gone = ids[1].clone();
+    let files = format!("GET /messages/{gone}/attachments");
+    fake.before(&files, 0, move |fake| fake.remove(USER, &INBOX, &gone));
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let shown = pattern(&*source, &inbox, WITH_FILES).await;
+    let expected = [&ids[0], &ids[2]].map(|id| (id.clone(), 'r'));
+    assert_eq!(shown, BTreeMap::from(expected));
+}
+
+/// A server that says how long it needs is not asked before.
+#[tokio::test(start_paused = true)]
+async fn the_wait_that_a_fault_names_is_kept() {
+    tick(10);
+    let fake = start().await;
+    fill(&fake, &INBOX, 1);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    fake.fault(LIST, 1, Fault::StatusWithRetryAfter(500, "60".into()));
+    let start = Instant::now();
+    assert_eq!(metas(&*source, &inbox).await.len(), 1);
+    let seconds = start.elapsed().as_secs();
+    assert!((60..65).contains(&seconds), "{seconds}");
+}
+
+/// Two clean-ups by the person during one listing: the second look misses a message as the first did.
+#[tokio::test]
+async fn two_changes_during_a_listing_hide_no_message() {
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 1_201);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    // Before the twelfth page, and between the two pages of ids.
+    let (many, one) = (ids[..100].to_vec(), ids[100].clone());
+    fake.before(LIST, 11, move |fake| {
+        for id in &many {
+            fake.remove(USER, &INBOX, id);
+        }
+    });
+    fake.before(LIST, 13, move |fake| fake.remove(USER, &INBOX, &one));
+    let found = metas(&*source, &inbox).await.into_iter();
+    let found: BTreeSet<_> = found.map(|meta| meta.at.0).collect();
+    let missing = (101..1_201).filter(|n| !found.contains(&ids[*n]));
+    assert_eq!(missing.collect::<Vec<_>>(), [0; 0]);
+}
+
+/// The same for the ids that the check at the end asks for.
+#[tokio::test]
+async fn three_changes_between_the_pages_of_ids_hide_none() {
+    let fake = start().await;
+    let early = add(&fake, &["Other"], &mail("early"));
+    let ids = fill(&fake, &INBOX, 1_001);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    // The last one stands at the end of the first page whenever the second page is asked for.
+    let [first, second] = [0, 1].map(|n| ids[n].clone());
+    fake.before(LIST, 1, move |fake| fake.remove(USER, &INBOX, &first));
+    fake.before(LIST, 2, move |fake| fake.move_message(USER, &early, &INBOX));
+    fake.before(LIST, 3, move |fake| fake.remove(USER, &INBOX, &second));
+    assert!(refs(&*source, &inbox).await.contains(&ids[1_000]));
+}
+
+/// Mail that arrives without an end is left for the next run, and no listing goes on for ever.
+#[tokio::test]
+async fn a_folder_that_never_rests_is_looked_at_six_times() {
+    for refs_only in [false, true] {
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = format!("http://{}/v1.0/second", listener.local_addr().unwrap());
+        let urls = scripted_at(listener, move |line| {
+            let one =
+                |id: &str| json!({ "id": id, "internetMessageId": format!("<{id}@x.example>") });
+            if line.contains("/messages/") {
+                let id = line.split(['/', '?']).find(|part| part.starts_with("new"));
+                return (200, one(id.unwrap()).to_string());
+            }
+            if line.contains("/second") {
+                return (200, json!({ "value": [one("old")] }).to_string());
+            }
+            // A new message at each look.
+            let look = counted.fetch_add(1, Ordering::Relaxed);
+            let page = json!({ "value": [one(&format!("new{look}"))], "@odata.nextLink": link });
+            (200, page.to_string())
+        });
+        let (source, folder) = (open(urls).await, stored("F"));
+        let found = if refs_only {
+            refs(&*source, &folder).await.len()
+        } else {
+            metas(&*source, &folder).await.len()
+        };
+        assert_eq!(
+            (found, looks.load(Ordering::Relaxed)),
+            (7, 6),
+            "{refs_only}"
+        );
+    }
+}
+
+/// The second look brings no message that is outside the dates, and asks nothing about one.
+#[tokio::test]
+async fn the_second_look_keeps_to_the_dates() {
+    let fake = start().await;
+    let old = fake.add_message(USER, &INBOX, &mail("old"), "2020-01-01T00:00:00Z", 9);
+    fill(&fake, &INBOX, 3);
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let query = ListQuery {
+        window: Window {
+            since: Some(datetime!(2026-01-01 0:00 UTC)),
+            before: None,
+        },
+        attachments: false,
+    };
+    assert_eq!(list(&*source, &inbox, query).await.len(), 3);
+    assert_eq!(count(&fake, &old), 0);
+}
+
+/// The documentation shows `$expand` for one message only. Without it the sizes are missing, and
+/// with a refusal every folder would be.
+#[tokio::test]
+async fn a_refused_question_for_the_size_costs_only_the_size() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let urls = scripted(move |line| {
+        if line.contains("$expand") {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let refusal = r#"{"error":{"code":"ErrorInvalidRequest","message":"x"}}"#;
+            return (400, refusal);
+        }
+        let page = r#"{"value":[{"id":"A","internetMessageId":"<a@x.example>"}]}"#;
+        (200, page)
+    })
+    .await;
+    let source = open(urls).await;
+    for _ in 0..3 {
+        let found = metas(&*source, &stored("F")).await;
+        assert_eq!((found.len(), found[0].size), (1, None));
+    }
+    // Kept for the session.
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+}
+
+/// One message with something that nobody expects, in the middle of a page.
+#[tokio::test(start_paused = true)]
+async fn one_odd_message_does_not_hide_its_page() {
+    tick(50);
+    let good = r#"{"id":"B","internetMessageId":"<b@x.example>"}"#;
+    // `true`: the page alone is enough. `alone`: what the message says when it is asked for alone.
+    let run = |odd: &'static str, alone: Option<&'static str>, sign: char| async move {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let urls = scripted(move |line| {
+            if line.contains("/messages/B?") {
+                counted.fetch_add(1, Ordering::Relaxed);
+                return (200, alone.unwrap_or(odd).to_owned());
+            }
+            let [a, c] = ["A", "C"].map(|id| {
+                json!({ "id": id, "internetMessageId": format!("<{id}@x.example>") }).to_string()
+            });
+            if line.contains("/messages/A?") || line.contains("/messages/C?") {
+                return (200, a);
+            }
+            (200, format!(r#"{{"value":[{a},{odd},{c}]}}"#))
+        });
+        let source = open(urls.await).await;
+        let shown = pattern(&*source, &stored("F"), ListQuery::default()).await;
+        let expected = [("A", 'r'), ("B", sign), ("C", 'r')];
+        let expected = BTreeMap::from(expected.map(|(id, sign)| (id.to_owned(), sign)));
+        assert_eq!(shown, expected, "{odd}");
+        asked.load(Ordering::Relaxed)
+    };
+    let cut = r#"{"id":"B","internetMessageId":"<b@x.example>","subject":"cut \ud83d"}"#;
+    // Read once more by its id: well this time, or it is named.
+    assert_eq!(run(cut, Some(good), 'r').await, 1);
+    for odd in [
+        cut,
+        r#"{"id":"B","internetMessageId":"<b@x.example>","categories":["\ud83d"]}"#,
+        r#"{"id":"B","internetMessageId":"<b@x.example>","categories":[null]}"#,
+        r#"{"id":"B","internetMessageId":"<b@x.example>","isRead":"yes"}"#,
+    ] {
+        assert!(run(odd, None, 'u').await > 0);
+    }
+    // A size that is missing in another way is no fault.
+    let no_size = r#"{"id":"B","internetMessageId":"<b@x.example>","singleValueExtendedProperties":[{"id":"Integer 0xe08","value":null}]}"#;
+    assert_eq!(run(no_size, None, 'r').await, 0);
+}
+
+/// Bytes that are no mail would arrive in the new mailbox as the message.
+#[tokio::test]
+async fn an_answer_that_is_no_mail_is_never_a_message() {
+    let error = r#"{"error":{"code":"InternalServerError","message":"x"}}"#;
+    for (status, body, is_mail) in [
+        (200, MIME.to_owned(), true),
+        // A part of the message.
+        (206, MIME.to_owned(), false),
+        (203, MIME.to_owned(), false),
+        (200, error.to_owned(), false),
+        (200, format!("\r\n {error}"), false),
+        (
+            200,
+            "<!DOCTYPE html><html>Access denied</html>".to_owned(),
+            false,
+        ),
+        (200, "\u{feff}<html>".to_owned(), false),
+        (200, " \r\n".to_owned(), false),
+    ] {
+        let shown = format!("{status} {body}");
+        let urls = scripted(move |line| {
+            if line.contains("/$value") {
+                return (status, body.clone());
+            }
+            (200, "{}".to_owned())
+        });
+        let opened = open(urls.await).await.open(&stored("F"), &at("A")).await;
+        match opened {
+            Ok(opened) => assert!(is_mail && opened.raw.0 == MIME.as_bytes(), "{shown}"),
+            Err(error) => {
+                assert!(!is_mail, "{shown}");
+                check(&error, "graph:connection-lost", TRANSIENT);
+            }
+        }
+    }
+}
+
+/// Microsoft 365 hides it, and puts mail there that a person has not seen yet.
+#[tokio::test]
+async fn clutter_is_read_like_a_visible_folder() {
+    let fake = start().await;
+    add(&fake, &INBOX, &mail("m1"));
+    add(&fake, &["Clutter"], &mail("m2"));
+    fake.hide(USER, &["Clutter"]);
+    // Its name in the language of the person.
+    fake.rename(USER, "clutter", "Unwichtig");
+    let source = open(fake.urls()).await;
+    let expected = [("m1", "Inbox"), ("m2", "Unwichtig")]
+        .map(|(id, folder)| (format!("{id}@example.com"), folder.to_owned()));
+    let mut found = whole(&*source).await;
+    found.sort();
+    assert_eq!(found, expected);
+    let clutter = folder(&*source, &["Unwichtig"]).await;
+    assert_eq!((clutter.role, clutter.hidden), (FolderRole::None, false));
+    let probe = connectors(fake.urls()).probe(Side::From, &endpoint()).await;
+    assert_eq!(probe.unwrap().messages, Some(2));
+}
+
 /// The runner waits then, and no folder needs a wait of its own.
 #[tokio::test(start_paused = true)]
 async fn a_listing_ends_at_once_when_nobody_is_there() {
@@ -959,8 +1381,8 @@ async fn a_listing_ends_with_its_error() {
 async fn hidden_folders_are_left_out() {
     let fake = start().await;
     add(&fake, &INBOX, &mail("m1"));
-    add(&fake, &["Clutter"], &mail("m2"));
-    fake.hide(USER, &["Clutter"]);
+    add(&fake, &["PersonMetadata"], &mail("m2"));
+    fake.hide(USER, &["PersonMetadata"]);
     let (log, _guard) = Log::start();
     let source = open(fake.urls()).await;
     let expected = ("m1@example.com".to_owned(), "Inbox".to_owned());
@@ -970,7 +1392,7 @@ async fn hidden_folders_are_left_out() {
     let line = text.lines().find(|line| line.contains("hidden folders"));
     let line = line.unwrap();
     assert!(
-        line.contains("messages=1") && !line.contains("Clutter"),
+        line.contains("messages=1") && !line.contains("PersonMetadata"),
         "{line}"
     );
 

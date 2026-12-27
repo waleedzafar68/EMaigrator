@@ -88,14 +88,14 @@ pub(super) fn filled<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Er
 
 #[derive(Deserialize)]
 pub(super) struct Property {
-    pub value: String,
+    pub value: Option<String>,
 }
 
 impl Item {
     /// The only property that a call here expands.
     fn key(&self) -> Option<&str> {
         let properties = self.single_value_extended_properties.as_deref()?;
-        Some(&properties.first()?.value)
+        properties.first()?.value.as_deref()
     }
 }
 

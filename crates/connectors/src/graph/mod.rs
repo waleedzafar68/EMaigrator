@@ -30,9 +30,9 @@ use tokio::sync::Mutex;
 pub use auth::Tokens;
 pub(crate) use source::visible;
 
-use self::{auth::SignIn, folders::Tree, write::Drafts};
+use self::{auth::SignIn, folders::Tree, source::Listings, write::Drafts};
 use crate::{
-    BaseUrls, ConnectionSpec, Endpoint, Pacer,
+    BaseUrls, ConnectionSpec, Endpoint, Pacer, Waits,
     gmail::WHOLE,
     http::{Http, NoAnswer, Reply},
 };
@@ -49,9 +49,8 @@ pub struct GraphMailbox {
     /// The folders, once they are read.
     tree: Mutex<Option<Tree>>,
     drafts: StdMutex<Drafts>,
-    /// The last message that a listing of this session read well with a request of its own, from any
-    /// folder.
-    given: StdMutex<Option<String>>,
+    listings: StdMutex<Listings>,
+    pub(crate) waits: Waits,
 }
 
 enum Body {
@@ -93,7 +92,8 @@ impl GraphMailbox {
             mailbox: format!("{}/v1.0/users/{}", urls.graph, encode(at.mailbox.as_str())),
             tree: Mutex::default(),
             drafts: StdMutex::default(),
-            given: StdMutex::default(),
+            listings: StdMutex::default(),
+            waits: Waits::default(),
         })
     }
 
@@ -321,7 +321,9 @@ pub(crate) fn encode(text: &str) -> String {
 
 /// An answer that cannot be read is as good as a lost one.
 fn read<T: DeserializeOwned>(reply: &Reply) -> Result<T, MailError> {
-    serde_json::from_slice(&reply.body).map_err(|_| no_answer(NoAnswer::Lost))
+    // One broken sign in one subject does not hide the other messages of its page.
+    let text = String::from_utf8_lossy(&reply.body);
+    serde_json::from_str(&text).map_err(|_| no_answer(NoAnswer::Lost))
 }
 
 /// The error code of Graph. Its message is never read: it can hold the tenant or an address.

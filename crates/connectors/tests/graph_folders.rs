@@ -654,7 +654,7 @@ async fn a_hostile_folder_list_comes_to_an_end() {
     let ids: Vec<_> = folders.iter().map(|f| f.native.as_str()).collect();
     assert_eq!(ids, ["a", "b", "c", "inbox-id"]);
     assert_eq!(id(&mailbox, &["INBOX"]).await, "inbox-id");
-    assert_eq!(count(&circle.requests(), "GET "), 7 + 1 + 4);
+    assert_eq!(count(&circle.requests(), "GET "), 8 + 1 + 4);
 
     // A next link that names itself.
     let round = scripted(|ask| {

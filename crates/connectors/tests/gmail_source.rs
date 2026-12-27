@@ -1863,7 +1863,7 @@ async fn messages_that_always_fail_never_hold_back_the_others() {
         // The last one that was read decides.
         (10, 1..6, "ruuuuurrrr"),
         (13, 1..12, "ruuuuuuuuuuur"),
-        // None was read before: the last one of the folder.
+        // None was read before: the others of the folder.
         (7, 0..5, "uuuuurr"),
         // There is no other message, so the profile alone decides.
         (5, 0..5, "uuuuu"),
@@ -1925,10 +1925,95 @@ async fn a_message_of_another_folder_shows_that_google_is_there() {
     assert_eq!(count(&google, &sent[8]), 1 + 3);
 }
 
-/// After a restart nothing was read yet. The last one of the folder is asked, then the last one
-/// outside it.
+/// Nothing was read before, and the message that is asked first can be a bad one too.
 #[tokio::test(start_paused = true)]
-async fn without_a_message_read_before_two_others_are_asked() {
+async fn bad_messages_at_the_beginning_stop_nothing() {
+    let _guard = skip_waits();
+    for (bad, good, last) in [(5, 40, 1), (20, 10, 0), (6, 0, 0), (20, 0, 0)] {
+        let google = FakeGmail::start(USER).await;
+        let sent = put(&google, "SENT", bad + good + last);
+        // When the whole folder is bad, a message of another one shows that Google is there.
+        let inbox = put(&google, "INBOX", 12);
+        always_fail(&google, sent[..bad].iter().chain(&sent[bad + good..]));
+        always_fail(&google, &inbox[11..]);
+        let source = open(&google).await;
+        let expected = ["u".repeat(bad), "r".repeat(good), "u".repeat(last)].concat();
+        let shown = pattern(&*source, &stored("SENT")).await;
+        assert_eq!(shown, expected, "{bad} {good} {last}");
+    }
+}
+
+/// Whole messages are away, and the headers are not. A message that needs only its headers is no
+/// proof that Google gives whole ones.
+#[tokio::test(start_paused = true)]
+async fn only_the_request_that_failed_shows_that_google_is_there() {
+    let _guard = skip_waits();
+    let google = FakeGmail::start(USER).await;
+    put(&google, "INBOX", 20);
+    for n in 0..3 {
+        let raw = message(None, &format!("s{n}"), "text", &[]);
+        google.add_message(&["SENT"], MS + n, &raw);
+    }
+    let source = open(&google).await;
+    google.fault("GET /messages/*?format=raw", 1_000_000, Fault::Status(500));
+    let expected = [("INBOX", "r".repeat(20)), ("SENT", "e".into())];
+    let expected = expected.map(|(path, pattern)| (path.to_owned(), pattern));
+    assert_eq!(patterns(&*source).await, expected);
+    // Four for each of the three, and ten other messages.
+    let whole = count(&google, "format=raw");
+    assert_eq!(whole, 3 * 4 + 10);
+}
+
+/// A server that fails now and then must not make a good message unreadable. And its files are not
+/// forgotten.
+#[tokio::test(start_paused = true)]
+async fn a_held_message_is_read_again_with_patience() {
+    let _guard = skip_waits();
+    let google = FakeGmail::start(USER).await;
+    let ids: Vec<_> = (0..3)
+        .map(|n| {
+            let id = format!("<m{n}@x.example>");
+            let raw = message(Some(&id), "s", "text", &[("a.pdf", 5)]);
+            google.add_message(&["INBOX"], MS + n, &raw)
+        })
+        .collect();
+    let source = open(&google).await;
+    let inbox = source.list_folders().await.unwrap().remove(0);
+    // Four times at first, and twice more after another message was read well.
+    google.fault(&one(&ids[1]), 4 + 2, Fault::Status(500));
+    let query = ListQuery {
+        attachments: true,
+        ..ListQuery::default()
+    };
+    let found = list(&*source, &inbox, query).await;
+    assert_eq!(found.len(), 3);
+    for (item, id) in found.into_iter().zip(&ids) {
+        let found = meta(item);
+        assert_eq!(found.at.0, *id);
+        let Attachments::Known(files) = found.attachments else {
+            panic!("the files are not known");
+        };
+        assert_eq!(files[0].name.as_deref(), Some("a.pdf"));
+    }
+}
+
+/// 155 seconds for each of 50 would be more than two hours.
+#[tokio::test(start_paused = true)]
+async fn after_five_bad_messages_the_next_ones_cost_less() {
+    let _guard = skip_waits();
+    let (google, ids, source, inbox) = inbox_of(60).await;
+    always_fail(&google, &ids[..50]);
+    let start = Instant::now();
+    let expected = ["u".repeat(50), "r".repeat(10)].concat();
+    assert_eq!(pattern(&*source, &inbox).await, expected);
+    let took = start.elapsed();
+    assert!(minutes(12..40).contains(&took), "{took:?}");
+}
+
+/// After a restart nothing was read yet. The others of the folder are asked, then one outside it.
+/// When there is nobody else to ask, the profile alone decides.
+#[tokio::test(start_paused = true)]
+async fn without_a_message_read_before_all_others_are_asked() {
     let _guard = skip_waits();
     for is_there in [true, false] {
         let google = FakeGmail::start(USER).await;
@@ -1940,22 +2025,12 @@ async fn without_a_message_read_before_two_others_are_asked() {
             always_fail(&google, [&inbox]);
         }
         let source = open(&google).await;
-        let found = list(&*source, &stored("SENT"), ListQuery::default()).await;
-        if is_there {
-            assert_eq!(found.len(), 7);
-        } else {
-            let [Err(error)] = &found[..] else {
-                panic!("{found:?}");
-            };
-            check(error, "gmail:500:backendError", ErrorClass::Unavailable);
-        }
-        // The one of the folder first: it is asked with patience, and later it has its own turn, and
-        // one more look before it is named. The other one is asked after five and at the end.
-        assert_eq!(
-            count(&google, &sent[6]),
-            if is_there { 4 + 4 + 1 } else { 4 }
-        );
-        assert_eq!(count(&google, &inbox), if is_there { 2 } else { 4 });
+        assert_eq!(pattern(&*source, &stored("SENT")).await, "uuuuuuu");
+        // It is asked for the first five. Later it has its own turn with one wait, because five are
+        // proven, and one more look with two waits before it is named.
+        assert_eq!(count(&google, &sent[6]), 1 + 2 + 3);
+        // After five, and at the end.
+        assert_eq!(count(&google, &inbox), 2);
         assert_eq!(count(&google, &chat), 0);
     }
 }
@@ -1984,18 +2059,18 @@ async fn a_listing_ends_when_google_gives_no_message_any_more() {
     let _guard = skip_waits();
     let (google, ids, source, inbox) = inbox_of(10).await;
     google.before(GET, 1, |google| {
-        google.fault(GET, 6 * 4, Fault::Status(500));
+        google.fault(GET, 5 * 4 + 5, Fault::Status(500));
     });
     assert_eq!(pattern(&*source, &inbox).await, "rre");
-    // Read before, and asked again.
-    assert_eq!(count(&google, &ids[1]), 1 + 4);
+    // Read before, and asked again, with the four others.
+    assert_eq!(count(&google, &ids[1]), 1 + 1);
     assert_eq!(pattern(&*source, &inbox).await, "rrrrrrrrrr");
 
     // From the first one on.
     let seen = count(&google, &ids[9]);
-    google.fault(GET, 6 * 4, Fault::Status(500));
+    google.fault(GET, 5 * 4 + 5, Fault::Status(500));
     assert_eq!(pattern(&*source, &inbox).await, "e");
-    assert_eq!(count(&google, &ids[9]), seen + 4);
+    assert_eq!(count(&google, &ids[9]), seen + 1);
 }
 
 /// Google has just answered about a message, so the count begins anew.
@@ -2037,7 +2112,8 @@ async fn a_deleted_or_refused_message_is_an_answer() {
 async fn a_break_of_minutes_makes_no_good_message_unreadable() {
     tick(50);
     let run = |minutes: u64, good_before: usize| async move {
-        let (google, ids, source, inbox) = inbox_of(10).await;
+        // Five that fail and ten others: with fewer nobody can tell a break from bad messages.
+        let (google, ids, source, inbox) = inbox_of(20).await;
         let mut items = source.list_messages(&inbox, ListQuery::default());
         for _ in 0..good_before {
             meta(items.next().await.unwrap());
@@ -2069,17 +2145,19 @@ async fn small_folders_blame_no_message_during_a_break() {
     tick(10);
     let google = FakeGmail::start(USER).await;
     google.add_label("Label_1", "Old");
+    google.add_label("Label_2", "Work");
     put(&google, "INBOX", 1);
     put(&google, "SENT", 4);
     put(&google, "Label_1", 4);
+    put(&google, "Label_2", 5);
     let source = open(&google).await;
     google.before(GET, 0, |google| {
         google.fault(GET, 1_000_000, Fault::Status(500));
     });
-    let expected = [("INBOX", "r"), ("SENT", "e"), ("Old", "e")];
+    let expected = [("INBOX", "r"), ("SENT", "e"), ("Old", "e"), ("Work", "e")];
     let expected = expected.map(|(path, pattern)| (path.to_owned(), pattern.to_owned()));
     assert_eq!(patterns(&*source).await, expected);
-    // Nothing was read in this session.
+    // Nothing was read in this session, and ten others give nothing.
     let source = open(&google).await;
     assert_eq!(pattern(&*source, &stored("SENT")).await, "e");
 }

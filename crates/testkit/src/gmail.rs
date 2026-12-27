@@ -485,9 +485,14 @@ impl Shared {
         let query = query.map_or_else(String::new, |q| format!("?{}", q.decode_utf8_lossy()));
         let mut state = self.lock();
         state.log.push(format!("{method} {path}{query}"));
+        // `GET /messages/*?format=raw`: only with this in the query.
+        let fits = |pattern: &str| {
+            let (pattern, wanted) = pattern.split_once('?').unwrap_or((pattern, ""));
+            matches(pattern, method, &path) && query.contains(wanted)
+        };
         let mut due = Vec::new();
         for (pattern, after, act) in std::mem::take(&mut state.acts) {
-            match (matches(&pattern, method, &path), after) {
+            match (fits(&pattern), after) {
                 (true, 0) => due.push(act),
                 (true, after) => state.acts.push((pattern, after - 1, act)),
                 (false, after) => state.acts.push((pattern, after, act)),
@@ -496,7 +501,7 @@ impl Shared {
         let trouble = state
             .troubles
             .iter_mut()
-            .find(|(pattern, times, _)| *times > 0 && matches(pattern, method, &path));
+            .find(|(pattern, times, _)| *times > 0 && fits(pattern));
         let trouble = trouble.map(|(_, times, trouble)| {
             *times -= 1;
             trouble.clone()

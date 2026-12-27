@@ -15,7 +15,7 @@ use emaigrator_core::{
 use tokio::time::{Instant, timeout};
 
 use crate::{
-    BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError,
+    BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError, Waits,
     gmail::GmailSource,
     graph::{GraphMailbox, Tokens, visible},
     http::Http,
@@ -40,6 +40,7 @@ pub struct Connectors {
     imap: ImapSettings,
     limits: LimitSettings,
     urls: BaseUrls,
+    waits: Waits,
     http: Arc<Http>,
     tokens: Arc<Tokens>,
     // shortcut: a pacer stays until the program ends; remove idle ones when a server sees very many mailboxes.
@@ -53,6 +54,17 @@ impl Connectors {
         graph: GraphSettings,
         limits: LimitSettings,
         urls: BaseUrls,
+    ) -> Result<Arc<Self>, StartError> {
+        Self::with_waits(imap, graph, limits, urls, Waits::default())
+    }
+
+    /// `waits` replaces the waits of a listing in the tests.
+    pub fn with_waits(
+        imap: ImapSettings,
+        graph: GraphSettings,
+        limits: LimitSettings,
+        urls: BaseUrls,
+        waits: Waits,
     ) -> Result<Arc<Self>, StartError> {
         if graph.import_mode != GraphImport::Standard {
             let problem = "graph.import_mode: beta-import-mime is not supported yet";
@@ -68,6 +80,7 @@ impl Connectors {
             imap,
             limits,
             urls,
+            waits,
             http,
             tokens,
             pacers: Mutex::default(),
@@ -125,7 +138,9 @@ impl Connectors {
 
     async fn gmail(&self, at: &Endpoint) -> Result<GmailSource, MailError> {
         let pacer = self.pacer(at, Rates::gmail(&self.limits));
-        GmailSource::open(Arc::clone(&self.http), pacer, &self.urls, at).await
+        let mut source = GmailSource::open(Arc::clone(&self.http), pacer, &self.urls, at).await?;
+        source.waits = self.waits;
+        Ok(source)
     }
 
     fn graph(&self, at: &Endpoint) -> Result<GraphMailbox, MailError> {
@@ -134,7 +149,9 @@ impl Connectors {
         }
         let pacer = self.pacer(at, Rates::graph(&self.limits));
         let (http, tokens) = (Arc::clone(&self.http), Arc::clone(&self.tokens));
-        GraphMailbox::new(http, tokens, pacer, &self.urls, at)
+        let mut mailbox = GraphMailbox::new(http, tokens, pacer, &self.urls, at)?;
+        mailbox.waits = self.waits;
+        Ok(mailbox)
     }
 }
 

@@ -15,7 +15,11 @@ use emaigrator_core::{
 use futures_core::stream::BoxStream;
 use futures_util::{StreamExt as _, stream};
 use reqwest::Method;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, Error as _},
+};
+use serde_json::value::RawValue;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::{Instant, sleep};
 
@@ -29,23 +33,19 @@ use crate::{
     content_key::{content_key, head, is_outside, unfolded},
     http::NoAnswer,
     imap::{not_too_heavy, part_equal_paths},
+    patience::{
+        Given, HELD, HERE, Held, Known, OTHERS, Others, PROVEN, ask_others, failed, is_doubt,
+    },
 };
 
 /// All that a listing needs of a message. Never its body.
 const FIELDS: &str = "$select=id,internetMessageId,subject,receivedDateTime,sentDateTime,isRead,isDraft,flag,categories";
 /// The size of the whole message.
 const SIZE: &str = "singleValueExtendedProperties($filter=id eq 'Integer 0x0E08')";
-/// How long a listing waits before it asks again after a fault that passes. The runner begins the
-/// whole folder anew after an error, so the source repeats first (CONTRACTS, section 6).
-const WAITS: [Duration; 3] = [
-    Duration::from_secs(5),
-    Duration::from_secs(30),
-    Duration::from_mins(2),
-];
 /// A longer throttle is worth a line in the log.
 const LONG: Duration = Duration::from_mins(1);
-/// After so many messages in a row that Microsoft 365 cannot give, another one shows whose fault it is.
-const IN_A_ROW: usize = 5;
+/// A folder that changes all the time is looked at so many times more.
+const LOOKS: usize = 5;
 /// A folder holds at most 1,000,000 messages, and a page can hold fewer than were asked for.
 const PAGES: usize = 100_000;
 
@@ -85,6 +85,48 @@ struct Named {
     id: String,
 }
 
+/// `listed`: `None` when only the id is known.
+struct Found {
+    id: String,
+    listed: Option<Listed>,
+}
+
+/// One message with something odd must not make its whole page unreadable.
+impl<'de> Deserialize<'de> for Found {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(from)?;
+        if let Ok(listed) = serde_json::from_str::<Listed>(raw.get()) {
+            return Ok(Self {
+                id: listed.id.clone(),
+                listed: Some(listed),
+            });
+        }
+        let named: Named = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+        Ok(Self {
+            id: named.id,
+            listed: None,
+        })
+    }
+}
+
+/// The requests that a listing makes for one message.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    Fields,
+    Bytes,
+    Files,
+}
+
+/// What the listings of this session know.
+#[derive(Default)]
+pub(super) struct Listings {
+    known: Known<Ask>,
+    /// The folders with mail of the last list.
+    folders: Vec<String>,
+    /// Microsoft 365 refuses the question for the size.
+    without_size: bool,
+}
+
 impl State {
     fn flags(&self) -> Flags {
         let status = self.flag.as_ref().and_then(|f| f.flag_status.as_deref());
@@ -114,7 +156,7 @@ impl Listed {
 
     fn size(&self) -> Option<u64> {
         let properties = self.single_value_extended_properties.as_deref()?;
-        properties.first()?.value.parse().ok()
+        properties.first()?.value.as_ref()?.parse().ok()
     }
 }
 
@@ -192,8 +234,8 @@ pub(crate) fn visible(folders: Vec<Folder>) -> Vec<Folder> {
 }
 
 impl GraphMailbox {
-    fn given(&self) -> MutexGuard<'_, Option<String>> {
-        self.given.lock().unwrap_or_else(PoisonError::into_inner)
+    fn listings(&self) -> MutexGuard<'_, Listings> {
+        self.listings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `Gone` only when Microsoft 365 says so. A 404 without its code is as good as no answer.
@@ -205,12 +247,57 @@ impl GraphMailbox {
     async fn bytes_of(&self, id: &str) -> Result<RawMessage, MailError> {
         let path = format!("{}/$value", message(id));
         let reply = self.call(Method::GET, &path, Body::Empty).await;
-        let body = reply.map_err(gone)?.body;
-        // It would be copied as an empty message.
-        if body.is_empty() {
+        let reply = reply.map_err(gone)?;
+        // An error text or a page of a proxy would be copied as the message, and so would a part.
+        let first = reply.body.iter().find(|byte| {
+            let is_mark = b"\xef\xbb\xbf".contains(byte);
+            !is_mark && !byte.is_ascii_whitespace()
+        });
+        if reply.status != 200 || matches!(first, None | Some(b'{' | b'<')) {
             return Err(no_answer(NoAnswer::Lost));
         }
-        Ok(RawMessage(body))
+        Ok(RawMessage(reply.body))
+    }
+
+    /// The part of an address that asks for the size.
+    fn size_wanted(&self) -> String {
+        if self.listings().without_size {
+            return String::new();
+        }
+        format!("&$expand={}", encode(SIZE))
+    }
+
+    async fn fields_of(&self, id: &str) -> Result<Listed, MailError> {
+        self.get(&format!("{}?{FIELDS}{}", message(id), self.size_wanted()))
+            .await
+    }
+
+    async fn ask(&self, what: Ask, id: &str) -> Result<(), MailError> {
+        patient(&[], || async {
+            match what {
+                Ask::Fields => self.fields_of(id).await.map(drop),
+                Ask::Bytes => self.bytes_of(id).await.map(drop),
+                Ask::Files => self.files_of(id).await.map(drop).map_err(gone),
+            }
+        })
+        .await
+    }
+
+    /// Some messages of other folders, the first one of each before the others.
+    async fn elsewhere(&self, here: &str) -> Vec<String> {
+        let folders = self.listings().folders.clone();
+        let mut found = Vec::new();
+        for folder in folders.iter().filter(|id| *id != here).take(OTHERS) {
+            let path = format!("{}?$select=id&$top={OTHERS}", messages_of(folder));
+            // A folder that does not answer has no message to ask for.
+            if let Ok(page) = patient(&[], || self.get::<Page<Named>>(&path)).await {
+                found.extend(page.value.into_iter().enumerate());
+            }
+        }
+        found.sort_by_key(|(place, _)| *place);
+        let listings = self.listings();
+        let ids = found.into_iter().map(|(_, named)| named.id);
+        ids.filter(|id| !listings.known.bad.contains(id)).collect()
     }
 
     /// Adds the ids of a folder to `ids`, and says how many pages they had.
@@ -232,18 +319,22 @@ impl GraphMailbox {
         Ok(pages.read)
     }
 
-    /// `None`: outside the window.
+    /// `None`: outside the window. `asked` gets each request that the page did not save. The last one
+    /// is the one that failed.
     async fn meta(
         &self,
         found: &Found,
         query: ListQuery,
+        waits: &[Duration],
+        asked: &mut Vec<Ask>,
     ) -> Result<Option<MessageMeta>, MailError> {
+        let id = &found.id;
         let fetched;
         let listed = if let Some(listed) = &found.listed {
             listed
         } else {
-            let path = format!("{}?{FIELDS}&$expand={}", message(&found.id), encode(SIZE));
-            fetched = self.get(&path).await?;
+            asked.push(Ask::Fields);
+            fetched = patient(waits, || self.fields_of(id)).await?;
             &fetched
         };
         let received_at = listed.date();
@@ -251,20 +342,26 @@ impl GraphMailbox {
             return Ok(None);
         }
         let message_id = listed.message_id();
-        let identity = match message_id.as_deref().and_then(IdentityKey::from_message_id) {
-            Some(identity) => identity,
-            // Not from an id in these bytes: the server writes them anew each time, and one that it
-            // made up would be another key each time.
-            None => content_key(&self.bytes_of(&found.id).await?, received_at),
-        };
+        let identity =
+            if let Some(identity) = message_id.as_deref().and_then(IdentityKey::from_message_id) {
+                identity
+            } else {
+                // Not from an id in these bytes: the server writes them anew each time, and one that it
+                // made up would be another key each time.
+                asked.push(Ask::Bytes);
+                let raw = patient(waits, || self.bytes_of(id)).await?;
+                content_key(&raw, received_at)
+            };
         let attachments = if query.attachments {
             // `hasAttachments` says false for a message whose files are all inline.
-            Attachments::Known(self.files_of(&found.id).await.map_err(gone)?)
+            asked.push(Ask::Files);
+            let files = patient(waits, || async { self.files_of(id).await.map_err(gone) });
+            Attachments::Known(files.await?)
         } else {
             Attachments::Unknown
         };
         Ok(Some(MessageMeta {
-            at: SourceRef(found.id.clone()),
+            at: SourceRef(id.clone()),
             identity,
             message_id,
             received_at,
@@ -308,7 +405,7 @@ impl Pages {
         let Some(path) = &self.next else {
             return Ok(None);
         };
-        let page: Page<T> = patient(&WAITS, || of.get(path)).await?;
+        let page: Page<T> = patient(&of.waits.again, || of.get(path)).await?;
         self.read += 1;
         if page.next_link.as_ref() == Some(path) || self.read > PAGES {
             tracing::debug!("a list has no end");
@@ -319,12 +416,6 @@ impl Pages {
     }
 }
 
-/// `listed`: `None` when only the id is known.
-struct Found {
-    id: String,
-    listed: Option<Listed>,
-}
-
 /// The messages of one folder, from the first.
 struct Listing<'a> {
     mailbox: &'a GraphMailbox,
@@ -333,11 +424,10 @@ struct Listing<'a> {
     pages: Pages,
     /// The ids of all pages so far.
     seen: HashSet<String>,
-    looked_twice: bool,
+    /// How many looks at the ids are left.
+    looks: usize,
     found: VecDeque<Found>,
-    /// The last messages, one after the other, that Microsoft 365 had a fault with. Nobody hears of
-    /// them before it is clear that the fault is theirs.
-    failed: Vec<Found>,
+    held: Vec<Held<Found, Ask>>,
     /// Messages that were deleted during the listing.
     gone: usize,
     ready: VecDeque<ListItem>,
@@ -345,21 +435,15 @@ struct Listing<'a> {
 
 impl<'a> Listing<'a> {
     fn new(mailbox: &'a GraphMailbox, folder: &'a Folder, query: ListQuery) -> Self {
-        let first = format!(
-            "{}?{FIELDS}&$expand={}{}&$orderby=receivedDateTime%20asc&$top=100",
-            messages_of(&folder.native),
-            encode(SIZE),
-            filter(query.window)
-        );
         Self {
             mailbox,
             folder,
             query,
-            pages: Pages::new(first),
+            pages: first_page(mailbox, folder, query.window),
             seen: HashSet::new(),
-            looked_twice: false,
+            looks: LOOKS,
             found: VecDeque::new(),
-            failed: Vec::new(),
+            held: Vec::new(),
             gone: 0,
             ready: VecDeque::new(),
         }
@@ -372,19 +456,16 @@ impl<'a> Listing<'a> {
             }
             if let Some(found) = self.found.pop_front() {
                 self.take(found).await?;
-            } else if let Some(page) = self.pages.next::<Listed>(self.mailbox).await? {
-                for listed in page {
+            } else if let Some(page) = self.page().await? {
+                for found in page {
                     // A page can show a message of the page before once more.
-                    if self.seen.insert(listed.id.clone()) {
-                        self.found.push_back(Found {
-                            id: listed.id.clone(),
-                            listed: Some(listed),
-                        });
+                    if self.seen.insert(found.id.clone()) {
+                        self.found.push_back(found);
                     }
                 }
-            } else if !self.looked_twice {
+            } else if self.looks > 0 {
                 self.look_again().await?;
-            } else if self.failed.is_empty() {
+            } else if self.held.is_empty() {
                 break;
             } else {
                 self.release().await?;
@@ -396,45 +477,79 @@ impl<'a> Listing<'a> {
         Ok(None)
     }
 
+    async fn page(&mut self) -> Result<Option<Vec<Found>>, MailError> {
+        let mailbox = self.mailbox;
+        let page = self.pages.next(mailbox).await;
+        let is_refused = |error: &MailError| error.code.as_str().starts_with("graph:400:");
+        if self.pages.read > 0 || mailbox.listings().without_size {
+            return page;
+        }
+        match page {
+            // The documentation shows the question for the size only for a single message. Without
+            // the sizes every message is still read.
+            Err(error) if is_refused(&error) => {
+                mailbox.listings().without_size = true;
+                self.pages = first_page(mailbox, self.folder, self.query.window);
+                let page = self.pages.next(mailbox).await;
+                mailbox.listings().without_size = page.is_ok();
+                page
+            }
+            page => page,
+        }
+    }
+
     /// The server counts its pages from the start of the folder
     /// (learn.microsoft.com/graph/api/user-list-messages, `$skip`). A message that leaves the folder
-    /// during the listing moves the next ones forward, and one of them is then on no page.
+    /// during the listing moves the next ones forward, and one of them is then on no page. So the
+    /// ids are read until they bring nothing new.
     async fn look_again(&mut self) -> Result<(), MailError> {
         let mut now = HashSet::new();
         let ids = self
             .mailbox
             .add_ids(self.folder, self.query.window, &mut now);
         ids.await?;
-        let missed = now.difference(&self.seen).map(|id| Found {
-            id: id.clone(),
-            listed: None,
-        });
-        self.found.extend(missed);
-        self.looked_twice = true;
+        self.looks -= 1;
+        now.retain(|id| !self.seen.contains(id));
+        if now.is_empty() {
+            self.looks = 0;
+        }
+        self.seen.extend(now.iter().cloned());
+        self.found
+            .extend(now.into_iter().map(|id| Found { id, listed: None }));
         Ok(())
     }
 
     async fn take(&mut self, found: Found) -> Result<(), MailError> {
-        let (mailbox, query) = (self.mailbox, self.query);
-        let error = match patient(&WAITS, || mailbox.meta(&found, query)).await {
+        let mailbox = self.mailbox;
+        let waits = &mailbox.waits.again;
+        let has_proof = mailbox.listings().known.bad.len() >= PROVEN;
+        let waits = if has_proof { &waits[..1] } else { waits };
+        let mut asked = Vec::new();
+        let error = match mailbox.meta(&found, self.query, waits, &mut asked).await {
             Ok(meta) => {
                 self.give(meta);
-                if self.is_asked_for(&found) {
-                    *mailbox.given() = Some(found.id);
-                    self.release().await?;
+                // One that the page alone gives says nothing about the requests that failed.
+                if !asked.is_empty() {
+                    self.read_again(&asked).await?;
+                    let (id, asks) = (found.id, asked);
+                    mailbox.listings().known.given = Some(Given { id, asks });
                 }
                 return Ok(());
             }
             Err(error) => error,
         };
-        if matches!(error.class, ErrorClass::Transient { .. }) {
-            self.failed.push(found);
-            if self.failed.len() == IN_A_ROW {
+        if is_doubt(&error) {
+            self.held.push(Held {
+                what: found,
+                asks: asked.pop().into_iter().collect(),
+                error,
+            });
+            if self.held.len() >= HELD {
                 self.release().await?;
             }
             return Ok(());
         }
-        self.blame(found.id, error)
+        self.note_gone(error)
     }
 
     fn give(&mut self, meta: Option<MessageMeta>) {
@@ -442,73 +557,116 @@ impl<'a> Listing<'a> {
         self.ready.extend(item);
     }
 
-    /// A message that Microsoft 365 cannot give must not hold back all the others.
-    fn blame(&mut self, id: String, error: MailError) -> Result<(), MailError> {
-        match error.class {
-            ErrorClass::Gone => self.gone += 1,
-            ErrorClass::Rejected | ErrorClass::Transient { .. } => {
-                let at = SourceRef(id);
-                self.ready.push_back(ListItem::Unreadable { at, error });
-            }
-            _ => return Err(error),
+    /// Any other error is one of the mailbox, and no message is to blame.
+    fn note_gone(&mut self, error: MailError) -> Result<(), MailError> {
+        if error.class != ErrorClass::Gone {
+            return Err(error);
         }
+        self.gone += 1;
         Ok(())
     }
 
-    /// Reads each message that failed once more, when Microsoft 365 is there: a break that was longer
-    /// than the waits is over then. What fails again is unreadable.
     async fn release(&mut self) -> Result<(), MailError> {
-        if self.failed.is_empty() {
+        let Some(last) = self.held.last() else {
             return Ok(());
-        }
-        self.ask_for_another().await?;
-        let (mailbox, query) = (self.mailbox, self.query);
-        for found in std::mem::take(&mut self.failed) {
-            match patient(&[], || mailbox.meta(&found, query)).await {
-                Ok(meta) => self.give(meta),
-                Err(error) => self.blame(found.id, error)?,
+        };
+        // The runner would list the folder three times more for a `Transient`.
+        let class = ErrorClass::Unavailable;
+        let away = MailError {
+            class,
+            ..last.error.clone()
+        };
+        let asks = failed(&self.held);
+        self.ask_for_another(&asks, away).await?;
+        self.read_again(&asks).await
+    }
+
+    /// Microsoft 365 has just answered these requests for another message. A break that was longer
+    /// than the waits is over then, so each message that failed at them is read once more. What
+    /// fails again is unreadable, and it must not hold back the others.
+    async fn read_again(&mut self, answered: &[Ask]) -> Result<(), MailError> {
+        let mailbox = self.mailbox;
+        for mut held in std::mem::take(&mut self.held) {
+            if held.asks.iter().any(|ask| !answered.contains(ask)) {
+                self.held.push(held);
+                continue;
+            }
+            let (waits, mut asked) = (&mailbox.waits.last, Vec::new());
+            let meta = mailbox.meta(&held.what, self.query, waits, &mut asked);
+            match (meta.await, asked.pop()) {
+                (Ok(meta), _) => self.give(meta),
+                // Now at another request, and nobody knows whether that one is answered.
+                (Err(error), Some(ask)) if is_doubt(&error) && !answered.contains(&ask) => {
+                    held.asks.push(ask);
+                    self.held.push(Held { error, ..held });
+                }
+                (Err(error), _) if is_doubt(&error) => {
+                    let id = held.what.id;
+                    mailbox.listings().known.bad.insert(id.clone());
+                    let at = SourceRef(id);
+                    self.ready.push_back(ListItem::Unreadable { at, error });
+                }
+                (Err(error), _) => self.note_gone(error)?,
             }
         }
         Ok(())
     }
 
-    /// Whether the message needs a request of its own. One that the page alone gives says nothing
-    /// about the requests that failed.
-    fn is_asked_for(&self, found: &Found) -> bool {
-        let listed = found.listed.as_ref();
-        self.query.attachments || listed.is_none_or(|listed| listed.message_id().is_none())
-    }
-
-    /// `Ok` when Microsoft 365 still gives the last message that it gave, or else the last one of
-    /// this page. The folder answers also while no message can be read, so it is asked only when no
-    /// other message is left.
-    async fn ask_for_another(&self) -> Result<(), MailError> {
-        let (mailbox, query) = (self.mailbox, self.query);
-        let has_failed = |id: &String| self.failed.iter().any(|failed| failed.id == *id);
-        let given = mailbox.given().clone().filter(|id| !has_failed(id));
-        let waiting = || self.found.iter().rfind(|found| self.is_asked_for(found));
-        let other = given.or_else(|| waiting().map(|found| found.id.clone()));
-        let answer = if let Some(id) = other {
-            let other = Found { id, listed: None };
-            patient(&[], || mailbox.meta(&other, query)).await.map(drop)
-        } else {
-            let path = format!("/mailFolders/{}?$select=id", encode(&self.folder.native));
-            let folder = patient(&[], || mailbox.get::<Named>(&path)).await;
-            folder.map(drop)
+    /// `Ok` when Microsoft 365 answers these requests for a message that did not fail: the last one
+    /// that it gave, some of this folder, or some of other folders. The folder answers also while no
+    /// message can be read, so it is asked only when no other message is left. Else `away`.
+    async fn ask_for_another(&self, asks: &[Ask], away: MailError) -> Result<(), MailError> {
+        let mailbox = self.mailbox;
+        let is_held = |id: &String| self.held.iter().any(|held| held.what.id == *id);
+        let (given, mut here) = {
+            let listings = mailbox.listings();
+            let known = &listings.known;
+            let free = |id: &&String| !is_held(id) && !known.bad.contains(*id);
+            // A set has no order, so they come from all over the folder.
+            let here = self.seen.iter().filter(free).take(OTHERS).cloned();
+            (known.given.clone(), here.collect::<Vec<_>>())
         };
-        match answer {
-            // The runner would list the folder three times more for a `Transient`.
-            Err(error) if matches!(error.class, ErrorClass::Transient { .. }) => {
-                let class = ErrorClass::Unavailable;
-                Err(MailError { class, ..error })
+        // Read before, and one of those that fail now.
+        let has_changed = given.as_ref().is_some_and(|given| {
+            is_held(&given.id) && given.asks.iter().any(|ask| asks.contains(ask))
+        });
+        let last = given.as_ref().map(|given| given.id.clone());
+        let last = last.filter(|id| !is_held(id));
+        let rest = here.split_off(here.len().min(HERE));
+        let elsewhere = stream::once(mailbox.elsewhere(&self.folder.native));
+        let others = stream::iter(last.into_iter().chain(here))
+            .chain(elsewhere.flat_map(stream::iter))
+            .chain(stream::iter(rest));
+        let ask = |what, id: String| async move { mailbox.ask(what, &id).await };
+        match ask_others(others, asks, given.as_ref(), ask).await? {
+            Others::Good(id) => {
+                let asks = asks.to_vec();
+                mailbox.listings().known.given = Some(Given { id, asks });
+                Ok(())
             }
-            // An answer about a message is as good as the message.
-            Err(error) if !matches!(error.class, ErrorClass::Gone | ErrorClass::Rejected) => {
-                Err(error)
+            Others::Left if !has_changed => {
+                let path = format!("/mailFolders/{}?$select=id", encode(&self.folder.native));
+                match patient(&[], || mailbox.get::<Named>(&path)).await {
+                    Err(error) => match error.class {
+                        ErrorClass::Transient { .. } => Err(away),
+                        ErrorClass::Gone | ErrorClass::Rejected => Ok(()),
+                        _ => Err(error),
+                    },
+                    Ok(_) => Ok(()),
+                }
             }
-            _ => Ok(()),
+            _ => Err(away),
         }
     }
+}
+
+fn first_page(mailbox: &GraphMailbox, folder: &Folder, window: Window) -> Pages {
+    Pages::new(format!(
+        "{}?{FIELDS}{}{}&$orderby=receivedDateTime%20asc&$top=100",
+        messages_of(&folder.native),
+        mailbox.size_wanted(),
+        filter(window)
+    ))
 }
 
 #[async_trait]
@@ -526,8 +684,10 @@ impl MailSource for GraphMailbox {
 
     /// Read anew each time: the check at the end must see a folder that has come since.
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
-        let tree = self.read_tree(None).await?;
-        Ok(visible(tree.folders()))
+        let folders = visible(self.read_tree(None).await?.folders());
+        let with_mail = folders.iter().filter(|folder| folder.count != Some(0));
+        self.listings().folders = with_mail.map(|folder| folder.native.clone()).collect();
+        Ok(folders)
     }
 
     fn list_messages<'a>(
@@ -545,9 +705,15 @@ impl MailSource for GraphMailbox {
     fn list_refs<'a>(&'a self, folder: &'a Folder) -> BoxStream<'a, Result<SourceRef, MailError>> {
         let refs = async move {
             let (mut ids, all) = (HashSet::new(), Window::default());
-            // Twice for the reason of `look_again`. One page is of one moment.
-            if self.add_ids(folder, all, &mut ids).await? > 1 {
-                self.add_ids(folder, all, &mut ids).await?;
+            // For the reason of `look_again`. One page is of one moment.
+            let mut pages = self.add_ids(folder, all, &mut ids).await?;
+            let mut looks = 0..LOOKS;
+            while pages > 1 && looks.next().is_some() {
+                let before = ids.len();
+                pages = self.add_ids(folder, all, &mut ids).await?;
+                if ids.len() == before {
+                    break;
+                }
             }
             Ok(ids)
         };

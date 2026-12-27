@@ -15,7 +15,7 @@ use super::{Body, GraphMailbox, encode, no_answer, read};
 use crate::http::NoAnswer;
 
 /// The fixed names of Microsoft, the same in every language.
-const STANDARD: [(&str, FolderRole); 7] = [
+const STANDARD: [(&str, FolderRole); 8] = [
     ("inbox", FolderRole::Inbox),
     ("sentitems", FolderRole::Sent),
     ("drafts", FolderRole::Drafts),
@@ -23,6 +23,8 @@ const STANDARD: [(&str, FolderRole); 7] = [
     ("junkemail", FolderRole::Junk),
     ("archive", FolderRole::Archive),
     ("outbox", FolderRole::Outbox),
+    // Mail for the person that Microsoft 365 held for less important. It hides the folder.
+    ("clutter", FolderRole::None),
 ];
 
 /// Pages of one list, and levels of folders. Microsoft allows 100 and 300, so more is an endless answer.
@@ -281,8 +283,10 @@ impl GraphMailbox {
             );
             match self.call(Method::GET, &path, Body::Empty).await {
                 Ok(reply) => standard.push((role, read::<Item>(&reply)?)),
-                // Not every mailbox has every one of them, but each has an inbox.
+                // Not every mailbox has every one of them, but each has an inbox. `clutter` is no
+                // longer offered, so any refusal means that there is none.
                 Err(error) if role != FolderRole::Inbox && is_lost(&error) => {}
+                Err(error) if role == FolderRole::None && error.class == ErrorClass::Rejected => {}
                 Err(error) => return Err(of_the_mailbox(error)),
             }
         }
@@ -293,10 +297,13 @@ impl GraphMailbox {
         for (role, item) in standard {
             // Added at the top when no list showed it: without it a second inbox would be made.
             let at = tree.add(0, item);
-            let has = &mut tree.nodes[at].folder.role;
+            let folder = &mut tree.nodes[at].folder;
             // One folder can have two of the names. The inbox comes first and stays the inbox.
-            if *has == FolderRole::None {
-                *has = role;
+            if folder.role == FolderRole::None {
+                folder.role = role;
+            }
+            if role == FolderRole::None {
+                folder.hidden = false;
             }
         }
         self.read_below(&mut tree, &mut next).await?;
