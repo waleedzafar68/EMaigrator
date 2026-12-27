@@ -22,7 +22,7 @@ use azure_security_keyvault_keys::{
 };
 use zeroize::Zeroizing;
 
-use crate::secrets::{KeyWrapper, SecretError, is_local_id, is_version, random};
+use crate::secrets::{KeyWrapper, SecretError, does_not_open, is_local_id, is_version, random};
 
 /// For one wrap or unwrap with its sign-in and its retries. A start needs two.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -183,7 +183,7 @@ impl KeyVault {
             let data_key = Zeroizing::new(random()?);
             let (version, wrapped) = vault.wrap_with(id.version, &data_key).await?;
             vault.version = version;
-            let same = *vault.unwrap(&vault.version, &wrapped).await? == *data_key;
+            let same = vault.unwrap_with(&vault.version, &wrapped).await? == Some(data_key);
             same.then_some(()).ok_or(SecretError::Broken)
         };
         proved.await.map_err(|error| match error {
@@ -229,6 +229,21 @@ impl KeyVault {
         let version = version.filter(|version| is_version(version));
         version.zip(wrapped.result).ok_or(SecretError::Unavailable)
     }
+
+    /// `None`: the vault answered, but not with a data key.
+    async fn unwrap_with(
+        &self,
+        key_id: &str,
+        wrapped: &[u8],
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, SecretError> {
+        self.knows(key_id)?;
+        let content = parameters(wrapped).try_into();
+        let content = content.map_err(|_| SecretError::Unavailable)?;
+        let call = self.client.unwrap_key(&self.name, key_id, content, None);
+        let data_key = self.answer(call).await?.result.map(Zeroizing::new);
+        let data_key = data_key.and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
+        Ok(data_key.map(Zeroizing::new))
+    }
 }
 
 #[async_trait]
@@ -269,15 +284,9 @@ impl KeyWrapper for KeyVault {
         key_id: &str,
         wrapped: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, SecretError> {
-        self.knows(key_id)?;
-        let content = parameters(wrapped).try_into();
-        let content = content.map_err(|_| SecretError::Unavailable)?;
-        let call = self.client.unwrap_key(&self.name, key_id, content, None);
-        let answer = self.answer(call).await?;
-        let data_key = Zeroizing::new(answer.result.ok_or(SecretError::Unavailable)?);
-        <[u8; 32]>::try_from(data_key.as_slice())
-            .map(Zeroizing::new)
-            .map_err(|_| SecretError::Unavailable)
+        self.unwrap_with(key_id, wrapped)
+            .await?
+            .ok_or_else(does_not_open)
     }
 }
 
@@ -718,7 +727,13 @@ mod tests {
             let is_silent = matches!(mood, Mood::Silent);
             let (since, calls) = (Instant::now(), vault.calls());
             let result = opened(&keys, &envelope).await;
-            assert_eq!(result, Err(SecretError::Unavailable), "{mood:?}");
+            let is_empty = matches!(mood, Mood::Says(200, "{}"));
+            let error = if is_empty {
+                Err(does_not_open())
+            } else {
+                Err(SecretError::Unavailable)
+            };
+            assert_eq!(result, error, "{mood:?}");
             assert!(since.elapsed().as_secs() <= 10, "{mood:?}");
             // The whole limit is used, and three times it is tried again. An answer that cannot be read
             // is one.
@@ -767,7 +782,14 @@ mod tests {
         // 3 bytes in place of a data key: no answer of a vault.
         vault.mood(Mood::Says(200, r#"{"value":"AAEC"}"#));
         let error = opened(&keys, &envelope).await;
-        assert_eq!(error, Err(SecretError::Unavailable));
+        assert_eq!(error, Err(does_not_open()));
+        // The start has no stored password yet.
+        vault.mood(Mood::Says(
+            200,
+            r#"{"kid":"https://test.vault.azure.net/keys/master/0123456789abcdef0123456789abcdef","value":"AAEC"}"#,
+        ));
+        let text = refused(vault.connect(KEY).await);
+        assert!(text.contains("does not give a key back"), "{text}");
         // Sealed under another version than the envelope would name.
         vault.mood(Mood::Says(
             200,

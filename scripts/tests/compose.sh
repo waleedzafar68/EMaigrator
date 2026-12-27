@@ -238,7 +238,8 @@ ops_new_20_key_vault_settings_reach_the_program() {
   id=$(compose config --format json | jq -r .services.emaigrator.environment.AZURE_CLIENT_ID)
   [ "$id" = id-1 ] || { echo "the container gets: $id"; return 1; }
   refuses_to_serve
-  says secrets.key_url
+  # Without the setting the program names it too: "is missing".
+  says 'secrets.key_url: must be the address of a key'
   case $said in *secrets.master_key*) echo "asks for the local key: $said"; return 1 ;; esac
 }
 

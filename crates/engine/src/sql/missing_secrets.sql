@@ -1,7 +1,7 @@
 -- prepare missing_secrets(uuid, text[], bytea[])
 -- $1 job, $2 methods with one secret per mailbox, $3 how the envelopes begin that no key fits. 0 rows: a run may start. mailbox null: the secret of the connection.
 with k as not materialized (
-    select side, mailbox_id, exists (select from unnest($3::bytea[]) head where substring(sealed for octet_length(head)) = head) as lost
+    select side, mailbox_id, case when octet_length(sealed) > 2 then substring(sealed for 2 + get_byte(sealed, 1)) = any($3) else false end as lost
     from credentials where job_id = $1)
 select c.side, c.provider, c.auth, null::text as mailbox from connections c
 where c.job_id = $1 and not exists (select 1 from k where k.side = c.side and k.mailbox_id is null and not k.lost)

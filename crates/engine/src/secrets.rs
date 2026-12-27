@@ -316,6 +316,13 @@ fn parse(sealed: &[u8]) -> Option<Envelope<'_>> {
     })
 }
 
+/// The answer of a service on the network is no key, or not the one of this password.
+pub(crate) fn does_not_open() -> SecretError {
+    SecretError::Config(
+        "the key service answered, but what it gave does not open the stored password".into(),
+    )
+}
+
 pub async fn open(
     keys: &dyn KeyWrapper,
     tenant: TenantId,
@@ -333,10 +340,7 @@ pub async fn open(
     // What a service on the network gave for a data key is no proof of damage, so nothing ends.
     let plain = plain.map_err(|broken| {
         if keys.is_remote() {
-            SecretError::Config(
-                "the key service answered, but what it gave does not open the stored password"
-                    .into(),
-            )
+            does_not_open()
         } else {
             broken
         }

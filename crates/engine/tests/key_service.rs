@@ -496,7 +496,7 @@ async fn stored_passwords_that_no_key_fits_are_named_at_once() {
         assert!(lines.len() == 1 && lines[0].contains(&text), "{lines:?}");
     };
     one_line(None, 3).await;
-    ready(&db, &[A]).await;
+    let second = ready(&db, &[A]).await;
     one_line(None, 5).await;
     one_line(Some(job), 3).await;
 
@@ -509,10 +509,23 @@ async fn stored_passwords_that_no_key_fits_are_named_at_once() {
     let missing = db.store.missing_secrets(db.me, job).await.unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(missing[0].mailbox, Some(account(B.0)));
-    // A damaged row stops no start.
-    let damaged = "update credentials set sealed = case side when 'from' then '\\x' else '\\x01ff'::bytea end";
+    // A row that ends inside its key id begins as the good one of the other side does.
+    let cut = "update credentials set sealed = substring(sealed for 10) where job_id = $1 and side = 'from'";
+    sqlx::query(cut)
+        .bind(second)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let missing = db.store.missing_secrets(db.me, second).await.unwrap();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!((missing[0].side, &missing[0].mailbox), (Side::From, &None));
+    // A damaged row stops no start, and no question about the other rows.
+    let damaged = "update credentials set sealed = case side when 'from' then '\\x' else '\\x01ff67'::bytea end";
     sqlx::query(damaged).execute(&db.pool).await.unwrap();
     log_of(&db, keys(TEST_KEY, &[]).await, None).await;
+    let missing = db.store.missing_secrets(db.me, second).await.unwrap();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].side, Side::To);
 }
 
 #[tokio::test]
