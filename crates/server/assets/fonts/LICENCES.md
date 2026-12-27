@@ -4,6 +4,7 @@ The PDF report embeds the letters that it uses. All files are unchanged copies. 
 
 | Font | Source under `https://raw.githubusercontent.com/` | Copyright | Licence |
 |---|---|---|---|
+| `NotoSans-Bold.ttf` | `notofonts/notofonts.github.io/main/fonts/NotoSans/hinted/ttf/` | 2022 The Noto Project Authors | OFL-1.1 |
 | `NotoSans-Regular.ttf` | `notofonts/notofonts.github.io/main/fonts/NotoSans/hinted/ttf/` | 2022 The Noto Project Authors | OFL-1.1 |
 | `NotoSansArabic-Regular.ttf` | `notofonts/notofonts.github.io/main/fonts/NotoSansArabic/hinted/ttf/` | 2022 The Noto Project Authors | OFL-1.1 |
 | `NotoSansHebrew-Regular.ttf` | `notofonts/notofonts.github.io/main/fonts/NotoSansHebrew/hinted/ttf/` | 2024 The Noto Project Authors | OFL-1.1 |

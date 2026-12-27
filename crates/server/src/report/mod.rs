@@ -1,8 +1,6 @@
 //! What a job has done, as a file.
 
-use std::collections::HashSet;
-
-use emaigrator_core::{FolderPath, JobStatus, MailboxStatus, Mode};
+use emaigrator_core::{FolderPath, JobStatus, Mode, ProviderId};
 use emaigrator_engine::{Job, Mailbox};
 use time::OffsetDateTime;
 
@@ -10,12 +8,14 @@ use crate::routes::results::RunResult;
 
 pub mod csv;
 pub(crate) mod pdf;
+mod verdict;
 
-/// The words of the web app.
-fn status(job: &Job) -> &'static str {
-    match job.status {
-        JobStatus::Completed => "Complete",
-        JobStatus::Partial => "Needs your decision",
+/// The words of the web app. A run can end without an error and still leave something open.
+fn status(run: &RunResult) -> &'static str {
+    match run.job.status {
+        JobStatus::Completed if run.is_empty() => "Nothing was copied",
+        JobStatus::Completed if run.results.matched == Some(true) => "Complete",
+        JobStatus::Completed | JobStatus::Partial => "Needs your decision",
         JobStatus::Cancelled => "Cancelled",
         // No other status has a report.
         _ => "Failed",
@@ -27,7 +27,7 @@ fn run_name(job: &Job) -> String {
         Mode::Migrate => "Copy",
         Mode::Reconcile => "Check and repair",
     };
-    format!("{kind} (run {})", job.run_no)
+    format!("{} of this migration ({kind})", job.run_no)
 }
 
 /// The dates that the job is limited to. `at` writes one.
@@ -40,59 +40,130 @@ fn dates(job: &Job, at: impl Fn(OffsetDateTime) -> String) -> String {
     }
 }
 
+fn has_dates(job: &Job) -> bool {
+    job.since.is_some() || job.before.is_some()
+}
+
 /// `name` writes a folder. After `most` folders of a list comes only how many more there are. An entry of a list takes
 /// its folder and all below it.
-fn left_out(job: &Job, most: usize, name: impl Fn(&FolderPath) -> String) -> String {
+fn covered(
+    job: &Job,
+    most: usize,
+    name: impl Fn(&FolderPath) -> String,
+) -> Vec<(&'static str, String)> {
     let list = |folders: &[FolderPath]| {
         let named: Vec<_> = folders.iter().take(most).map(&name).collect();
-        let named_all = named.join("; ");
+        let all = named.join("; ");
         match folders.len() - named.len() {
-            0 => format!("{named_all} (and all folders below)"),
-            more => {
-                format!("{named_all} and {more} more (and all folders below), see the CSV report")
-            }
+            0 => format!("{all} (with all subfolders)"),
+            more => format!(
+                "{all} and {} more (with all subfolders), see the CSV report",
+                grouped(size(more))
+            ),
         }
     };
-    match (job.include.as_slice(), job.exclude.as_slice()) {
-        ([], []) => "none".to_owned(),
-        ([], exclude) => list(exclude),
-        (include, []) => format!("all but {}", list(include)),
-        (include, exclude) => format!("all but {}; and also {}", list(include), list(exclude)),
+    let mut covered = Vec::new();
+    if !job.include.is_empty() {
+        covered.push(("Folders covered", format!("only {}", list(&job.include))));
     }
+    if !job.exclude.is_empty() {
+        covered.push(("Folders left out", list(&job.exclude)));
+    }
+    if covered.is_empty() {
+        covered.push(("Folders left out", "none".to_owned()));
+    }
+    covered
 }
 
-/// The mailboxes that no row of the table names, and why. `None` when each has a row.
-fn without_a_row(run: &RunResult, most: usize, name: impl Fn(&str) -> String) -> Option<String> {
-    let seen: HashSet<_> = run.results.folders.iter().map(|row| row.mailbox).collect();
-    let rest = run.mailboxes.iter().filter(|row| !seen.contains(&row.id));
-    let mut rest: Vec<_> = rest.collect();
-    let more = match rest.len().saturating_sub(most) {
-        0 => String::new(),
-        more => format!(" and {more} more, see the CSV report"),
+/// The first names, and how many more there are. `rest` says where.
+fn few(names: &[String], most: usize, rest: &str) -> Vec<String> {
+    let mut few: Vec<_> = names.iter().take(most).cloned().collect();
+    if let more @ 1.. = names.len() - few.len() {
+        few.push(format!("and {} more{rest}", grouped(size(more))));
+    }
+    few
+}
+
+/// Each column with its meaning, as the engine counts it.
+fn columns(job: &Job) -> [(&'static str, String); 6] {
+    let dates = if has_dates(job) {
+        " Only mail inside the dates above."
+    } else {
+        ""
     };
-    rest.truncate(most);
-    let named = rest.iter().map(|row| {
-        let why = match (row.started_at, row.status) {
-            (None, _) => "not started in this run",
-            (_, MailboxStatus::Completed) => "no folder that this migration covers",
-            _ => "did not finish",
-        };
-        format!("{} ({why})", name(row.source.as_str()))
-    });
-    let named = named.collect::<Vec<_>>().join("; ");
-    (!named.is_empty()).then(|| named + &more)
+    [
+        ("Copied", "messages that the program copied to the destination.".to_owned()),
+        (
+            "Already there",
+            "messages that were copied before this run, or that it found at the destination, so it did not copy them again."
+                .to_owned(),
+        ),
+        ("Failed", "messages that could not be copied.".to_owned()),
+        (
+            "In source",
+            format!("the messages in the source folder when it was checked.{dates}"),
+        ),
+        (
+            "Found at destination",
+            "messages of this migration that were at the destination when it was checked. It can be more than In source: \
+             mail that was deleted from the source after it was copied counts too."
+                .to_owned(),
+        ),
+        (
+            "Missing at destination",
+            "messages that were copied and are still in the source folder, but were not at the destination any more when \
+             it was checked."
+                .to_owned(),
+        ),
+    ]
 }
 
-/// For the reader who compares the table with the live numbers.
-fn missing_note(run: &RunResult) -> Option<String> {
+/// How a person counts again without this program.
+fn steps(job: &Job) -> Vec<&'static str> {
+    let mut steps = vec![
+        if has_dates(job) {
+            "1. Old mailbox: count the messages in the folder in your mail program, with the same dates. Compare with In source."
+        } else {
+            "1. Old mailbox: count the messages in the folder in your mail program. Compare with In source."
+        },
+        "2. New mailbox: count the folder in the same way. Compare with Found at destination.",
+    ];
+    if job.to == Some(ProviderId::Graph) {
+        steps.extend([
+            "3. For administrators of Microsoft 365: sign in with Connect-ExchangeOnline, then run this command with the address of the new mailbox:",
+            "Get-EXOMailboxFolderStatistics -Identity <address> | Format-Table FolderPath,ItemsInFolder",
+        ]);
+    }
+    steps.push(
+        "Your count can be higher: it also has mail that was there before, mail that came later, and hidden items. \
+         It can be lower if somebody moved or deleted mail.",
+    );
+    steps
+}
+
+/// What the reader needs who compares two columns of this table.
+fn table_notes(run: &RunResult) -> Vec<String> {
+    let mut notes = Vec::new();
+    if run.results.counts.failed > 0 {
+        let text = "Failed messages are not counted under Missing at destination.";
+        notes.push(text.to_owned());
+    }
     let which = match run.missing() {
-        0 => return None,
-        1 => "message that was".to_owned(),
-        more => format!("{} messages that were", grouped(more)),
+        0 => return notes,
+        1 => "message that was missing at the destination is".to_owned(),
+        more => format!(
+            "{} messages that were missing at the destination are",
+            grouped(more)
+        ),
     };
-    Some(format!(
-        "Copied and Already there also count the {which} missing at the destination when it was checked."
-    ))
+    notes.push(format!(
+        "The {which} still counted under Copied or Already there."
+    ));
+    notes
+}
+
+fn size(number: usize) -> i64 {
+    i64::try_from(number).unwrap_or(i64::MAX)
 }
 
 /// `1,234,567`
@@ -116,7 +187,7 @@ fn new_address(mailbox: &Mailbox) -> Option<&str> {
 
 #[cfg(test)]
 pub(crate) mod sample {
-    use emaigrator_core::{Account, ErrorCode, ProviderId, TenantId};
+    use emaigrator_core::{Account, ErrorCode, MailboxStatus, TenantId};
     use emaigrator_engine::{Counts, FolderResult, Results};
     use time::macros::datetime;
     use uuid::Uuid;
@@ -234,20 +305,58 @@ pub(crate) mod sample {
 
 #[cfg(test)]
 mod tests {
-    use super::{sample::partial, *};
+    use time::macros::datetime;
+
+    use super::{
+        sample::{partial, run},
+        *,
+    };
 
     #[test]
     fn each_end_has_the_words_of_the_page() {
-        for (end, word) in [
-            (JobStatus::Completed, "Complete"),
-            (JobStatus::Partial, "Needs your decision"),
-            (JobStatus::Failed, "Failed"),
-            (JobStatus::Cancelled, "Cancelled"),
+        for (end, matched, word) in [
+            (JobStatus::Completed, Some(true), "Complete"),
+            (JobStatus::Completed, Some(false), "Needs your decision"),
+            (JobStatus::Completed, None, "Needs your decision"),
+            (JobStatus::Partial, Some(false), "Needs your decision"),
+            (JobStatus::Partial, None, "Needs your decision"),
+            (JobStatus::Failed, None, "Failed"),
+            (JobStatus::Cancelled, None, "Cancelled"),
         ] {
-            let mut job = partial().job;
-            job.status = end;
-            assert_eq!(status(&job), word);
+            let mut run = partial();
+            run.job.status = end;
+            run.results.matched = matched;
+            assert_eq!(status(&run), word);
         }
+        assert_eq!(
+            status(&run(JobStatus::Completed, None, vec![])),
+            "Nothing was copied"
+        );
+        assert_eq!(status(&run(JobStatus::Failed, None, vec![])), "Failed");
+    }
+
+    #[test]
+    fn a_step_holds_only_for_the_job_that_it_is_about() {
+        let mut job = partial().job;
+        let dates = "with the same dates";
+        assert_eq!(steps(&job).len(), 5);
+        assert!(!steps(&job)[0].contains(dates));
+        assert_eq!(
+            columns(&job)[3].1,
+            "the messages in the source folder when it was checked."
+        );
+        job.before = Some(datetime!(2026-01-01 00:00 UTC));
+        assert!(steps(&job)[0].contains(dates));
+        assert!(
+            columns(&job)[3]
+                .1
+                .ends_with(" Only mail inside the dates above.")
+        );
+        // Only one destination has administrators with that command.
+        job.to = Some(ProviderId::Imap);
+        let steps = steps(&job);
+        assert_eq!(steps.len(), 3);
+        assert!(!steps.concat().contains("Microsoft"));
     }
 
     #[test]

@@ -98,20 +98,41 @@ async fn api_new_18_report_and_results_agree() {
         &format!("Migration,{id}"),
         "From,IMAP",
         "To,Microsoft 365",
-        "Status,Needs your decision",
+        "Result,Not every mailbox matches yet.",
+        ",Keep the old mailboxes for now.",
+        ",1 message was copied and is not at the destination any more (row 2).",
+        ",Mailboxes that need a look:",
+        ",\"b@old.example.com: 1 message could not be copied, 1 message is missing at the destination\"",
+        "Status in the program,Needs your decision",
         "Duration (min),1.5",
-        "Run,Copy (run 1)",
+        "Run,1 of this migration (Copy)",
+        "Started (UTC),2027-01-31 08:00",
         "Finished (UTC),2027-01-31 08:01:31",
         &format!("Inbox,3,0,0,{SOURCE} to alice@dest.com,Inbox,3,3,0,1"),
         "\"'=1+1/a\",2,2,1,b@old.example.com to b@new.example.com,Post,5,3,1,2",
     ] {
         assert!(lines.contains(&line), "{line}: {text}");
     }
-    assert!(text.contains(
-        "Result,Not every mailbox matches yet. 1 message could not be copied. \
-         1 message was copied and is not at the destination any more. Keep the old mailboxes for now. \
-         Checked on 31 January 2027 at 08:01 UTC."
-    ));
+    assert!(text.contains("\r\n,Checked on 31 January 2027 at 08:01 UTC."));
+    // Only while the log is there.
+    desk.sql("update jobs set finished_at = now() where id = $job")
+        .await;
+    let early = desk.report("").await;
+    let failed = ",1 message could not be copied (row 2).";
+    let log = " The message log in the program lists it until the next run, at most until ";
+    // With a comma in it, the field stands in quotes.
+    let sentence = format!("{failed}{log}").replacen(',', ",\"", 1);
+    assert!(early.text().contains(&sentence), "{}", early.text());
+    desk.sql("update jobs set finished_at = now() - interval '3 years' where id = $job")
+        .await;
+    let late = desk.report("").await;
+    assert!(
+        late.text().contains(&format!("{failed}\r\n")),
+        "{}",
+        late.text()
+    );
+    desk.sql("update jobs set finished_at = '2027-01-31 08:01:31Z' where id = $job")
+        .await;
     let live = |key: &str| {
         let rows = shown["folders"].as_array().unwrap().iter();
         rows.map(|row| row[key].as_i64().unwrap()).sum::<i64>()
@@ -153,6 +174,18 @@ async fn api_new_18_report_and_results_agree() {
     .await;
     let csv = desk.report("").await;
     assert!(csv.text().contains("\r\nFrom,WorkMail\r\n"));
+
+    // New mail at the source is no error, but the page asks for a decision.
+    desk.sql(
+        "update jobs set status = 'Completed' where id = $job;
+         update mailboxes set status = 'Completed', failed = 0, error_code = 'engine:source-changed' where position = 2",
+    )
+    .await;
+    let csv = desk.report("").await;
+    assert!(
+        csv.text()
+            .contains("\r\nStatus in the program,Needs your decision\r\n")
+    );
 }
 
 /// Nobody signs numbers that still move.

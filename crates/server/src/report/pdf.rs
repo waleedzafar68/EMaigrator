@@ -3,7 +3,7 @@
 //! `layout` places the texts without a font, `Pen` draws them. Names of folders come from strangers: nothing in them may
 //! turn the text beside them around, leave its column or stop the report.
 
-use std::{collections::HashMap, ops::Range, sync::LazyLock};
+use std::{cell::Cell, collections::HashMap, ops::Range, sync::LazyLock};
 
 use emaigrator_core::FolderPath;
 use harfrust::{Buffer, BufferFlags, Direction, Script, ShapeOptions, ShapePlan, ShaperFont};
@@ -19,8 +19,11 @@ use krilla::{
 };
 use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo, bidi_class};
 
-use super::{dates, grouped, left_out, missing_note, new_address, run_name, status, without_a_row};
-use crate::routes::results::{KEEP, RunResult, moment};
+use super::{
+    columns, covered, dates, few, grouped, new_address, run_name, status, steps, table_notes,
+    verdict::{LOOK, MAIL_ONLY, Verdict, whose},
+};
+use crate::routes::results::{RunResult, moment};
 
 /// A4, landscape, in points.
 const PAGE: (f32, f32) = (841.89, 595.28);
@@ -29,22 +32,30 @@ const RIGHT: f32 = PAGE.0 - MARGIN;
 const BOTTOM: f32 = PAGE.1 - MARGIN;
 const WIDTH: f32 = RIGHT - MARGIN;
 
-const BIG: f32 = 11.0;
+const RESULT: f32 = 14.0;
+const HEAD: f32 = 11.0;
 const BODY: f32 = 9.0;
-const SMALL: f32 = 8.0;
 /// From one line to the next, in font sizes.
 const LINE: f32 = 1.4;
-const ROW: f32 = 14.0;
+/// No letter of the bold face is wider than this beside `widest`.
+const BOLDER: f32 = 1.12;
 
-/// Row, mailbox and both folders. The six numbers share the rest.
-const NAMES: [f32; 4] = [30.0, 144.0, 144.0, 143.89];
-const NUMBER: f32 = 50.0;
+/// A row of the table with one line, and what each further line adds.
+const ROW: f32 = 15.0;
+const MORE: f32 = 11.0;
+/// The widths of the row number and of one of the six numbers.
+const ROW_NUMBER: f32 = 42.0;
+const NUMBER: f32 = 56.0;
+/// Between what the migration did and what the check found.
+const SPLIT: f32 = 10.0;
+/// Where the numbers begin.
+const NUMBERS: f32 = RIGHT - 6.0 * NUMBER - SPLIT;
 /// Between two columns.
 const GAP: f32 = 4.0;
 
 /// So many names of folders stand in the lines above the table, and each is cut there after so many letters.
 const MOST_NAMES: usize = 10;
-const MOST_LETTERS: usize = 60;
+const MOST_LETTERS: usize = 90;
 /// A longer text is cut before anybody measures it.
 const MOST_MEASURED: usize = 400;
 /// So many letters of a name are read. No column and no line has room for more.
@@ -55,9 +66,19 @@ const MOST_MARKS: usize = 3;
 /// Begins and ends a piece whose direction is its own: no name moves what stands beside it.
 const ISOLATE: char = '\u{2068}';
 const END_ISOLATE: char = '\u{2069}';
+/// In place of the first levels of a folder.
+const FRONT: &str = "… › ";
+/// How high the line of the totals is, with its bars.
+const TOTALS: f32 = 20.0;
+/// The width of the names of the columns where they are explained.
+const TERM: f32 = 120.0;
 
-/// In the order in which they are tried. The last one draws an empty box for what it does not have.
-const FONTS: [(&str, &[u8]); 7] = [
+/// The first one is for bold texts only. Then in the order in which they are tried. The last one draws an empty box for what it does not have.
+const FONTS: [(&str, &[u8]); 8] = [
+    (
+        "NotoSans-Bold.ttf",
+        include_bytes!("../../assets/fonts/NotoSans-Bold.ttf"),
+    ),
     (
         "NotoSans-Regular.ttf",
         include_bytes!("../../assets/fonts/NotoSans-Regular.ttf"),
@@ -98,16 +119,19 @@ pub(crate) enum PdfError {
     Write(String),
 }
 
-/// One text at its place. Without text it is a rule.
+/// One text at its place. Without text it is a bar.
 struct Line {
     x: f32,
-    /// Of the feet of the letters.
+    /// Of the feet of the letters. Of a bar the upper edge.
     y: f32,
     /// A longer text is cut.
     width: f32,
+    /// Of a bar the height.
     size: f32,
     /// Ends at `x + width` in place of beginning at `x`.
     is_right: bool,
+    /// A bar is black then, else grey.
+    is_bold: bool,
     text: String,
 }
 
@@ -115,13 +139,26 @@ struct Paper {
     pages: Vec<Vec<Line>>,
     /// Where the next line begins.
     y: f32,
+    /// How far the text stands from both margins.
+    inset: f32,
+    /// The widths of row, mailbox and both folders.
+    names: [f32; 4],
 }
 
 impl Paper {
-    fn new() -> Self {
+    /// A table with one mailbox does not name it in each row.
+    fn new(is_batch: bool) -> Self {
+        let spare = NUMBERS - MARGIN - ROW_NUMBER;
+        let names = if is_batch {
+            [ROW_NUMBER, spare / 3.0, spare / 3.0, spare / 3.0]
+        } else {
+            [ROW_NUMBER, 0.0, spare / 2.0, spare / 2.0]
+        };
         Self {
             pages: vec![vec![]],
             y: MARGIN,
+            inset: 0.0,
+            names,
         }
     }
 
@@ -131,94 +168,180 @@ impl Paper {
         }
     }
 
-    fn rule(&mut self, x: f32, width: f32) {
-        let (y, size, text) = (self.y, 0.0, String::new());
+    fn bar(&mut self, x: f32, width: f32, height: f32, is_black: bool) {
         self.line(Line {
             x,
-            y,
+            y: self.y,
             width,
-            size,
+            size: height,
             is_right: false,
-            text,
+            is_bold: is_black,
+            text: String::new(),
         });
     }
 
     /// The text of one column in the present line.
-    fn put(&mut self, x: f32, width: f32, size: f32, is_right: bool, text: String) {
+    fn put(&mut self, x: f32, width: f32, text: impl Into<String>) {
+        self.set(x, width, BODY, false, text.into());
+    }
+
+    fn set(&mut self, x: f32, width: f32, size: f32, is_bold: bool, text: String) {
         if !text.is_empty() {
-            let y = self.y + size * 1.1;
             self.line(Line {
                 x,
-                y,
+                y: self.y + size * 1.1,
                 width,
                 size,
-                is_right,
+                is_right: false,
+                is_bold,
                 text,
             });
+        }
+    }
+
+    /// `put` with its end at the right edge of the column.
+    fn put_right(&mut self, x: f32, width: f32, text: impl Into<String>) {
+        self.put(x, width, text);
+        if let Some(line) = self.pages.last_mut().and_then(|page| page.last_mut()) {
+            line.is_right = true;
         }
     }
 
     /// Over the whole page, in as many lines as it needs.
-    fn paragraph(&mut self, size: f32, text: &str) {
-        for line in wrap(text, WIDTH / size) {
+    fn paragraph(&mut self, text: &str) {
+        self.write(BODY, false, text);
+    }
+
+    fn write(&mut self, size: f32, is_bold: bool, text: &str) {
+        let width = WIDTH - 2.0 * self.inset;
+        // `widest` is about the regular face.
+        let room = width / size / if is_bold { BOLDER } else { 1.0 };
+        for line in wrap(text, room) {
             if self.y + size * LINE > BOTTOM {
                 self.pages.push(vec![]);
                 self.y = MARGIN;
             }
-            self.put(MARGIN, WIDTH, size, false, line);
+            self.set(MARGIN + self.inset, width, size, is_bold, line);
             self.y += size * LINE;
         }
     }
 
-    /// Six numbers, or what stands in place of the last three.
-    fn numbers(&mut self, counts: [i64; 3], live: Result<[i64; 3], &str>) {
-        let mut x = RIGHT - 6.0 * NUMBER;
-        for count in counts.into_iter().chain(live.into_iter().flatten()) {
+    fn heading(&mut self, text: &str) {
+        self.y += 8.0;
+        self.write(HEAD, true, text);
+        self.y += 1.0;
+    }
+
+    /// On one page, when a page has room for it.
+    fn together(&mut self, write: impl Fn(&mut Self)) {
+        let mut trial = Self {
+            pages: vec![vec![]],
+            ..*self
+        };
+        write(&mut trial);
+        if trial.pages.len() > 1 || trial.y > BOTTOM {
+            self.pages.push(vec![]);
+            self.y = MARGIN;
+        }
+        write(self);
+    }
+
+    /// A black frame around what `write` writes, on each page that it needs.
+    fn framed(&mut self, write: impl FnOnce(&mut Self)) {
+        let (first, top) = (self.pages.len() - 1, self.y);
+        self.y += 5.0;
+        self.inset = 8.0;
+        write(self);
+        self.inset = 0.0;
+        self.y += 5.0;
+        let last = self.pages.len() - 1;
+        for (at, page) in self.pages.iter_mut().enumerate().skip(first) {
+            let top = if at == first { top } else { MARGIN - 5.0 };
+            let bottom = if at == last { self.y } else { BOTTOM + 5.0 };
+            for (x, y, width, size) in [
+                (MARGIN, top, WIDTH, 1.0),
+                (MARGIN, bottom - 1.0, WIDTH, 1.0),
+                (MARGIN, top, 1.0, bottom - top),
+                (RIGHT - 1.0, top, 1.0, bottom - top),
+            ] {
+                page.push(Line {
+                    x,
+                    y,
+                    width,
+                    size,
+                    is_right: false,
+                    is_bold: true,
+                    text: String::new(),
+                });
+            }
+        }
+    }
+
+    /// Six numbers, or what stands in place of the last three. Bold: what is not at the destination.
+    fn numbers(&mut self, counts: [i64; 3], live: Result<[i64; 3], (&str, bool)>) {
+        let numbers = counts.into_iter().chain(live.into_iter().flatten());
+        for (at, count) in (0..).zip(numbers) {
             let text = grouped(count);
+            let is_bold = count > 0 && matches!(at, 2 | 5);
             // A number is never cut: a long one is written smaller.
             let needs: f32 = text.chars().map(widest).sum();
             self.line(Line {
-                x: x + GAP,
-                y: self.y + SMALL * 1.1,
+                x: number_at(at) + GAP,
+                y: self.y + BODY * 1.1,
                 width: NUMBER - GAP,
-                size: SMALL.min((NUMBER - GAP) / needs),
+                size: BODY.min((NUMBER - GAP) / needs / if is_bold { BOLDER } else { 1.0 }),
                 is_right: true,
+                is_bold,
                 text,
             });
-            x += NUMBER;
         }
-        if let Err(text) = live {
-            self.put(x + GAP, 3.0 * NUMBER - GAP, SMALL, true, text.to_owned());
+        if let Err((text, is_bold)) = live {
+            let x = number_at(3) + GAP;
+            self.set(x, RIGHT - x, BODY, is_bold, text.to_owned());
         }
     }
 
     fn table_head(&mut self) {
-        let mut x = MARGIN;
-        let top = self.y;
-        let names = ["Row", "Mailbox", "Folder", "Destination folder"];
-        for (text, width) in names.into_iter().zip(NAMES) {
-            self.y = top + SMALL * LINE;
-            self.put(x, width - GAP, SMALL, false, text.to_owned());
-            x += width;
+        for (at, text) in [(0, "What the migration did"), (3, "What the check found")] {
+            let (x, width) = (number_at(at) + GAP, 3.0 * NUMBER - GAP);
+            self.put(x, width, text);
+            self.y += BODY * LINE;
+            self.bar(x, width, 0.5, false);
+            self.y -= BODY * LINE;
         }
-        for text in [
+        self.y += BODY * LINE + 1.0;
+        let top = self.y;
+        self.y += BODY * LINE;
+        let [row, mailbox, source, dest] = self.names;
+        self.put_right(MARGIN, row - 2.0 * GAP, "Row");
+        let mut x = MARGIN + row;
+        if mailbox > 0.0 {
+            self.put(x, mailbox - GAP, "Mailbox");
+        }
+        x += mailbox;
+        self.put(x, source - GAP, "Folder");
+        self.put(x + source, dest - GAP, "Destination folder");
+        for (text, at) in [
             ["", "Copied"],
             ["Already", "there"],
             ["", "Failed"],
-            ["In source", "now"],
+            ["", "In source"],
             ["Found at", "destination"],
             ["Missing at", "destination"],
-        ] {
-            self.y = top;
-            for part in text {
-                self.put(x + GAP, NUMBER - GAP, SMALL, true, part.to_owned());
-                self.y += SMALL * LINE;
+        ]
+        .into_iter()
+        .zip(0..)
+        {
+            for (line, part) in [top, top + BODY * LINE].into_iter().zip(text) {
+                if !part.is_empty() {
+                    self.y = line;
+                    self.put_right(number_at(at) + GAP, NUMBER - GAP, part);
+                }
             }
-            x += NUMBER;
         }
-        self.y += 3.0;
-        self.rule(MARGIN, WIDTH);
-        self.y += 1.0;
+        self.y = top + 2.0 * BODY * LINE + 2.0;
+        self.bar(MARGIN, WIDTH, 0.75, true);
+        self.y += 1.5;
     }
 
     fn new_page(&mut self) {
@@ -226,26 +349,23 @@ impl Paper {
         self.y = MARGIN;
         self.table_head();
     }
+}
 
-    /// The first sentence is the answer. Each of the others has a line of its own.
-    fn verdict(&mut self, before: &str, said: &[String]) {
-        for (at, text) in said.iter().enumerate() {
-            if at == 0 {
-                self.paragraph(BIG, &format!("{before}{text}"));
-            } else {
-                self.paragraph(BODY, text);
-            }
-        }
-    }
+/// Where the column of one of the six numbers begins.
+fn number_at(at: u8) -> f32 {
+    NUMBERS + f32::from(at) * NUMBER + if at > 2 { SPLIT } else { 0.0 }
 }
 
 /// An upper bound for the width of a letter in font sizes, so that a paragraph can be cut into lines without a font.
 fn widest(letter: char) -> f32 {
     match letter {
         ISOLATE | END_ISOLATE => 0.0,
-        ' ' | '!' | '\'' | '(' | ')' | ',' | '.' | ':' | ';' | 'i' | 'j' | 'l' | '`' => 0.35,
+        ' ' | '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | 'j' | 'l' => 0.29,
+        '(' | ')' | '`' | 'f' | 't' => 0.4,
+        'c' | 'r' | 's' | 'z' => 0.49,
         '%' | '@' | 'M' | 'W' | 'm' => 0.95,
         'A'..='Z' | 'w' | '&' => 0.8,
+        'a'..='z' | '0'..='9' => 0.62,
         '\0'..='~' => 0.65,
         _ => 1.0,
     }
@@ -275,12 +395,11 @@ fn wrap(text: &str, width: f32) -> Vec<String> {
     lines
 }
 
-/// A name of somebody else, for the middle of a text of ours.
-fn isolated(name: &str) -> String {
+/// A name of somebody else, without what would turn the text around or grow out of its line.
+fn clean(name: &str) -> String {
     let mut marks = 0;
     let clean = name.chars().filter_map(|letter| {
-        let is_mark = bidi_class(letter) == BidiClass::NSM;
-        marks = if is_mark { marks + 1 } else { 0 };
+        marks = if is_mark(letter) { marks + 1 } else { 0 };
         let turns_text = matches!(letter,
             '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
         let shown = if letter.is_control() || turns_text {
@@ -294,22 +413,40 @@ fn isolated(name: &str) -> String {
     if let Some((end, _)) = clean.char_indices().nth(MOST_READ) {
         clean.replace_range(end.., "…");
     }
-    format!("{ISOLATE}{clean}{END_ISOLATE}")
+    clean
+}
+
+fn is_mark(letter: char) -> bool {
+    bidi_class(letter) == BidiClass::NSM
+}
+
+/// For the middle of a text of ours.
+fn isolated(name: &str) -> String {
+    joined(&[clean(name)])
 }
 
 fn folder(path: &FolderPath) -> String {
-    let names: Vec<_> = path.segments().iter().map(|name| isolated(name)).collect();
+    let names: Vec<_> = path.segments().iter().map(|name| clean(name)).collect();
+    joined(&names)
+}
+
+/// The levels of a folder, or of a part of it. Each is a piece whose direction is its own.
+fn joined(names: &[String]) -> String {
+    let names: Vec<_> = names
+        .iter()
+        .map(|name| format!("{ISOLATE}{name}{END_ISOLATE}"))
+        .collect();
     names.join(" › ")
 }
 
-/// For the lines above the table. The table and the CSV have more of it.
+/// For the lines above the table.
 fn short_folder(path: &FolderPath) -> String {
     let names = path.segments();
     let is_short = |names: &[String]| names.join(" › ").chars().count() <= MOST_LETTERS;
     // The last levels tell two folders apart.
     match (0..names.len()).find(|&from| is_short(&names[from..])) {
         Some(0) => folder(path),
-        Some(from) => format!("… › {}", folder(&FolderPath(names[from..].to_vec()))),
+        Some(from) => format!("{FRONT}{}", folder(&FolderPath(names[from..].to_vec()))),
         None => {
             let last = names.last().into_iter().flat_map(|name| name.chars());
             isolated(&(last.take(MOST_LETTERS).collect::<String>() + "…"))
@@ -317,142 +454,177 @@ fn short_folder(path: &FolderPath) -> String {
     }
 }
 
-/// Gives the verdict back, for the last page.
-fn above_the_table(paper: &mut Paper, run: &RunResult, [from, to]: [&str; 2]) -> Vec<String> {
-    let job = &run.job;
-    paper.paragraph(16.0, "EMaigrator verification report");
-    paper.y += 4.0;
-    let when = |at: Option<_>| at.map_or_else(|| "unknown".to_owned(), moment);
-    for text in [
-        format!("From {from} to {to}"),
-        format!(
-            "Status: {}.  Run: {}.  Started: {}.  Finished: {}.",
-            status(job),
-            run_name(job),
-            when(job.started_at),
-            when(job.finished_at)
-        ),
-    ] {
-        paper.paragraph(BODY, &text);
-    }
-    paper.y += 5.0;
-    let said = run.verdict(short_folder);
-    paper.verdict("", &said);
-    paper.y += 5.0;
-    paper.paragraph(BODY, &format!("Dates: {}", dates(job, moment)));
-    let left_out = left_out(job, MOST_NAMES, short_folder);
-    paper.paragraph(BODY, &format!("Folders left out: {left_out}"));
-    if let Some(text) = without_a_row(run, MOST_NAMES, isolated) {
-        paper.paragraph(BODY, &format!("Mailboxes without a row below: {text}"));
-    }
-    paper.y += 8.0;
-    said
+/// How much of the names in the table is there.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Kept {
+    All,
+    /// Some name lost its end.
+    Start,
+    /// Some folder lost its first levels.
+    End,
 }
 
-/// Pages of placed text. No font is needed to read them.
-fn layout(run: &RunResult, way: [&str; 2]) -> Vec<Vec<Line>> {
-    let mut paper = Paper::new();
-    let said = above_the_table(&mut paper, run, way);
-    // The head does not stand alone at the end of a page.
-    if paper.y + 60.0 > BOTTOM {
+fn layout(run: &RunResult, way: [&str; 2], pen: &mut Pen) -> Vec<Vec<Line>> {
+    let is_cut = Cell::new(false);
+    let folder = |path: &FolderPath| {
+        let letters = path.segments().join(" › ").chars().count();
+        is_cut.set(is_cut.get() || letters > MOST_LETTERS);
+        short_folder(path)
+    };
+    let address = |name: &str| {
+        is_cut.set(is_cut.get() || name.chars().count() > MOST_READ);
+        isolated(name)
+    };
+    let verdict = run.verdict(address, folder);
+    let mut paper = Paper::new(run.is_batch());
+    above_the_table(&mut paper, run, way, &verdict, folder);
+    // What has a sign that no font has. The bars have no text.
+    let above = paper.pages.iter().flatten();
+    for line in above.filter(|line| !line.text.is_empty()) {
+        pen.shape(&line.text, line.is_bold);
+    }
+    // The head does not stand alone at the end of a page: two rows and the totals can belong together.
+    if paper.y + 116.0 > BOTTOM {
         paper.new_page();
     } else {
         paper.table_head();
     }
-    let [row_width, mailbox_width, source_width, dest_width] = NAMES;
+    let kept = rows(&mut paper, run, pen);
+    totals(&mut paper, run);
+    notes(&mut paper, run, kept, is_cut.get(), pen.lacks_sign);
+    help(&mut paper, run);
+    paper.together(|paper| signature(paper, &verdict));
+    foot(&mut paper, run);
+    paper.pages
+}
+
+fn above_the_table(
+    paper: &mut Paper,
+    run: &RunResult,
+    [from, to]: [&str; 2],
+    verdict: &Verdict,
+    folder: impl Fn(&FolderPath) -> String,
+) {
+    let job = &run.job;
+    paper.write(HEAD, false, "EMaigrator verification report");
+    paper.paragraph(&format!("Mail migration from {from} to {to}"));
+    paper.paragraph(&whose(run, isolated));
+    paper.y += 6.0;
+    paper.framed(|paper| {
+        paper.write(RESULT, true, &verdict.answer);
+        for name in few(&verdict.refused, 3, "") {
+            paper.paragraph(&name);
+        }
+        if let Some(keep) = &verdict.keep {
+            paper.write(HEAD, true, keep);
+        }
+        for text in &verdict.reasons {
+            paper.paragraph(text);
+        }
+        if !verdict.look.is_empty() {
+            paper.paragraph(LOOK);
+            paper.inset += 10.0;
+            for name in few(&verdict.look, MOST_NAMES, ", see the CSV report") {
+                paper.paragraph(&name);
+            }
+            paper.inset -= 10.0;
+        }
+        for text in &verdict.advice {
+            paper.paragraph(text);
+        }
+    });
+    paper.heading("What this migration covers");
+    paper.paragraph(&format!("Dates: {}", dates(job, moment)));
+    for (name, value) in covered(job, MOST_NAMES, folder) {
+        paper.paragraph(&format!("{name}: {value}"));
+    }
+    paper.paragraph(MAIL_ONLY);
+    if let Some(text) = &verdict.part {
+        paper.paragraph(text);
+    }
+    paper.y += 6.0;
+    let when = |at: Option<_>| at.map_or_else(|| "unknown".to_owned(), moment);
+    paper.paragraph(&format!(
+        "Status in the program: {}. Run: {}.",
+        status(run),
+        run_name(job)
+    ));
+    paper.paragraph(&format!(
+        "Started: {}. Finished: {}.",
+        when(job.started_at),
+        when(job.finished_at)
+    ));
+    paper.y += 10.0;
+}
+
+fn rows(paper: &mut Paper, run: &RunResult, pen: &mut Pen) -> Kept {
+    let mut kept = Kept::All;
+    let [row_width, mailbox_width, source_width, dest_width] = paper.names;
     let mailboxes: HashMap<_, _> = run.mailboxes.iter().map(|row| (row.id, row)).collect();
-    for (number, row) in (1..).zip(&run.results.folders) {
-        let mailbox = mailboxes.get(&row.mailbox);
-        let new_address = mailbox.and_then(|mailbox| new_address(mailbox));
-        let height = if new_address.is_some() {
-            ROW + 10.0
+    let count = run.results.folders.len();
+    for (at, row) in run.results.folders.iter().enumerate() {
+        let mut owner = Vec::new();
+        if let Some(mailbox) = mailboxes.get(&row.mailbox).filter(|_| run.is_batch()) {
+            let dest = new_address(mailbox).map(|dest| format!("to {}", isolated(dest)));
+            for text in [Some(isolated(mailbox.source.as_str())), dest]
+                .into_iter()
+                .flatten()
+            {
+                let cut = pen.fit(&text, (mailbox_width - GAP) / BODY, false).0;
+                if cut != text {
+                    kept = kept.max(Kept::Start);
+                }
+                owner.push(cut);
+            }
+        }
+        let (source, first) = pen.cell(&row.source, (source_width - GAP) / BODY);
+        let (dest, second) = if row.dest == row.source {
+            (source.clone(), first)
         } else {
-            ROW
+            pen.cell(&row.dest, (dest_width - GAP) / BODY)
         };
-        if paper.y + height > BOTTOM {
+        kept = kept.max(first).max(second);
+        let lines = owner.len().max(source.len()).max(dest.len());
+        #[expect(clippy::cast_precision_loss, reason = "two at most")]
+        let height = ROW + (lines - 1) as f32 * MORE;
+        // The totals never stand alone on a page: the last two rows go with them.
+        let after = match count - at {
+            2 => ROW + MORE + TOTALS,
+            1 => TOTALS,
+            _ => 0.0,
+        };
+        if paper.y + height + after > BOTTOM {
             paper.new_page();
         }
         let top = paper.y;
-        let mut x = MARGIN;
-        let width = row_width - 2.0 * GAP;
-        paper.put(x, width, SMALL, true, format!("{number}"));
-        x += row_width;
-        let source = mailbox.map_or_else(String::new, |mailbox| isolated(mailbox.source.as_str()));
-        paper.put(x, mailbox_width - GAP, SMALL, false, source);
-        if let Some(dest) = new_address {
-            paper.y = top + 10.0;
-            let text = format!("to {}", isolated(dest));
-            paper.put(x, mailbox_width - GAP, SMALL, false, text);
+        paper.put_right(MARGIN, row_width - 2.0 * GAP, (at + 1).to_string());
+        let mut x = MARGIN + row_width;
+        for (lines, width) in [
+            (owner, mailbox_width),
+            (source, source_width),
+            (dest, dest_width),
+        ] {
+            for line in lines {
+                paper.put(x, width - GAP, line);
+                paper.y += MORE;
+            }
             paper.y = top;
+            x += width;
         }
-        x += mailbox_width;
-        paper.put(x, source_width - GAP, SMALL, false, folder(&row.source));
-        x += source_width;
-        paper.put(x, dest_width - GAP, SMALL, false, folder(&row.dest));
         let unknown = if row.error.is_some() {
             "could not be read"
         } else {
             "not checked"
         };
-        let live = all_three(row.source_count, row.dest_found, row.dest_missing).ok_or(unknown);
+        let live = all_three(row.source_count, row.dest_found, row.dest_missing);
+        let live = live.ok_or((unknown, true));
         let counts = [row.counts.migrated, row.counts.skipped, row.counts.failed];
         paper.numbers(counts.map(i64::from), live.map(|live| live.map(i64::from)));
         paper.y = top + height;
-        paper.rule(MARGIN, WIDTH);
+        paper.bar(MARGIN, WIDTH, 0.5, false);
+        paper.y += 0.5;
     }
-
-    below_the_table(&mut paper, run, said);
-
-    let count = paper.pages.len();
-    for number in 1..=count {
-        let half = WIDTH / 2.0;
-        let id = format!("Migration {}", run.job.id);
-        let page = format!("Page {number} of {count}");
-        for (x, is_right, text) in [(MARGIN, false, id), (MARGIN + half, true, page)] {
-            paper.pages[number - 1].push(Line {
-                x,
-                y: PAGE.1 - 24.0,
-                width: half,
-                size: SMALL,
-                is_right,
-                text,
-            });
-        }
-    }
-    paper.pages
-}
-
-/// They stay together: nobody signs a sheet without numbers. A sheet that is not the first also says the result.
-fn below_the_table(paper: &mut Paper, run: &RunResult, mut said: Vec<String>) {
-    let end = |paper: &mut Paper, said: &[String]| {
-        totals(paper, run);
-        paper.verdict("Result: ", said);
-        if !said.is_empty() {
-            paper.y += 10.0;
-        }
-        closing(paper);
-    };
-    let fits = |y: f32, said: &[String]| {
-        let pages = vec![vec![]];
-        let mut trial = Paper { pages, y };
-        end(&mut trial, said);
-        trial.pages.len() == 1 && trial.y <= BOTTOM
-    };
-    if paper.pages.len() == 1 && fits(paper.y, &[]) {
-        end(paper, &[]);
-    } else {
-        let mut empty = Paper::new();
-        empty.table_head();
-        if !fits(empty.y, &said) {
-            let first = said.remove(0);
-            said.retain(|text| text.starts_with(KEEP));
-            said.insert(0, first);
-        }
-        if !fits(paper.y, &said) {
-            paper.new_page();
-        }
-        end(paper, &said);
-    }
+    kept
 }
 
 fn all_three<T>(at_source: Option<T>, found: Option<T>, missing: Option<T>) -> Option<[T; 3]> {
@@ -460,11 +632,10 @@ fn all_three<T>(at_source: Option<T>, found: Option<T>, missing: Option<T>) -> O
 }
 
 fn totals(paper: &mut Paper, run: &RunResult) {
-    paper.y += 2.0;
-    paper.rule(MARGIN, WIDTH);
-    let [row_width, mailbox_width, ..] = NAMES;
-    let text = "TOTAL".to_owned();
-    paper.put(MARGIN + row_width, mailbox_width, SMALL, false, text);
+    paper.y += 1.0;
+    paper.bar(MARGIN, WIDTH, 0.75, true);
+    paper.y += 1.5;
+    paper.put(MARGIN + paper.names[0], 100.0, "TOTAL");
     let live = all_three(
         run.total(|row| row.source_count),
         run.total(|row| row.dest_found),
@@ -472,46 +643,102 @@ fn totals(paper: &mut Paper, run: &RunResult) {
     );
     let counts = run.results.counts;
     let counts = [counts.migrated, counts.skipped, counts.failed];
-    paper.numbers(counts.map(i64::from), live.ok_or("no total"));
-    paper.y += ROW;
-    if let Some(note) = missing_note(run) {
-        paper.paragraph(BODY, &note);
-    }
-    paper.y += 10.0;
+    let live = live.ok_or(("no total: not all compared", false));
+    paper.numbers(counts.map(i64::from), live);
+    paper.y += ROW + 2.0;
 }
 
-/// What the reader has to know, and where to sign.
-fn closing(paper: &mut Paper) {
-    paper.paragraph(BIG, "How to check these numbers yourself");
-    paper.y += 2.0;
-    for text in [
-        "In source now: the messages in the old folder when it was checked. Count the folder in your old mail program, \
-         with the same dates.",
-        "Found at destination: how many messages of this migration were in the new mailbox when it was checked. It can be \
-         more than In source now: mail that was deleted from the old mailbox after it was copied counts too.",
-        "In Microsoft 365 an administrator can list the folder sizes. Sign in with Connect-ExchangeOnline, then run",
-        "Get-EXOMailboxFolderStatistics -Identity <address> | Format-Table FolderPath,ItemsInFolder",
-        "That number can be higher: it also counts mail that was there before, mail that came later, and hidden items. \
-         It can be lower: somebody can have moved mail to another folder, or deleted it.",
-        "Missing at destination: messages that were copied and are not there any more. Messages that could not be copied \
-         are under Failed.",
-        "A name with … is cut. The CSV report has the whole name in the same row.",
-    ] {
-        paper.paragraph(BODY, text);
+/// Only what this table needs.
+fn notes(paper: &mut Paper, run: &RunResult, kept: Kept, is_cut_above: bool, lacks_sign: bool) {
+    for text in table_notes(run) {
+        paper.paragraph(&text);
     }
-    paper.y += 6.0;
-    let text =
-        "This report covers mail only. Contacts, calendars and mail rules are not part of it.";
-    paper.paragraph(BODY, text);
-    paper.y += 36.0;
-    let width = (WIDTH - 40.0) / 3.0;
+    if kept != Kept::All || is_cut_above {
+        let more = match kept {
+            Kept::All => "",
+            Kept::Start => " under the same row number",
+            Kept::End => " under the same row number. The first folder levels are left out",
+        };
+        paper.paragraph(&format!(
+            "A name with … is shortened. The CSV report has the whole name{more}."
+        ));
+    }
+    if lacks_sign {
+        let text =
+            "A box □ stands for a sign that this report cannot print. The CSV report has it.";
+        paper.paragraph(text);
+    }
+}
+
+fn help(paper: &mut Paper, run: &RunResult) {
+    paper.together(|paper| {
+        paper.heading("What the columns mean");
+        for (name, text) in columns(&run.job) {
+            paper.set(MARGIN, TERM, BODY, true, name.to_owned());
+            paper.inset = TERM;
+            paper.paragraph(&text);
+            paper.inset = 0.0;
+        }
+    });
+    paper.together(|paper| {
+        paper.heading("How to check these numbers yourself");
+        for text in steps(&run.job) {
+            paper.paragraph(text);
+            paper.y += 3.0;
+        }
+    });
+}
+
+/// Nobody signs a sheet that does not say the result.
+fn signature(paper: &mut Paper, verdict: &Verdict) {
+    paper.y += 12.0;
+    paper.write(HEAD, true, &verdict.again());
+    if let Some(keep) = &verdict.keep {
+        paper.write(HEAD, true, keep);
+    }
+    paper.paragraph("I have read this report and its result.");
+    paper.y += 32.0;
+    let width = (WIDTH - 60.0) / 4.0;
     let mut x = MARGIN;
-    for text in ["Name", "Date", "Signature"] {
-        paper.rule(x, width);
-        paper.put(x, width, SMALL, false, text.to_owned());
+    for text in ["Name", "Company or role", "Date of signature", "Signature"] {
+        paper.bar(x, width, 0.75, true);
+        paper.put(x, width, text);
         x += width + 20.0;
     }
-    paper.y += SMALL * LINE;
+    paper.y += BODY * LINE;
+}
+
+/// Each page says what it is, also when it is alone.
+fn foot(paper: &mut Paper, run: &RunResult) {
+    let job = &run.job;
+    let end = job
+        .finished_at
+        .map_or_else(String::new, |at| format!(" · finished {}", moment(at)));
+    let name = format!(
+        "EMaigrator verification report · run {}{end} · Migration {}",
+        job.run_no, job.id
+    );
+    let count = paper.pages.len();
+    for (number, page) in (1..).zip(&mut paper.pages) {
+        let mut put = |x, width, is_right, text| {
+            page.push(Line {
+                x,
+                y: PAGE.1 - 24.0,
+                width,
+                size: BODY,
+                is_right,
+                is_bold: false,
+                text,
+            });
+        };
+        put(MARGIN, WIDTH - 100.0, false, name.clone());
+        put(
+            RIGHT - 100.0,
+            100.0,
+            true,
+            format!("Page {number} of {count}"),
+        );
+    }
 }
 
 struct Face {
@@ -547,6 +774,8 @@ struct Pen {
     /// To make one takes longer than to use it.
     plans: HashMap<(usize, Direction, Option<Script>), ShapePlan>,
     buffer: Buffer,
+    /// Some text had a sign that no font has.
+    lacks_sign: bool,
 }
 
 impl Pen {
@@ -558,17 +787,18 @@ impl Pen {
                 .collect(),
             plans: HashMap::new(),
             buffer: Buffer::new(),
+            lacks_sign: false,
         })
     }
 
     /// The glyphs of a text without line breaks, in the order in which they are seen.
-    fn shape(&mut self, text: &str) -> Vec<Run> {
+    fn shape(&mut self, text: &str, is_bold: bool) -> Vec<Run> {
         let bidi = ParagraphBidiInfo::new(text, Some(Level::ltr()));
         let (levels, pieces) = bidi.visual_runs(0..text.len());
         let mut runs = Vec::new();
         for piece in pieces {
             let is_rtl = levels[piece.start].is_rtl();
-            self.piece(text, piece, is_rtl, 0, &mut runs);
+            self.piece(text, piece, is_rtl, usize::from(!is_bold), &mut runs);
         }
         runs
     }
@@ -626,14 +856,17 @@ impl Pen {
         });
         let glyphs: Vec<_> = glyphs.collect();
         let is_last = face + 1 == self.faces.len();
+        let mut lacks_sign = false;
         // The letters of a cluster stay in one font.
         let clusters = glyphs.chunk_by(|a, b| a.text_range == b.text_range);
         let clusters: Vec<_> = clusters
             .map(|glyphs| {
                 let is_whole = glyphs.iter().all(|glyph| glyph.glyph_id != GlyphId::new(0));
+                lacks_sign |= is_last && !is_whole;
                 (glyphs, is_whole || is_last)
             })
             .collect();
+        self.lacks_sign |= lacks_sign;
         for part in clusters.chunk_by(|a, b| a.1 == b.1) {
             let ranges = part.iter().map(|(glyphs, _)| &glyphs[0].text_range);
             if part[0].1 {
@@ -652,10 +885,10 @@ impl Pen {
     }
 
     /// The text as it is drawn, with its glyphs: cut with `…` when it is wider than `room` font sizes.
-    fn fit(&mut self, text: &str, room: f32) -> (String, Vec<Run>) {
+    fn fit(&mut self, text: &str, room: f32, is_bold: bool) -> (String, Vec<Run>) {
         let most = text.char_indices().nth(MOST_MEASURED);
         let start = most.map_or(text, |(end, _)| &text[..end]);
-        let runs = self.shape(start);
+        let runs = self.shape(start, is_bold);
         if most.is_none() && width(&runs) <= room {
             return (text.to_owned(), runs);
         }
@@ -670,27 +903,109 @@ impl Pen {
         loop {
             let end = ends.pop().map_or(0, |glyph| glyph.text_range.end);
             let cut = format!("{}…", start[..end].trim_end());
-            let runs = self.shape(&cut);
+            let runs = self.shape(&cut, is_bold);
             if end == 0 || width(&runs) <= room {
                 return (cut, runs);
             }
         }
     }
 
+    /// A folder in one or two lines. What has no room: first whole levels at the front, then the end of the last one.
+    fn cell(&mut self, path: &FolderPath, room: f32) -> (Vec<String>, Kept) {
+        let names: Vec<_> = path.segments().iter().map(|name| clean(name)).collect();
+        let last = names.len().saturating_sub(1);
+        let kept = |from| match from {
+            0 if names.iter().all(|name| name.chars().count() <= MOST_READ) => Kept::All,
+            0 => Kept::Start,
+            _ => Kept::End,
+        };
+        for from in 0..names.len() {
+            let rest = &names[from..];
+            let letters: usize = rest.iter().map(|name| name.chars().count()).sum();
+            if letters > MOST_MEASURED {
+                continue;
+            }
+            let front = if from > 0 { FRONT } else { "" };
+            let whole = front.to_owned() + &joined(rest);
+            if self.is_within(&whole, room) {
+                return (vec![whole], kept(from));
+            }
+            if let Some((first, second)) = self.halves(front, rest, room, false)
+                && self.is_within(&second, room)
+            {
+                return (vec![first, second], kept(from));
+            }
+            if from == last {
+                let Some((first, second)) = self.halves(front, rest, room, true) else {
+                    return (vec![self.fit(&whole, room, false).0], Kept::Start);
+                };
+                let cut = self.fit(&second, room, false).0;
+                let kept = kept(from).max(if cut == second {
+                    Kept::All
+                } else {
+                    Kept::Start
+                });
+                return (vec![first, cut], kept);
+            }
+        }
+        (vec![], Kept::All)
+    }
+
+    fn is_within(&mut self, text: &str, room: f32) -> bool {
+        width(&self.shape(text, false)) <= room
+    }
+
+    /// The first line takes as much as it has room for, and ends after a level, after a word or, with `in_words`, after
+    /// a letter. Each half of a name is a piece of its own, so that its direction stays.
+    fn halves(
+        &mut self,
+        front: &str,
+        names: &[String],
+        room: f32,
+        in_words: bool,
+    ) -> Option<(String, String)> {
+        let mut ends = Vec::new();
+        for (at, name) in names.iter().enumerate() {
+            let mut before = ' ';
+            for (end, letter) in name.char_indices() {
+                if end > 0 && (before == ' ' || in_words && !is_mark(letter)) {
+                    ends.push((at, end));
+                }
+                before = letter;
+            }
+            if at + 1 < names.len() {
+                ends.push((at + 1, 0));
+            }
+        }
+        let first = |&(at, end): &(usize, usize)| {
+            let mut kept = names[..at].to_vec();
+            if end == 0 {
+                return format!("{front}{} ›", joined(&kept));
+            }
+            kept.push(names[at][..end].to_owned());
+            front.to_owned() + &joined(&kept)
+        };
+        let count = ends.partition_point(|end| self.is_within(&first(end), room));
+        let end = ends.get(count.checked_sub(1)?)?;
+        let mut rest = names[end.0..].to_vec();
+        rest[0].drain(..end.1);
+        Some((first(end), joined(&rest)))
+    }
+
     fn draw(&mut self, line: &Line, surface: &mut Surface<'_>) -> Result<(), PdfError> {
         if line.text.is_empty() {
-            let rule = Rect::from_xywh(line.x, line.y, line.width, 0.5).ok_or(PdfError::Size)?;
+            let bar = Rect::from_xywh(line.x, line.y, line.width, line.size);
             let mut path = PathBuilder::new();
-            path.push_rect(rule);
+            path.push_rect(bar.ok_or(PdfError::Size)?);
             surface.set_fill(Some(Fill {
-                paint: luma::Color::new(170).into(),
+                paint: luma::Color::new(if line.is_bold { 0 } else { 170 }).into(),
                 ..Fill::default()
             }));
             surface.draw_path(&path.finish().ok_or(PdfError::Size)?);
             surface.set_fill(None);
             return Ok(());
         }
-        let (text, runs) = self.fit(&line.text, line.width / line.size);
+        let (text, runs) = self.fit(&line.text, line.width / line.size, line.is_bold);
         let mut x = line.x;
         if line.is_right {
             x += line.width - width(&runs) * line.size;
@@ -712,7 +1027,7 @@ pub(crate) fn verification_pdf(run: &RunResult, way: [&str; 2]) -> Result<Vec<u8
     let mut document = Document::new();
     let title = "EMaigrator verification report".to_owned();
     document.set_metadata(Metadata::new().title(title).language("en".to_owned()));
-    for lines in layout(run, way) {
+    for lines in layout(run, way, &mut pen) {
         let size = PageSettings::from_wh(PAGE.0, PAGE.1).ok_or(PdfError::Size)?;
         let mut page = document.start_page_with(size);
         let mut surface = page.surface();
@@ -750,19 +1065,45 @@ mod tests {
         "Tiếng Việt",
     ];
 
-    fn texts(page: &[Line]) -> Vec<&str> {
-        page.iter().map(|line| line.text.as_str()).collect()
+    fn pages(run: &RunResult) -> Vec<Vec<Line>> {
+        layout(run, WAY, &mut Pen::new().unwrap())
+    }
+
+    fn plain(text: &str) -> String {
+        text.replace([ISOLATE, END_ISOLATE], "")
+    }
+
+    fn texts(page: &[Line]) -> Vec<String> {
+        let lines = page.iter().filter(|line| !line.text.is_empty());
+        lines.map(|line| plain(&line.text)).collect()
+    }
+
+    /// The whole report. A paragraph is in one piece, whatever its lines are.
+    fn all(run: &RunResult) -> String {
+        pages(run).iter().flat_map(|page| texts(page)).collect()
+    }
+
+    /// The texts in the line of the first text that is `name`, each with the edge that it stands at.
+    fn line_of(page: &[Line], name: &str) -> Vec<(f32, String)> {
+        let y = page.iter().find(|line| line.text == name).unwrap().y;
+        let line = page
+            .iter()
+            .filter(|line| (line.y - y).abs() < 0.1 && !line.text.is_empty());
+        let line = line.map(|line| {
+            let edge = if line.is_right { line.width } else { 0.0 };
+            ((line.x + edge).round(), plain(&line.text))
+        });
+        line.collect()
     }
 
     /// The pieces of a text as they are seen from left to right.
     fn seen(text: &str) -> Vec<String> {
-        let runs = Pen::new().unwrap().shape(text);
+        let runs = Pen::new().unwrap().shape(text, false);
         let piece = |run: &Run| {
             let ranges = || run.glyphs.iter().map(|glyph| glyph.text_range.clone());
             let start = ranges().map(|range| range.start).min().unwrap();
             let end = ranges().map(|range| range.end).max().unwrap();
-            let isolates = [ISOLATE, END_ISOLATE];
-            text[start..end].replace(isolates, "")
+            plain(&text[start..end])
         };
         runs.iter().map(piece).collect()
     }
@@ -770,18 +1111,22 @@ mod tests {
     /// Everything is on the paper, in its column, and beside its neighbours.
     fn check_places(run: &RunResult) -> usize {
         let mut pen = Pen::new().unwrap();
-        let pages = layout(run, WAY);
+        let pages = layout(run, WAY, &mut pen);
         for page in &pages {
             let lines: Vec<_> = page.iter().filter(|line| !line.text.is_empty()).collect();
             for line in &lines {
                 assert!(line.x >= MARGIN && line.x + line.width <= RIGHT + 0.1);
                 assert!(line.y > MARGIN && line.y <= PAGE.1 - 24.0, "{}", line.text);
-                let (_, runs) = pen.fit(&line.text, line.width / line.size);
+                let is_foot = line.y > PAGE.1 - 24.1;
+                assert!(is_foot || line.y <= BOTTOM, "{}", line.text);
+                // The layout has cut everything already, so that it can say so.
+                let (drawn, runs) = pen.fit(&line.text, line.width / line.size, line.is_bold);
+                assert_eq!(drawn, line.text);
                 assert!(width(&runs) * line.size <= line.width, "{}", line.text);
             }
             for (at, a) in lines.iter().enumerate() {
                 for b in &lines[at + 1..] {
-                    let is_beside = a.x + a.width <= b.x || b.x + b.width <= a.x;
+                    let is_beside = a.x + a.width <= b.x + 0.01 || b.x + b.width <= a.x + 0.01;
                     let is_below = (a.y - b.y).abs() >= a.size.min(b.size);
                     assert!(is_beside || is_below, "{} over {}", a.text, b.text);
                 }
@@ -814,14 +1159,20 @@ mod tests {
             glyphs.map(|glyph| glyph.glyph_id.to_u32()).collect()
         };
         for name in NAMES {
-            let glyphs = ids(&pen.shape(&isolated(name)));
+            let glyphs = ids(&pen.shape(&isolated(name), false));
             assert!(!glyphs.is_empty() && !glyphs.contains(&0), "{name}");
         }
         // No font has the first one. It is an empty box.
         for name in ["📁", "\u{7}", "\u{202E}", "a\u{0}b"] {
-            assert!(!pen.shape(&isolated(name)).is_empty(), "{name:?}");
+            assert!(!pen.shape(&isolated(name), false).is_empty(), "{name:?}");
         }
-        assert_eq!(ids(&pen.shape("📁")), [0]);
+        let mut pen = Pen::new().unwrap();
+        pen.shape("Inbox 受信", false);
+        assert!(!pen.lacks_sign);
+        assert_eq!(ids(&pen.shape("📁", false)), [0]);
+        assert!(pen.lacks_sign);
+        // The box that stands for it has a sign of its own, for the line that explains it.
+        assert!(!ids(&pen.shape("□", false)).contains(&0));
 
         let arabic = "البريد الوارد";
         let whole = folder(&path(&format!("Inbox/{arabic}/2025")));
@@ -856,106 +1207,198 @@ mod tests {
         let mut pen = Pen::new().unwrap();
         for name in NAMES.map(|name| name.repeat(9)) {
             let name = isolated(&name);
-            let (cut, runs) = pen.fit(&name, 15.0);
+            let (cut, runs) = pen.fit(&name, 15.0, false);
             assert!(cut.ends_with('…') && name.starts_with(cut.trim_end_matches('…')));
             let used = width(&runs);
             assert!(used <= 15.0 && used > 12.0, "{cut}: {used}");
-            let kept = pen.fit(&name, 200.0).0;
+            let kept = pen.fit(&name, 200.0, false).0;
             assert_eq!(kept, name);
         }
         // It is read from the right, so its end stands at the left.
-        let (cut, _) = pen.fit(&isolated(&"אבגד ".repeat(9)), 15.0);
+        let (cut, _) = pen.fit(&isolated(&"אבגד ".repeat(9)), 15.0, false);
         assert!(seen(&cut)[0].starts_with('…'), "{:?}", seen(&cut));
         // A text without any width.
         let nothing = "\u{200B}".repeat(100_000);
-        assert_eq!(pen.fit(&nothing, 15.0).0.chars().last(), Some('…'));
-        assert_eq!(pen.fit("W", 0.5).0, "…");
+        assert_eq!(pen.fit(&nothing, 15.0, false).0.chars().last(), Some('…'));
+        assert_eq!(pen.fit("W", 0.5, false).0, "…");
         // Nobody waits for the end of a very long name.
-        assert!(isolated(&"x".repeat(1000)).chars().count() < 160);
+        let long = isolated(&"x".repeat(1000));
+        assert!(long.chars().count() < 160 && plain(&long).ends_with('…'));
     }
 
     #[test]
     fn a_line_of_a_paragraph_is_never_wider_than_the_page() {
         let mut pen = Pen::new().unwrap();
         for letter in ' '..='~' {
-            let real = width(&pen.shape(&letter.to_string()));
-            assert!(real <= widest(letter), "{letter}: {real}");
+            for (is_bold, most) in [(false, 1.0), (true, BOLDER)] {
+                let real = width(&pen.shape(&letter.to_string(), is_bold));
+                assert!(real <= widest(letter) * most, "{letter}: {real}");
+            }
         }
         let text = format!("{} {} end", "word ".repeat(30), "W".repeat(30));
         let lines = wrap(&text, 20.0);
         assert_eq!(lines.concat(), text);
         for line in &lines {
-            assert!(width(&pen.shape(line.trim_end())) <= 20.0, "{line}");
+            assert!(width(&pen.shape(line.trim_end(), false)) <= 20.0, "{line}");
         }
         assert_eq!(wrap("a b", 20.0), ["a b"]);
     }
 
+    /// The answer first, then what to do, why, and what it is about.
     #[test]
-    fn f2_report_shows_both_live_counts() {
-        let job = partial();
-        let pages = layout(&job, WAY);
-        assert_eq!(pages.len(), 1);
-        let shown = texts(&pages[0]);
+    fn f2_the_first_page_gives_the_answer_first() {
+        let mut job = partial();
+        job.records_go_at = Some(datetime!(2027-03-27 05:06 UTC));
+        let first = [
+            "EMaigrator verification report",
+            "Mail migration from IMAP to Microsoft 365",
+            "Mailbox: a@example.com, the same address at the source (the old mailbox) and the destination (the new mailbox).",
+            "The two mailboxes do not match yet.",
+            "Keep the old mailbox for now.",
+            "3 messages could not be copied (row 1). The message log in the program lists them until the next run, at most \
+             until 27 March 2027.",
+            "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.",
+            "The results page in the program names the next step. Make a new report after it.",
+            "What this migration covers",
+            "Dates: all",
+            "Folders left out: none",
+            "Mail only. Contacts, calendars and mail rules are not part of it.",
+            "Status in the program: Needs your decision. Run: 1 of this migration (Copy).",
+            "Started: 27 December 2026 at 04:53 UTC. Finished: 27 December 2026 at 05:06 UTC.",
+            "What the migration did",
+        ];
+        let shown = all(&job);
+        assert!(shown.starts_with(&first.concat()), "{shown}");
+        let mut rest = shown.as_str();
         for text in [
             "2,195",
             "2,192",
             "3,201",
             "3,198",
-            // Each sentence of the result has its own line.
-            "The two mailboxes do not match yet.",
-            "3 messages could not be copied.",
-            "Keep the old mailbox for now.",
-            "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.",
-            "From IMAP to Microsoft 365",
-            "Status: Needs your decision.  Run: Copy (run 1).  Started: 27 December 2026 at 04:53 UTC.  \
-             Finished: 27 December 2026 at 05:06 UTC.",
-            "Dates: all",
-            "Folders left out: none",
-            "Migration 0193e7a0-0000-7000-8000-000000000001",
-            "Page 1 of 1",
-        ] {
-            assert!(shown.contains(&text), "{text}: {shown:?}");
-        }
-        let all = shown.join("");
-        for text in [
-            "In source now: the messages in the old folder when it was checked. Count the folder in your old mail program, with the same dates.",
-            "Found at destination: how many messages of this migration were in the new mailbox when it was checked. It can be more \
-             than In source now: mail that was deleted from the old mailbox after it was copied counts too.",
-            "In Microsoft 365 an administrator can list the folder sizes. Sign in with Connect-ExchangeOnline, then run",
-            "That number can be higher: it also counts mail that was there before, mail that came later, and hidden items. \
-             It can be lower: somebody can have moved mail to another folder, or deleted it.",
-            "A name with … is cut. The CSV report has the whole name in the same row.",
+            "Failed messages are not counted under Missing at destination.",
+            "What the columns mean",
+            "Copied",
+            "messages that the program copied to the destination.",
+            "Already there",
+            "Failed",
+            "In source",
+            "the messages in the source folder when it was checked.",
+            "Found at destination",
+            "Missing at destination",
+            "How to check these numbers yourself",
+            "1. Old mailbox:",
+            "2. New mailbox:",
+            "sign in with Connect-ExchangeOnline",
             "Get-EXOMailboxFolderStatistics -Identity <address> | Format-Table FolderPath,ItemsInFolder",
-            "Missing at destination: messages that were copied and are not there any more. Messages that could not be copied are under Failed.",
-            "This report covers mail only. Contacts, calendars and mail rules are not part of it.",
+            "Result: The two mailboxes do not match yet.",
+            "Keep the old mailbox for now.",
+            "I have read this report and its result.",
+            "Name",
+            "Company or role",
+            "Date of signature",
+            "Signature",
         ] {
-            assert!(all.contains(text), "{text}: {all}");
+            let at = rest.find(text).unwrap_or_else(|| panic!("{text}: {rest}"));
+            rest = &rest[at + text.len()..];
         }
         for text in [
             "not checked",
             "no total",
-            "Copied and Already there",
-            "without a row",
-            "Result:",
+            "still counted",
+            "shortened",
+            "□",
+            LOOK,
         ] {
-            assert!(!all.contains(text), "{text}");
+            assert!(!shown.contains(text), "{text}");
         }
 
-        let mut job = partial();
+        // The table begins on the first page, also with a folder that nobody could read.
         job.results.matched = None;
         job.results.folders.push(refused("Shared/Team"));
         job.results.folders.push(row("Sent", [0; 3], None));
-        let pages = layout(&job, WAY);
-        let shown = texts(&pages[0]);
-        for text in ["could not be read", "not checked", "no total"] {
-            let found = shown.iter().filter(|shown| **shown == text);
-            assert_eq!(found.count(), 1, "{text}");
+        job.job.since = Some(datetime!(2020-01-01 00:00 UTC));
+        job.job.exclude = vec![path("Junk"), path("Projects/Old")];
+        let page = pages(&job).remove(0);
+        let shown = texts(&page);
+        for (at, text) in [
+            (3, "Not complete: 1 folder could not be read at the source."),
+            (4, "Shared › Team (row 3)"),
+            (5, "Keep the old mailbox for now."),
+        ] {
+            assert_eq!(shown[at], text);
         }
-        assert!(!shown.contains(&"3,201"));
-        let verdict = shown.iter().find(|text| text.starts_with("Not complete"));
-        let verdict = verdict.unwrap().replace([ISOLATE, END_ISOLATE], "");
-        let sentence = "Not complete: the folder Shared › Team could not be read at the source.";
-        assert_eq!(verdict, sentence);
+        for text in ["Row", "1", "2", "3", "4"] {
+            assert!(shown.iter().any(|shown| shown == text), "{text}");
+        }
+        assert!(!shown.iter().any(|text| text == "3,201"));
+        let covered = "Folders left out: Junk; Projects › Old (with all subfolders)";
+        assert!(shown.iter().any(|text| text == covered), "{shown:?}");
+        let part = "This migration covers only this part of the mail. Check the rest yourself before you delete the old mailbox.";
+        assert!(shown.concat().contains(part), "{shown:?}");
+        // What stands in place of numbers begins under the first of them.
+        for text in [
+            "could not be read",
+            "not checked",
+            "no total: not all compared",
+        ] {
+            let found: Vec<_> = page.iter().filter(|line| line.text == text).collect();
+            assert_eq!(found.len(), 1, "{text}");
+            assert!((found[0].x - number_at(3) - GAP).abs() < 0.1 && !found[0].is_right);
+            assert_eq!(found[0].is_bold, text != "no total: not all compared");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "the sizes are constants that nobody computes"
+    )]
+    fn the_result_is_the_largest_text_in_a_black_frame() {
+        for job in [partial(), many_mailboxes(), crowded()] {
+            let pages = pages(&job);
+            let page = &pages[0];
+            let sized = |size: f32| {
+                let lines = page
+                    .iter()
+                    .filter(move |line| !line.text.is_empty() && line.size == size);
+                lines.collect::<Vec<_>>()
+            };
+            let result = sized(RESULT);
+            assert!(!result.is_empty() && result.iter().all(|line| line.is_bold));
+            let keep = page
+                .iter()
+                .find(|line| line.text.starts_with("Keep the old"))
+                .unwrap();
+            assert!(keep.is_bold && keep.size == HEAD);
+            assert_eq!(page[0].text, "EMaigrator verification report");
+            assert!(page[0].size == HEAD && !page[0].is_bold);
+            // Upper, lower, left and right edge.
+            let edges = page.iter().filter(|line| {
+                line.text.is_empty() && line.is_bold && (line.size == 1.0 || line.width == 1.0)
+            });
+            let edges: Vec<_> = edges.collect();
+            assert_eq!(edges.len(), 4);
+            let (top, bottom) = (edges[0].y, edges[1].y);
+            for line in [result[0], keep] {
+                assert!(line.y - line.size > top && line.y < bottom, "{}", line.text);
+                assert!(line.x > MARGIN && line.x + line.width < RIGHT);
+            }
+            let covers = page
+                .iter()
+                .find(|line| line.text == "What this migration covers");
+            assert!(covers.is_none_or(|line| line.y - line.size > bottom));
+            for page in &pages {
+                for line in page.iter().filter(|line| !line.text.is_empty()) {
+                    let is_number =
+                        line.is_right && line.text.starts_with(|sign: char| sign.is_ascii_digit());
+                    assert!(
+                        [RESULT, HEAD, BODY].contains(&line.size) || is_number,
+                        "{}",
+                        line.text
+                    );
+                }
+            }
+        }
     }
 
     /// Each number stands under its head, in the row of its folder.
@@ -963,7 +1406,7 @@ mod tests {
     fn every_number_stands_under_its_head() {
         let mut one = row("A", [11, 22, 33], Some([44, 55, 66]));
         one.dest = path("B");
-        let mut two = row("C", [101, 102, 1030], Some([104, 105, 106]));
+        let mut two = row("C", [101, 102, 0], Some([104, 105, 0]));
         two.dest = path("D");
         two.mailbox = uuid::Uuid::from_u128(2);
         let mut job = run(JobStatus::Partial, Some(false), vec![one, two]);
@@ -971,61 +1414,95 @@ mod tests {
             mailbox(1, "a@old.com", "a@new.com"),
             mailbox(2, "b@old.com", "b@old.com"),
         ];
-        let page = layout(&job, WAY).remove(0);
-        // Every line as it is read, with the edge that each of its texts stands at.
-        let read = |first: &str| {
-            let y = page.iter().find(|line| line.text == first).unwrap().y;
-            let line = page
-                .iter()
-                .filter(|line| (line.y - y).abs() < 0.1 && !line.text.is_empty());
-            let line = line.map(|line| {
-                let edge = if line.is_right { line.width } else { 0.0 };
-                let text = line.text.replace([ISOLATE, END_ISOLATE], "");
-                ((line.x + edge).round(), text)
-            });
-            line.unzip::<_, _, Vec<_>, Vec<_>>()
+        let page = pages(&job).remove(0);
+        let read = |name: &str| {
+            line_of(&page, name)
+                .into_iter()
+                .unzip::<_, _, Vec<_>, Vec<_>>()
         };
-        let (_, upper) = read("Already");
-        assert_eq!(upper, ["Already", "In source", "Found at", "Missing at"]);
+        let groups = ["What the migration did", "What the check found"];
+        assert_eq!(read(groups[0]).1, groups);
+        let begins = [number_at(0), number_at(3)].map(|x| (x + GAP).round());
+        assert_eq!(read(groups[0]).0, begins);
         let (heads, names) = read("Row");
-        assert_eq!(
-            names[..4],
-            ["Row", "Mailbox", "Folder", "Destination folder"]
-        );
-        let below = [
+        let mut lower = vec!["Row", "Mailbox", "Folder", "Destination folder"];
+        lower.extend([
             "Copied",
             "there",
             "Failed",
-            "now",
+            "In source",
             "destination",
             "destination",
-        ];
-        assert_eq!(names[4..], below);
+        ]);
+        assert_eq!(names, lower);
+        assert_eq!(read("Already").1, ["Already", "Found at", "Missing at"]);
+        let below = heads[4..].to_vec();
         let (edges, first) = read("1");
-        let numbers = ["11", "22", "33", "44", "55", "66"];
-        assert_eq!(first[..4], ["1", "a@old.com", "A", "B"]);
-        assert_eq!(first[4..], numbers);
-        assert_eq!(edges[1..], heads[1..]);
-        let (_, second) = read("2");
-        assert_eq!(second[..4], ["2", "b@old.com", "C", "D"]);
-        assert_eq!(second[4..], ["101", "102", "1,030", "104", "105", "106"]);
-        let (edges, totals) = read("TOTAL");
-        let numbers = ["TOTAL", "112", "124", "1,063", "148", "160", "172"];
-        assert_eq!(totals, numbers);
-        assert_eq!(edges[1..], heads[4..]);
-        let shown = texts(&page);
-        let to = format!("to {}", isolated("a@new.com"));
         assert_eq!(
-            shown
-                .iter()
-                .filter(|text| text.starts_with("to "))
-                .collect::<Vec<_>>(),
-            [&to]
+            first,
+            [
+                "1",
+                "a@old.com",
+                "A",
+                "B",
+                "11",
+                "22",
+                "33",
+                "44",
+                "55",
+                "66"
+            ]
         );
-        let note = "Copied and Already there also count the 172 messages that were missing at the destination when it was checked.";
-        assert!(shown.contains(&note), "{shown:?}");
+        assert_eq!(edges[..4], heads[..4]);
+        assert_eq!(edges[4..], below);
+        let (edges, second) = read("2");
+        assert_eq!(
+            second,
+            [
+                "2",
+                "b@old.com",
+                "C",
+                "D",
+                "101",
+                "102",
+                "0",
+                "104",
+                "105",
+                "0"
+            ]
+        );
+        assert_eq!(edges[4..], below);
+        let (edges, totals) = read("TOTAL");
+        assert_eq!(totals, ["TOTAL", "112", "124", "33", "148", "160", "66"]);
+        assert_eq!(edges[1..], below);
+        let shown = texts(&page);
+        let to = shown.iter().filter(|text| text.starts_with("to "));
+        assert_eq!(to.collect::<Vec<_>>(), ["to a@new.com"]);
+        let bold = page.iter().filter(|line| line.is_bold && line.is_right);
+        let bold: Vec<_> = bold.map(|line| line.text.as_str()).collect();
+        assert_eq!(bold, ["33", "66", "33", "66"]);
+        let note = "The 66 messages that were missing at the destination are still counted under Copied or Already there.";
+        assert!(shown.iter().any(|text| text == note), "{shown:?}");
 
-        let file = verification_pdf(&job, WAY).unwrap();
+        // The address stands above, so the folders get its room.
+        let page = pages(&partial()).remove(0);
+        let (heads, names) = line_of(&page, "Row")
+            .into_iter()
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        assert_eq!(names[..3], ["Row", "Folder", "Destination folder"]);
+        assert!(heads[2] - heads[1] > 170.0);
+        assert_eq!(line_of(&page, "1")[1].1, "Inbox");
+        // The number of the last folder of the largest job.
+        let mut pen = Pen::new().unwrap();
+        assert_eq!(
+            pen.fit("999999", (ROW_NUMBER - 2.0 * GAP) / BODY, false).0,
+            "999999"
+        );
+    }
+
+    #[test]
+    fn the_file_has_its_size_title_and_language() {
+        let file = verification_pdf(&partial(), WAY).unwrap();
         let file = String::from_utf8_lossy(&file);
         for text in [
             "/BaseFont/",
@@ -1038,77 +1515,258 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_above_the_table_keeps_its_last_levels() {
-        let short = |text: &str| short_folder(&path(text)).replace([ISOLATE, END_ISOLATE], "");
+    fn a_folder_keeps_its_last_levels() {
+        let short = |text: &str| plain(&short_folder(&path(text)));
         assert_eq!(short("Projects/2026"), "Projects › 2026");
         let deep =
             "Projects/Customers/Germany/Berlin/Year 2024/Quarter 3/Invoices and other papers";
-        let end = "… › Berlin › Year 2024 › Quarter 3 › Invoices and other papers";
-        assert_eq!(short(deep), end);
-        let long = format!("A/{}", "b".repeat(61));
-        assert_eq!(short(&long), format!("{}…", "b".repeat(60)));
+        let end =
+            "Customers › Germany › Berlin › Year 2024 › Quarter 3 › Invoices and other papers";
+        assert_eq!(short(&deep["Projects/".len()..]), end);
+        assert_eq!(short(deep), format!("… › {end}"));
+        let long = format!("A/{}", "b".repeat(MOST_LETTERS + 1));
+        assert_eq!(short(&long), format!("{}…", "b".repeat(MOST_LETTERS)));
+        let whole = "b".repeat(MOST_LETTERS);
+        assert_eq!(short(&format!("A/{whole}")), format!("… › {whole}"));
+
+        // In the table: two lines first, then whole levels at the front go.
+        let mut pen = Pen::new().unwrap();
+        let mut cell = |text: &str, room: f32| {
+            let (lines, kept) = pen.cell(&path(text), room);
+            for line in &lines {
+                assert!(pen.is_within(line, room), "{line}");
+            }
+            (
+                lines.iter().map(|line| plain(line)).collect::<Vec<_>>(),
+                kept,
+            )
+        };
+        let lines = |lines: &[&str]| {
+            lines
+                .iter()
+                .map(|&line| line.to_owned())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            short(&format!("A/{}", "b".repeat(60))),
-            format!("… › {}", "b".repeat(60))
+            cell("Projects/2026", 20.0),
+            (lines(&["Projects › 2026"]), Kept::All)
         );
+        let two = lines(&["Customers › Germany ›", "Invoices"]);
+        assert_eq!(cell("Customers/Germany/Invoices", 13.0), (two, Kept::All));
+        let (shown, kept) = cell("Projects/Customers/Germany/Berlin/Quarter 3/Invoices", 13.0);
+        assert!(
+            shown[0].starts_with("… › ") && shown[1].ends_with("Invoices"),
+            "{shown:?}"
+        );
+        assert_eq!((shown.len(), kept), (2, Kept::End));
+        // A last level without room for itself loses its end.
+        let (shown, kept) = cell(&format!("A/{}", "word ".repeat(30).trim_end()), 13.0);
+        assert!(
+            shown[0].starts_with("… › word") && shown[1].ends_with('…'),
+            "{shown:?}"
+        );
+        assert_eq!((shown.len(), kept), (2, Kept::End));
+        let (shown, kept) = cell(&"x".repeat(200), 13.0);
+        assert!(shown[1].ends_with('…'));
+        assert_eq!((shown.len(), kept), (2, Kept::Start));
+        // Whatever it is, no half of it turns the other one around.
+        for name in NAMES.map(|name| name.repeat(4)) {
+            let (shown, _) = cell(&format!("{name}/{name}/2025"), 13.0);
+            assert!(!shown.is_empty() && shown.len() <= 2);
+        }
+    }
+
+    /// A line below the table for each thing that needs one, and none without a reason.
+    #[test]
+    fn what_a_name_lost_is_said_below_the_table() {
+        let live = Some([1, 1, 0]);
+        let short = "A name with … is shortened. The CSV report has the whole name";
+        let cut = format!("{short} under the same row number.");
+        let front = format!("{cut} The first folder levels are left out.");
+        let above = format!("{short}.");
+        let sign =
+            "A box □ stands for a sign that this report cannot print. The CSV report has it."
+                .to_owned();
+        let deep = ["Projects of the customers", "Year 2024"]
+            .join("/")
+            .repeat(4);
+        let many = NAMES.map(|name| name.repeat(2)).join(" ");
+        for (name, needs) in [
+            ("Inbox", vec![]),
+            // It is part of the name.
+            ("Wait…", vec![]),
+            ("📁 Projects", vec![&sign]),
+            (many.as_str(), vec![&cut]),
+            (deep.as_str(), vec![&front]),
+        ] {
+            let shown = all(&run(
+                JobStatus::Completed,
+                Some(true),
+                vec![row(name, [1, 0, 0], live)],
+            ));
+            for text in [&cut, &front, &above, &sign] {
+                // Each of the first three begins like the others.
+                let is_said = shown.contains(&format!("{text}What the columns mean"));
+                assert_eq!(is_said, needs.contains(&text), "{name}: {text}");
+            }
+            assert_eq!(
+                shown.contains(short),
+                needs.iter().any(|text| text.starts_with(short)),
+                "{name}"
+            );
+        }
+        let mut job = run(
+            JobStatus::Completed,
+            Some(true),
+            vec![row("Inbox", [1, 0, 0], live)],
+        );
+        job.job.exclude = vec![path(&"x".repeat(100))];
+        assert!(all(&job).contains(&format!("{above}What the columns mean")));
+        job.job.exclude = vec![path("Wait…")];
+        assert!(!all(&job).contains(short));
     }
 
     #[test]
     fn a_number_is_never_cut() {
         let mut pen = Pen::new().unwrap();
         for number in [0, 9_999_999, i64::from(i32::MAX), i64::MAX] {
-            let mut paper = Paper::new();
+            let mut paper = Paper::new(false);
             paper.numbers([number; 3], Ok([number; 3]));
             for line in &paper.pages[0] {
-                let (text, _) = pen.fit(&line.text, line.width / line.size);
+                let (text, _) = pen.fit(&line.text, line.width / line.size, line.is_bold);
                 assert_eq!(text.replace(',', ""), number.to_string());
-                assert_eq!(line.size == SMALL, number < 10_000_000, "{text}");
+                assert!(line.size == BODY || number > 999_999, "{text}");
             }
         }
+    }
+
+    /// What holds on each page, wherever the pages end.
+    fn check_pages(job: &RunResult) {
+        let pages = pages(job);
+        let count = job.results.folders.len();
+        let mut rows = 0;
+        for (number, page) in (1..).zip(&pages) {
+            let shown = texts(page);
+            let has = |text: &str| shown.iter().filter(|shown| *shown == text).count();
+            assert_eq!(has(&format!("Page {number} of {}", pages.len())), 1);
+            let foot = "EMaigrator verification report · run 1 · finished 27 December 2026 at 05:06 UTC · Migration \
+                        0193e7a0-0000-7000-8000-000000000001";
+            assert_eq!(has(foot), 1);
+            let here = shown
+                .iter()
+                .filter(|text| text.starts_with("Folder no"))
+                .count()
+                / 2;
+            rows += here;
+            let has_total = has("TOTAL") == 1;
+            assert_eq!(
+                has("Row") == 1,
+                here > 0 || count == 0 && has_total,
+                "{count}: page {number}"
+            );
+            assert_eq!(
+                has("Copied") >= 1,
+                has("Row") == 1 || has("What the columns mean") == 1
+            );
+            assert!(
+                !has_total || here >= count.min(2),
+                "{count}: the totals stand alone"
+            );
+            // The sheet that somebody signs says what is signed.
+            let is_last = number == pages.len();
+            let signs = [
+                "Name",
+                "Company or role",
+                "Date of signature",
+                "Signature",
+                "I have read this report and its result.",
+            ];
+            assert!(
+                signs.iter().all(|text| has(text) == usize::from(is_last)),
+                "{count}"
+            );
+            assert_eq!(
+                shown.iter().any(|text| text.starts_with("Result: ")),
+                is_last,
+                "{count}"
+            );
+        }
+        assert_eq!(rows, count);
+        assert_eq!(check_places(job), pages.len());
     }
 
     #[test]
     fn f2_long_reports_repeat_the_table_head() {
         let many = |count: usize| {
             let live = Some([10, 10, 0]);
-            let folders = (0..count).map(|n| row(&format!("Folder {n}"), [10, 0, 0], live));
+            let folders = (0..count).map(|n| row(&format!("Folder no {n}"), [10, 0, 0], live));
             run(JobStatus::Completed, Some(true), folders.collect())
         };
         // Each number of rows, so that every way to end a page is among them.
-        for count in 0..=60 {
-            let job = many(count);
-            let pages = layout(&job, WAY);
-            let mut rows = 0;
-            for (number, page) in (1..).zip(&pages) {
-                let shown = texts(page);
-                for text in [
-                    "Row",
-                    "Mailbox",
-                    "Copied",
-                    "Failed",
-                    "In source",
-                    "Found at",
-                ] {
-                    let found = shown.iter().filter(|shown| **shown == text);
-                    assert_eq!(found.count(), 1, "{count}: {text} on page {number}");
-                }
-                let name = format!("Page {number} of {}", pages.len());
-                assert!(shown.contains(&name.as_str()), "{count}: {name}");
-                let is_last = number == pages.len();
-                // The sheet that somebody signs says what is signed.
-                let result =
-                    "Result: Every message that this migration covers is at the destination.";
-                assert_eq!(shown.contains(&result), is_last && number > 1, "{count}");
-                for text in ["TOTAL", "Name", "Date", "Signature"] {
-                    assert_eq!(shown.contains(&text), is_last, "{count}: {text}");
-                }
-                rows += shown.iter().filter(|text| text.contains("Folder ")).count();
-            }
-            // The source and the destination.
-            assert_eq!(rows, 2 * count);
-            assert_eq!(check_places(&job), pages.len());
+        for count in 0..=75 {
+            check_pages(&many(count));
         }
-        assert!(layout(&many(60), WAY).len() > 1);
+        // Each height of what stands above the table, with rows of two lines.
+        for above in 0..=14 {
+            for count in 1..=3 {
+                let mut job = many(count);
+                job.results.matched = Some(false);
+                job.mailboxes = (1..=above + 2)
+                    .map(|id| {
+                        let mut mailbox = mailbox(id, "a@old.com", "a@new.com");
+                        mailbox.status = MailboxStatus::Failed;
+                        mailbox
+                    })
+                    .collect();
+                if above > 10 {
+                    job.job.exclude =
+                        vec![path(&"x".repeat(80)); usize::try_from(above).unwrap() - 8];
+                }
+                check_pages(&job);
+            }
+        }
+        assert_eq!(pages(&many(2)).len(), 2);
+        assert_eq!(pages(&many(60)).len(), 4);
+    }
+
+    /// Twelve mailboxes that need a look, and eleven folders that are left out.
+    fn many_mailboxes() -> RunResult {
+        let mut job = partial();
+        job.job.status = JobStatus::Failed;
+        job.results.matched = None;
+        job.mailboxes = (1..=13)
+            .map(|id| {
+                let address = format!("m{id}@old.com");
+                let mut mailbox = mailbox(id, &address, &address);
+                // It failed before it began.
+                if id > 1 {
+                    mailbox.status = MailboxStatus::Failed;
+                    mailbox.started_at = None;
+                }
+                mailbox
+            })
+            .collect();
+        job.job.exclude = (1..=11).map(|n| path(&format!("Left {n}"))).collect();
+        job
+    }
+
+    #[test]
+    fn the_first_page_names_ten_and_says_how_many_more() {
+        let page = pages(&many_mailboxes()).remove(0);
+        let shown = texts(&page);
+        let from = shown.iter().position(|text| text == LOOK).unwrap();
+        // The worst first: what could be read stands before what failed.
+        assert_eq!(shown[from + 1], "m2@old.com: not started in this run");
+        assert_eq!(shown[from + 10], "m11@old.com: not started in this run");
+        assert_eq!(shown[from + 11], "and 3 more, see the CSV report");
+        let name = page
+            .iter()
+            .find(|line| line.text.contains("m2@old.com"))
+            .unwrap();
+        assert!(name.text.starts_with(&isolated("m2@old.com")));
+        let left = "Folders left out: Left 1; Left 2; Left 3; Left 4; Left 5; Left 6; Left 7; Left 8; Left 9; Left 10 and \
+                    1 more (with all subfolders), see the CSV report";
+        assert!(shown.concat().contains(left), "{shown:?}");
     }
 
     /// A run with everything that needs much room.
@@ -1134,7 +1792,7 @@ mod tests {
         job.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
         job.job.run_no = 2;
         job.results.counts.failed = 3;
-        for id in 2..5 {
+        for id in 2..14 {
             let address = format!("{}{id}@old.com", "漢".repeat(60));
             let mut waiting = mailbox(id, &address, "b@example.com");
             waiting.started_at = None;
@@ -1145,27 +1803,22 @@ mod tests {
 
     #[test]
     fn no_text_runs_over_another_or_off_the_page() {
+        check_places(&partial());
+        check_places(&many_mailboxes());
         let job = crowded();
         assert!(check_places(&job) > 1);
-        let pages = layout(&job, WAY);
-        // What stands above the table needs more than one page.
-        let above = pages.iter().take(2).flat_map(|page| texts(page));
-        let all = above.collect::<String>();
-        assert!(
-            all.contains("and 990 more (and all folders below), see the CSV report"),
-            "{all}"
-        );
-        assert!(all.contains("3 mailboxes were not started in this run."));
-        assert!(all.contains("Mailboxes without a row below: "));
-        // The signature stands below the whole result.
-        let last = texts(pages.last().unwrap());
-        assert!(
-            last.iter()
-                .any(|text| text.starts_with("Result: Not complete: these"))
-        );
-        assert!(last.contains(&"3 mailboxes were not started in this run."));
-        assert!(last.contains(&"Keep the old mailboxes for now."));
-        assert!(last.contains(&"Signature"));
+        let shown = all(&job);
+        assert!(shown.contains("and 990 more (with all subfolders), see the CSV report"));
+        // The signature stands below the result.
+        let last = pages(&job).pop().unwrap();
+        let last = texts(&last);
+        for text in [
+            "Result: not complete. 8 folders could not be read at the source.",
+            "Keep the old mailboxes for now.",
+            "Signature",
+        ] {
+            assert!(last.iter().any(|shown| shown == text), "{text}: {last:?}");
+        }
         assert_eq!(verification_pdf(&job, WAY).unwrap()[..5], *b"%PDF-");
         // Names that nobody would choose.
         let odd = [
@@ -1184,19 +1837,5 @@ mod tests {
         let odd = run(JobStatus::Completed, Some(true), odd.into());
         check_places(&odd);
         assert_eq!(verification_pdf(&odd, WAY).unwrap()[..5], *b"%PDF-");
-    }
-
-    #[test]
-    fn a_result_that_is_too_long_for_the_last_page_is_shortened() {
-        let mut said = vec!["Reason.".to_owned(); 60];
-        said.push("Keep the old mailbox for now.".to_owned());
-        let mut paper = Paper::new();
-        paper.new_page();
-        below_the_table(&mut paper, &crowded(), said);
-        let last = texts(paper.pages.last().unwrap());
-        assert!(last.contains(&"Result: Reason."));
-        assert!(!last.contains(&"Reason."));
-        assert!(last.contains(&"Keep the old mailbox for now."));
-        assert!(last.contains(&"Signature"));
     }
 }
