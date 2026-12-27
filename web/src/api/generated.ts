@@ -435,7 +435,10 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** The mailboxes, and what of them is copied. Replaces the mailboxes that the job had. */
+        /**
+         * The mailboxes, and what of them is copied. Replaces the mailboxes that the job had.
+         *     A finished job takes only new passwords, for exactly the mailboxes that it has.
+         */
         put: operations["set_scope"];
         post?: never;
         delete?: never;
@@ -903,7 +906,10 @@ export interface components {
         };
         /** @description `PUT scope` as a form. A file always makes a batch. */
         ScopeForm: {
-            /** @description CSV with the columns `source_mailbox` and `destination_mailbox`, at most 5 MiB. */
+            /**
+             * @description CSV with the columns `source_mailbox`, `destination_mailbox`, and `source_password` where each source mailbox
+             *     has its own. At most 5 MiB.
+             */
             file: string;
             /** @description Its `pairs` mean nothing here. */
             scope?: components["schemas"]["ScopeRequest"];

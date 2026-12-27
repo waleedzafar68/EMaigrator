@@ -1,7 +1,7 @@
 //! A job before its first run: made, listed, set up and thrown away.
 //! The store holds the rules. A route checks what the store cannot name, and gives each refusal its field.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{
     Json,
@@ -17,8 +17,13 @@ use axum::{
     response::IntoResponse,
 };
 use emaigrator_connectors::{ConnectionSpec, FieldErrors, ProviderInfo, providers};
-use emaigrator_core::{Access, AuthMethod, FolderPath, JobStatus, ProviderId, Side};
-use emaigrator_engine::{NewConnection, Page, Scope, StoreError, User, secrets::takes_new_secret};
+use emaigrator_core::{
+    Access, Action, AuthMethod, FolderPath, JobStatus, ProviderId, Side, allowed_from,
+};
+use emaigrator_engine::{
+    NewConnection, Page, Pair, Scope, StoreError, User,
+    secrets::{keeps_secret, takes_new_secret},
+};
 use secrecy::ExposeSecret;
 use serde::{
     Deserialize,
@@ -31,7 +36,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     error::{ApiError, ApiJson, Code, JobId},
-    pairs_csv::{MOST_PAIRS, RawPair, check, read_csv},
+    pairs_csv::{MOST_ERRORS, MOST_PAIRS, RawPair, check, read_csv},
     session::SignedIn,
     wire::{
         self, ApiErrorBody, ConnectionRequest, ConnectionTestResult, MailboxProgress, Migration,
@@ -49,6 +54,7 @@ const UPLOAD: usize = 10 * 1024 * 1024;
 const UPLOAD_TIME: Duration = Duration::from_secs(120);
 /// Of each list of folders. Every list of jobs sends them back.
 const MOST_FOLDERS: usize = 1000;
+const OTHER_SOURCE: &str = "The source connection has changed. Type the passwords again.";
 /// In bytes, of both lists together.
 const FOLDER_NAMES: usize = 64 * 1024;
 
@@ -364,6 +370,31 @@ pub(crate) enum ScopeBody {
     },
 }
 
+impl ScopeBody {
+    /// The pairs with their rows, and the code of a mistake in them.
+    fn parts(self) -> (ScopeRequest, Result<Vec<RawPair>, Vec<String>>, Code) {
+        match self {
+            Self::Json(mut scope) => {
+                let pairs = std::mem::take(&mut scope.pairs);
+                let pairs = (1..).zip(pairs).map(|(row, pair)| RawPair {
+                    row,
+                    source: pair.source_mailbox,
+                    dest: pair.dest_mailbox,
+                    secret: pair.source_secret,
+                });
+                (scope, Ok(pairs.collect()), Code::ValidationFailed)
+            }
+            Self::Csv { file, scope } => {
+                let scope = ScopeRequest {
+                    is_batch: true,
+                    ..scope.unwrap_or_default()
+                };
+                (scope, read_csv(&file), Code::InvalidCsv)
+            }
+        }
+    }
+}
+
 /// What came of a form so far.
 #[derive(Default)]
 struct Form {
@@ -450,6 +481,7 @@ impl<S: Send + Sync> FromRequest<S> for ScopeBody {
 }
 
 /// The mailboxes, and what of them is copied. Replaces the mailboxes that the job had.
+/// A finished job takes only new passwords, for exactly the mailboxes that it has.
 #[utoipa::path(put, path = "/api/v1/migrations/{id}/scope", params(("id" = Uuid, Path)),
     request_body(content((ScopeRequest = "application/json"), (ScopeForm = "multipart/form-data"))), responses(
     (status = 200, body = Migration), (status = 400, body = ApiErrorBody), (status = 401, body = ApiErrorBody),
@@ -462,40 +494,36 @@ pub(crate) async fn set_scope(
     body: ScopeBody,
 ) -> Shown {
     let access = access(&user);
-    let (scope, pairs, code) = match body {
-        ScopeBody::Json(mut scope) => {
-            let pairs = std::mem::take(&mut scope.pairs);
-            let pairs = (1..).zip(pairs).map(|(row, pair)| RawPair {
-                row,
-                source: pair.source_mailbox,
-                dest: pair.dest_mailbox,
-                secret: pair.source_secret,
-            });
-            (scope, Ok(pairs.collect()), Code::ValidationFailed)
-        }
-        ScopeBody::Csv { file, scope } => {
-            let scope = ScopeRequest {
-                is_batch: true,
-                ..scope.unwrap_or_default()
-            };
-            (scope, read_csv(&file), Code::InvalidCsv)
-        }
-    };
+    let (scope, pairs, code) = body.parts();
     if pairs.as_ref().is_ok_and(|pairs| pairs.len() > MOST_PAIRS) {
         return Err(ApiError {
             message: "One migration takes at most 10,000 pairs of mailboxes.".to_owned(),
             ..ApiError::new(Code::TooLarge)
         });
     }
-    let mut fields = wrong_filters(&scope);
+    let job = app.store.job(access, id).await?;
+    let finished = allowed_from(Action::RenewSecret).contains(&job.status);
+    let mut fields = FieldErrors::new();
+    if !finished {
+        fields = wrong_filters(&scope);
+    }
+    let rows = pairs
+        .as_ref()
+        .map(|pairs| pairs.iter().map(|pair| pair.row).collect::<Vec<_>>());
+    let rows = rows.unwrap_or_default();
     let pairs = match pairs {
+        Ok(pairs) if finished => check(pairs, None),
         Ok(pairs) if scope.is_batch && pairs.is_empty() => {
             Err(vec!["at least one mailbox pair is required".to_owned()])
         }
         Ok(pairs) if !scope.is_batch && pairs.len() > 1 => {
             Err(vec!["Only a batch takes more than one pair.".to_owned()])
         }
-        pairs => pairs.and_then(check),
+        Ok(pairs) => {
+            let with_secret = app.store.accounts_with_secret(access, id).await?;
+            check(pairs, with_secret.as_deref())
+        }
+        Err(errors) => Err(errors),
     };
     let pairs = pairs.unwrap_or_else(|errors| {
         fields.insert("pairs".to_owned(), errors);
@@ -514,8 +542,12 @@ pub(crate) async fn set_scope(
     }
     let typed_for = match scope.source_connection {
         None => None,
-        Some(source) => typed_for(app.store.job(access, id).await?.from, source)?,
+        Some(source) => typed_for(job.from, source)?,
     };
+    if finished {
+        let pairs = rows.into_iter().zip(pairs).collect();
+        return renew_passwords(&app, access, id, pairs, typed_for, code).await;
+    }
     // The store takes the accounts of the two connections.
     let without_pair = pairs.is_empty();
     let with_password = pairs.iter().any(|pair| pair.source_secret.is_some());
@@ -536,12 +568,62 @@ pub(crate) async fn set_scope(
             Err(ApiError::field("connection", text))
         }
         Err(StoreError::NotReady("VALIDATION_FAILED")) if with_password => {
-            let text = "The source connection has changed. Type the passwords again.";
-            Err(ApiError::field("pairs", text))
+            Err(ApiError::field("pairs", OTHER_SOURCE))
         }
         Err(error) => Err(error.into()),
         Ok(_) => shown(&app, access, id).await,
     }
+}
+
+/// `PUT scope` of a finished job. `pairs`: with the row of each. Nothing is stored before all of it is right.
+async fn renew_passwords(
+    app: &AppState,
+    access: Access,
+    id: Uuid,
+    pairs: Vec<(u64, Pair)>,
+    typed_for: Option<(ConnectionSpec, AuthMethod)>,
+    code: Code,
+) -> Shown {
+    // The connection and the mailboxes of a finished job never change, so these reads cannot be out of date.
+    let view = app.store.view(access, id).await?;
+    if pairs.iter().all(|(_, pair)| pair.source_secret.is_none()) {
+        return Err(StoreError::InvalidState(view.job.status).into());
+    }
+    let own: HashMap<_, _> = (app.store.mailboxes(access, id).await?.into_iter())
+        .map(|own| (own.source.as_str().to_ascii_lowercase(), own.dest))
+        .collect();
+    let strange = pairs.iter().filter_map(|(row, Pair { source, dest, .. })| {
+        let (source, dest) = (source.as_str(), dest.as_str());
+        match own.get(&source.to_ascii_lowercase()) {
+            None => Some(format!(
+                "'{source}' is not a mailbox of this migration at row {row}."
+            )),
+            Some(own) if !own.as_str().eq_ignore_ascii_case(dest) => Some(format!(
+                "'{source}' has another destination in this migration at row {row}."
+            )),
+            Some(_) => None,
+        }
+    });
+    let strange: Vec<_> = strange.take(MOST_ERRORS).collect();
+    if !strange.is_empty() {
+        return Err(ApiError {
+            fields: [("pairs".to_owned(), strange)].into(),
+            ..ApiError::new(code)
+        });
+    }
+    let source = view.connections.iter().find(|one| one.side == Side::From);
+    let same = source.zip(typed_for).is_some_and(|(stored, (spec, auth))| {
+        keeps_secret((&stored.spec, stored.auth), (&spec, auth))
+    });
+    if !same {
+        return Err(ApiError::field("pairs", OTHER_SOURCE));
+    }
+    let typed = pairs.into_iter().filter_map(|(_, pair)| {
+        let secret = pair.source_secret?;
+        Some((Side::From, Some(pair.source), secret))
+    });
+    app.store.renew_secrets(access, id, typed.collect()).await?;
+    shown(app, access, id).await
 }
 
 /// The dates and the folders.

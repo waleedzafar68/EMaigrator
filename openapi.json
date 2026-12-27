@@ -1562,7 +1562,7 @@
     },
     "/api/v1/migrations/{id}/scope": {
       "put": {
-        "summary": "The mailboxes, and what of them is copied. Replaces the mailboxes that the job had.",
+        "summary": "The mailboxes, and what of them is copied. Replaces the mailboxes that the job had.\nA finished job takes only new passwords, for exactly the mailboxes that it has.",
         "operationId": "set_scope",
         "parameters": [
           {
@@ -3305,7 +3305,7 @@
         "properties": {
           "file": {
             "type": "string",
-            "description": "CSV with the columns `source_mailbox` and `destination_mailbox`, at most 5 MiB.",
+            "description": "CSV with the columns `source_mailbox`, `destination_mailbox`, and `source_password` where each source mailbox\nhas its own. At most 5 MiB.",
             "contentMediaType": "text/csv"
           },
           "scope": {

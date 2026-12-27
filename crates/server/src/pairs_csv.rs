@@ -10,7 +10,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 /// Of one job.
 pub const MOST_PAIRS: usize = 10_000;
-const MOST_ERRORS: usize = 100;
+pub(crate) const MOST_ERRORS: usize = 100;
 
 pub struct RawPair {
     /// The line in the file, where the header is line 1, or the place in a JSON list, from 1.
@@ -20,7 +20,8 @@ pub struct RawPair {
     pub secret: Option<SecretString>,
 }
 
-/// UTF-8, with or without a byte order mark. The header names the two columns, in any order; other columns are ignored.
+/// UTF-8, with or without a byte order mark. The header names the two columns, in any order, and `source_password` where
+/// each source mailbox has its own; other columns are ignored. No text shows what a row holds: it can be a password.
 /// Each line is read on its own, so that an open quote cannot swallow the lines after it.
 /// Stops after the first pair that is over the limit.
 pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
@@ -45,9 +46,10 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
             names.position(|found| found.eq_ignore_ascii_case(name.as_bytes()))
         };
         let (source, dest) = (column("source_mailbox")?, column("destination_mailbox")?);
-        Some((rows, source, dest, open))
+        let password = column("source_password").map(|at| (at, header.len()));
+        Some((rows, source, dest, password, open))
     });
-    let Some((mut rows, source, dest, open)) = found else {
+    let Some((mut rows, source, dest, password, open)) = found else {
         return refused("CSV header must contain 'source_mailbox' and 'destination_mailbox'.");
     };
     let text = |row| format!("Row {row} opens a quote that does not end in the same line.");
@@ -64,19 +66,32 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
             let text = |at: usize| {
                 str::from_utf8(found.get(at).copied().unwrap_or_default()).unwrap_or("\u{FFFD}")
             };
-            pairs.push(RawPair {
-                row,
-                source: text(source).to_owned(),
-                dest: text(dest).to_owned(),
-                secret: None,
-            });
+            let secret = match password {
+                Some((_, columns)) if found.len() > columns => Err(
+                    "has more fields than the header. Put a password with a separator or a quote in double quotes.",
+                ),
+                // Taken as it is: a space can be a part of a password.
+                Some((at, _)) => str::from_utf8(found.get(at).copied().unwrap_or_default())
+                    .map(|text| Some(text.into()))
+                    .map_err(|_| "has a password that is not UTF-8 text. Save the file as CSV UTF-8 and upload it again."),
+                None => Ok(None),
+            };
+            match secret {
+                Ok(secret) => pairs.push(RawPair {
+                    row,
+                    source: text(source).to_owned(),
+                    dest: text(dest).to_owned(),
+                    secret,
+                }),
+                Err(problem) => errors.push(format!("Row {row} {problem}")),
+            }
         }
         if pairs.len() > MOST_PAIRS || errors.len() == MOST_ERRORS {
             break;
         }
     }
     if !errors.is_empty() {
-        errors.extend(check(pairs).err().into_iter().flatten());
+        errors.extend(check(pairs, None).err().into_iter().flatten());
         errors.truncate(MOST_ERRORS);
         return Err(errors);
     }
@@ -137,26 +152,40 @@ impl Rows {
     }
 }
 
-/// For each row the first of: blank, invalid, duplicate. Up to 100 texts, in the order of the rows.
-pub fn check(pairs: Vec<RawPair>) -> Result<Vec<Pair>, Vec<String>> {
+/// For each row the first of: blank, invalid, duplicate, no password. Up to 100 texts, in the order of the rows.
+/// `with_secret`: the source accounts that need no new password. `None`: no pair needs one.
+pub fn check(
+    pairs: Vec<RawPair>,
+    with_secret: Option<&[Account]>,
+) -> Result<Vec<Pair>, Vec<String>> {
     let (mut good, mut errors) = (Vec::with_capacity(pairs.len()), Vec::new());
     let mut seen = HashSet::new();
+    let known = with_secret.map(|accounts| {
+        let accounts = accounts.iter().map(|one| one.as_str().to_ascii_lowercase());
+        accounts.collect::<HashSet<_>>()
+    });
     for pair in pairs {
         let (row, source, dest) = (pair.row, pair.source.trim(), pair.dest.trim());
         // CONTRACTS section 3, "Same address". Also for a row with another mistake: the next upload would show it.
-        let first = seen.insert(source.to_ascii_lowercase());
+        let folded = source.to_ascii_lowercase();
+        let has_secret = known.as_ref().is_none_or(|known| known.contains(&folded));
+        let first = seen.insert(folded);
         let error = if source.is_empty() || dest.is_empty() {
             format!("Row {row}: a mailbox is missing.")
         } else {
             match (Account::parse(source), Account::parse(dest)) {
-                (Ok(source), Ok(dest)) if first => {
+                (Ok(from), Ok(to)) if first => {
                     let secret = pair.secret;
-                    good.push(Pair {
-                        source,
-                        dest,
-                        source_secret: secret.filter(|text| !text.expose_secret().is_empty()),
-                    });
-                    continue;
+                    let source_secret = secret.filter(|text| !text.expose_secret().is_empty());
+                    if source_secret.is_some() || has_secret {
+                        good.push(Pair {
+                            source: from,
+                            dest: to,
+                            source_secret,
+                        });
+                        continue;
+                    }
+                    format!("No password for '{source}' at row {row}.")
                 }
                 (Ok(_), Ok(_)) => format!("Row {row}: the source mailbox {source} is there twice."),
                 _ => format!("Row {row}: a mailbox address is not valid."),
@@ -182,7 +211,7 @@ mod tests {
 
     /// Each pair as `source destination`, or the texts.
     fn read(text: impl AsRef<[u8]>) -> Result<Vec<String>, Vec<String>> {
-        let pairs = check(read_csv(text.as_ref())?)?;
+        let pairs = check(read_csv(text.as_ref())?, None)?;
         let shown = pairs
             .iter()
             .map(|pair| format!("{} {}", pair.source.as_str(), pair.dest.as_str()));
@@ -355,5 +384,114 @@ mod tests {
     fn only_the_letters_a_to_z_have_no_case() {
         let file = format!("{H}\n\u{e4}@o.c,a@n.c\n\u{c4}@o.c,a@n.c\n");
         assert_eq!(read(file).unwrap().len(), 2);
+    }
+
+    /// Each password, `-` for none.
+    fn passwords(text: impl AsRef<[u8]>) -> Vec<String> {
+        let pairs = check(read_csv(text.as_ref()).unwrap(), None).unwrap();
+        let shown = pairs.into_iter().map(|pair| match pair.source_secret {
+            Some(secret) => secret.expose_secret().to_owned(),
+            None => "-".to_owned(),
+        });
+        shown.collect()
+    }
+
+    #[test]
+    fn the_third_column_holds_the_passwords_as_they_are() {
+        let rows = "a@o.c,a@n.c,plain\r\n b@o.c ,b@n.c, two spaces \r\nc@o.c,c@n.c,\"one, \"\"two\"\" \"\r\n\
+            d@o.c,d@n.c,\r\ne@o.c,e@n.c\r\nf@o.c,f@n.c,\"\"\r\ng@o.c,g@n.c,;pa\"ss\u{e4}\r\n";
+        let expected = [
+            "plain",
+            " two spaces ",
+            "one, \"two\" ",
+            "-",
+            "-",
+            "-",
+            ";pa\"ss\u{e4}",
+        ];
+        let file = format!("\u{FEFF}{H},source_password\r\n{rows}");
+        assert_eq!(passwords(&file), expected);
+        // As a spreadsheet program in another country saves it.
+        let file = "Destination_Mailbox; Source_Password ;SOURCE_MAILBOX\r\n\
+            a@n.c;\" x;y \";a@o.c\r\nb@n.c;1,5;b@o.c\r\n";
+        assert_eq!(passwords(file), [" x;y ", "1,5"]);
+        assert_eq!(read(file).unwrap(), ["a@o.c a@n.c", "b@o.c b@n.c"]);
+        // Without the column nobody has a password, whatever else is there.
+        let file = format!("{H},password\na@o.c,a@n.c,hunter2\n");
+        assert_eq!(passwords(file), ["-"]);
+    }
+
+    /// A part of a password would be stored, and the rest of it be taken for something else. No text shows either.
+    #[test]
+    fn a_row_with_more_fields_than_the_header_is_refused_when_there_are_passwords() {
+        let text = |row| {
+            format!(
+                "Row {row} has more fields than the header. Put a password with a separator or a quote in double quotes."
+            )
+        };
+        let file = format!("{H},source_password\na@o.c,a@n.c,hunter2\nb@o.c,b@n.c,hun,ter2\n");
+        refused(file, &[&text(3)]);
+        let file = "source_password,source_mailbox,destination_mailbox\nhun,ter2,a@o.c,a@n.c\n";
+        refused(file, &[&text(2)]);
+        // Such a file was read before there were passwords.
+        is(format!("{H}\na@o.c,a@n.c,more\n"), &["a@o.c a@n.c"]);
+    }
+
+    #[test]
+    fn no_text_shows_a_password() {
+        let head = format!("{H},source_password\n");
+        let mut other = format!("{head}a@o.c,a@n.c,hunter").into_bytes();
+        other.extend(b"\xfc2\n");
+        refused(
+            other,
+            &[
+                "Row 2 has a password that is not UTF-8 text. Save the file as CSV UTF-8 and upload it again.",
+            ],
+        );
+        for row in [
+            "a@o.c,a@n.c,\"hunter2",
+            "hunter2,a@n.c,hunter2",
+            "a@o.c,,hunter2",
+            "a@o.c,hunter2,hunter2",
+            ",hunter2",
+        ] {
+            let texts = read(format!("{head}{row}\n")).unwrap_err().concat();
+            assert!(
+                texts.contains("Row 2") && !texts.contains("hunter2"),
+                "{texts}"
+            );
+        }
+        let texts = read("hunter2,source_password\nhunter2\n")
+            .unwrap_err()
+            .concat();
+        assert!(!texts.contains("hunter2"), "{texts}");
+    }
+
+    #[test]
+    fn a_pair_without_a_password_is_named_once_and_last() {
+        let known = ["Own@o.c", "kept@o.c"].map(|text| Account::parse(text).unwrap());
+        let asked = |text: &str| check(read_csv(text.as_bytes())?, Some(&known));
+        let file = format!(
+            "{H},source_password\nown@O.c,a@n.c,\nKEPT@o.c,b@n.c\nnew@o.c,c@n.c,x\nlacks@o.c,d@n.c,\n\
+             ,e@n.c,\nlacks@o.c,f@n.c,\nbad,g@n.c,\n"
+        );
+        let expected = [
+            "No password for 'lacks@o.c' at row 5.",
+            "Row 6: a mailbox is missing.",
+            "Row 7: the source mailbox lacks@o.c is there twice.",
+            "Row 8: a mailbox address is not valid.",
+        ];
+        assert_eq!(asked(&file).unwrap_err(), expected);
+        let good = file.lines().take(4).collect::<Vec<_>>().join("\n");
+        assert_eq!(asked(&good).unwrap().len(), 3);
+        assert_eq!(
+            read(file.lines().take(5).collect::<Vec<_>>().join("\n"))
+                .unwrap()
+                .len(),
+            4
+        );
+        let rows: Vec<_> = (0..200).map(|n| format!("{n}@o.c,a@n.c")).collect();
+        let many = rows.join("\n");
+        assert_eq!(asked(&format!("{H}\n{many}")).unwrap_err().len(), 100);
     }
 }

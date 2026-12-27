@@ -6,7 +6,6 @@ use emaigrator_connectors::ConnectionSpec;
 use emaigrator_core::{
     Access, Account, Action, AuthMethod, ErrorCode, FolderPath, JobStatus, Mode, ProviderId, Side,
 };
-use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use secrecy::SecretString;
 use sqlx::{PgConnection, PgTransaction, types::Json};
 use time::OffsetDateTime;
@@ -16,16 +15,15 @@ use crate::{
     Job, Store, StoreError,
     control::{allowed, begin, commit, lowercase, ring, stop},
     jobs::word,
-    secrets::{column, keeps_secret, missing, put_credential, same_default_account, seal_new},
+    secrets::{
+        column, keeps_secret, missing, put_credential, same_default_account, seal_all, seal_new,
+    },
     store::decode,
 };
 
 type R<T> = Result<T, StoreError>;
 
 const REFUSED: StoreError = StoreError::NotReady("VALIDATION_FAILED");
-
-/// Passwords of one scope that are sealed at the same time. A key service has a limit for each second.
-const SEALED_AT_ONCE: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct NewConnection {
@@ -280,16 +278,8 @@ impl Store {
         let found = self.job(access, job).await?;
         allowed(&found, Action::Edit)?;
         typed_here(&mut *self.pool().acquire().await?, job, &scope).await?;
-        let sealed = scope.pairs.iter().map(|pair| async {
-            match &pair.source_secret {
-                Some(secret) => seal_new(&*self.keys, found.tenant, secret).await.map(Some),
-                None => Ok(None),
-            }
-        });
-        // Collected first: the compiler cannot prove `Send` for the closure inside a stream.
-        let sealed: Vec<_> = sealed.collect();
-        let sealed = stream::iter(sealed).buffered(SEALED_AT_ONCE);
-        let sealed: Vec<_> = sealed.try_collect().await?;
+        let typed = scope.pairs.iter().map(|pair| pair.source_secret.as_ref());
+        let sealed = seal_all(&*self.keys, found.tenant, typed).await?;
         let (mut tx, _) = begin(self, access, job, Action::Edit).await?;
         if scope.pairs.is_empty() && !scope.is_batch {
             scope.pairs.push(Pair {

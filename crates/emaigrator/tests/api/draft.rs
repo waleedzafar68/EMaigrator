@@ -143,7 +143,7 @@ async fn rows(pool: &PgPool, job: Uuid) -> String {
 }
 
 /// The content type and the body.
-fn form(parts: &[(&str, &str)]) -> (&'static str, String) {
+pub fn form(parts: &[(&str, &str)]) -> (&'static str, String) {
     let mut body = String::new();
     for (name, text) in parts {
         let file = if *name == "file" {
@@ -160,11 +160,11 @@ fn form(parts: &[(&str, &str)]) -> (&'static str, String) {
     ("multipart/form-data; boundary=cut", body + "--cut--\r\n")
 }
 
-fn pair(source: &str, dest: &str) -> Value {
+pub fn pair(source: &str, dest: &str) -> Value {
     json!({ "sourceMailbox": source, "destMailbox": dest })
 }
 
-fn batch(pairs: &[Value]) -> Value {
+pub fn batch(pairs: &[Value]) -> Value {
     json!({ "isBatch": true, "pairs": pairs })
 }
 
@@ -531,7 +531,6 @@ async fn api_new_25_the_job_list_is_newest_first_and_paged() {
 /// A new route with `{id}` gets a row here: a body that would be valid, and what the owner of a job that is ready for
 /// the scan gets for it.
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "one row for each route")]
 async fn another_tenants_id_is_404_on_every_route() {
     let app = TestApp::start().await;
     let imap = app.imap_side(SOURCE);
@@ -547,12 +546,7 @@ async fn another_tenants_id_is_404_on_every_route() {
         ("patch", "/mode", json!({ "mode": "reconcile" }), 200),
         ("put", "/connection/{side}", imap, 200),
         ("post", "/connection/{side}/test", json!(null), 200),
-        (
-            "put",
-            "/scope",
-            batch(&[pair("a@old.com", "a@new.com")]),
-            200,
-        ),
+        ("put", "/scope", batch(&[pair(SOURCE, "a@new.com")]), 200),
         ("get", "/mailboxes", json!(null), 200),
         ("post", "/preflight", json!(null), 202),
         // Its own job has no plan yet. `api_new_4_…` asks for one of another tenant.
@@ -857,10 +851,7 @@ async fn a_single_job_takes_the_addresses_of_its_connections() {
     assert_eq!(all[0]["status"], "Pending");
 
     // One pair may be named, two are a batch.
-    let (one, two) = (
-        pair("old@biz.com", "new@biz.com"),
-        pair("b@biz.com", "c@biz.com"),
-    );
+    let (one, two) = (pair(SOURCE, "new@biz.com"), pair("b@biz.com", "c@biz.com"));
     let named = json!({ "isBatch": false, "pairs": [one] });
     assert_eq!(desk.put("/scope", &named).await.is(200)["mailboxCount"], 1);
     let both = json!({ "isBatch": false, "pairs": [one, two] });
@@ -876,12 +867,13 @@ async fn a_password_for_a_changed_source_is_refused() {
         json!({ "auth": "ImapBasic", "settings": settings, "secret": SECRET })
     };
     let (one, two) = (side("one.example.com"), side("two.example.com"));
-    desk.put("/connection/from", &one).await.is(200);
     let pairs = [
         pair("a@old.com", "a@new.com"),
         pair("b@old.com", "b@new.com"),
     ];
+    // Nobody needs a password before the source is connected.
     desk.put("/scope", &batch(&pairs)).await.is(200);
+    desk.put("/connection/from", &one).await.is(200);
     let shown = async || {
         let from = desk.shown().await["connections"]["from"].clone();
         json!({ "auth": from["auth"], "settings": from["settings"] })
@@ -1205,6 +1197,44 @@ async fn a_job_shows_the_sums_of_its_mailboxes_and_folders() {
     }
 }
 
+/// Good and broken ones, with `OWN` as the password of a pair. `good`: a file without one. `from`: the connection.
+async fn scopes_with_passwords(desk: &Desk<'_>, good: &str, from: &Value) {
+    desk.upload(&[("file", good)]).await.is(200);
+    let bad = format!("{HEAD}{SOURCE},{DEST}\n{SOURCE},{DEST}\nhidden,hidden\n");
+    desk.upload(&[("file", &bad)]).await.is(400);
+    let mut own = pair(SOURCE, DEST);
+    own["sourceSecret"] = json!(OWN);
+    desk.put("/scope", &batch(&[own.clone()])).await.is(400);
+    let source = json!({ "auth": from["auth"], "settings": from["settings"] });
+    let mut scope = batch(&[own]);
+    scope["sourceConnection"] = source;
+    let three = "source_mailbox,destination_mailbox,source_password\n";
+    let file = format!("{three}{SOURCE},{DEST},{OWN}\n");
+    let json = scope.to_string();
+    desk.upload(&[("scope", &json), ("file", &file)])
+        .await
+        .is(200);
+    for file in [
+        format!("{three}{SOURCE},{DEST},{OWN},{OWN}\n"),
+        format!("{three}{SOURCE},{DEST},\"{OWN}\n"),
+        format!("{three}{OWN},{DEST},{OWN}\n"),
+    ] {
+        desk.upload(&[("scope", &json), ("file", &file)])
+            .await
+            .is(400);
+    }
+    let (kind, cut) = form(&[("scope", &json), ("file", &file)]);
+    let request = desk.at(Method::PUT, "/scope").header("content-type", kind);
+    send(request.body(cut.replace("\r\n--cut--", "")))
+        .await
+        .is(400);
+    let request = desk.at(Method::PUT, "/scope");
+    let request = request.header("content-type", "application/json");
+    send(request.body(json[..json.len() - 1].to_owned()))
+        .await
+        .is(400);
+}
+
 /// The real program, with its most talkative log.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_of_a_draft_is_in_the_log() {
@@ -1244,12 +1274,8 @@ async fn nothing_of_a_draft_is_in_the_log() {
         .is(200);
 
     let good = format!("{HEAD}{SOURCE},{DEST}\n");
-    desk.upload(&[("file", &good)]).await.is(200);
-    let bad = format!("{HEAD}{SOURCE},{DEST}\n{SOURCE},{DEST}\nhidden,hidden\n");
-    desk.upload(&[("file", &bad)]).await.is(400);
-    let mut own = pair(SOURCE, DEST);
-    own["sourceSecret"] = json!(OWN);
-    desk.put("/scope", &batch(&[own])).await.is(400);
+    from["settings"].as_object_mut().unwrap().remove("hidden");
+    scopes_with_passwords(&desk, &good, &from).await;
     let list = format!("{}/api/v1/migrations?q=alice", app.url);
     let list = send(desk.client.get(list)).await.is(200);
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
@@ -1264,7 +1290,6 @@ async fn nothing_of_a_draft_is_in_the_log() {
     desk.upload(&[("file", &good)])
         .await
         .refused(500, "INTERNAL");
-    from["settings"].as_object_mut().unwrap().remove("hidden");
     desk.put("/connection/from", &from)
         .await
         .refused(500, "INTERNAL");
@@ -1403,7 +1428,7 @@ async fn only_a_single_job_loses_its_mailbox_with_an_account() {
     let saved = desk.put("/connection/to", &to).await.is(200);
     assert_eq!(saved["mailboxCount"], 0);
 
-    desk.put("/scope", &batch(&[pair("a@old.com", "a@new.com")]))
+    desk.put("/scope", &batch(&[pair("bob@source.com", "a@new.com")]))
         .await
         .is(200);
     let to = TestApp::graph_side("bob@dest.com");

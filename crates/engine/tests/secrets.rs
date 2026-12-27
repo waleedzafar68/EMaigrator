@@ -541,6 +541,26 @@ async fn renew_secret_gives_a_finished_job_its_secrets_back() {
         let opened = pairs.opens(Side::To, connection, b).await;
         assert_eq!(opened.as_deref(), Some(app_secret));
     }
+
+    // One of several is wrong: the good one before it is not stored either.
+    let mut refused = Vec::new();
+    for (side, wrong) in [
+        (Side::From, "nobody@old.example.com"),
+        (Side::To, "b@old.example.com"),
+    ] {
+        let secrets = vec![
+            (Side::From, None, "late".into()),
+            (side, Some(account(wrong)), "late".into()),
+        ];
+        refused.push(store.renew_secrets(me, job, secrets).await);
+    }
+    assert!(
+        refused
+            .iter()
+            .all(|all| matches!(all, Err(StoreError::NotFound)))
+    );
+    let opened = pairs.opens(Side::From, (&source, AuthMethod::ImapBasic), None);
+    assert_eq!(opened.await.as_deref(), Some("new-a"));
     let read = store.job(me, job).await.unwrap();
     assert_eq!((read.status, read.run_no), (JobStatus::Completed, 1));
 

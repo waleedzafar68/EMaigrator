@@ -1,7 +1,10 @@
 //! Secrets at rest: envelope version 1 (CONTRACTS section 7) and the rows of `credentials`.
 //! No text here carries a key or a secret, and no key type has `Debug`.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -14,6 +17,7 @@ use emaigrator_core::{
     Access, Account, Action, AuthMethod, JobStatus, SecretMode, SecretSettings, Side, TenantId,
     allowed_from,
 };
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgConnection, types::Json};
@@ -385,6 +389,27 @@ pub async fn seal_new(
     Ok((id, seal(keys, tenant, id, secret).await?))
 }
 
+/// Passwords that are sealed at the same time. A key service has a limit for each second.
+const SEALED_AT_ONCE: usize = 8;
+
+/// `seal_new` for each, in the same order. `None` stays `None`.
+pub(crate) async fn seal_all(
+    keys: &dyn KeyWrapper,
+    tenant: TenantId,
+    secrets: impl Iterator<Item = Option<&SecretString>>,
+) -> Result<Vec<Option<(Uuid, Vec<u8>)>>, SecretError> {
+    let sealed = secrets.map(|secret| async move {
+        match secret {
+            Some(secret) => seal_new(keys, tenant, secret).await.map(Some),
+            None => Ok(None),
+        }
+    });
+    // Collected first: the compiler cannot prove `Send` for the closure inside a stream.
+    let sealed: Vec<_> = sealed.collect();
+    let sealed = stream::iter(sealed).buffered(SEALED_AT_ONCE);
+    sealed.try_collect().await
+}
+
 /// `sealed`: from `seal_new`.
 #[doc(hidden)]
 pub async fn put_credential(
@@ -592,31 +617,48 @@ impl Store {
         mailbox: Option<&Account>,
         secret: SecretString,
     ) -> Result<(), StoreError> {
+        let one = vec![(side, mailbox.cloned(), secret)];
+        self.renew_secrets(access, job, one).await
+    }
+
+    /// Like `renew_secret` for each of them, in one transaction: an error stores none.
+    pub async fn renew_secrets(
+        &self,
+        access: Access,
+        job: Uuid,
+        secrets: Vec<(Side, Option<Account>, SecretString)>,
+    ) -> Result<(), StoreError> {
         // Before the lock: another tenant neither waits for the job nor holds it.
         let found = self.job(access, job).await?;
         takes_new_secret(&found)?;
-        let sealed = seal_new(&*self.keys, found.tenant, &secret).await?;
+        let typed = secrets.iter().map(|(.., secret)| Some(secret));
+        let sealed = seal_all(&*self.keys, found.tenant, typed).await?;
         let mut tx = self.pool().begin().await?;
         sqlx::query_file!("src/sql/lock_job.sql", job)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::NotFound)?;
         takes_new_secret(&read_job(&mut *tx, access, job).await?)?;
-        let mailbox = match mailbox {
-            None => None,
-            // Only the source side has a secret for each pair.
-            Some(address) if side == Side::From => {
-                let pairs = sqlx::query_file!("src/sql/mailboxes_of.sql", &[job])
-                    .fetch_all(&mut *tx)
-                    .await?;
-                let pair = pairs
-                    .iter()
-                    .find(|pair| same_account(&pair.source_account, address.as_str()));
-                Some(pair.ok_or(StoreError::NotFound)?.id)
-            }
-            Some(_) => return Err(StoreError::NotFound),
-        };
-        put_credential(&mut tx, job, side, mailbox, sealed).await?;
+        let pairs = sqlx::query_file!("src/sql/mailboxes_of.sql", &[job])
+            .fetch_all(&mut *tx)
+            .await?;
+        // CONTRACTS section 3, "Same address".
+        let pairs: HashMap<_, _> = pairs
+            .into_iter()
+            .map(|pair| (pair.source_account.to_ascii_lowercase(), pair.id))
+            .collect();
+        for ((side, mailbox, _), sealed) in secrets.into_iter().zip(sealed.into_iter().flatten()) {
+            let mailbox = match mailbox {
+                None => None,
+                // Only the source side has a secret for each pair.
+                Some(address) if side == Side::From => {
+                    let pair = pairs.get(&address.as_str().to_ascii_lowercase());
+                    Some(*pair.ok_or(StoreError::NotFound)?)
+                }
+                Some(_) => return Err(StoreError::NotFound),
+            };
+            put_credential(&mut tx, job, side, mailbox, sealed).await?;
+        }
         tx.commit().await?;
         Ok(())
     }

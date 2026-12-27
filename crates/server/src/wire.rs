@@ -337,7 +337,8 @@ pub struct ScopeRequest {
     reason = "for the document, the form is read piece by piece"
 )]
 pub struct ScopeForm {
-    /// CSV with the columns `source_mailbox` and `destination_mailbox`, at most 5 MiB.
+    /// CSV with the columns `source_mailbox`, `destination_mailbox`, and `source_password` where each source mailbox
+    /// has its own. At most 5 MiB.
     #[schema(value_type = String, content_media_type = "text/csv")]
     file: Vec<u8>,
     /// Its `pairs` mean nothing here.
