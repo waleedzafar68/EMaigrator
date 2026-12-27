@@ -1341,16 +1341,62 @@ async fn a_repair_that_nobody_can_check_is_not_repeated() {
     assert_eq!(times(&fake, "add_attachments 1"), 1);
 }
 
+/// Its copy lacks a file. The folder of the source shows the message, and each time it is opened it is not there. Nobody may
+/// call that copy whole.
+#[tokio::test]
+async fn a_copy_that_lacks_a_file_fails_when_the_source_shows_the_message_and_does_not_give_it() {
+    let gone = || error(ErrorClass::Gone, "graph:404:ErrorItemNotFound");
+    let (db, fake, job) = bare(with_pdf()).await;
+    fake.fail("open Inbox 1", usize::MAX, gone());
+    assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+    assert_eq!(changes(&fake), [""; 0]);
+    assert_eq!(row(&db, job, 1).await, "Failed graph:404:ErrorItemNotFound");
+    assert_eq!(times(&fake, "open Inbox 1"), 2);
+
+    // Only the first answer was wrong, now or in the next run.
+    for faults in [0, 1] {
+        fake.fail("open Inbox 1", faults, gone());
+        assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+        assert_eq!(row(&db, job, 1).await, "Migrated");
+    }
+    let (db, fake, job) = bare(with_pdf()).await;
+    fake.fail("open Inbox 1", 1, gone());
+    assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+    assert_eq!(changes(&fake), ["add_attachments 1"]);
+
+    // Nobody knows whether the folder shows it.
+    let (db, fake, job) = bare(with_pdf()).await;
+    fake.fail("open Inbox 1", usize::MAX, gone());
+    let block = fake.block("open Inbox 1");
+    db.store.reconcile(db.me, job).await.unwrap();
+    let refuse = async {
+        block.reached().await;
+        let refused = error(ErrorClass::Rejected, "graph:400:x");
+        fake.fail("list_messages Inbox", 1, refused);
+        drop(block);
+    };
+    let (status, ()) = tokio::join!(run_to_end(&db, &fake, job), refuse);
+    assert_eq!(status, PARTIAL);
+    assert_eq!(row(&db, job, 1).await, "Failed graph:400:x");
+}
+
 #[tokio::test]
 async fn a_message_that_vanishes_at_the_source_changes_nothing() {
     // Its copy lacks a file, or there is no copy.
-    let vanished = error(ErrorClass::Gone, "imap:message-gone");
     let (db, fake, job) = bare(with_pdf()).await;
-    fake.fail("open Inbox 1", 1, vanished.clone());
-    assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+    let block = fake.block("open Inbox 1");
+    db.store.reconcile(db.me, job).await.unwrap();
+    let vanish = async {
+        block.reached().await;
+        fake.remove(OLD, INBOX, 1);
+        drop(block);
+    };
+    let (status, ()) = tokio::join!(run_to_end(&db, &fake, job), vanish);
+    assert_eq!(status, COMPLETED);
     assert_eq!(changes(&fake), [""; 0]);
     assert_eq!(row(&db, job, 1).await, "Migrated");
 
+    let vanished = error(ErrorClass::Gone, "imap:message-gone");
     let (db, fake, job) = copied(&[(INBOX, msgs([1, 2]))]).await;
     fake.remove(NEW, INBOX, 1);
     fake.fail("open Inbox 1", 1, vanished);

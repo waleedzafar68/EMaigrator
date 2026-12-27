@@ -667,6 +667,76 @@ async fn a_source_with_new_references_is_never_called_unchanged() {
     }
 }
 
+/// The copy did not find it, so its row says that the user deleted it. But the folder goes on showing it. When the
+/// mailbox does not give it at the second try either, the user must hear of it before the old mailbox is deleted.
+#[tokio::test]
+async fn a_message_that_the_source_shows_and_does_not_give_has_failed() {
+    let gone = || error(ErrorClass::Gone, "graph:404:ErrorItemNotFound");
+    let status = "select l.status || ' ' || coalesce(l.error_code, '-') from ledger l
+                  join mailboxes m on m.id = l.mailbox_id where m.job_id = $1 and l.source_ref = '7'";
+    let totals =
+        "select concat_ws(' ', total, migrated, skipped, failed) from mailboxes where job_id = $1";
+    for range in [false, true] {
+        for second in [gone(), error(ErrorClass::Rejected, "graph:400:x")] {
+            let (db, fake) = (db().await, Fake::new());
+            fake.put(OLD, INBOX, msgs(1..=10));
+            let since = range.then(|| msg(0).received);
+            let job = with_scope(&db, |scope| scope.since = since).await;
+            let what = format!("{second:?}, range {range}");
+            fake.fail("open Inbox 7", 1, gone());
+            fake.then_fail("open Inbox 7", usize::MAX, second.clone());
+            ends(&db, &fake, job, JobStatus::Partial, None).await;
+            assert_eq!(row(&db, job, INBOX).await, "10 9 0", "{what}");
+            let failed = format!("Failed {}", second.code);
+            assert_eq!(ask(&db, job, status).await, failed, "{what}");
+            assert_eq!(ask(&db, job, totals).await, "10 9 0 1", "{what}");
+            assert_eq!(times(&fake, "open Inbox 7"), 2, "{what}");
+            // The next run finds it.
+            fake.fail("open Inbox 7", 0, gone());
+            rerun(&db, job).await;
+            ends(&db, &fake, job, JobStatus::Completed, None).await;
+            assert_eq!(row(&db, job, INBOX).await, "10 10 0", "{what}");
+            assert_eq!(ask(&db, job, status).await, "Migrated -", "{what}");
+        }
+    }
+}
+
+/// The user deleted it, so the folder shows it no more and nobody asks for it again.
+#[tokio::test]
+async fn a_message_that_is_deleted_before_its_copy_is_in_no_count() {
+    let (db, fake, job) = ten().await;
+    fake.after_writes(3, |fake| fake.remove(OLD, INBOX, 10));
+    ends(&db, &fake, job, JobStatus::Completed, None).await;
+    assert_eq!(row(&db, job, INBOX).await, "9 9 0");
+    assert_eq!(times(&fake, "open Inbox 10"), 1);
+}
+
+/// The second try ends like the first one of any other message: a server that is away for a moment blames none, and one
+/// message never holds the check up for good.
+#[tokio::test]
+async fn the_second_try_of_a_message_has_the_patience_of_a_copy() {
+    let gone = error(ErrorClass::Gone, "graph:404:ErrorItemNotFound");
+    let busy = ErrorClass::Transient { retry_after: None };
+    let busy = error(busy, "graph:503:serviceUnavailable");
+    for (faults, how, why, tries) in [
+        (3, JobStatus::Completed, CHANGED, 5),
+        (usize::MAX, JobStatus::Partial, None, 5),
+    ] {
+        let (db, fake, job) = ten().await;
+        fake.fail("open Inbox 7", 1, gone.clone());
+        fake.then_fail("open Inbox 7", faults, busy.clone());
+        ends(&db, &fake, job, how, why).await;
+        assert_eq!(times(&fake, "open Inbox 7"), tries, "{faults}");
+    }
+    // Nobody is there: the check begins again in the next claim.
+    let (db, fake, job) = ten().await;
+    fake.fail("open Inbox 7", 1, gone.clone());
+    fake.then_fail("open Inbox 7", 1, away());
+    fake.then_fail("open Inbox 7", 1, gone);
+    ends(&db, &fake, job, JobStatus::Partial, None).await;
+    assert_eq!(times(&fake, "open Inbox 7"), 3);
+}
+
 #[tokio::test]
 async fn a_message_that_was_gone_and_is_back_is_new_mail() {
     let (db, fake, job) = ten().await;

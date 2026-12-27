@@ -577,6 +577,22 @@ async fn a_message_that_leaves_before_its_copy_is_still_known_in_its_first_folde
     );
 }
 
+/// Its copy is lost and must be written again, and the folder in which it is now shows it and does not give it.
+#[tokio::test]
+async fn a_moved_message_that_the_source_does_not_give_fails_where_it_is() {
+    let world = copied(&[("A", 1), ("B", 2)]).await;
+    world.move_it("A", 1, "B");
+    world.fake.remove(NEW, &["A"], 1);
+    let gone = error(ErrorClass::Gone, "graph:404:ErrorItemNotFound");
+    world.fake.fail("open B 1", usize::MAX, gone);
+    assert_eq!(world.again().await, PARTIAL);
+    assert_eq!(world.folders().await, ["B [2, 0, 1, 1, 1, 0]"]);
+    assert_eq!(world.csv().await, ["m1 B>B Failed", "m2 B>B Migrated"]);
+    world.fake.heal();
+    assert_eq!(world.again().await, COMPLETED);
+    assert_eq!(world.there(), ["B 1", "B 2"]);
+}
+
 /// The copy of another tool is lost after the move, and the run ends before a new one is there. Then the row was never
 /// written and has no copy, and the message goes back.
 #[tokio::test]

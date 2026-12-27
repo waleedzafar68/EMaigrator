@@ -929,7 +929,8 @@ async fn add_missing(
     hold.made_progress().await
 }
 
-/// The message, opened once for all tries. `None`: the source has it no more, so its copy stays as it is.
+/// The message, opened once for all tries. `None`: the source has it no more, so its copy stays as it is. When the folder
+/// still shows it, a second "not found" is a failure: nobody may call a copy whole that lacks a file.
 async fn opened<'h>(
     unit: &Unit<'h>,
     route: &Route,
@@ -938,12 +939,32 @@ async fn opened<'h>(
 ) -> R<Option<RawMessage>> {
     if tries.opened.is_none() {
         let memory = unit.hold.memory(row.message.size).await?;
-        match unit.from.open(&route.source, &row.message.at).await {
-            Err(error) if error.class == ErrorClass::Gone => return Ok(None),
-            message => tries.opened = Some((memory, message?.raw)),
+        let at = &row.message.at;
+        let mut message = unit.from.open(&route.source, at).await;
+        if matches!(&message, Err(error) if error.class == ErrorClass::Gone) {
+            if !or_gone(shows(unit, &route.source, at).await)? {
+                return Ok(None);
+            }
+            message = unit.from.open(&route.source, at).await;
         }
+        let failed = |error: MailError| match error.class {
+            ErrorClass::Gone => failure(ErrorClass::Rejected, error.code.as_str()),
+            _ => error,
+        };
+        tries.opened = Some((memory, message.map_err(failed)?.raw));
     }
     Ok(tries.opened.as_ref().map(|(_, raw)| raw.clone()))
+}
+
+/// Whether the folder of the source has the message now.
+async fn shows(unit: &Unit<'_>, folder: &Folder, at: &SourceRef) -> R<bool> {
+    let mut refs = unit.from.list_refs(folder);
+    while let Some(shown) = refs.next().await {
+        if shown? == *at {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// One try. It looks first: an answer that was lost may have come after the files had arrived.

@@ -1091,6 +1091,126 @@ async fn a_message_that_is_deleted_before_its_files_are_read_is_no_bad_one() {
     assert_eq!(shown, BTreeMap::from(expected));
 }
 
+/// The folder goes on showing it, and each request for it says that it is not there. Without a word the old mailbox
+/// would be deleted with it.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_the_folder_shows_and_nobody_finds_is_named() {
+    tick(10);
+    for bad in 0..3 {
+        // By its files, and by its bytes: one without an id is read whole.
+        for query in [WITH_FILES, ListQuery::default()] {
+            let fake = start().await;
+            let raw = |n: usize| {
+                let id = format!("<m{n}@example.com>");
+                let id = (n != bad).then_some(&*id);
+                message(id, "s", "text", &[])
+            };
+            let ids = [0, 1, 2].map(|n| add(&fake, &INBOX, &raw(n)));
+            let each = format!("GET /messages/{}/*", ids[bad]);
+            fake.fault(&each, 1_000, Fault::Status(404));
+            let source = open(fake.urls()).await;
+            let inbox = folder(&*source, &INBOX).await;
+            let items = list(&*source, &inbox, query).await;
+            let named: Vec<_> = items
+                .into_iter()
+                .filter_map(|item| match item.unwrap() {
+                    ListItem::Message(_) => None,
+                    ListItem::Unreadable { at, error } => Some((at.0, error)),
+                })
+                .collect();
+            let [(id, error)] = &named[..] else {
+                panic!("{bad}: {named:?}");
+            };
+            assert_eq!(*id, ids[bad]);
+            check(error, "graph:404:ErrorItemNotFound", ErrorClass::Gone);
+            // Once more after the ids, and no more.
+            assert_eq!(count(&fake, &format!("/{}/", ids[bad])), 2);
+        }
+    }
+}
+
+/// The second answer counts, whatever it is.
+#[tokio::test(start_paused = true)]
+async fn one_wrong_404_hides_no_message() {
+    tick(10);
+    for (then, expected) in [(None, "rrr"), (Some(500), "rur"), (Some(400), "rur")] {
+        let fake = start().await;
+        let ids = fill(&fake, &INBOX, 3);
+        let files = format!("GET /messages/{}/attachments", ids[1]);
+        fake.fault(&files, 1, Fault::Status(404));
+        if let Some(status) = then {
+            fake.fault(&files, 1_000, Fault::Status(status));
+        }
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        let shown = pattern(&*source, &inbox, WITH_FILES).await;
+        assert_eq!(signs(&ids, &shown), expected, "{then:?}");
+    }
+    // Held back at first, because the server failed, and not found at the last look.
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 3);
+    let files = format!("GET /messages/{}/attachments", ids[1]);
+    fake.fault(&files, 4, Fault::Status(500));
+    fake.fault(&files, 1_000, Fault::Status(404));
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let shown = pattern(&*source, &inbox, WITH_FILES).await;
+    assert_eq!(signs(&ids, &shown), "rur");
+}
+
+/// Every message answers so for a while, or for good.
+#[tokio::test(start_paused = true)]
+async fn a_wave_of_404_hides_no_message() {
+    tick(10);
+    for (times, expected) in [(120, "r"), (1_000, "u")] {
+        let fake = start().await;
+        let ids = fill(&fake, &INBOX, 120);
+        fake.fault(FILES, times, Fault::Status(404));
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        let shown = pattern(&*source, &inbox, WITH_FILES).await;
+        assert_eq!(signs(&ids, &shown), expected.repeat(120));
+    }
+}
+
+/// The ids are read once more to tell a deleted message from one that is there. A list that fails, and one that a
+/// deletion shortens between two pages, must not say "deleted".
+#[tokio::test(start_paused = true)]
+async fn the_look_for_a_message_that_is_not_found_misses_none() {
+    tick(10);
+    let run = |moment: usize, is_away: bool| async move {
+        let fake = start().await;
+        let ids = fill(&fake, &INBOX, 1_000);
+        let bad = message(None, "s", "no id", &[]);
+        let bad = fake.add_message(USER, &INBOX, &bad, "2026-05-02T09:00:00Z", 9);
+        fake.fault(&format!("GET /messages/{bad}/*"), 1_000, Fault::Status(404));
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        fake.before(LIST, moment, move |fake| {
+            if is_away {
+                fake.fault(LIST, 1_000, Fault::Status(500));
+            } else {
+                fake.remove(USER, &INBOX, &ids[0]);
+            }
+        });
+        let before = count(&fake, "$top=1");
+        let items = list(&*source, &inbox, ListQuery::default()).await;
+        let is_named = |item: &Result<ListItem, _>| match item {
+            Ok(ListItem::Unreadable { at, .. }) => at.0 == bad,
+            Ok(ListItem::Message(_)) => false,
+            Err(_) => true,
+        };
+        let named = items.iter().filter(|item| is_named(item)).count();
+        assert_eq!(named, 1, "away {is_away}, at {moment}");
+        count(&fake, "$top=1") - before
+    };
+    let lists = run(1_000, false).await;
+    assert!(lists > 14, "{lists}");
+    let cases = (0..=lists).flat_map(|moment| [false, true].map(|away| run(moment, away)));
+    let cases = stream::iter(cases.collect::<Vec<_>>());
+    cases.buffer_unordered(8).collect::<Vec<_>>().await;
+}
+
 /// A server that says how long it needs is not asked before.
 #[tokio::test(start_paused = true)]
 async fn the_wait_that_a_fault_names_is_kept() {

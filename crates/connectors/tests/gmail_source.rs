@@ -2106,6 +2106,78 @@ async fn a_deleted_or_refused_message_is_an_answer() {
     }
 }
 
+/// Google goes on listing it, and each request for it says that it is not there. Without a word the old mailbox would be
+/// deleted with it.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_google_lists_and_does_not_find_is_named() {
+    let _guard = skip_waits();
+    for bad in 0..3 {
+        let (google, ids, source, inbox) = inbox_of(3).await;
+        google.fault(&one(&ids[bad]), 1_000, Fault::Status(404));
+        let found = list(&*source, &inbox, ListQuery::default()).await;
+        let named: Vec<_> = found
+            .into_iter()
+            .filter_map(|item| match item.unwrap() {
+                ListItem::Message(_) => None,
+                ListItem::Unreadable { at, error } => Some((at.0, error)),
+            })
+            .collect();
+        let [(id, error)] = &named[..] else {
+            panic!("{bad}: {named:?}");
+        };
+        assert_eq!(*id, ids[bad]);
+        check(error, "gmail:404:notFound", ErrorClass::Gone);
+        // Once more after the ids, and no more.
+        assert_eq!(count(&google, &ids[bad]), 2);
+    }
+}
+
+/// The second answer counts, whatever it is.
+#[tokio::test(start_paused = true)]
+async fn one_wrong_404_hides_no_message() {
+    let _guard = skip_waits();
+    // The message that was not found comes last.
+    for (then, expected) in [(None, "rrr"), (Some(500), "rru"), (Some(400), "rru")] {
+        let (google, ids, source, inbox) = inbox_of(3).await;
+        google.fault(&one(&ids[1]), 1, Fault::Status(404));
+        if let Some(status) = then {
+            google.fault(&one(&ids[1]), 1_000, Fault::Status(status));
+        }
+        assert_eq!(pattern(&*source, &inbox).await, expected, "{then:?}");
+    }
+    // Held back at first, because Google failed, and not found at the last look.
+    let (google, ids, source, inbox) = inbox_of(3).await;
+    google.fault(&one(&ids[1]), 4, Fault::Status(500));
+    google.fault(&one(&ids[1]), 1_000, Fault::Status(404));
+    assert_eq!(pattern(&*source, &inbox).await, "rru");
+}
+
+/// Every message answers so for a while, or for good.
+#[tokio::test(start_paused = true)]
+async fn a_wave_of_404_hides_no_message() {
+    let _guard = skip_waits();
+    for (times, expected) in [(30, "r"), (1_000, "u")] {
+        let (google, _, source, inbox) = inbox_of(30).await;
+        google.fault(GET, times, Fault::Status(404));
+        assert_eq!(pattern(&*source, &inbox).await, expected.repeat(30));
+    }
+}
+
+/// The ids are read once more to tell a deleted message from one that is there. Without them nobody knows.
+#[tokio::test(start_paused = true)]
+async fn a_listing_does_not_end_well_without_the_look_for_a_message_that_is_not_found() {
+    let _guard = skip_waits();
+    let (google, ids, source, inbox) = inbox_of(3).await;
+    google.fault(&one(&ids[1]), 1, Fault::Status(404));
+    google.fault(LIST, 1_000, Fault::Status(500));
+    assert_eq!(pattern(&*source, &inbox).await, "rre");
+    // Nothing is asked when each message was found.
+    google.heal();
+    let lists = count(&google, "/messages?");
+    assert_eq!(pattern(&*source, &inbox).await, "rrr");
+    assert_eq!(count(&google, "/messages?"), lists);
+}
+
 /// The profile answers all the time, and for some minutes no message is given. That blames none of
 /// them: the listing gives them all, or it ends with an error.
 #[tokio::test(start_paused = true)]

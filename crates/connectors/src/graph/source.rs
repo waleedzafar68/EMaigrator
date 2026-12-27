@@ -316,6 +316,22 @@ impl GraphMailbox {
         Ok(pages.read)
     }
 
+    /// The ids of a folder. For the reason of `look_again` they are read until they bring nothing new. One page is of one
+    /// moment.
+    async fn all_ids(&self, folder: &Folder, window: Window) -> Result<HashSet<String>, MailError> {
+        let mut ids = HashSet::new();
+        let mut pages = self.add_ids(folder, window, &mut ids).await?;
+        let mut looks = 0..LOOKS;
+        while pages > 1 && looks.next().is_some() {
+            let before = ids.len();
+            pages = self.add_ids(folder, window, &mut ids).await?;
+            if ids.len() == before {
+                break;
+            }
+        }
+        Ok(ids)
+    }
+
     /// `None`: outside the window. `asked` gets each request that the page did not save. The last one
     /// is the one that failed.
     async fn meta(
@@ -425,6 +441,10 @@ struct Listing<'a> {
     looks: usize,
     found: VecDeque<Found>,
     held: Vec<Held<Found, Ask>>,
+    /// Not found when they were read. Nobody has looked yet whether the folder still shows them.
+    lost: Vec<Found>,
+    /// It does, so they are read a second time.
+    shown: HashSet<String>,
     /// Messages that were deleted during the listing.
     gone: usize,
     ready: VecDeque<ListItem>,
@@ -441,6 +461,8 @@ impl<'a> Listing<'a> {
             looks: LOOKS,
             found: VecDeque::new(),
             held: Vec::new(),
+            lost: Vec::new(),
+            shown: HashSet::new(),
             gone: 0,
             ready: VecDeque::new(),
         }
@@ -462,10 +484,12 @@ impl<'a> Listing<'a> {
                 }
             } else if self.looks > 0 {
                 self.look_again().await?;
-            } else if self.held.is_empty() {
-                break;
-            } else {
+            } else if !self.held.is_empty() {
                 self.release().await?;
+            } else if !self.lost.is_empty() {
+                self.look_for_lost().await?;
+            } else {
+                break;
             }
         }
         if self.gone > 0 {
@@ -546,7 +570,7 @@ impl<'a> Listing<'a> {
             }
             return Ok(());
         }
-        self.note_gone(error)
+        self.note_lost(found, error)
     }
 
     fn give(&mut self, meta: Option<MessageMeta>) {
@@ -554,12 +578,38 @@ impl<'a> Listing<'a> {
         self.ready.extend(item);
     }
 
+    /// What cannot be read must not hold back the others.
+    fn blame(&mut self, id: String, error: MailError) {
+        self.mailbox.listings().known.bad.insert(id.clone());
+        let at = SourceRef(id);
+        self.ready.push_back(ListItem::Unreadable { at, error });
+    }
+
     /// Any other error is one of the mailbox, and no message is to blame.
-    fn note_gone(&mut self, error: MailError) -> Result<(), MailError> {
+    fn note_lost(&mut self, found: Found, error: MailError) -> Result<(), MailError> {
         if error.class != ErrorClass::Gone {
             return Err(error);
         }
-        self.gone += 1;
+        if self.shown.contains(&found.id) {
+            self.blame(found.id, error);
+        } else {
+            self.lost.push(found);
+        }
+        Ok(())
+    }
+
+    /// One that the folder shows no more was deleted. The others are there, whatever the server said, and nobody would
+    /// hear of them.
+    async fn look_for_lost(&mut self) -> Result<(), MailError> {
+        let ids = self.mailbox.all_ids(self.folder, self.query.window).await?;
+        for found in std::mem::take(&mut self.lost) {
+            if ids.contains(&found.id) {
+                self.shown.insert(found.id.clone());
+                self.found.push_back(found);
+            } else {
+                self.gone += 1;
+            }
+        }
         Ok(())
     }
 
@@ -580,7 +630,7 @@ impl<'a> Listing<'a> {
 
     /// Microsoft 365 has just answered these requests for another message. A break that was longer
     /// than the waits is over then, so each message that failed at them is read once more. What
-    /// fails again is unreadable, and it must not hold back the others.
+    /// fails again is unreadable.
     async fn read_again(&mut self, answered: &[Ask]) -> Result<(), MailError> {
         let mailbox = self.mailbox;
         for mut held in std::mem::take(&mut self.held) {
@@ -597,13 +647,8 @@ impl<'a> Listing<'a> {
                     held.asks.push(ask);
                     self.held.push(Held { error, ..held });
                 }
-                (Err(error), _) if is_doubt(&error) => {
-                    let id = held.what.id;
-                    mailbox.listings().known.bad.insert(id.clone());
-                    let at = SourceRef(id);
-                    self.ready.push_back(ListItem::Unreadable { at, error });
-                }
-                (Err(error), _) => self.note_gone(error)?,
+                (Err(error), _) if is_doubt(&error) => self.blame(held.what.id, error),
+                (Err(error), _) => self.note_lost(held.what, error)?,
             }
         }
         Ok(())
@@ -702,20 +747,7 @@ impl MailSource for GraphMailbox {
     }
 
     fn list_refs<'a>(&'a self, folder: &'a Folder) -> BoxStream<'a, Result<SourceRef, MailError>> {
-        let refs = async move {
-            let (mut ids, all) = (HashSet::new(), Window::default());
-            // For the reason of `look_again`. One page is of one moment.
-            let mut pages = self.add_ids(folder, all, &mut ids).await?;
-            let mut looks = 0..LOOKS;
-            while pages > 1 && looks.next().is_some() {
-                let before = ids.len();
-                pages = self.add_ids(folder, all, &mut ids).await?;
-                if ids.len() == before {
-                    break;
-                }
-            }
-            Ok(ids)
-        };
+        let refs = self.all_ids(folder, Window::default());
         Box::pin(stream::once(refs).flat_map(|refs| {
             let (ids, error) = match refs {
                 Ok(ids) => (ids, None),

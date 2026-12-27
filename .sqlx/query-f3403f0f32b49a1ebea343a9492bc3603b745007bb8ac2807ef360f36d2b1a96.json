@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare not_gone(bigint, int, text)\n-- $1 ledger id, $2 run, $3 error code. The copy took the message for deleted, but the source still lists it and does not give it.\nupdate ledger set status = 'Failed', error_code = $3, run_no = $2, updated_at = now()\nwhere id = $1 and status = 'Skipped' and error_code = 'engine:source-gone'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f3403f0f32b49a1ebea343a9492bc3603b745007bb8ac2807ef360f36d2b1a96"
+}

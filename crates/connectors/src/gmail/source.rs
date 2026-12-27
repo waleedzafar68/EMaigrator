@@ -682,6 +682,11 @@ struct Listing<'a> {
     inside: Option<Arc<HashSet<usize>>>,
     query: ListQuery,
     next: usize,
+    /// Not found when they were read. Nobody has looked yet whether Google still lists them.
+    lost: Vec<usize>,
+    /// It does, so they are read a second time.
+    shown: HashSet<usize>,
+    again: VecDeque<usize>,
     /// Messages that were deleted since the ids were read.
     gone: usize,
     held: Vec<Held<usize, Call>>,
@@ -702,6 +707,9 @@ impl<'a> Listing<'a> {
             placement,
             query,
             next: 0,
+            lost: Vec::new(),
+            shown: HashSet::new(),
+            again: VecDeque::new(),
             gone: 0,
             held: Vec::new(),
             ready: VecDeque::new(),
@@ -709,76 +717,84 @@ impl<'a> Listing<'a> {
     }
 
     async fn next(&mut self) -> Result<Option<ListItem>, MailError> {
-        let placement = Arc::clone(&self.placement);
         loop {
             if let Some(item) = self.ready.pop_front() {
                 return Ok(Some(item));
             }
-            let at = self.next;
-            let Some((id, rank)) = placement.ids.get(at).zip(placement.ranks.get(at)) else {
-                if self.held.is_empty() {
-                    break;
+            if let Some(at) = self.again.pop_front() {
+                self.take(at).await?;
+            } else if self.next < self.placement.ids.len() {
+                let at = self.next;
+                self.next += 1;
+                if self.holds(at) {
+                    self.take(at).await?;
                 }
+            } else if !self.held.is_empty() {
                 self.release().await?;
-                continue;
-            };
-            self.next += 1;
-            if !self.holds(at) {
-                continue;
-            }
-            if placement.is_chat(*rank) {
-                return Ok(Some(chat(id)));
-            }
-            let source = self.source;
-            let waits = &source.waits.again;
-            let has_proof = source.known().bad.len() >= PROVEN;
-            let waits = if has_proof { &waits[..1] } else { waits };
-            let mut asked = Vec::new();
-            let read = source.message(id, self.query, waits, &mut asked);
-            let error = match read.await {
-                Ok(found) => {
-                    self.read_again(&asked).await?;
-                    let (id, asks) = (id.to_string(), asked);
-                    source.known().given = Some(Given { id, asks });
-                    self.give(found);
-                    continue;
-                }
-                Err(error) => error,
-            };
-            match error.class {
-                ErrorClass::Gone => {
-                    self.read_again(&asked).await?;
-                    self.gone += 1;
-                }
-                // Never the end of the folder: the runner would leave out all its mail.
-                ErrorClass::Rejected => {
-                    let profile = source.patient(|| source.profile()).await;
-                    if let Err(away) = profile
-                        && !matches!(away.class, ErrorClass::Transient { .. })
-                    {
-                        return Err(away);
-                    }
-                    self.read_again(&asked).await?;
-                    self.blame(id, error);
-                }
-                // Google still answers the smallest question.
-                ErrorClass::Transient { .. } => {
-                    self.held.push(Held {
-                        what: at,
-                        asks: asked.pop().into_iter().collect(),
-                        error,
-                    });
-                    if self.held.len() >= HELD {
-                        self.release().await?;
-                    }
-                }
-                _ => return Err(error),
+            } else if !self.lost.is_empty() {
+                self.look_for_lost().await?;
+            } else {
+                break;
             }
         }
         if self.gone > 0 {
             tracing::info!(gone = self.gone, "messages were deleted during the listing");
         }
         Ok(None)
+    }
+
+    async fn take(&mut self, at: usize) -> Result<(), MailError> {
+        let (source, placement) = (self.source, Arc::clone(&self.placement));
+        let id = &placement.ids[at];
+        if placement.is_chat(placement.ranks[at]) {
+            self.ready.push_back(chat(id));
+            return Ok(());
+        }
+        let waits = &source.waits.again;
+        let has_proof = source.known().bad.len() >= PROVEN;
+        let waits = if has_proof { &waits[..1] } else { waits };
+        let mut asked = Vec::new();
+        let read = source.message(id, self.query, waits, &mut asked);
+        let error = match read.await {
+            Ok(found) => {
+                self.read_again(&asked).await?;
+                let (id, asks) = (id.to_string(), asked);
+                source.known().given = Some(Given { id, asks });
+                self.give(found);
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        match error.class {
+            ErrorClass::Gone => {
+                self.read_again(&asked).await?;
+                self.note_lost(at, error);
+            }
+            // Never the end of the folder: the runner would leave out all its mail.
+            ErrorClass::Rejected => {
+                let profile = source.patient(|| source.profile()).await;
+                if let Err(away) = profile
+                    && !matches!(away.class, ErrorClass::Transient { .. })
+                {
+                    return Err(away);
+                }
+                self.read_again(&asked).await?;
+                self.blame(id, error);
+            }
+            // Google still answers the smallest question.
+            ErrorClass::Transient { .. } => {
+                self.held.push(Held {
+                    what: at,
+                    asks: asked.pop().into_iter().collect(),
+                    error,
+                });
+                if self.held.len() >= HELD {
+                    self.release().await?;
+                }
+            }
+            _ => return Err(error),
+        }
+        Ok(())
     }
 
     /// Whether this message is in the folder and in the window.
@@ -798,6 +814,35 @@ impl<'a> Listing<'a> {
         self.source.known().bad.insert(id.to_owned());
         let at = SourceRef(id.to_owned());
         self.ready.push_back(ListItem::Unreadable { at, error });
+    }
+
+    /// It answered that it is not there.
+    fn note_lost(&mut self, at: usize, error: MailError) {
+        if self.shown.contains(&at) {
+            let placement = Arc::clone(&self.placement);
+            self.blame(&placement.ids[at], error);
+        } else {
+            self.lost.push(at);
+        }
+    }
+
+    /// One that Google lists no more was deleted. The others are there, whatever it said, and nobody would hear of them.
+    async fn look_for_lost(&mut self) -> Result<(), MailError> {
+        let mut now = HashSet::new();
+        let ids = &self.placement.ids;
+        let list = self.source.ids("", |page| {
+            now.extend(page.iter().filter_map(|m| position(ids, &m.id)));
+        });
+        list.await?;
+        for at in std::mem::take(&mut self.lost) {
+            if now.contains(&at) {
+                self.shown.insert(at);
+                self.again.push_back(at);
+            } else {
+                self.gone += 1;
+            }
+        }
+        Ok(())
     }
 
     async fn release(&mut self) -> Result<(), MailError> {
@@ -835,7 +880,9 @@ impl<'a> Listing<'a> {
                     self.held.push(Held { error, ..held });
                 }
                 (Err(error), _) if is_doubt(&error) => self.blame(id, error),
-                (Err(error), _) if error.class == ErrorClass::Gone => self.gone += 1,
+                (Err(error), _) if error.class == ErrorClass::Gone => {
+                    self.note_lost(held.what, error);
+                }
                 (Err(error), _) => return Err(error),
             }
         }

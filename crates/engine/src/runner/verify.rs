@@ -10,7 +10,7 @@ use emaigrator_core::{
 use futures_util::{StreamExt, TryStreamExt};
 use time::OffsetDateTime;
 
-use super::mailbox::{CHUNK, Entries, Unit, entries, lock, may_hold_moved, wanted};
+use super::mailbox::{CHUNK, Entries, Unit, caught, entries, lock, may_hold_moved, wanted};
 use crate::ledger::{FolderRow, OpenRow, open_row};
 
 type R<T> = Result<T, MailError>;
@@ -91,8 +91,8 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
         lock(&hold.progress).folder = Some(row.source.clone());
         let since = sqlx::query_file_scalar!("src/sql/server_time.sql").fetch_one(hold.pool());
         let since = hold.db(since).await?;
-        let live = match now {
-            Some(folder) => hold.call(|| live_refs(unit, &folder)).await,
+        let live = match &now {
+            Some(folder) => hold.call(|| live_refs(unit, folder)).await,
             None => Ok(Some(HashSet::new())),
         };
         let live = match live {
@@ -103,7 +103,8 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
             live => live?,
         };
         let vanished = live.is_none();
-        let mut checked = compare(unit, &row, since, &live.unwrap_or_default(), &mut moved).await?;
+        let live = live.unwrap_or_default();
+        let mut checked = compare(unit, &row, now.as_ref(), since, &live, &mut moved).await?;
         checked.has_new |= vanished;
         if !checked.lost.is_empty() {
             let mut dest = dests.get(&row.id);
@@ -278,6 +279,44 @@ async fn live_refs(unit: &Unit<'_>, folder: &Folder) -> R<Option<HashSet<SourceR
     Ok(Some(live))
 }
 
+/// The copy took this message for deleted, and the folder still shows it. So it is opened once more. `false`: the source gives
+/// it now, and it is left for the next run. `true`: it has failed. Else nobody would hear of it.
+async fn fails_again(
+    unit: &Unit<'_>,
+    folder: &Folder,
+    row: i64,
+    size: Option<u64>,
+    at: &SourceRef,
+) -> R<bool> {
+    let hold = unit.hold;
+    hold.check().await?;
+    let _memory = hold.memory(size).await?;
+    let mut failures = 0;
+    let error = loop {
+        let Err(error) = caught(row, unit.from.open(folder, at)).await else {
+            return Ok(false);
+        };
+        if let Err(error) = hold.again(error, &mut failures).await {
+            break error;
+        }
+    };
+    let is_its_own = matches!(
+        error.class,
+        ErrorClass::Gone | ErrorClass::Rejected | ErrorClass::Transient { .. }
+    );
+    if !is_its_own {
+        return Err(error);
+    }
+    let mut tx = hold.fenced().await?;
+    let code = error.code.as_str();
+    let failed = sqlx::query_file!("src/sql/not_gone.sql", row, hold.run_no(), code);
+    hold.db(failed.execute(&mut *tx)).await?;
+    hold.count(&mut tx).await?;
+    hold.db(tx.commit()).await?;
+    crate::metrics::parked();
+    Ok(true)
+}
+
 /// Whether one of these references is new. `moved` gets the others: this run listed them in another folder.
 async fn has_new(unit: &Unit<'_>, refs: &[&SourceRef], moved: &mut HashSet<SourceRef>) -> R<bool> {
     let hold = unit.hold;
@@ -296,31 +335,39 @@ async fn has_new(unit: &Unit<'_>, refs: &[&SourceRef], moved: &mut HashSet<Sourc
     Ok(has_new)
 }
 
-/// The rows of the folder against what the source holds. Every copy counts as lost until it is found.
+/// The rows of the folder against what the source holds. `now`: the
+/// folder, when it is still there. Every copy counts as lost until it is found.
 async fn compare(
     unit: &Unit<'_>,
     folder: &FolderRow,
+    now: Option<&Folder>,
     since: OffsetDateTime,
     live: &HashSet<SourceRef>,
     moved: &mut HashSet<SourceRef>,
 ) -> R<Checked> {
     let hold = unit.hold;
-    let (mut known, mut lost) = (HashSet::new(), Vec::new());
+    let (mut known, mut lost, mut gone) = (HashSet::new(), Vec::new(), Vec::new());
     let read = async {
         let mut conn = hold.pool().acquire().await?;
         let mut rows = sqlx::query_file!("src/sql/folder_rows.sql", folder.id).fetch(&mut *conn);
         while let Some(row) = rows.try_next().await? {
-            let is_migrated = row.status == "Migrated";
-            if !is_migrated && row.status != "Failed" {
+            let (is_migrated, is_gone) = (row.status == "Migrated", row.status == "Skipped");
+            if !is_migrated && !is_gone && row.status != "Failed" {
                 continue;
             }
-            let id = row.dest_id.map(DestId);
-            let OpenRow { key, at, .. } = open_row!(row);
+            let dest_id = row.dest_id.map(DestId);
+            let OpenRow {
+                id, key, at, size, ..
+            } = open_row!(row);
+            if is_gone {
+                gone.extend(live.get(&at).map(|at| (id, size, at)));
+                continue;
+            }
             let is_live = live.get(&at).map(|at| known.insert(at)).is_some();
             if is_migrated {
                 lost.push(Lost {
                     key,
-                    id,
+                    id: dest_id,
                     at,
                     is_live,
                 });
@@ -329,6 +376,13 @@ async fn compare(
         Ok::<_, sqlx::Error>(())
     };
     hold.db(read).await?;
+    for (row, size, at) in gone {
+        // A folder that is not there shows no message.
+        let Some(folder) = now else { break };
+        if !known.contains(at) && fails_again(unit, folder, row, size, at).await? {
+            known.insert(at);
+        }
+    }
     // By reference: equal totals would hide one that came and one that went.
     let new: Vec<_> = live.iter().filter(|at| !known.contains(at)).collect();
     Ok(Checked {

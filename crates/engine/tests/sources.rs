@@ -425,6 +425,54 @@ async fn bad_messages_of_gmail_stop_neither_the_scan_nor_the_job() {
     assert_eq!(failures, [("gmail:500:backendError".to_owned(), 20)]);
 }
 
+/// The mailbox shows a message, and every request for it answers that it is not there. The plan counts it, and the result
+/// names it.
+#[tokio::test]
+async fn a_message_that_is_shown_and_not_found_is_counted_and_named() {
+    for from in [ProviderId::Graph, ProviderId::Gmail] {
+        let world = world().await;
+        let put = |n: usize| {
+            let at = MS + i64::try_from(n).unwrap();
+            if from == ProviderId::Gmail {
+                world.google.add_message(&["INBOX"], at, &mail(n))
+            } else {
+                world.put(&["Inbox"], &mail(n), AT)
+            }
+        };
+        let ids: Vec<_> = (0..5).map(put).collect();
+        let job = world.job(from, &[(OLD, NEW)]).await;
+        let (code, paths) = if from == ProviderId::Gmail {
+            (
+                "gmail:404:notFound",
+                vec![format!("GET /messages/{}", ids[2])],
+            )
+        } else {
+            let all = ["", "/*"].map(|rest| format!("GET /messages/{}{rest}", ids[2]));
+            ("graph:404:ErrorItemNotFound", all.to_vec())
+        };
+        for path in &paths {
+            world.graph.fault(path, ALWAYS, Fault::Status(404));
+            world.google.fault(path, ALWAYS, Fault::Status(404));
+        }
+        assert_eq!(world.approved(job).await, 5, "{from:?}");
+        // The copy, then check and repair.
+        for run in 0..2 {
+            let what = format!("{from:?}, run {run}");
+            assert_eq!(world.end(job).await, (JobStatus::Partial, None), "{what}");
+            assert_eq!(world.mail_of(NEW).len(), 4, "{what}");
+            let named = [(code.to_owned(), 1)];
+            assert_eq!(world.failures(job).await, named, "{what}");
+            let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+            assert_eq!(results.counts.total, 5, "{what}");
+            world.db.store.reconcile(world.db.me, job).await.unwrap();
+        }
+        world.graph.heal();
+        world.google.heal();
+        assert_eq!(world.end(job).await, (JobStatus::Completed, None));
+        assert_eq!(world.mail_of(NEW).len(), 5, "{from:?}");
+    }
+}
+
 /// Check and repair asks for the files of each message, and for six of them nobody ever answers.
 #[tokio::test]
 async fn bad_files_do_not_stop_check_and_repair() {

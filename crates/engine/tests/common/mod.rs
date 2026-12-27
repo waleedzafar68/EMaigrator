@@ -445,7 +445,7 @@ impl Place {
 struct World {
     accounts: HashMap<String, Vec<Place>>,
     journal: Vec<String>,
-    faults: HashMap<String, (usize, MailError)>,
+    faults: HashMap<String, Vec<(usize, MailError)>>,
     crashes: Vec<String>,
     blocks: HashMap<String, (watch::Sender<bool>, watch::Receiver<()>)>,
     queries: Vec<ListQuery>,
@@ -490,12 +490,13 @@ impl World {
     }
 
     fn fault(&mut self, call: &str) -> Result<(), MailError> {
-        match self.faults.get_mut(call) {
-            Some((times, error)) if *times > 0 => {
+        let mut faults = self.faults.get_mut(call).into_iter().flatten();
+        match faults.find(|(times, _)| *times > 0) {
+            Some((times, error)) => {
                 *times -= 1;
                 Err(error.clone())
             }
-            _ => Ok(()),
+            None => Ok(()),
         }
     }
 
@@ -692,7 +693,16 @@ impl Fake {
     }
 
     pub fn fail(&self, call: &str, times: usize, error: MailError) {
-        self.world().faults.insert(call.to_owned(), (times, error));
+        self.world()
+            .faults
+            .insert(call.to_owned(), vec![(times, error)]);
+    }
+
+    /// After the faults that this call has already.
+    pub fn then_fail(&self, call: &str, times: usize, error: MailError) {
+        let mut world = self.world();
+        let faults = world.faults.entry(call.to_owned()).or_default();
+        faults.push((times, error));
     }
 
     /// `act` runs once, inside the `count`th successful `write`, before that call returns. After the last write of a run
