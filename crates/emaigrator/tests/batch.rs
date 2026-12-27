@@ -310,6 +310,35 @@ async fn a_scan_names_the_pair_whose_new_mailbox_does_not_exist() {
 
 /// One mailbox after the other: `a` has ended, and nobody has counted `b` in this run.
 #[tokio::test(flavor = "multi_thread")]
+/// Allowed, and said before the run. The addresses stay out of the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_mailboxes_may_go_into_one() {
+    let names = ["a", "b", "c"];
+    let fakes = batch(&names.map(|name| (name, 1))).await;
+    let mut list = pairs(&names);
+    list[1]["destMailbox"] = json!("A@new.example.com");
+    fakes.profile(&json!({ "pairs": list }));
+    let note = "SharedDestination: 2 mailboxes go into a@new.example.com: a@old.example.com and b@old.example.com. \
+                If this is not what you want, correct the list.";
+    let checked = with(&fakes, &["preflight", "--verbose"], &names).exits(0);
+    assert!(checked.out.contains(note), "{checked:?}");
+    let ran = with(&fakes, &["run", "--verbose"], &names).exits(0);
+    for output in [&checked, &ran] {
+        // The plan of a run stands there too. A line of the log begins with its time.
+        let log: Vec<_> = output
+            .err
+            .lines()
+            .filter(|line| line.contains(" DEBUG ") || line.contains(" INFO "))
+            .collect();
+        assert!(
+            !log.is_empty() && !log.concat().contains("example.com"),
+            "{output:?}"
+        );
+    }
+    assert_eq!(arrived(&fakes, "a"), ["a1", "b1"]);
+    assert_eq!(arrived(&fakes, "c"), ["c1"]);
+}
+
 async fn a_batch_is_not_almost_done_before_every_mailbox_has_started() {
     let fakes = batch(&[("a", 3), ("b", 30)]).await;
     fakes.settings("[engine]\nmax_mailboxes = 1\n");

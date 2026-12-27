@@ -344,6 +344,7 @@ async fn scan_mailbox(
     Ok(ScannedMailbox {
         mailbox_id: mailbox.id,
         source: mailbox.source,
+        dest: mailbox.dest,
         caps_missing: missing(source.caps(), sized),
         scope_missing,
         folders,

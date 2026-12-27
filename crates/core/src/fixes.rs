@@ -520,6 +520,7 @@ mod tests {
         ScannedMailbox {
             mailbox_id: Uuid::from_u128(id),
             source: Account::parse(&format!("user{id}@old.example.com")).unwrap(),
+            dest: Account::parse(&format!("user{id}@new.example.com")).unwrap(),
             caps_missing: BTreeSet::new(),
             scope_missing: BTreeSet::new(),
             folders,
@@ -1370,6 +1371,81 @@ mod tests {
             Severity::Warning,
             path("Old"),
             "No folder has the name \"Old\". Check the folder list: mail may be left out or copied by mistake.",
+        );
+    }
+
+    /// Two old mailboxes may go into one new one. Only the letter case of A to Z does not count.
+    #[test]
+    fn a_destination_of_several_mailboxes_is_named_once() {
+        let into = |id: u128, dest: &str| ScannedMailbox {
+            dest: Account::parse(dest).unwrap(),
+            ..mailbox(id, vec![scanned("Inbox", 0, 0)])
+        };
+        let run = |mailboxes: &[ScannedMailbox]| {
+            let plan = analyze(ProviderId::Imap, ProviderId::Graph, mailboxes);
+            let found = plan.issues.into_iter().map(|issue| {
+                assert_eq!(issue.issue_type, IssueType::SharedDestination);
+                assert_eq!(issue.severity, Severity::Warning);
+                assert_eq!(issue.recommended_action, RemediationAction::None);
+                assert_eq!((issue.options, issue.path), (vec![], FolderPath::default()));
+                (
+                    issue.mailbox_id.as_u128(),
+                    issue.count.unwrap(),
+                    issue.description,
+                )
+            });
+            found.collect::<Vec<_>>()
+        };
+        let [bob, eve] = ["bob@new.example.com", "eve@new.example.com"];
+        assert_eq!(run(&[into(1, bob), into(2, eve)]), []);
+        assert_eq!(
+            run(&[
+                into(1, "\u{e4}@new.example.com"),
+                into(2, "\u{c4}@new.example.com")
+            ]),
+            []
+        );
+        let end = "If this is not what you want, correct the list.";
+        let user = |n: u32| format!("user{n}@old.example.com");
+        let [one, two, three, four, five] = [1, 2, 3, 4, 5].map(user);
+        assert_eq!(
+            run(&[into(1, bob), into(2, eve), into(3, "Bob@NEW.example.com")]),
+            [(
+                1,
+                2,
+                format!("2 mailboxes go into {bob}: {one} and {three}. {end}")
+            )]
+        );
+        let six = [
+            into(4, eve),
+            into(5, eve),
+            into(1, bob),
+            into(2, bob),
+            into(3, bob),
+        ];
+        assert_eq!(
+            run(&six),
+            [
+                (
+                    4,
+                    2,
+                    format!("2 mailboxes go into {eve}: {four} and {five}. {end}")
+                ),
+                (
+                    1,
+                    3,
+                    format!("3 mailboxes go into {bob}: {one}, {two} and {three}. {end}")
+                ),
+            ]
+        );
+        let seven: Vec<_> = (1..=7).map(|id| into(id, bob)).collect();
+        assert_eq!(
+            run(&seven),
+            [(
+                1,
+                7,
+                format!("7 mailboxes go into {bob}: {one}, {two}, {three} and 4 more. {end}")
+            )]
         );
     }
 

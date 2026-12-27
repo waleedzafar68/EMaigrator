@@ -29,6 +29,7 @@ pub enum IssueType {
     SlowRun,
     ScopeNotFound,
     FolderNotRead,
+    SharedDestination,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -97,6 +98,7 @@ pub struct ScannedFolder {
 pub struct ScannedMailbox {
     pub mailbox_id: Uuid,
     pub source: Account,
+    pub dest: Account,
     pub caps_missing: BTreeSet<&'static str>,
     /// Entries of the include and exclude lists that are the path of no folder here.
     pub scope_missing: BTreeSet<FolderPath>,
@@ -145,7 +147,7 @@ pub(crate) fn analyze_with(
     mailboxes: &[ScannedMailbox],
 ) -> Plan {
     let mut plan = Plan::default();
-    let of_scope = scope_issues(mailboxes);
+    let of_several = [scope_issues(mailboxes), shared_issues(mailboxes)].concat();
     for mailbox in mailboxes {
         let messages = mailbox.folders.iter().map(|folder| folder.messages).sum();
         let bytes = mailbox.folders.iter().map(|folder| folder.bytes).sum();
@@ -163,7 +165,7 @@ pub(crate) fn analyze_with(
 
         let mut issues = mailbox_issues(mailbox, seconds);
         let own = |issue: &&Issue| issue.mailbox_id == mailbox.mailbox_id;
-        issues.extend(of_scope.iter().filter(own).cloned());
+        issues.extend(of_several.iter().filter(own).cloned());
         issues.extend(all_folder_issues(limits, &mailbox.folders));
         for issue in &mut issues {
             issue.mailbox_id = mailbox.mailbox_id;
@@ -236,6 +238,37 @@ fn scope_issues(mailboxes: &[ScannedMailbox]) -> Vec<Issue> {
         Issue {
             mailbox_id: without[0].mailbox_id,
             ..Issue::new(IssueType::ScopeNotFound, entry, &[], text)
+        }
+    });
+    issues.collect()
+}
+
+/// One for each address that several mailboxes go into, on the first of them. That is allowed, but it can be a typing error.
+fn shared_issues(mailboxes: &[ScannedMailbox]) -> Vec<Issue> {
+    let mut into = BTreeMap::<_, Vec<_>>::new();
+    for mailbox in mailboxes {
+        // CONTRACTS section 3, "Same address".
+        let dest = mailbox.dest.as_str().to_ascii_lowercase();
+        into.entry(dest).or_default().push(mailbox);
+    }
+    let shared = into.into_values().filter(|sources| sources.len() > 1);
+    let issues = shared.map(|sources| {
+        let mut named: Vec<_> = sources.iter().map(|mailbox| mailbox.source.as_str().to_owned()).collect();
+        if named.len() > 3 {
+            let more = named.split_off(3).len();
+            named.push(format!("{more} more"));
+        }
+        let last = named.pop().unwrap_or_default();
+        let text = format!(
+            "{} mailboxes go into {}: {} and {last}. If this is not what you want, correct the list.",
+            sources.len(),
+            sources[0].dest.as_str(),
+            named.join(", ")
+        );
+        Issue {
+            mailbox_id: sources[0].mailbox_id,
+            count: Some(sources.len() as u64),
+            ..Issue::new(IssueType::SharedDestination, &FolderPath::default(), &[], text)
         }
     });
     issues.collect()

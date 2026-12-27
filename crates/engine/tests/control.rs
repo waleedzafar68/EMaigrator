@@ -1841,6 +1841,7 @@ async fn a_test_counts_only_for_what_was_tested() {
     let db = db().await;
     let (store, me) = (&db.store, db.me);
     let result = "select test_ok, test_code from connections where side = 'from'";
+        dest: account(A.1),
     let host = Some("imap.other.example.com");
     // What the user saves while the test runs, and whether the result still counts.
     let cases = [
@@ -1885,6 +1886,7 @@ async fn a_test_counts_only_for_what_was_tested() {
     let old = credential(&db, job, &first).await;
     let second = moved(A.0, host, 993, Some("other"));
     store.set_connection(me, job, second.clone()).await.unwrap();
+        dest: account(A.1),
     assert!(tested(&db, job, &second, Ok(())).await);
     let before = snapshot(&db).await;
     let late = Err(code("imap:auth-failed"));
