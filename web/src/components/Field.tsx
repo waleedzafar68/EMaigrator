@@ -36,7 +36,7 @@ function useLabels(name: string, text?: string, isRule?: boolean, isWrong?: bool
   };
 }
 
-/** `isWrong`: the hint says what was wrong before. It takes no focus, which goes to what is refused now. */
+/** `isWrong`: the hint says what was wrong before. After a refusal the focus goes to what is refused now, not to this. */
 export function Field({ label, hint, isRule, isWrong, type, ...input }: ComponentProps<"input"> & Labels & { isRule?: boolean; isWrong?: boolean }) {
   const [visible, setVisible] = useState(false);
   const { id, aria, notes } = useLabels(input.name, hint, isRule, isWrong);
@@ -49,6 +49,7 @@ export function Field({ label, hint, isRule, isWrong, type, ...input }: Componen
           type={visible ? "text" : type}
           required
           spellCheck={false}
+          data-wrong={isWrong || undefined}
           {...aria}
           {...input}
           className={cn(type === "password" && "pr-10", isWrong && "border-destructive")}
@@ -92,7 +93,7 @@ export function AreaField({ label, hint, isWrong, ...area }: ComponentProps<"tex
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="text-sm font-medium">{label}</label>
-      <textarea id={id} rows={3} spellCheck={false} {...aria} {...area} className={cn(box, "mono py-2", isWrong && "border-destructive")} />
+      <textarea id={id} rows={3} spellCheck={false} data-wrong={isWrong || undefined} {...aria} {...area} className={cn(box, "mono py-2", isWrong && "border-destructive")} />
       {notes}
     </div>
   );
@@ -172,7 +173,7 @@ const focus = (element: HTMLElement | null) => element?.focus();
 /** Nothing in a closed part of the page can take the focus. */
 const reveal = (element: Element) => element.closest("details")?.setAttribute("open", "");
 
-/** Sends its fields. The focus begins at the first one that has to be filled in. After a refusal it goes to the first wrong field, else to the message; and to a `notice`. */
+/** Sends its fields. The focus begins at the first one that has to be filled in or was wrong before. After a refusal it goes to the first wrong field, else to the message; and to a `notice`. */
 export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, button, onCancel, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
   const form = useRef<HTMLFormElement>(null);
@@ -182,7 +183,7 @@ export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waitin
   useEffect(() => {
     if (isStart) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);
-    (find("[role=status], input:required, textarea:required") ?? find("input, textarea"))?.focus();
+    (find("[role=status], input:required, textarea:required, [data-wrong]") ?? find("input, textarea"))?.focus();
   }, [isStart]);
   useEffect(() => {
     if (!error) return;
