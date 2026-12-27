@@ -262,12 +262,15 @@ function verdictOf(outcome: Outcome): string {
   return "Not complete."; // the server always has a reason
 }
 
-/** In a batch: mailboxes that ended well because the folder lists fit none of their folders. The deletion leaves only the number of messages. */
+/**
+ * In a batch: mailboxes that ended well because the folder lists fit none of their folders. Not one where such a folder
+ * came during the run: another run copies it. The deletion leaves only the number of messages.
+ */
 function untouchedOf(outcome: Outcome): string[] {
   const { job, mailboxes, results: { folders } } = outcome;
   if (mailboxes.length < 2 || hasNothing(outcome) || (!job.dataDeletedAt && !folders.length)) return [];
   return mailboxes
-    .filter(({ id, status, total }) => status === "Completed" && (job.dataDeletedAt ? !total : !folders.some(({ mailboxId }) => mailboxId === id)))
+    .filter(({ id, status, total, error }) => status === "Completed" && (job.dataDeletedAt ? !total : !isSource(error) && !folders.some(({ mailboxId }) => mailboxId === id)))
     .map(({ source }) => source);
 }
 

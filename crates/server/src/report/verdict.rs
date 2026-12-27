@@ -511,7 +511,8 @@ impl RunResult {
                     "changed after this run had read its list of messages, for example by new mail"
                         .to_owned()
                 }),
-                (started && ended && of.rows == 0).then(|| {
+                // Else a folder in scope came during the run, and another run copies it.
+                (started && ended && of.rows == 0 && !has_new_mail(mailbox)).then(|| {
                     "no folder that this migration covers, so nothing was copied".to_owned()
                 }),
             ];
@@ -834,6 +835,16 @@ mod tests {
                 "Keep 1 old mailbox for now: b@old.com."
             ]
         );
+        // The same as for one mailbox: the mail outside the limits is named before anybody deletes it.
+        large.job.since = Some(datetime!(2026-01-01 00:00 UTC));
+        let part = "Only a part of the mail is covered. Check the rest yourself before you delete the old mailboxes.";
+        let said = said(&large);
+        assert_eq!(said[1..3], [part, keep]);
+        assert!(
+            !said
+                .iter()
+                .any(|text| text.starts_with("This migration covers"))
+        );
     }
 
     #[test]
@@ -959,6 +970,13 @@ mod tests {
                 KEEP_ALL,
                 NEXT
             ]
+        );
+        // The only folder in scope came during the run: another run copies it.
+        let mut came = job.clone();
+        came.mailboxes[4] = with_code(5, "engine:source-changed");
+        assert_eq!(
+            look(&came)[7],
+            "m5@old.com: changed after this run had read its list of messages, for example by new mail"
         );
         // The list says it, with the address.
         assert!(!said.iter().any(|text| [CHANGED, UNREAD].contains(&&**text)));

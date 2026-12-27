@@ -928,6 +928,12 @@ describe("Results", () => {
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, { ...other, status: "Failed" }], results: { matched: null } });
     expect(page()).not.toContain("Nothing was copied from");
     cleanup();
+    // Its only folder in scope came during the run, so another run copies it.
+    await openResults({ job: batch, boxes: [done, { ...more[0], error: changed }], results: { matched: false } });
+    expect(page()).not.toContain("Nothing was copied from");
+    expect(page()).not.toContain("choose other folders");
+    expect(says(`b@old.com: ${CHANGED} Choose Run again to copy what is new there.`)).toBe(true);
+    cleanup();
     // The box says already that they have to stay.
     await openResults({ job: { ...batch, status: "Partial" }, boxes: [done, more[0]], results: { matched: false } });
     expect(page()).toContain(STAY);
