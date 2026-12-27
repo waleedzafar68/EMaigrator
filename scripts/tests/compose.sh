@@ -233,6 +233,15 @@ core_new_5_no_key_is_shipped_and_no_public_key_is_accepted() {
   done
 }
 
+ops_new_20_key_vault_settings_reach_the_program() {
+  settings EMAIGRATOR_SECRETS__MODE=AzureKeyVault EMAIGRATOR_SECRETS__KEY_URL=not-an-address AZURE_CLIENT_ID=id-1
+  id=$(compose config --format json | jq -r .services.emaigrator.environment.AZURE_CLIENT_ID)
+  [ "$id" = id-1 ] || { echo "the container gets: $id"; return 1; }
+  refuses_to_serve
+  says secrets.key_url
+  case $said in *secrets.master_key*) echo "asks for the local key: $said"; return 1 ;; esac
+}
+
 ops_new_22_build_context_holds_no_secret_and_no_build_output() {
   for file in deploy/.env id_rsa web/node_modules/x web/dist/x crates/core/target/x; do
     mkdir -p "$(dirname "$file")"
@@ -260,4 +269,5 @@ run_tests \
   f11_https_profile_serves_the_app_and_live_events \
   ops_new_21_checks_run_with_an_env_file_and_cover_every_service \
   core_new_5_no_key_is_shipped_and_no_public_key_is_accepted \
+  ops_new_20_key_vault_settings_reach_the_program \
   ops_new_22_build_context_holds_no_secret_and_no_build_output
