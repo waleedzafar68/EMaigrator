@@ -22,7 +22,25 @@ const GENERAL: [&str; 3] = [
     "GMAIL_REQUEST_REFUSED",
     "IMAP_COMMAND_REFUSED",
 ];
-const PROMPT: &str = "Explain one mail migration error code to an administrator. Plain words. No guesses about data.";
+/// Tried with small models: without the form of the code they take `graph` for a diagram, and with a list of possible
+/// reasons they invent some.
+const PROMPT: &str = "\
+You explain one error code of a program that copies mailboxes from one mail provider to another. The reader \
+is an administrator who runs the program and cannot change its requests.
+A code is provider:status:word. graph is Microsoft Graph (Microsoft 365), gmail is the Gmail API, imap is an \
+IMAP server. The status is the HTTP status, the word is the name that the provider gives to the error. \
+imap:command-no and imap:command-bad mean that the server answered NO (it could not do it) or BAD (it did \
+not understand the command).
+The error is about one message or one folder. Sign-in, permission, a full mailbox and too many requests have \
+other codes: do not name them as a cause.
+The program only reads the old mailbox. It never sends mail. Running it again is safe: mail that has arrived \
+is not copied twice.
+cause: say in one or two short sentences what the word describes. Read it as English: ErrorItemNotFound says \
+that the item does not exist, or no longer. Name only what the word says, no list of possible reasons. Only \
+for the word unknown, or without a word, say that the code does not tell the cause.
+advice: one or two short sentences about what the reader can look at: open the message or folder in the old \
+mailbox, run the migration again, copy this one message by hand when it fails again. There is no log that \
+tells more. Never advise to delete, move or change mail.";
 
 /// As the model has to write it. Servers differ in how strictly they apply the schema, so it is checked here once more.
 #[derive(Deserialize)]
