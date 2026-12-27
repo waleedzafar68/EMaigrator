@@ -253,6 +253,11 @@ impl Paper {
     }
 
     fn heading(&mut self, text: &str) {
+        // It does not stand alone at the end of a page.
+        if self.y + 40.0 > BOTTOM {
+            self.pages.push(vec![]);
+            self.y = MARGIN;
+        }
         self.y += 8.0;
         self.write(HEAD, true, text);
         self.y += 1.0;
@@ -512,7 +517,12 @@ fn short_folder(path: &FolderPath) -> String {
         Some(from) => format!("{FRONT}{}", folder(&FolderPath(names[from..].to_vec()))),
         None => {
             let last = names.last().into_iter().flat_map(|name| name.chars());
-            isolated(&(last.take(MOST_LETTERS).collect::<String>() + "…"))
+            let last = isolated(&(last.take(MOST_LETTERS).collect::<String>() + "…"));
+            if names.len() > 1 {
+                format!("{FRONT}{last}")
+            } else {
+                last
+            }
         }
     }
 }
@@ -571,11 +581,6 @@ fn layout(run: &RunResult, way: [&str; 2], pen: &mut Pen) -> Vec<Vec<Line>> {
         paper.paragraph(&text);
     }
     if verdict.look.len() > MOST_NAMES {
-        // The head does not stand alone.
-        if paper.y + 40.0 > BOTTOM {
-            paper.pages.push(vec![]);
-            paper.y = MARGIN;
-        }
         paper.heading("More mailboxes that need a look");
         for name in verdict.look.iter().skip(MOST_NAMES) {
             paper.paragraph(name);
@@ -1732,7 +1737,9 @@ mod tests {
         assert_eq!(short(&deep["Projects/".len()..]), end);
         assert_eq!(short(deep), format!("… › {end}"));
         let long = format!("A/{}", "b".repeat(MOST_LETTERS + 1));
-        assert_eq!(short(&long), format!("{}…", "b".repeat(MOST_LETTERS)));
+        let cut = format!("{}…", "b".repeat(MOST_LETTERS));
+        assert_eq!(short(&long), format!("… › {cut}"));
+        assert_eq!(short(&long[2..]), cut);
         let whole = "b".repeat(MOST_LETTERS);
         assert_eq!(short(&format!("A/{whole}")), format!("… › {whole}"));
 
@@ -1841,6 +1848,11 @@ mod tests {
         let lost = format!("{above} Where … stands first, the first folder levels are left out.");
         job.job.exclude = vec![path(&"Level/".repeat(30))];
         assert!(all(&job).contains(&format!("{lost}What the columns mean")));
+        // Two of them can differ in the levels that are left out.
+        job.job.exclude = vec![path(&format!("Customers/{}", "x".repeat(100)))];
+        let shown = all(&job);
+        assert!(shown.contains("Folders left out: … › xxx"), "{shown}");
+        assert!(shown.contains(&format!("{lost}What the columns mean")));
         job.job.exclude = vec![path("Wait…")];
         assert!(!all(&job).contains(short));
         // A sign above the table, and one in the names below it.
@@ -2076,6 +2088,30 @@ mod tests {
         job
     }
 
+    /// Who signs it reads there what the migration did not cover.
+    #[test]
+    fn a_limit_stands_above_the_signature_when_the_mailbox_may_go() {
+        let part = "Only a part of the mail is covered. Check the rest yourself before you delete the old mailbox.";
+        let mut large = partial();
+        large.job.since = Some(datetime!(2026-01-01 00:00 UTC));
+        large.results.failures = vec![(ErrorCode::new("graph:413"), 3)];
+        let good = run(
+            JobStatus::Completed,
+            Some(true),
+            vec![row("Inbox", [1, 0, 0], Some([1, 1, 0]))],
+        );
+        let good = RunResult {
+            job: large.job.clone(),
+            ..good
+        };
+        for job in [large, good] {
+            let pages = pages(&job);
+            for page in [&pages[0], &pages[pages.len() - 1]] {
+                assert!(bold(page).concat().contains(part), "{:?}", bold(page));
+            }
+        }
+    }
+
     /// Who signs the last page has not read the first one again.
     #[test]
     fn the_signature_stands_below_what_has_to_stay() {
@@ -2227,6 +2263,35 @@ mod tests {
                     assert_eq!(first, last.count() == 1, "{count}: {part:?}");
                 }
                 assert_eq!(has("1. Old mailbox"), has("2. New mailbox"), "{count}");
+            }
+        }
+        // The same below the frame, whatever its height is.
+        for (refusals, named, long) in
+            (0..3).flat_map(|a| (8..11).flat_map(move |b| (0..11).map(move |c| (a, b, c))))
+        {
+            let mut job = many_mailboxes();
+            for n in 0..refusals {
+                job.results
+                    .folders
+                    .push(refused(&format!("{n}{}", "Shared folder".repeat(6))));
+            }
+            job.mailboxes.truncate(1 + named);
+            for (id, long) in (1..).zip(&mut job.mailboxes).take(long) {
+                let address = format!("{}@old.com", "M".repeat(150));
+                *long = Mailbox {
+                    started_at: None,
+                    status: MailboxStatus::Failed,
+                    ..mailbox(id, &address, &address)
+                };
+            }
+            for page in pages(&job) {
+                let shown = texts(&page);
+                let has = |start: &str| shown.iter().any(|text| text.starts_with(start));
+                assert_eq!(
+                    has("What this migration covers"),
+                    has("Dates: "),
+                    "{refusals} {named} {long}"
+                );
             }
         }
         let pages = pages(&partial());

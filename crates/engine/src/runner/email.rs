@@ -112,7 +112,12 @@ impl Engine {
         };
         let changed = changed.then(|| explain(&ErrorCode::new("engine:source-changed")));
         let changed = changed.flatten().map_or_else(String::new, |rule| {
-            format!("{} {}\n", rule.diagnosis, rule.suggestion)
+            let text = format!("{} {}\n", rule.diagnosis, rule.suggestion);
+            if facts.mailboxes > Some(1) {
+                text.replacen("The old mailbox", "At least one old mailbox", 1)
+            } else {
+                text
+            }
         });
         Ok(Some(Mail {
             id: format!("{job}.{run}"),

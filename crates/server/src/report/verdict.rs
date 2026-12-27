@@ -26,7 +26,7 @@ pub(crate) struct Verdict {
     pub answer: String,
     /// The folders that nobody could read at the source, with their rows.
     pub refused: Vec<String>,
-    /// Below a good result: the job covers only a part of the mail.
+    /// When the old mailbox may go: the job covers only a part of the mail.
     pub only_part: Option<String>,
     /// Only when the old mailbox has to stay.
     pub keep: Option<String>,
@@ -39,7 +39,7 @@ pub(crate) struct Verdict {
     /// When the others may go: the mailboxes from which nothing was copied.
     pub untouched: Option<Untouched>,
     pub checked: Option<String>,
-    /// `only_part` for a result that is not good.
+    /// `only_part` when it has to stay.
     pub part: Option<String>,
 }
 
@@ -264,11 +264,24 @@ impl RunResult {
             }
             facts.push(PART.to_owned());
         }
-        match (facts.as_slice(), self.is_batch()) {
-            ([], true) => "Not every mailbox matches yet.".to_owned(),
-            ([], false) => "The two mailboxes do not match yet.".to_owned(),
-            (facts, _) => format!("Not complete: {}.", joined(facts)),
+        // Beside another fact it stands among the reasons.
+        if facts.is_empty() {
+            let changed = self.mailboxes.iter().filter(|row| has_new_mail(row));
+            facts.extend(match (changed.count(), self.is_batch()) {
+                // The engine always has a reason.
+                (0, _) => None,
+                (_, false) => Some("the old mailbox changed during the run".to_owned()),
+                (1, true) => Some("1 old mailbox changed during the run".to_owned()),
+                (more, true) => Some(format!(
+                    "{} old mailboxes changed during the run",
+                    grouped(size(more))
+                )),
+            });
         }
+        if facts.is_empty() {
+            return "Not complete.".to_owned();
+        }
+        format!("Not complete: {}.", joined(&facts))
     }
 
     /// The filters of the job fit no folder.
@@ -318,7 +331,7 @@ impl RunResult {
         let rest = format!("Check the rest yourself before you delete the {old}.");
         Verdict {
             answer: self.answer(refused.len()),
-            only_part: (is_part && is_safe)
+            only_part: (is_part && may_go)
                 .then(|| format!("Only a part of the mail is covered. {rest}")),
             keep: if is_large {
                 let messages = if self.results.counts.failed == 1 {
@@ -343,7 +356,7 @@ impl RunResult {
             count,
             look,
             checked,
-            part: (is_part && !is_safe)
+            part: (is_part && !may_go)
                 .then(|| format!("This migration covers only this part of the mail. {rest}")),
             refused,
         }
@@ -657,8 +670,6 @@ mod tests {
     fn a_bad_result_says_why_and_where() {
         let checked = checked("old mailbox");
         let mut no = run(JobStatus::Partial, Some(false), vec![full()]);
-        let answer = "The two mailboxes do not match yet.";
-        assert_eq!(said(&no), [answer, KEEP, NEXT, &checked]);
         no.results.counts.failed = 1;
         no.results.folders[0].counts.failed = 1;
         no.results.folders[0].dest_missing = Some(1);
@@ -696,8 +707,16 @@ mod tests {
         // Without the advice to run it again: some jobs cannot.
         let mut no = run(JobStatus::Completed, Some(false), vec![full()]);
         no.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
-        let answer = "The two mailboxes do not match yet.";
+        let answer = "Not complete: the old mailbox changed during the run.";
         assert_eq!(said(&no), [answer, KEEP, NEXT, CHANGED, &checked]);
+        assert_eq!(
+            again(&no),
+            "Result: not complete. The old mailbox changed during the run."
+        );
+        // Beside another fact it is only a reason.
+        no.results.folders[0].dest_missing = Some(1);
+        let answer = "Not complete: 1 message is missing at the destination.";
+        assert_eq!(said(&no)[0], answer);
         // The check could not read a destination folder.
         let mut unread = run(
             JobStatus::Partial,
@@ -770,6 +789,15 @@ mod tests {
         let keep =
             "Keep the old mailbox until you have saved the message that was too large to copy.";
         assert_eq!(said(&one)[..2], [answer, keep]);
+        // Who has saved them would delete the mail outside the limits.
+        one.job.since = Some(datetime!(2026-01-01 00:00 UTC));
+        let part = "Only a part of the mail is covered. Check the rest yourself before you delete the old mailbox.";
+        assert_eq!(said(&one)[..3], [answer, part, keep]);
+        assert!(
+            !said(&one)
+                .iter()
+                .any(|text| text.starts_with("This migration covers"))
+        );
 
         // Anything else that is open needs a new run.
         for open in [
@@ -821,6 +849,12 @@ mod tests {
             assert_eq!(said(&stopped), [answer, KEEP, NEXT, failed, OPEN, NUMBERS]);
         }
         stopped.job.run_no = 2;
+        assert_eq!(
+            said(&stopped),
+            [answer, KEEP, NEXT, failed, OPEN, EARLIER, NUMBERS]
+        );
+        // Nobody tried to read its folder.
+        stopped.results.folders[1].source_count = None;
         assert_eq!(
             said(&stopped),
             [answer, KEEP, NEXT, failed, OPEN, EARLIER, NUMBERS]
@@ -932,9 +966,15 @@ mod tests {
         job.results.matched = Some(false);
         job.results.folders.truncate(1);
         job.results.counts.failed = 0;
+        let answer = |job: &RunResult| job.verdict(str::to_owned, ToString::to_string).answer;
         assert_eq!(
-            job.verdict(str::to_owned, ToString::to_string).answer,
-            "Not every mailbox matches yet."
+            answer(&job),
+            "Not complete: 1 old mailbox changed during the run."
+        );
+        job.mailboxes[7].error_code = Some(ErrorCode::new("engine:source-changed"));
+        assert_eq!(
+            answer(&job),
+            "Not complete: 2 old mailboxes changed during the run."
         );
     }
 

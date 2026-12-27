@@ -346,6 +346,12 @@ async fn new_mail_at_the_source_has_its_line() {
     );
     let rule = explain(&ErrorCode::new("engine:source-changed")).unwrap();
     let line = format!("Failed: 0\n{} {}\n\n", rule.diagnosis, rule.suggestion);
+    // The mail knows only that it was one of these, or more.
+    let of_three = line.replace(
+        "The old mailbox changed",
+        "At least one old mailbox changed",
+    );
+    assert_ne!(line, of_three);
     let expected = desk.text(
         job,
         "IMAP",
@@ -353,7 +359,7 @@ async fn new_mail_at_the_source_has_its_line() {
         "Needs your decision",
         [9, 2, 0],
     );
-    assert_eq!(text, expected.replace("Failed: 0\n\n", &line));
+    assert_eq!(text, expected.replace("Failed: 0\n\n", &of_three));
 
     // It comes for each end of a run, and another code of a mailbox has no line.
     let codes = [
