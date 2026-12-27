@@ -89,11 +89,17 @@ fn every_job_of_the_contract_exists() {
         runs(&job("ci.yml", "openapi-drift"), check),
         "job openapi-drift does not run {check}"
     );
-    let check = "shellcheck scripts/*.sh scripts/tests/*.sh";
-    assert!(
-        runs(&job("ci.yml", "image"), check),
-        "job image does not run {check}"
-    );
+    for check in [
+        "shellcheck scripts/*.sh scripts/tests/*.sh",
+        "sh scripts/tests/setup.sh",
+        "IMAGE=emaigrator:dev sh scripts/tests/compose.sh",
+        r#"test "$(cat deploy/.env)" = untouched"#,
+    ] {
+        assert!(
+            runs(&job("ci.yml", "image"), check),
+            "job image does not run {check}"
+        );
+    }
     // The variable that leaves out all tests of a script but one.
     assert!(!workflow("ci.yml").contains("ONLY"), "ci.yml sets ONLY");
     // This step ends well also when a test fails, so that the traces are kept. The last step of the job fails then.

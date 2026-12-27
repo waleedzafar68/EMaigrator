@@ -46,6 +46,27 @@ updates:
         patterns: ["*"]
         update-types: [major]
 
+  # The images that deploy/Dockerfile builds from
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      docker-all:
+        patterns: ["*"]
+
+  # The images of the compose stack. After an update of PostgreSQL, put the same string into every
+  # "image: postgres:" line of .github/workflows/ci.yml: until then the test o20_images_are_pinned_and_match_ci fails.
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      docker-compose-all:
+        patterns: ["*"]
+
   # GitHub Actions used by the workflows
   - package-ecosystem: github-actions
     directory: /

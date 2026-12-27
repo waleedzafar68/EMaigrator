@@ -5,42 +5,15 @@ set -eu
 cd "$(dirname "$0")/../.."
 . scripts/tests/lib.sh
 
-if [ -z "${IMAGE:-}" ]; then
-  IMAGE=emaigrator:dev
-  docker build --load -f deploy/Dockerfile -t "$IMAGE" .
-fi
-
-# A name with a typing error ends here, and no registry is asked for it.
-docker image inspect "$IMAGE" >/dev/null
-
+take_image
 app=emaigrator-image-$$
 db=$app-db
-clean() {
-  # A second Ctrl+C ends the docker command too, so it gets three tries.
-  trap '' HUP INT TERM
-  for _ in 1 2 3; do
-    # -v: the image of PostgreSQL makes a volume without a name.
-    docker rm -fv "$app" "$db" "$app-look" "$app-shell" >/dev/null 2>&1
-    docker network rm "$app" >/dev/null 2>&1 && return
-  done
-}
-trap 'clean || true' EXIT
-trap 'exit 130' HUP INT TERM
+clean_at_end '' "$app"
 
-# wait_for <seconds> <command...>
-wait_for() {
-  end=$(($(date +%s) + $1))
-  shift
-  until "$@"; do
-    if [ "$(date +%s)" -ge "$end" ]; then
-      echo "not within the time: $*"
-      for name in "$db" "$app"; do
-        echo "the last lines of $name:"
-        docker logs --tail 20 "$name" 2>&1 || true
-      done
-      return 1
-    fi
-    sleep 1
+last_lines() {
+  for name in "$db" "$app"; do
+    echo "the last lines of $name:"
+    docker logs --tail 20 "$name" 2>&1 || true
   done
 }
 
@@ -48,15 +21,6 @@ status() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$url$1" || true; }
 answers() { [ "$(status "$1")" = 200 ]; }
 is_healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' "$app" 2>/dev/null)" = healthy ]; }
 config() { docker image inspect -f "$1" "$IMAGE"; }
-
-# exits <code> <command...>
-exits() {
-  want=$1
-  shift
-  code=0
-  said=$("$@" 2>&1) || code=$?
-  [ "$code" -eq "$want" ] || { echo "exit code $code and not $want: $*"; echo "$said"; return 1; }
-}
 
 g02_image_builds_from_source_and_answers_health() {
   wait_for 60 answers /health

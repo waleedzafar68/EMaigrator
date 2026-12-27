@@ -45,7 +45,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:17.12-alpine
+        image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -76,7 +76,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17.12-alpine
+        image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -104,7 +104,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:17.12-alpine
+        image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -213,6 +213,11 @@ jobs:
           cache-to: type=gha,mode=max
       - run: shellcheck scripts/*.sh scripts/tests/*.sh
       - run: IMAGE=emaigrator:dev sh scripts/tests/image.sh
+      # In somebody's clone this file holds the only copy of the master key. No test may touch it.
+      - run: echo untouched > deploy/.env
+      - run: sh scripts/tests/setup.sh
+      - run: IMAGE=emaigrator:dev sh scripts/tests/compose.sh
+      - run: test "$(cat deploy/.env)" = untouched
 
   docs-words:
     runs-on: ubuntu-24.04
