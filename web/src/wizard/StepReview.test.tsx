@@ -1,7 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Explained, IssueType, Migration, RemediationAction } from "../api/types";
+import type { Explained, IssueType, Migration, PreflightIssue, RemediationAction } from "../api/types";
 import { json, refusal } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { aMailbox, aMigration } from "../test/fixtures";
@@ -57,11 +57,13 @@ describe("StepReview", () => {
       "GET /mailboxes": () => json(200, [aMailbox()]),
     });
     await screen.findByText("Work › Rechnungen? 2024");
+    expect(screen.queryByRole("button", { name: "Use the recommended choice for all" })).not.toBeInTheDocument(); // nothing was changed yet
     await userEvent.selectOptions(item("Work › Rechnungen? 2024").getByRole("combobox"), "Rename");
     expect(item("Work › Rechnungen? 2024").getByRole("combobox")).toHaveDisplayValue("Rename");
     await userEvent.click(screen.getByRole("button", { name: "Use the recommended choice for all" }));
     for (const box of screen.getAllByRole("combobox")) expect(box).toHaveDisplayValue(CLEAN);
     expect(screen.getByText("Every note has the recommended choice.")).toHaveAttribute("role", "status");
+    expect(screen.getByRole("button", { name: "Use the recommended choice for all" })).toHaveFocus();
     expect(page.sent()).toEqual([]);
     await userEvent.selectOptions(item("Work › Rechnungen? 2024").getByRole("combobox"), "Rename");
     expect(screen.queryByText("Every note has the recommended choice.")).not.toBeInTheDocument();
@@ -337,15 +339,18 @@ describe("StepReview", () => {
   });
 
   const correct = "Correct the mailboxes or their passwords";
+  const WAIT = "Wait a few minutes, then press Scan again.";
   const away: Explained = { code: "IMAP_UNAVAILABLE", detail: "imap:timeout", diagnosis: "The mail server could not be reached.", suggestion: "The run tries again.", helpUrl: null };
   const notScanned = (errors: (Explained | null)[]) => openStep("review", { ...ready, isBatch: true, mailboxCount: errors.length, error: errors.find(Boolean) }, {
-    "GET /mailboxes": () => json(200, errors.map((error, n) => aMailbox({ id: `m${n}`, source: `u${n + 1}@old.example.com`, error }))),
+    "GET /mailboxes": () => json(200, errors.map((error, n) => aMailbox({ id: `m${n}`, source: `u${n + 1}@old.example.com`, dest: `u${n + 1}@new.example.com`, error }))),
   });
+
+  const pairOf = (n: number) => `u${n}@old.example.com to u${n}@new.example.com`;
 
   it("names each mailbox of a batch that the scan could not open", async () => {
     const page = await notScanned([null, authFailed, authFailed]);
     const list = await screen.findByRole("list", { name: "2 of 3 mailboxes could not be scanned" });
-    expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["u2@old.example.com", "u3@old.example.com"]);
+    expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([2, 3].map(pairOf));
     // What, why, and what to do, in this order. The reason that all have stands there once.
     const parts = [
       screen.getByText("2 of 3 mailboxes could not be scanned"), screen.getByText(`${authFailed.diagnosis} ${authFailed.suggestion}`), list,
@@ -363,9 +368,47 @@ describe("StepReview", () => {
     await notScanned([away, authFailed]);
     const list = await screen.findByRole("list", { name: "2 of 2 mailboxes could not be scanned" });
     expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      `u1@old.example.com: ${away.diagnosis} ${away.suggestion}`, `u2@old.example.com: ${authFailed.diagnosis} ${authFailed.suggestion}`,
+      `${pairOf(1)}: ${away.diagnosis} ${WAIT} If it fails again, check the host name, the port and the firewall.`,
+      `${pairOf(2)}: ${authFailed.diagnosis} ${authFailed.suggestion}`,
     ]);
     expect(screen.getByRole("link", { name: correct }).dataset.variant).toBe("default");
+  });
+
+  it("says after a scan that nothing tries again by itself", async () => {
+    const cases = [
+      ["IMAP_UNAVAILABLE", `${WAIT} If it fails again, check the host name, the port and the firewall.`],
+      ["GRAPH_TEMPORARY_FAULT", `${WAIT} If it fails again, look at the service status page of Microsoft 365.`],
+      ["GMAIL_TEMPORARY_FAULT", `${WAIT} If it fails again, look at the service status page of Google Workspace.`],
+      ["IMAP_LIMIT_REACHED", "Ask the mail provider which limit applies, then press Scan again."],
+      ["GMAIL_DAILY_LIMIT", "Press Scan again when the limit has ended."],
+      ["GRAPH_THROTTLED", WAIT],
+      ["OTHER_UNAVAILABLE", WAIT], // not in the table
+      ["IMAP_TLS_FAILED", away.suggestion], // waiting does not help
+    ];
+    // One mailbox, a batch without a reason at a mailbox, and a batch with one.
+    for (const where of [{ isBatch: false, boxes: [] }, { isBatch: true, boxes: [false] }, { isBatch: true, boxes: [true] }]) {
+      for (const [code, text] of cases) {
+        const error = { ...away, code };
+        const page = await openStep("review", { ...ready, isBatch: where.isBatch, error }, {
+          "GET /mailboxes": () => json(200, where.boxes.map((bad) => aMailbox({ error: bad ? error : null }))),
+        });
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent(text);
+        if (text !== away.suggestion) expect(alert).not.toHaveTextContent(away.suggestion);
+        page.unmount();
+      }
+    }
+  });
+
+  it("puts the buttons above a long list of mailboxes", async () => {
+    for (const [many, place] of [[5, Node.DOCUMENT_POSITION_FOLLOWING], [6, Node.DOCUMENT_POSITION_PRECEDING]]) {
+      const page = await notScanned(Array.from({ length: many }, () => authFailed));
+      const list = await screen.findByRole("list", { name: `${many} of ${many} mailboxes could not be scanned` });
+      const button = screen.getByRole("link", { name: correct }); // one, not one at each place
+      expect(list.compareDocumentPosition(button)).toBe(place);
+      expect(screen.getByText(`${authFailed.diagnosis} ${authFailed.suggestion}`).compareDocumentPosition(button)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      page.unmount();
+    }
   });
 
   it("offers a new scan first when only waiting helps", async () => {
@@ -418,6 +461,56 @@ describe("StepReview", () => {
     expect(screen.getByText(/^5 notes from the scan/)).toHaveTextContent("1 needs a new name before you can start: Outbox in b@old.com.");
   });
 
+  it("says which notes to look at first", async () => {
+    const ofAll = (id: string) => anIssue({ id, issueType: "ScopeNotFound", path: [id], options: [], recommendedAction: "None" });
+    const large = anIssue({ id: "large", issueType: "MessageLarge", severity: "Info", options: [], recommendedAction: "None" });
+    const some = [1, 2, 3].map((n) => anIssue({ id: `i${n}`, path: [`Folder ${n}`] }));
+    const cases: [PreflightIssue[], string][] = [
+      [[ofAll("a"), ofAll("b"), ...some], "5 notes from the scan. Check the 2 notes with a warning sign first. The other 3 already have the recommended answer."],
+      [[ofAll("a"), some[0]], "2 notes from the scan. Check the note with a warning sign first. The other one already has the recommended answer."],
+      [[ofAll("a"), large, ...some], "5 notes from the scan. Check the note with a warning sign first. The 3 with a choice already have the recommended answer."],
+      [[ofAll("a"), large], "2 notes from the scan. Check the note with a warning sign first."],
+      [[ofAll("a")], "1 note from the scan. Check it first."],
+      [[large], "1 note from the scan."],
+      [some, "3 notes from the scan. Each choice already has the recommended answer, so you can start now or change an answer."],
+    ];
+    for (const [issues, text] of cases) {
+      const page = await openStep("review", waiting, { "GET /preflight": () => json(200, aPlan({ issues })) });
+      expect((await screen.findByText(/^\d notes? from the scan/)).textContent!.trim()).toBe(text);
+      page.unmount();
+    }
+  });
+
+  it("closes the notes of each mailbox in a long plan, but not what needs an answer", async () => {
+    const boxes = [1, 2, 3, 4].map((n) => aMailbox({ id: `m${n}`, source: `u${n}@old.com` }));
+    const notes = boxes.flatMap(({ id }) => [1, 2].map((n) => anIssue({ id: `${id}-${n}`, mailboxId: id, path: [`${id}-${n}`] })));
+    let issues = notes.slice(0, 7);
+    const answers = { "GET /preflight": () => json(200, aPlan({ issues })), "GET /mailboxes": () => json(200, boxes) };
+    const batch = { ...waiting, isBatch: true, mailboxCount: 4 };
+    const short = await openStep("review", batch, answers);
+    await screen.findByText("m1-1");
+    expect(document.querySelector("main details")).toBeNull();
+    short.unmount();
+
+    issues = [...notes, anIssue({ id: "stuck", mailboxId: "m4", path: ["No way"], severity: "Blocker", options: [] })];
+    await openStep("review", batch, answers);
+    await screen.findByText("m1-1");
+    const groups = () => [...document.querySelectorAll<HTMLDetailsElement>("main details")];
+    const summaries = () => groups().map((group) => group.querySelector("summary")!.textContent);
+    expect(groups().map((group) => group.open)).toEqual([false, false, false, true]); // the last one must be solved
+    const chosen = "2 notes, recommended answers chosen";
+    expect(summaries()).toEqual([`u1@old.com: ${chosen}`, `u2@old.com: ${chosen}`, `u3@old.com: ${chosen}`, "u4@old.com: 3 notes, recommended answers chosen"]);
+
+    const [first] = groups();
+    const [box] = within(first).getAllByRole("combobox", { hidden: true });
+    await userEvent.selectOptions(box, "Rename");
+    expect(summaries()[0]).toBe("u1@old.com: 2 notes, 1 answer changed");
+    expect(first.open).toBe(true);
+    await userEvent.type(within(first).getByRole("textbox"), "New");
+    expect(within(first).getByRole("textbox")).toHaveFocus();
+    expect(first.open).toBe(true); // it does not close under the hands of the person
+  });
+
   it("does not start over by itself when the settings changed during the scan", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const page = await openStep("review", { ...ready, status: "PreFlight" });
@@ -426,6 +519,14 @@ describe("StepReview", () => {
     expect(await screen.findByText(/The settings were changed during the scan/)).toBeInTheDocument();
     expect(page.sent()).toEqual([]);
     expect(screen.getByRole("button", { name: "Scan again" })).toBeInTheDocument();
+  });
+
+  it("says how many mailboxes it reads", async () => {
+    for (const [mailboxCount, text] of [[40, "Reading the folders of your 40 mailboxes."], [1, "Reading the folders of your mailbox."]] as const) {
+      const page = await openStep("review", { ...ready, status: "PreFlight", isBatch: true, mailboxCount });
+      expect(await screen.findByText(/^Reading the folders/)).toHaveTextContent(text);
+      page.unmount();
+    }
   });
 
   it("goes on after a read that failed", async () => {

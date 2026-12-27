@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link, Navigate } from "react-router-dom";
 import { CheckCircle2, Loader2, TriangleAlert } from "lucide-react";
 import { ApiError } from "../api/client";
@@ -42,16 +42,17 @@ const firstAnswer = ({ options, recommendedAction }: PreflightIssue): Answer => 
   action: options.includes(recommendedAction) ? recommendedAction : options[0], newName: "",
 });
 
+const isChanged = (issue: PreflightIssue, { action }: Answer) => action !== firstAnswer(issue).action;
+
 const isStuck = ({ severity, options }: PreflightIssue) => severity === "Blocker" && options.length === 0;
+
+const isUnnamed = ({ action, newName }: Answer) => action === "RenameFolder" && !newName.trim();
 
 /** What keeps the start closed. */
 function missingIn(issues: PreflightIssue[], answerTo: (issue: PreflightIssue) => Answer, titleOf: (issue: PreflightIssue) => string) {
   const stuck = issues.filter(isStuck).length;
   if (stuck) return { text: `${stuck} must be solved before you can start`, names: [] };
-  const names = issues.filter((issue) => {
-    const { action, newName } = answerTo(issue);
-    return action === "RenameFolder" && !newName.trim();
-  }).map(titleOf);
+  const names = issues.filter((issue) => isUnnamed(answerTo(issue))).map(titleOf);
   return names.length ? { text: `${names.length} ${names.length === 1 ? "needs" : "need"} a new name before you can start`, names } : null;
 }
 
@@ -149,7 +150,7 @@ export function StepReview() {
         {isScanning ? (
           <>
             <Loader2 size={16} aria-hidden className="mr-2.5 inline animate-spin" />
-            Reading the folders of your mailbox. This can take some minutes. Nothing is copied yet.
+            Reading the folders of your {migration.mailboxCount > 1 ? count(migration.mailboxCount, "mailbox") : "mailbox"}. This can take some minutes. Nothing is copied yet.
           </>
         ) : shown ? `The scan has ended. ${shown.issues.length ? count(shown.issues.length, "note") : "No issues found"}.${missing ? ` ${missing.text}.` : ""}` : null}
       </p>
@@ -188,7 +189,7 @@ export function StepReview() {
         migration.error && migration.isBatch ? (
           <Unopened id={id} error={migration.error} scanAgain={(variant) => again("Scan again", scan, variant)} />
         ) : migration.error ? (
-          <ExplainedAlert error={migration.error}>
+          <ExplainedAlert error={ofScan(migration.error)}>
             <Connections id={id} />
             {again("Scan again", scan)}
           </ExplainedAlert>
@@ -212,10 +213,28 @@ const Connections = ({ id }: { id: string }) => (
 
 const MOST_LINES = 50;
 
-const reasonOf = ({ diagnosis, suggestion }: Explained) => `${diagnosis} ${suggestion}`.trim();
-
 /** The mail server is away or over a limit. The same scan can work later. */
 const isPassing = ({ code }: Explained) => /_(UNAVAILABLE|TEMPORARY_FAULT|THROTTLED|LIMIT_REACHED|DAILY_LIMIT)$/.test(code);
+
+const LATER = "Wait a few minutes, then press Scan again.";
+const ADVICE: Partial<Record<string, string>> = {
+  IMAP_UNAVAILABLE: `${LATER} If it fails again, check the host name, the port and the firewall.`,
+  GRAPH_TEMPORARY_FAULT: `${LATER} If it fails again, look at the service status page of Microsoft 365.`,
+  GMAIL_TEMPORARY_FAULT: `${LATER} If it fails again, look at the service status page of Google Workspace.`,
+  IMAP_LIMIT_REACHED: "Ask the mail provider which limit applies, then press Scan again.",
+  GMAIL_DAILY_LIMIT: "Press Scan again when the limit has ended.",
+};
+
+/** The server's advice is for a run, which tries again by itself. A scan that has ended does not. */
+const ofScan = (error: Explained): Explained => (isPassing(error) ? { ...error, suggestion: ADVICE[error.code] ?? LATER } : error);
+
+function reasonOf(error: Explained) {
+  const { diagnosis, suggestion } = ofScan(error);
+  return `${diagnosis} ${suggestion}`.trim();
+}
+
+/** Of a longer list nobody has to scroll to the buttons below it. */
+const SHORT_LIST = 5;
 
 /** Why a batch has no plan. The scan goes on after a mailbox that it could not open, so there can be more than the one that the job names. */
 function Unopened({ id, error, scanAgain }: { id: string; error: Explained; scanAgain: (variant: "default" | "outline") => ReactNode }) {
@@ -232,7 +251,8 @@ function Unopened({ id, error, scanAgain }: { id: string; error: Explained; scan
     </Button>
   );
   const buttons = <div className="flex flex-wrap gap-3 py-1">{isLater ? [scanAgain("default"), correct] : [correct, scanAgain("outline")]}</div>;
-  if (!failed.length) return <ExplainedAlert error={error}>{buttons}<Connections id={id} /></ExplainedAlert>;
+  if (!failed.length) return <ExplainedAlert error={ofScan(error)}>{buttons}<Connections id={id} /></ExplainedAlert>;
+  const isLong = failed.length > SHORT_LIST;
   const isShared = failed.every((box) => reasonOf(box.error) === reasonOf(failed[0].error));
   return (
     <ErrorAlert
@@ -240,16 +260,32 @@ function Unopened({ id, error, scanAgain }: { id: string; error: Explained; scan
       technicalDetail={`${error.code} ${error.detail}`}
     >
       {isShared ? <p>{reasonOf(failed[0].error)}</p> : null}
+      {isLong ? buttons : null}
       <ul aria-labelledby={title} className="list-disc space-y-1 pl-5 [overflow-wrap:anywhere]">
         {failed.slice(0, MOST_LINES).map((box) => (
-          <li key={box.id}><span className="font-medium"><Address>{box.source}</Address></span>{isShared ? null : `: ${reasonOf(box.error)}`}</li>
+          <li key={box.id}><span className="font-medium"><Address>{box.source}</Address> to <Address>{box.dest}</Address></span>{isShared ? null : `: ${reasonOf(box.error)}`}</li>
         ))}
       </ul>
       {failed.length > MOST_LINES ? <p>and {(failed.length - MOST_LINES).toLocaleString()} more</p> : null}
-      {buttons}
+      {isLong ? null : buttons}
       {error.helpUrl ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
       <Connections id={id} />
     </ErrorAlert>
+  );
+}
+
+/** More notes with a choice than this are closed, each mailbox for itself. */
+const MOST_OPEN = 7;
+
+/** The notes of one mailbox in a long plan. `isDue`: something in it keeps the start closed. */
+function Closed({ summary, isDue, children }: { summary: ReactNode; isDue: boolean; children: ReactNode }) {
+  // It stays open when the first letter of a new name is typed.
+  const [isOpen, setIsOpen] = useState(false);
+  return (
+    <details open={isOpen || isDue} onToggle={(event) => setIsOpen(event.currentTarget.open)} className="rounded-[var(--radius)] border border-border px-3 py-1.5">
+      <summary className="min-h-6 cursor-pointer text-sm [overflow-wrap:anywhere]">{summary}</summary>
+      <div className="my-1.5">{children}</div>
+    </details>
   );
 }
 
@@ -279,7 +315,27 @@ function Plan({ plan: { scanNo, issues, estimate }, sources, titleOf, answerTo, 
     if (notes) notes.push(issue);
     else groups.set(source, [issue]);
   }
+  const isLong = open.length > MOST_OPEN;
+  const warned = issues.filter(isOfAll).length;
   const [each, change] = issues.length === 1 ? ["It", "it"] : ["Each choice", "an answer"];
+
+  /** What to look at first, and that the rest is answered. */
+  function todo() {
+    if (!warned) return open.length ? `${each} already has the recommended answer, so you can start now or change ${change}.` : null;
+    if (warned === issues.length) return warned === 1 ? "Check it first." : "Check them first.";
+    const first = `Check the ${warned === 1 ? "note" : count(warned, "note")} with a warning sign first.`;
+    if (!open.length) return first;
+    const rest = open.length < issues.length - warned ? `The ${open.length.toLocaleString()} with a choice` : `The other ${open.length === 1 ? "one" : open.length.toLocaleString()}`;
+    return `${first} ${rest} already ${open.length === 1 ? "has" : "have"} the recommended answer.`;
+  }
+
+  /** ": 2 notes, 1 answer changed" */
+  function summaryOf(notes: PreflightIssue[]) {
+    const answered = notes.filter((issue) => issue.options.length);
+    const changed = answered.filter((issue) => isChanged(issue, answerTo(issue))).length;
+    const state = changed ? `, ${count(changed, "answer")} changed` : answered.length ? `, recommended ${answered.length === 1 ? "answer" : "answers"} chosen` : "";
+    return `: ${count(notes.length, "note")}${state}`;
+  }
 
   async function start() {
     const resolutions = open.map((issue) => {
@@ -363,22 +419,30 @@ function Plan({ plan: { scanNo, issues, estimate }, sources, titleOf, answerTo, 
         <p className="text-sm [overflow-wrap:anywhere]">
           {count(issues.length, "note")} from the scan.{" "}
           {missing ? `${missing.text}${missing.names.length ? `: ${some(missing.names)}` : ""}.`
-            : !open.length ? null
-            : `${each} already has the recommended answer, so you can start now or change ${change}.`}
+            : todo()}
         </p>
       )}
-      {open.length > 1 ? (
+      {/* It stays after its press, or the focus would go with it. */}
+      {open.length > 1 && (isRecommended || open.some((issue) => isChanged(issue, answerTo(issue)))) ? (
         <div className="flex flex-wrap items-center gap-3">
           <Button type="button" variant="outline" onClick={recommend}>Use the recommended choice for all</Button>
           <p role="status" className="text-sm text-fg-muted">{isRecommended ? "Every note has the recommended choice." : null}</p>
         </div>
       ) : null}
-      {[...groups].map(([source, notes], i) => (notes.length ? (
-        <Fragment key={source}>
-          {source ? <h3 id={`${listId}-${i}`} className="pt-2 font-semibold [overflow-wrap:anywhere]"><Address>{source}</Address></h3> : null}
-          <ul aria-labelledby={source ? `${listId}-${i}` : undefined} className="space-y-3">{notes.map(card)}</ul>
-        </Fragment>
-      ) : null))}
+      <div className={isLong ? "space-y-1.5" : "space-y-4"}>
+        {[...groups].map(([source, notes], i) => {
+          if (!notes.length) return null;
+          const list = <ul aria-labelledby={source ? `${listId}-${i}` : undefined} className="space-y-3">{notes.map(card)}</ul>;
+          if (!source) return <div key={source}>{list}</div>;
+          const head = <h3 id={`${listId}-${i}`} className={isLong ? "inline font-semibold" : "pt-2 font-semibold [overflow-wrap:anywhere]"}><Address>{source}</Address></h3>;
+          if (!isLong) return <div key={source} className="space-y-4">{head}{list}</div>;
+          return (
+            <Closed key={source} isDue={notes.some((issue) => isStuck(issue) || isUnnamed(answerTo(issue)))} summary={<>{head}{summaryOf(notes)}</>}>
+              {list}
+            </Closed>
+          );
+        })}
+      </div>
       {issues.some(isStuck) ? <p className="text-xs text-fg-muted">Solve the problems marked “Must be solved first”, then scan again.</p> : null}
     </Form>
   );
