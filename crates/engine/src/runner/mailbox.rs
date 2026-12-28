@@ -1112,7 +1112,7 @@ pub(super) fn or_gone<T: Default>(found: R<T>) -> R<T> {
 /// Reads a whole destination folder. `others`: also the ids of the entries without a key.
 pub(super) async fn entries(to: &dyn MailDestination, folder: &Folder, others: bool) -> R<Entries> {
     let mut found = Entries::default();
-    let mut entries = to.list_entries(folder, false);
+    let mut entries = to.list_entries(folder);
     while let Some(entry) = entries.next().await {
         let entry = entry?;
         match entry.key {

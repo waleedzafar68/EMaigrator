@@ -274,9 +274,8 @@ impl MailDestination for GraphMailbox {
     fn list_entries<'a>(
         &'a self,
         folder: &'a Folder,
-        attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
-        self.list_entries(folder, attachments)
+        self.list_entries(folder)
     }
 
     async fn add_attachments(

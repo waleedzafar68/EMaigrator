@@ -552,7 +552,6 @@ impl MailDestination for ImapDestination {
     fn list_entries<'a>(
         &'a self,
         folder: &'a Folder,
-        _attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         let listing = self.mailbox.listing(folder, ListQuery::default(), false);
         Box::pin(stream::unfold(listing, move |mut listing| async move {

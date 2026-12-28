@@ -814,7 +814,7 @@ impl Fake {
         self.world().added.clone()
     }
 
-    /// `list_entries` and `attachments_of` answer `Unknown`.
+    /// `attachments_of` answers `Unknown`.
     pub fn hide_attachments(&self) {
         self.world().hides_attachments = true;
     }
@@ -979,13 +979,8 @@ impl Open {
         items
     }
 
-    fn entries(
-        &self,
-        folder: &Folder,
-        attachments: bool,
-    ) -> Result<Vec<Result<DestEntry, MailError>>, MailError> {
+    fn entries(&self, folder: &Folder) -> Result<Vec<Result<DestEntry, MailError>>, MailError> {
         let mut world = self.fake.world();
-        let shows = attachments && !world.hides_attachments;
         let end = world.fault(&format!("end of list_entries {}", folder.path));
         let place = world.native(&self.account, &folder.native);
         let place = place.ok_or_else(folder_gone)?;
@@ -999,11 +994,7 @@ impl Open {
             message_id: held.msg.message_id.clone(),
             received_at: Some(held.msg.received),
             key: held.key,
-            attachments: if shows {
-                Attachments::Known(held.files.iter().map(|file| file.0.clone()).collect())
-            } else {
-                Attachments::Unknown
-            },
+            attachments: Attachments::Unknown,
         };
         let entries = messages.iter().map(entry).map(Ok);
         Ok(entries.chain(end.err().map(Err)).collect())
@@ -1182,13 +1173,11 @@ impl MailDestination for Open {
     fn list_entries<'a>(
         &'a self,
         folder: &'a Folder,
-        attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         stream::once(async move {
-            assert!(!attachments, "one request for each message");
             let name = format!("list_entries {}", folder.path);
             self.fake.call(name).await?;
-            self.entries(folder, attachments)
+            self.entries(folder)
         })
         .flat_map(|listed| {
             let entries = match listed {

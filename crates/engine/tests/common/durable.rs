@@ -282,7 +282,6 @@ impl MailDestination for Mailbox {
     fn list_entries<'a>(
         &'a self,
         folder: &'a Folder,
-        _: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         let entries = "select id, decode(key, 'hex') from outside.mail
                        where mailbox = $1 and folder = $2 and not $3";

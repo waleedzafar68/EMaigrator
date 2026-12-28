@@ -576,7 +576,7 @@ fn has_none(files: &Attachments) -> bool {
 }
 
 async fn entries_of(unit: &Unit<'_>, dest: &Folder) -> R<Vec<DestEntry>> {
-    let list = || unit.to.list_entries(dest, false).try_collect();
+    let list = || unit.to.list_entries(dest).try_collect();
     or_gone(unit.hold.call(list).await)
 }
 

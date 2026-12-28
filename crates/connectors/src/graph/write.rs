@@ -517,7 +517,6 @@ impl GraphMailbox {
     pub(super) fn list_entries<'a>(
         &'a self,
         folder: &Folder,
-        attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>> {
         let first = format!(
             "{}?$top=1000&$select=id,internetMessageId,receivedDateTime&$expand={}",
@@ -530,8 +529,7 @@ impl GraphMailbox {
             move |(mut next, mut items, mut pages): (_, vec::IntoIter<Item>, _)| async move {
                 loop {
                     if let Some(item) = items.next() {
-                        let entry = self.entry(item, attachments).await?;
-                        return Ok(Some((entry, (next, items, pages))));
+                        return Ok(Some((entry(item), (next, items, pages))));
                     }
                     let Some(path) = next else { return Ok(None) };
                     let page = self.page(&path, &mut pages).await;
@@ -545,27 +543,6 @@ impl GraphMailbox {
                 }
             },
         ))
-    }
-
-    async fn entry(&self, item: Item, attachments: bool) -> Result<DestEntry, MailError> {
-        // `hasAttachments` says false for a message whose files are all inline.
-        let attachments = if attachments {
-            Attachments::Known(self.files_of(&item.id).await?)
-        } else {
-            Attachments::Unknown
-        };
-        Ok(DestEntry {
-            key: item.key().and_then(parse_key),
-            id: DestId(item.id),
-            // As the source gives it: without the line break of a long header.
-            message_id: item
-                .internet_message_id
-                .map(|id| String::from_utf8_lossy(&unfolded(id.as_bytes())).into_owned()),
-            received_at: item
-                .received_date_time
-                .and_then(|date| OffsetDateTime::parse(&date, &Rfc3339).ok()),
-            attachments,
-        })
     }
 
     pub(super) async fn files_of(&self, id: &str) -> Result<Vec<AttachmentMeta>, MailError> {
@@ -626,5 +603,21 @@ impl GraphMailbox {
         let date = reply.headers.get(DATE).and_then(|date| date.to_str().ok());
         let date = date.and_then(|date| httpdate::parse_http_date(date).ok());
         Ok((read(&reply)?, date))
+    }
+}
+
+fn entry(item: Item) -> DestEntry {
+    DestEntry {
+        key: item.key().and_then(parse_key),
+        id: DestId(item.id),
+        // As the source gives it: without the line break of a long header.
+        message_id: item
+            .internet_message_id
+            .map(|id| String::from_utf8_lossy(&unfolded(id.as_bytes())).into_owned()),
+        received_at: item
+            .received_date_time
+            .and_then(|date| OffsetDateTime::parse(&date, &Rfc3339).ok()),
+        // `hasAttachments` says false for a message whose files are all inline.
+        attachments: Attachments::Unknown,
     }
 }

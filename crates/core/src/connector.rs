@@ -145,11 +145,10 @@ pub trait MailDestination: Send + Sync {
         request: WriteRequest<'_>,
         journal: &dyn WriteJournal,
     ) -> Result<Written, MailError>;
-    /// Every message of the folder. An `Err` item ends the stream.
+    /// Every message of the folder, with `Attachments::Unknown`: `attachments_of` knows them. An `Err` item ends the stream.
     fn list_entries<'a>(
         &'a self,
         folder: &'a Folder,
-        attachments: bool,
     ) -> BoxStream<'a, Result<DestEntry, MailError>>;
     async fn add_attachments(
         &self,

@@ -437,7 +437,7 @@ async fn a_folder_name_goes_to_the_server_as_it_reads_names() {
         // It is read back under the path that made it.
         let again = write(&*to, &folder, &mail(Some(MID), "m"), Some(&[])).await;
         assert!(matches!(again.unwrap(), Written::AlreadyThere(_)), "{name}");
-        let entries: Vec<_> = to.list_entries(&folder, false).try_collect().await.unwrap();
+        let entries: Vec<_> = to.list_entries(&folder).try_collect().await.unwrap();
         assert_eq!(entries.len(), 1, "{name}");
         let made = setup.sent("CREATE").len();
         let other = setup.open().await;
@@ -703,7 +703,7 @@ async fn the_entries_say_what_is_there_without_a_body() {
         received_at,
         attachments: Attachments::Unknown,
     };
-    let found: Vec<_> = to.list_entries(&inbox, false).try_collect().await.unwrap();
+    let found: Vec<_> = to.list_entries(&inbox).try_collect().await.unwrap();
     let mid = Some("m1@example.com");
     assert_eq!(found, [entry(101, mid), entry(102, None), entry(103, mid)]);
     let commands = setup.fake.commands();
@@ -718,7 +718,7 @@ async fn the_entries_say_what_is_there_without_a_body() {
     setup
         .fake
         .answer("UID FETCH 101 ", 1, "NO bad message (hunter2)");
-    let found: Vec<_> = to.list_entries(&inbox, false).try_collect().await.unwrap();
+    let found: Vec<_> = to.list_entries(&inbox).try_collect().await.unwrap();
     assert_eq!(found.len(), 3);
 
     let files = to.attachments_of(&inbox, &id("7:101:INBOX")).await.unwrap();
@@ -767,7 +767,7 @@ async fn no_command_deletes_or_changes_mail() {
     let ours = mail(Some(MID), "m");
     write(&*to, &inbox, &ours, None).await.unwrap();
     write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
-    let _: Vec<_> = to.list_entries(&inbox, false).try_collect().await.unwrap();
+    let _: Vec<_> = to.list_entries(&inbox).try_collect().await.unwrap();
     setup.probe().await.unwrap();
     for line in setup.fake.commands() {
         let line = line.to_uppercase();

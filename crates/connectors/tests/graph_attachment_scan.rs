@@ -98,12 +98,10 @@ async fn graph_new_5_inline_and_second_page_are_listed() {
         vec![],
     ];
 
-    let entries: Vec<_> = to.list_entries(&inbox, true).try_collect().await.unwrap();
-    let listed: Vec<_> = entries.iter().map(|e| shown(&e.attachments)).collect();
-    assert_eq!(listed, expected);
+    let entries: Vec<_> = to.list_entries(&inbox).try_collect().await.unwrap();
+    assert_eq!(entries.len(), expected.len());
     for (entry, expected) in entries.iter().zip(expected) {
         let files = to.attachments_of(&inbox, &entry.id).await.unwrap();
-        assert_eq!(files, entry.attachments);
         assert_eq!(shown(&files), expected);
     }
     // Graph answers 400 to it (GRAPH-39).

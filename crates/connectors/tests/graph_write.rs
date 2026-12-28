@@ -305,10 +305,20 @@ fn created(done: Done) -> DestId {
     }
 }
 
-async fn entries(setup: &Setup, attachments: bool) -> Vec<DestEntry> {
+async fn entries(setup: &Setup) -> Vec<DestEntry> {
     let mailbox: &dyn MailDestination = &setup.mailbox;
-    let entries = mailbox.list_entries(&setup.to, attachments);
-    entries.try_collect().await.unwrap()
+    mailbox.list_entries(&setup.to).try_collect().await.unwrap()
+}
+
+/// The entries, and then the files of each one.
+async fn entries_with_files(setup: &Setup) -> Vec<DestEntry> {
+    let mut listed = entries(setup).await;
+    let mailbox: &dyn MailDestination = &setup.mailbox;
+    for entry in &mut listed {
+        let files = mailbox.attachments_of(&setup.to, &entry.id).await;
+        entry.attachments = files.unwrap();
+    }
+    listed
 }
 
 fn attachment_names(entry: &DestEntry) -> Vec<&str> {
@@ -1342,13 +1352,16 @@ async fn graph_new_6_an_attached_email_is_sent_as_an_eml_file() {
     assert_eq!(item["contentType"], "message/rfc822");
     assert_eq!(item["size"], 5_000_000);
     assert_eq!(setup.target()[0].attachments, ["Offer.eml"]);
-    assert_eq!(attachment_names(&entries(&setup, true).await[0]), ["Offer"]);
+    assert_eq!(
+        attachment_names(&entries_with_files(&setup).await[0]),
+        ["Offer"]
+    );
 
     // It has the ending already.
     let mail = Mail::new(around("Old.EML").into(), Some(MID)).elsewhere();
     created(setup.first(&mail).await);
     assert_eq!(setup.target()[1].attachments, ["Old.EML"]);
-    let listed = entries(&setup, true).await;
+    let listed = entries_with_files(&setup).await;
     assert_eq!(attachment_names(&listed[1]), ["Old.EML"]);
 
     // The whole body is one file.
@@ -1757,7 +1770,7 @@ async fn list_entries_reads_every_page() {
         setup.fake.add_message(USER, &TARGET, &raw, RECEIVED, 9);
     }
     let before = setup.mark();
-    let listed = entries(&setup, false).await;
+    let listed = entries(&setup).await;
     assert_eq!(listed.len(), 1050);
     let found: Vec<_> = listed.iter().filter_map(|entry| entry.key).collect();
     assert_eq!(found, keys);
@@ -1774,7 +1787,7 @@ async fn list_entries_reads_every_page() {
 
     // A failed page ends the stream with an error, never with a short list.
     let mailbox: &dyn MailDestination = &setup.mailbox;
-    let mut stream = mailbox.list_entries(&setup.to, false);
+    let mut stream = mailbox.list_entries(&setup.to);
     for _ in 0..1000 {
         stream.try_next().await.unwrap().unwrap();
     }
@@ -1791,7 +1804,7 @@ async fn list_entries_gives_a_folded_message_id_on_one_line() {
     setup.fake.add_message(USER, &TARGET, &raw, RECEIVED, 9);
     let folded = setup.target()[0].internet_message_id.clone();
     assert!(folded.unwrap().contains('\n'));
-    let listed = entries(&setup, false).await;
+    let listed = entries(&setup).await;
     assert_eq!(listed[0].message_id.as_deref(), Some("<long @example.com>"));
 }
 
@@ -1801,7 +1814,7 @@ async fn list_entries_of_a_deleted_folder_says_that_it_is_gone() {
     let setup = Setup::new().await;
     let mailbox: &dyn MailDestination = &setup.mailbox;
     let gone = folder("AAMkGone=", FolderRole::None);
-    let mut entries = mailbox.list_entries(&gone, false);
+    let mut entries = mailbox.list_entries(&gone);
     let answer = entries.try_next().await;
     assert_error(answer, "graph:404:ErrorItemNotFound", ErrorClass::Gone);
     drop(entries);
@@ -1811,7 +1824,7 @@ async fn list_entries_of_a_deleted_folder_says_that_it_is_gone() {
         let raw = message(Some(&format!("<{at}@example.com>")), "s", "hello", &[]);
         setup.fake.add_message(USER, &TARGET, &raw, RECEIVED, 9);
     }
-    let mut entries = mailbox.list_entries(&setup.to, false);
+    let mut entries = mailbox.list_entries(&setup.to);
     for _ in 0..1000 {
         entries.try_next().await.unwrap().unwrap();
     }
@@ -1822,7 +1835,7 @@ async fn list_entries_of_a_deleted_folder_says_that_it_is_gone() {
 
     // Any other refusal is still one.
     setup.fake.fault("GET *", 1, Fault::Status(403));
-    let mut entries = mailbox.list_entries(&setup.to, false);
+    let mut entries = mailbox.list_entries(&setup.to);
     let error = entries.try_next().await.unwrap_err();
     assert_ne!(error.class, ErrorClass::Gone);
 }
@@ -1838,7 +1851,7 @@ async fn attachments_are_listed_past_the_first_page() {
     created(setup.first(&Mail::new(raw, Some(MID))).await);
     created(setup.first(&Mail::small().elsewhere()).await);
     let before = setup.mark();
-    let listed = entries(&setup, true).await;
+    let listed = entries_with_files(&setup).await;
     assert_eq!(attachment_names(&listed[0]), names);
     let Attachments::Known(files) = &listed[0].attachments else {
         panic!("not asked for");
@@ -1889,7 +1902,7 @@ async fn an_endless_list_ends() {
     let mailbox = open(&urls, Duration::from_secs(30));
     let to = folder("AAMkFolder=", FolderRole::None);
     let mailbox: &dyn MailDestination = &mailbox;
-    let mut entries = mailbox.list_entries(&to, false);
+    let mut entries = mailbox.list_entries(&to);
     assert_error(entries.try_next().await, "graph:connection-lost", TRANSIENT);
     assert_eq!(seen.lock().unwrap().len(), 10_000);
 }
