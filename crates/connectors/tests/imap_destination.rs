@@ -843,7 +843,7 @@ async fn mail_never_goes_into_a_folder_of_somebody_else() {
     setup.fake.add_folder(USER, "user", "");
     let user = setup.open().await.ensure_folder(&path(&["user"])).await;
     assert_eq!(user.unwrap().native, "user");
-    assert!(setup.sent("CREATE").is_empty());
+    assert_eq!(setup.sent("CREATE"), [""; 0]);
 }
 
 /// Else a second migration would not find what the first one has copied.
