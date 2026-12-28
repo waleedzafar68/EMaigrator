@@ -2,8 +2,9 @@
 //! The store holds the rules, and changes all or nothing. A route gives each refusal its words.
 
 use axum::{Json, extract::State, http::StatusCode};
-use emaigrator_core::{JobStatus, Plan};
-use emaigrator_engine::{Job, Resolution, StoreError, check_answers};
+use emaigrator_core::{Access, JobStatus, Plan, Side};
+use emaigrator_engine::{Job, MissingSecret, Resolution, StoreError, check_answers};
+use uuid::Uuid;
 
 use crate::{
     AppState,
@@ -23,8 +24,29 @@ pub(crate) async fn start_preflight(
     State(app): State<AppState>,
     JobId(id): JobId,
 ) -> Result<StatusCode, ApiError> {
-    app.store.start_preflight(access(&user), id).await?;
+    let access = access(&user);
+    if let Err(error) = app.store.start_preflight(access, id).await {
+        return Err(refusal(&app, access, id, error).await);
+    }
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Each pair names the one account of an IMAP destination. When that account is changed after the list was saved, a new
+/// password does not help, but the list has to be saved again.
+async fn refusal(app: &AppState, access: Access, id: Uuid, error: StoreError) -> ApiError {
+    let is_other = |one: &MissingSecret| one.side == Side::To && one.mailbox.is_some();
+    if matches!(error, StoreError::NotReady("CONNECTION_NOT_TESTED"))
+        && let Ok(missing) = app.store.missing_secrets(access, id).await
+        && missing.iter().any(is_other)
+    {
+        return ApiError {
+            message: "The account of the destination has changed since the list of mailboxes was saved. Save the list again \
+                      with the new account as the destination of each pair."
+                .to_owned(),
+            ..ApiError::new(Code::NoMailboxes)
+        };
+    }
+    error.into()
 }
 
 /// Empty while a scan runs. 404 without a plan.
@@ -170,6 +192,9 @@ pub(crate) async fn reconcile(
     State(app): State<AppState>,
     JobId(id): JobId,
 ) -> Shown {
-    app.store.reconcile(access(&user), id).await?;
-    shown(&app, access(&user), id).await
+    let access = access(&user);
+    if let Err(error) = app.store.reconcile(access, id).await {
+        return Err(refusal(&app, access, id, error).await);
+    }
+    shown(&app, access, id).await
 }

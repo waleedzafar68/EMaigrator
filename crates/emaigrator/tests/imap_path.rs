@@ -1132,7 +1132,9 @@ const NOT_THE_ACCOUNT: &str = "Destination mailbox at row 2 is not the account o
 #[tokio::test(flavor = "multi_thread")]
 async fn imap_destination_takes_one_account() {
     let app = support::TestApp::start().await;
-    app.imap.add_user("a@new.example.com", support::SECRET);
+    for account in [NEW, "c@new.example.com"] {
+        app.imap.add_user(account, support::SECRET);
+    }
     let client = app.admin().await;
     let job = app.draft(&client).await;
     let store = &app.state.store;
@@ -1169,6 +1171,21 @@ async fn imap_destination_takes_one_account() {
     // Two old mailboxes into the one account are fine.
     let (status, body) = put("scope", &scope("A@New.example.com")).await;
     assert_eq!((status, &body["mailboxCount"]), (200, &json!(2)), "{body}");
+
+    // The pairs keep the old account, and no new password helps against that.
+    let side = app.imap_side("c@new.example.com");
+    let (status, body) = put("connection/to", &side).await;
+    assert_eq!(status, 200, "{body}");
+    for start in ["preflight", "reconcile"] {
+        let url = format!("{}/api/v1/migrations/{job}/{start}", app.url);
+        let refused = client.post(url).send().await.unwrap();
+        assert_eq!(refused.status().as_u16(), 409, "{start}");
+        let body = refused.json::<Value>().await.unwrap();
+        // The page leads to the list with this code.
+        assert_eq!(body["code"], "NO_MAILBOXES", "{start}");
+        let text = body["message"].as_str().unwrap();
+        assert!(text.contains("Save the list again"), "{start}: {text}");
+    }
 }
 
 #[test]
