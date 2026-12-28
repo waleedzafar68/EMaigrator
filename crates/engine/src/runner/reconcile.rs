@@ -818,7 +818,8 @@ impl<'a> Found<'a> {
                 self.taken.insert(entry.id.clone());
             }
         }
-        match_rows(&wanted, entries, &self.taken)
+        let is_new = self.names.is_none() && turn == Some(Turn::New);
+        match_rows(&wanted, entries, &self.taken, is_new)
     }
 
     /// Gives the rows what `matched` has found for them.
@@ -921,8 +922,14 @@ struct Matched {
 const MOST_PAIRS: usize = 10_000;
 
 /// Pure: what the destination folder has for each message without a copy, by Message-ID. `taken`: entries
-/// that have a row.
-fn match_rows(all: &[Wanted<'_>], entries: &[DestEntry], taken: &HashSet<DestId>) -> Matched {
+/// that have a row. `needs_second`: nothing says that the message has a copy, and nobody compares files. A wrong match
+/// loses a message then, and a missed one only doubles it, so an entry of another second is not its copy.
+fn match_rows(
+    all: &[Wanted<'_>],
+    entries: &[DestEntry],
+    taken: &HashSet<DestId>,
+    needs_second: bool,
+) -> Matched {
     let mut groups: HashMap<_, (Vec<_>, Vec<_>)> = HashMap::new();
     for (at, wanted) in all.iter().enumerate() {
         let group = groups.entry(&wanted.message.identity).or_default();
@@ -945,7 +952,16 @@ fn match_rows(all: &[Wanted<'_>], entries: &[DestEntry], taken: &HashSet<DestId>
             found.crowd[at] = twins.len() - 1 + there.len();
         }
         let is_free = |at: &usize| entries[*at].key.is_none() && !taken.contains(&entries[*at].id);
-        let free = there.iter().copied().filter(is_free).collect();
+        let mut free: Vec<_> = there.iter().copied().filter(is_free).collect();
+        if needs_second && !free.is_empty() {
+            let open = twins.iter().map(|&at| &all[at]);
+            let open = open.filter(|wanted| !wanted.has_copy && !wanted.is_other);
+            let dates: HashSet<_> = open.map(|wanted| second(wanted.message.date)).collect();
+            free.retain(|&at| {
+                let date = second(entries[at].received_at);
+                date.is_none() || dates.contains(&None) || dates.contains(&date)
+            });
+        }
         match_group(all, &twins, entries, &there, free, &mut found);
     }
     found
@@ -1913,7 +1929,7 @@ mod tests {
             ..entry(n, *date)
         });
         let entries: Vec<_> = entries.collect();
-        let mut found = match_rows(&wanted, &entries, &HashSet::new());
+        let mut found = match_rows(&wanted, &entries, &HashSet::new(), false);
         found.rows.truncate(rows.len());
         (found.rows, found.ask.len())
     }
@@ -2082,7 +2098,7 @@ mod tests {
                 has_copy: false,
                 is_other: false,
             });
-            match_rows(&wanted, &[entry(0, 1)], &HashSet::new()).rows
+            match_rows(&wanted, &[entry(0, 1)], &HashSet::new(), false).rows
         };
         let unclear = [Match::Unclear; 2];
         assert_eq!(copies(&message(2, 1, 1)), [one(0), Match::Missing]);
@@ -2108,7 +2124,7 @@ mod tests {
             has_copy: false,
             is_other: false,
         });
-        let found = match_rows(&wanted, &[entry(0, 1)], &HashSet::new());
+        let found = match_rows(&wanted, &[entry(0, 1)], &HashSet::new(), false);
         assert_eq!(found.rows, unclear, "two unknown sizes are not equal");
     }
 
@@ -2209,20 +2225,20 @@ mod tests {
             ..entry(0, 1)
         };
         let entries = [ours, entry(1, 1)];
-        let found = match_rows(&wanted, &entries, &HashSet::new());
+        let found = match_rows(&wanted, &entries, &HashSet::new(), false);
         assert_eq!(found.rows[1], Match::Unclear);
         // What a row holds is not free.
         let taken = HashSet::from([entries[1].id.clone()]);
-        let found = match_rows(&wanted, &entries, &taken);
+        let found = match_rows(&wanted, &entries, &taken, false);
         assert_eq!(found.rows[1], Match::Missing);
         assert_eq!(found.crowd, [3, 3]);
         // The same for a message that has its Message-ID alone.
-        let found = match_rows(&wanted[1..], &entries, &HashSet::new());
+        let found = match_rows(&wanted[1..], &entries, &HashSet::new(), false);
         assert_eq!(found.rows, [one(1)]);
         // The copy that a row holds has the right date, so this tool keeps dates, and the other entry is a stranger.
         let entries = [entry(0, 1), entry(1, 9)];
         let taken = HashSet::from([entries[0].id.clone()]);
-        let found = match_rows(&wanted, &entries, &taken);
+        let found = match_rows(&wanted, &entries, &taken, false);
         assert_eq!(found.rows[1], Match::Unclear);
     }
 
@@ -2398,6 +2414,42 @@ mod tests {
         assert_eq!(of(true), by_name);
     }
 
+    /// Without our key and without a look at the files.
+    #[test]
+    fn a_new_message_takes_no_entry_of_another_second() {
+        use Match::{Missing, Unclear};
+        let undated = |entry| DestEntry {
+            received_at: None,
+            ..entry
+        };
+        let found = |dates: &[Option<i64>], entries: &[DestEntry]| {
+            let messages = (1..).zip(dates).map(|(n, date)| OpenRow {
+                date: date.map(at),
+                ..message(n, 0, n.into())
+            });
+            let messages: Vec<_> = messages.collect();
+            let wanted = messages.iter().map(|message| Wanted {
+                message,
+                files: Some(&[]),
+                has_copy: false,
+                is_other: false,
+            });
+            let wanted: Vec<_> = wanted.collect();
+            match_rows(&wanted, entries, &HashSet::new(), true).rows
+        };
+        let (first, later) = (Some(1), Some(2));
+        assert_eq!(found(&[first], &[entry(0, 9)]), [Missing]);
+        assert_eq!(found(&[first], &[entry(0, 9), entry(1, 1)]), [one(1)]);
+        let both = [first, later];
+        assert_eq!(found(&both, &[entry(0, 9)]), [Missing, Missing]);
+        let only_later = [Missing, sure(1)];
+        assert_eq!(found(&both, &[entry(0, 9), entry(1, 2)]), only_later);
+        // Gmail shows no date, and then the Message-ID has to do.
+        assert_eq!(found(&[first], &[undated(entry(0, 9))]), [sure(0)]);
+        assert_eq!(found(&both, &[undated(entry(0, 9))]), [Unclear, Unclear]);
+        assert_eq!(found(&[None], &[entry(0, 9)]), [sure(0)]);
+    }
+
     #[test]
     fn a_message_without_a_date_is_not_missing_beside_a_copy_of_its_twin() {
         let undated = OpenRow {
@@ -2411,7 +2463,7 @@ mod tests {
             has_copy: false,
             is_other: false,
         });
-        let found = match_rows(&wanted, &[entry(0, 1), entry(1, 1)], &HashSet::new());
+        let found = match_rows(&wanted, &[entry(0, 1), entry(1, 1)], &HashSet::new(), false);
         assert_eq!(found.rows, [one(0), Match::Unclear]);
     }
 }

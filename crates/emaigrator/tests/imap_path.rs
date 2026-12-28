@@ -186,6 +186,10 @@ impl World {
 
     /// A job for the one mailbox, tested, and with a scan that has begun.
     async fn scanning(&self, from: ProviderId) -> Uuid {
+        self.scanning_of(from, &[(OLD, NEW)]).await
+    }
+
+    async fn scanning_of(&self, from: ProviderId, pairs: &[(&str, &str)]) -> Uuid {
         let (store, me) = (&self.db.store, self.db.me);
         let job = store.create_job(self.db.tenant, None).await.unwrap().id;
         let to = ProviderId::Imap;
@@ -205,7 +209,7 @@ impl World {
         };
         let wanted = Scope {
             typed_for: Some((source.spec.clone(), source.auth)),
-            ..scope(&[(OLD, NEW)])
+            ..scope(pairs)
         };
         for connection in [source, self.imap(Side::To)] {
             store.set_connection(me, job, connection).await.unwrap();
@@ -221,8 +225,18 @@ impl World {
 
     /// A job for the one mailbox, tested, scanned and approved.
     async fn job_from(&self, from: ProviderId) -> Uuid {
-        let (store, me) = (&self.db.store, self.db.me);
         let job = self.scanning(from).await;
+        self.approved(job).await
+    }
+
+    /// The same for these pairs.
+    async fn job_of(&self, pairs: &[(&str, &str)]) -> Uuid {
+        let job = self.scanning_of(ProviderId::Imap, pairs).await;
+        self.approved(job).await
+    }
+
+    async fn approved(&self, job: Uuid) -> Uuid {
+        let (store, me) = (&self.db.store, self.db.me);
         self.until_not(job, JobStatus::PreFlight).await;
         let plan = store.job(me, job).await.unwrap().plan.unwrap();
         let open = plan.issues.iter().filter(|i| !i.options.is_empty());
@@ -750,6 +764,42 @@ async fn a_second_job_loses_no_twin_that_the_first_one_could_not_copy() {
         assert_eq!(world.rerun(first).await, JobStatus::Completed);
         assert_eq!(world.there("INBOX"), ["one", "three"]);
     }
+}
+
+/// The new mailbox is in use already, and has other mail with the same Message-ID: the copy that a list sent, or another page of a scanner
+/// that gives each mail one id. Known limit: a tool that copied the mail there and lost its date looks the same, so that mail is there twice.
+#[tokio::test]
+async fn mail_of_another_second_in_the_new_mailbox_is_no_copy() {
+    for (there, expected) in [(DATE, &["one"][..]), (LATER, &["of the list", "one"])] {
+        let world = world(true).await;
+        world.put("INBOX", MID, "one");
+        let of_list = mail(MID, if there == DATE { "one" } else { "of the list" });
+        world.new.append(NEW, "INBOX", "", there, &of_list);
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), expected);
+        // The next runs know which one is ours.
+        assert_eq!(world.rerun(job).await, JobStatus::Completed);
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), expected);
+        // And so does a new migration.
+        let second = world.job().await;
+        assert_eq!(world.end(second).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), expected);
+    }
+}
+
+/// Both got the mail, each in its own second and with its own text.
+#[tokio::test]
+async fn two_old_mailboxes_with_one_message_id_both_arrive() {
+    let world = world(true).await;
+    let bob = "b@old.example.com";
+    world.old.add_user(bob, &format!("pw-{bob}"));
+    world.put("INBOX", MID, "one");
+    (world.old).append(bob, "INBOX", "", LATER, &mail(MID, "of the list"));
+    let job = world.job_of(&[(OLD, NEW), (bob, NEW)]).await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["of the list", "one"]);
 }
 
 /// What nobody can recognise is written by each new job.
