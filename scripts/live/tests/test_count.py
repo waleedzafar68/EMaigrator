@@ -5,7 +5,7 @@ Every test starts from a mailbox that arrived complete, breaks one thing and wan
 import base64
 import collections
 import contextlib
-import email
+import email.message
 import hashlib
 import http.server
 import io
@@ -780,6 +780,20 @@ class Make(Case):
         self.imap.add(["INBOX"], mails("old", 2))
         self.run_count("make", "--test-mailbox")
         self.assertEqual(self.imap.folders, first)
+
+    def test_look_escapes_what_a_message_says(self):
+        mail = email.message.EmailMessage()
+        mail["Subject"] = "<script>subject</script>"
+        mail.set_content("<script>text</script>")
+        mail.add_attachment(b"x", maintype="application", subtype="octet-stream", filename="a<script>file</script>b")
+        inner = email.message.EmailMessage()
+        inner["Subject"] = "<script>inside</script>"
+        inner.set_content("x")
+        mail.add_attachment(inner)
+        row = count.look_row(1, ("<script>folder</script>",), "", 0, mail)
+        self.assertNotIn("<script>", row)
+        for word in ("subject", "text", "file", "inside", "folder"):
+            self.assertIn(f"&lt;script&gt;{word}&lt;/script&gt;", row)
 
     def test_look_writes_a_page_for_a_person(self):
         self.assertIn("look: 14 messages", self.run_count("look"))

@@ -205,7 +205,7 @@ fn the_old_mailbox_is_at_one_server() {
         old(&imap[..1]).err().unwrap(),
         "missing variables: LIVE_IMAP_ACCOUNT, LIVE_IMAP_PASSWORD"
     );
-    for port in ["imap", "0", "65536"] {
+    for port in ["imap", "0", "65536", "+993", "000993"] {
         let wrong = [&imap[..], &[("LIVE_IMAP_PORT", port)]].concat();
         assert!(old(&wrong).err().unwrap().contains("LIVE_IMAP_PORT"));
     }
@@ -256,7 +256,11 @@ impl Old {
                 json!({ "preset": "workmail", "region": place, "accountEmail": account });
             ("WorkMail", settings, String::new())
         } else {
-            let port = value("LIVE_IMAP_PORT").map_or(Some(993), |port| port.parse().ok());
+            // One to five digits, as count.py wants it: parse() alone would also take "+993".
+            let digits =
+                |port: &String| port.len() < 6 && port.bytes().all(|byte| byte.is_ascii_digit());
+            let port = value("LIVE_IMAP_PORT")
+                .map_or(Some(993), |port| Some(port).filter(digits)?.parse().ok());
             let port = port.filter(|port: &u16| *port > 0);
             let port = port.ok_or("LIVE_IMAP_PORT is no number from 1 to 65535")?;
             let authority =

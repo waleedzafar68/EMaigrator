@@ -3,7 +3,8 @@
 # of the recorded run. Test mail only.
 #
 # <folder> is outside every repository, has mode 0700 and holds the program as <folder>/stalwart. All that the server
-# writes stays in it. macOS keeps the server away from every other computer and from writing anywhere else.
+# writes stays in it. macOS keeps the server from reaching any other computer and from writing anywhere else. That does
+# not stop it from listening to them, so `start` looks at every port it listens on and stops it when one is open to them.
 # `start` prints the lines for the values file on standard output, and all other words on standard error. A second
 # `start` after a `stop` or a restart of the Mac goes on with the same mailbox and the same password.
 set -eu
@@ -40,6 +41,16 @@ stop() {
   fail "process $pid does not end"
 }
 
+# Right only when the server is seen to listen, and on this Mac only.
+here_only() {
+  pid=$(running)
+  # Without a process id lsof would show the ports of every program.
+  open=$(lsof -nP -a -p "${pid:-0}" -iTCP -sTCP:LISTEN -Fn | sed -n 's/^n//p')
+  [ -n "$open" ] || { stop; fail "no port of the server was found, so it was stopped"; }
+  ! echo "$open" | grep -qvE '^(127\.0\.0\.1|\[::1\]):' ||
+    { stop; fail "the server listens on more than this Mac, so it was stopped"; }
+}
+
 # boot: an empty server waits for its settings. recovery: it takes the mailbox. run: the mail server.
 launch() {
   nohup sandbox-exec -D FOLDER="$folder" -p '(version 1) (allow default)
@@ -69,7 +80,7 @@ fi
 chmod u+x "$folder/stalwart"
 found=$("$folder/stalwart" --version 2>&1) || true
 case "$found" in *"$version"*) ;; *) fail "the program is not version $version" ;; esac
-[ -z "$(running)" ] || { say "it runs already"; cat "$folder/values.env"; exit; }
+[ -z "$(running)" ] || { here_only; say "it runs already"; cat "$folder/values.env"; exit; }
 
 # Without the last file of a setup nothing of a half-made server is kept.
 if [ ! -f "$folder/values.env" ]; then
@@ -184,5 +195,6 @@ else:
 server.login(values["LIVE_IMAP_ACCOUNT"], values["LIVE_IMAP_PASSWORD"])
 server.logout()
 PY
+here_only
 say "Stalwart $version runs on this Mac only, process $(cat pid). These lines belong into the values file:"
 cat values.env
