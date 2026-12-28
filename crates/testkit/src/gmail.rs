@@ -122,7 +122,8 @@ struct Inner {
     /// How many pages were given. It makes each token a new one.
     given: usize,
     same_token: bool,
-    made_labels: usize,
+    /// The label of each request that made one, as it was sent.
+    made_labels: Vec<Value>,
     /// Those that an import may not set.
     refused: HashSet<String>,
     /// The label ids of each import that worked.
@@ -338,6 +339,11 @@ impl FakeGmail {
         let state = self.shared.lock();
         let of_the_user = |(id, _): &&(String, String)| !SYSTEM_LABELS.contains(&id.as_str());
         state.labels.iter().filter(of_the_user).cloned().collect()
+    }
+
+    /// Each label that was made by a request, as it was sent.
+    pub fn made_labels(&self) -> Vec<Value> {
+        self.shared.lock().made_labels.clone()
     }
 
     /// The label ids of each import that worked, as they were sent.
@@ -880,16 +886,11 @@ impl Shared {
         {
             return Err(oops(409, "aborted"));
         }
-        state.made_labels += 1;
+        state.made_labels.push(body.clone());
         // Never the id of a label that a test has made.
-        let id = format!("Label_9{:03}", state.made_labels);
+        let id = format!("Label_9{:03}", state.made_labels.len());
         state.labels.push((id.clone(), name.to_owned()));
-        Ok(json!({
-            "id": id,
-            "name": name,
-            "messageListVisibility": "show",
-            "labelListVisibility": "labelShow",
-        }))
+        Ok(json!({ "id": id, "name": name }))
     }
 
     fn import(&self, parts: &Parts, body: &[u8]) -> Answer {

@@ -20,6 +20,7 @@ use emaigrator_core::{
 };
 use emaigrator_testkit::{FakeGmail, Fault, message};
 use futures_util::TryStreamExt as _;
+use serde_json::json;
 use time::{OffsetDateTime, macros::datetime};
 use tokio::time::Instant;
 
@@ -304,6 +305,12 @@ async fn g42_special_folders_use_their_own_labels() {
     let year = folder(&*to, &["Projects", "2026"]).await;
     assert_eq!(setup.made(), ["Projects", "Projects/2026"]);
     assert_eq!(setup.sent("POST /labels").len(), 2);
+    // Google shows a label and its mail only as it was told to.
+    let shown = |name| json!({ "name": name, "messageListVisibility": "show", "labelListVisibility": "labelShow" });
+    assert_eq!(
+        setup.google.made_labels(),
+        ["Projects", "Projects/2026"].map(shown)
+    );
     // Empty, so nobody has to list it.
     assert_eq!(year.count, Some(0));
     let before = setup.google.requests().len();

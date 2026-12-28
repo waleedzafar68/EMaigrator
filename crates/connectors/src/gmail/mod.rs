@@ -101,7 +101,13 @@ impl Client {
 
     async fn create_label(&self, name: &str) -> Result<Reply, MailError> {
         let url = Url::parse(&format!("{}/labels", self.mailbox)).map_err(|_| config())?;
-        let body = json!({ "name": name }).to_string();
+        // The reference of Google names no default for these two.
+        let body = json!({
+            "name": name,
+            "messageListVisibility": "show",
+            "labelListVisibility": "labelShow",
+        });
+        let body = body.to_string();
         let post = || {
             let mut request = Request::new(Method::POST, url.clone());
             let kind = HeaderValue::from_static("application/json; charset=UTF-8");
