@@ -4,8 +4,8 @@ A connector reads mail from one provider, writes mail to it, or both. You write 
 it in a few lists, and test it against a fake server. The part that runs the copy, `crates/engine`, needs only the two
 changes of [step 8](#4-the-places-to-change).
 
-Read these three first: `imap/` (source), `graph/` (Microsoft 365, destination and source) and `gmail/` (source). Not all
-of them are offered to users yet. `providers()` says which, see [the places to change](#4-the-places-to-change).
+Read these three first: `imap/`, `graph/` (Microsoft 365) and `gmail/`. Each of them is a source and a destination. Not
+every direction is offered to users yet. `providers()` says which, see [the places to change](#4-the-places-to-change).
 
 ## 1. What you implement
 
@@ -14,14 +14,16 @@ All traits are in `crates/core/src/connector.rs`. The comment at each function i
 | Trait | What it is | Functions |
 |---|---|---|
 | `MailSource` | One open old mailbox. It never changes that mailbox | `caps`, `list_folders`, `list_messages`, `open`. `list_refs` has a default |
-| `MailDestination` | One open new mailbox | `list_folders`, `ensure_folder`, `write`, `list_entries`, `add_attachments`. `attachments_of` has a default |
+| `MailDestination` | One open new mailbox | `list_folders`, `ensure_folder`, `write`, `list_entries`, `add_attachments`. These have a default: `stores_key`, `is_renumbered`, `list_ids`, `attachments_of` |
 
 `SourceCaps` says what your source can do, for example whether it knows flags or a received date. Say `false` when in
 doubt: the plan then warns the user, and nothing is promised that does not arrive.
 
 The engine gets both from a `ConnectorFactory` (`crates/connectors/src/factory.rs`). There is one, `Connectors` in
-`shipped.rs`, and it has a third function, `probe`: the test of a connection. A probe signs in, counts folders and
-messages, and changes nothing. For a destination it also proves the right to write.
+`shipped.rs`, and it has a third function, `probe`: the test of a connection. A probe signs in and counts folders and
+messages. For a destination it also proves the right to write. It changes nothing, with one exception: IMAP has no question
+for that right, so a probe of an IMAP destination makes the folder `EMaigrator test`, puts one message into it and deletes
+the folder.
 
 ## 2. Rules that every connector keeps
 
@@ -39,9 +41,14 @@ messages, and changes nothing. For a destination it also proves the right to wri
 
 - **`Ok` only when the message is complete and in its folder.** Put the migration key on the message as the last step
   before it moves there. What has no key is not finished.
+- **A server without a place for the key**, such as IMAP or Gmail: answer `false` in `stores_key`. The engine then goes by
+  the Message-ID, and `WriteRequest::taken` names the copies that belong to other messages. Never answer with one of them.
+  `Rejected` then says that nothing of the message has arrived.
 - **`Attempt::Repeat` looks first.** An answer can be lost after the message arrived. Search the folder for the key, and give
   `AlreadyThere` when it is found. Report the id of a half-written message with `WriteJournal::draft_created`, so that a
   repeat can finish or remove it.
+- **Say it when the copy differs**, for example in its date or a label: `WriteJournal::note` with a code. The results count
+  these messages.
 - **`ensure_folder` gives the same folder when it is asked twice.** Paths of folders are unique in one mailbox. Replace the
   character U+0000 in names, because PostgreSQL stores none.
 
@@ -62,7 +69,7 @@ messages, and changes nothing. For a destination it also proves the right to wri
 - **A host that a user types is checked by `resolve`** in `hostguard.rs` before anything connects to it. Connect to the
   addresses that it returns, never to the name.
 - **A fixed address of a provider belongs into `BaseUrls`**, which only tests change. HTTP goes through `Http` in `http.rs`,
-  and it follows no redirect.
+  and it follows no redirect. A large body goes through `Http::upload`, which gives a slow line the time that it needs.
 - **Ask for the smallest right that works**, for each side on its own. A token lives in memory only.
 - **No secret in `Debug`, in the log or in an error.** Secrets are `SecretString`.
 
@@ -106,8 +113,8 @@ encrypted.
     beside it.
 
 The compiler names the places in Rust where a `match` over the providers has no answer yet. It does not name
-`ConnectionSpec::parse`, nor `destination` and `test` in `shipped.rs`: change these by hand. After a change of the wire
-types run `scripts/openapi.sh`, see [CONTRIBUTING](../CONTRIBUTING.md#the-checks).
+`ConnectionSpec::parse`: its last arm refuses every provider that has none, so change it by hand. After a change of the
+wire types run `scripts/openapi.sh`, see [CONTRIBUTING](../CONTRIBUTING.md#the-checks).
 
 ## 5. Tests
 

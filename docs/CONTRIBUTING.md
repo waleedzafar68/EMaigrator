@@ -97,7 +97,7 @@ CI runs all of these for every pull request. Run those that your change can brea
 | `sh scripts/tests/docs.sh` | That the documents fit the program |
 | `sh scripts/tests/cutover.sh` | That nothing of the old program is left |
 | `shellcheck scripts/*.sh scripts/tests/*.sh` | The shell scripts |
-| `python3 scripts/live/tests/test_count.py` | The counter of the live runs |
+| `python3 -m unittest discover -s scripts/live/tests` | The scripts of the live runs |
 
 CI also searches the history for keys with gitleaks, and refuses a file in `plans/`.
 

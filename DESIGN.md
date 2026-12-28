@@ -115,7 +115,7 @@ repair" has no plan: it starts at once and takes the proposed fix for each folde
 
 | What happens | What EMaigrator does |
 |---|---|
-| The server asks for a pause | Waits as long as it says, and goes on more slowly |
+| The server asks for a pause | Waits as long as it says, or longer each time when it names no time, and goes on more slowly |
 | A connection breaks | Tries again, by itself |
 | One message is refused | Notes it and goes on. The results list it, and the next run tries it again |
 | The sign-in is refused, or the new mailbox is full | Ends this mailbox and says why. The others go on |

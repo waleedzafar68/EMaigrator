@@ -64,7 +64,8 @@ without it, so a lost signal costs seconds and nothing else.
 3. **Find what is already there.** Read each folder of the new mailbox once. A message with our key is marked as
    migrated and is not copied. The other folders are searched too, because the user may have moved it.
 4. **Copy.** For each open row: wait for memory, read the message, note in the ledger that a write begins, write it, note
-   the result. The key goes onto the copy last. A copy with the key is therefore complete.
+   the result. The key goes onto the copy last. A copy with the key is therefore complete. IMAP and Gmail have no place for
+   a key. As new mailboxes, which 0.2.0 does not offer, they are matched by Message-ID.
 5. **Verify.** Count the old folder, and look up which of the copies the new mailbox still has. A copy that is missing
    makes the result "Needs your attention".
 6. **Finish.** Store the result, and end the migration when it was the last mailbox.
@@ -94,8 +95,9 @@ Each provider allows so many requests for each mailbox. A **pacer** in the progr
 Its numbers are in the part `[limits]` of the settings. IMAP servers name no such number. There the pacer limits only the
 open sessions of a mailbox (`imap_connections`).
 
-When a server still asks for a pause, only that mailbox waits, for as long as the server says, or 10 seconds when it says
-nothing. After that the pacer runs at half the speed, and each request that works makes it a little faster again.
+When a server still asks for a pause, only that mailbox waits, for as long as the server says, up to 24 hours. When it
+names no time, the wait is 10 seconds, and doubles with each new refusal of the same request, up to one hour. After that
+the pacer runs at half the speed, and each request that works makes it a little faster again.
 
 The pacers live in the process. Two processes that read the same old mailbox do not know of each other.
 

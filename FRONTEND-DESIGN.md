@@ -137,7 +137,7 @@ A modern-technical pairing: a clean geometric sans for UI, a monospace for **all
 
 **Numerics are always mono + tabular-nums** so progress counts don't jitter as they update (`2,310 / 3,201`, `412 msg/min`).
 
-**Throttling chip:** amber `Badge` with `⟳` + "Slowing to respect limits" — visually distinct from error red, never a silent slow bar.
+**Waiting for a mail server:** a clock and the word "Waiting" at the mailbox, and a line with `⟳` in amber that says when the program tries again. Never the red of an error, and never a silent slow bar.
 
 ---
 
