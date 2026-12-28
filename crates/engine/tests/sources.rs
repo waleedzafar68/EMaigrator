@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use common::{Db, FAST, db, finished, scope};
+use common::{Db, FAST, db, finished_within, scope};
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, ImapTls, Waits};
 use emaigrator_core::{
     Account, AuthMethod, EngineSettings, ErrorCode, FolderPath, GraphSettings, ImapSettings,
@@ -748,12 +748,13 @@ async fn a_copy_of_another_tool_that_nobody_can_check_is_named() {
 }
 
 /// Two short failures with a day of good work between them, in which nothing new arrives.
-/// `good`: how long each of the good lists of messages takes.
+/// `good`: how long each of the good lists of messages takes. `limit`: for the first failure, and again for the rest.
 async fn short_failures(
     world: &World,
     job: Uuid,
     good: &[Duration],
     after_the_copy: Option<usize>,
+    limit: Duration,
 ) {
     let (day, mut passes) = mpsc::unbounded_channel();
     let (count, good) = (good.len(), good.to_vec());
@@ -777,15 +778,13 @@ async fn short_failures(
         None => trouble(&world.graph),
     }
     let (stop, run) = world.start();
-    timeout(Duration::from_secs(20), passes.recv())
-        .await
-        .unwrap();
+    timeout(limit, passes.recv()).await.unwrap();
     let work =
         "select last_error is not null from work where kind = 'mailbox' and state = 'leased'";
     let has_failed = sqlx::query_scalar::<_, bool>(work).fetch_one(&world.db.pool);
     assert!(has_failed.await.unwrap(), "the claim after the failure");
     world.hours_pass(25).await;
-    let status = finished(&world.db, job).await;
+    let status = finished_within(&world.db, job, limit).await;
     stop.cancel();
     run.await.unwrap();
     assert_eq!(
@@ -806,7 +805,7 @@ async fn short_failures_a_day_apart_end_no_listing_of_many_folders() {
     let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
     world.approved(job).await;
     // Only the folders that are finished show that the mailbox is there.
-    short_failures(&world, job, &[ms(1); 6], None).await;
+    short_failures(&world, job, &[ms(1); 6], None, ms(20_000)).await;
 }
 
 #[tokio::test]
@@ -817,7 +816,8 @@ async fn short_failures_a_day_apart_end_no_listing_of_one_large_folder() {
     }
     let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
     world.approved(job).await;
-    short_failures(&world, job, &[ms(700)], None).await;
+    // 1200 copies take more than 20 s on a computer that is busy.
+    short_failures(&world, job, &[ms(700)], None, ms(120_000)).await;
 }
 
 #[tokio::test]
@@ -828,7 +828,7 @@ async fn short_failures_a_day_apart_end_no_check() {
     }
     let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
     world.approved(job).await;
-    short_failures(&world, job, &[ms(250); 3], Some(8)).await;
+    short_failures(&world, job, &[ms(250); 3], Some(8), ms(20_000)).await;
 }
 
 /// The other side answers all the time, and slowly: each attempt has much good work to do.

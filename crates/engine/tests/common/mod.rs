@@ -1281,6 +1281,10 @@ pub fn engine_on(
 
 /// Waits for a finished status. Fails after 20 s.
 pub async fn finished(db: &Db, job: Uuid) -> JobStatus {
+    finished_within(db, job, ms(20_000)).await
+}
+
+pub async fn finished_within(db: &Db, job: Uuid, limit: std::time::Duration) -> JobStatus {
     use JobStatus as S;
     let wait = async {
         loop {
@@ -1291,7 +1295,7 @@ pub async fn finished(db: &Db, job: Uuid) -> JobStatus {
             tokio::time::sleep(ms(10)).await;
         }
     };
-    let status = tokio::time::timeout(ms(20_000), wait).await;
+    let status = tokio::time::timeout(limit, wait).await;
     assert!(status.is_ok(), "the job never ended");
     status.unwrap()
 }
