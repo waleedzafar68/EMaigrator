@@ -1278,3 +1278,25 @@ async fn gmail_a_fault_right_before_the_first_import_loses_no_twin() {
         assert_eq!(world.ids().await, (2, 2), "{what}");
     }
 }
+
+/// Of these messages the person archived one, and nothing is left to do. The next check needs no message, only the ids.
+#[tokio::test]
+async fn one_archived_copy_does_not_make_a_later_check_read_the_folder() {
+    let world = world().await;
+    for n in 0..20 {
+        world.put("INBOX", &format!("<m{n}@example.com>"), &format!("m{n}"));
+    }
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    let reads = || {
+        let all = world.new.requests();
+        all.iter()
+            .filter(|line| line.contains("/messages/1"))
+            .count()
+    };
+    world.new.set_labels(&world.id_of("m3"), &[]);
+    let before = reads();
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(world.results(job).await, (Some(true), vec![], vec![]));
+    assert_eq!(reads() - before, 0);
+}

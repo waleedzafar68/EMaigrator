@@ -197,15 +197,21 @@ async fn find_here(
     dest: &Folder,
     checked: &mut Checked,
 ) -> R<()> {
-    match unit.hold.call(|| entries(&*unit.to, dest, true)).await {
+    let there = match unit.hold.call(|| entries(&*unit.to, dest, true)).await {
         // The look for moved mail reads it again.
         Err(error) if refuses(&error) => {
             checked.refused = Some((dest.native.clone(), error.code));
             return Ok(());
         }
-        there => checked.find_in(&there?),
-    }
-    if !checked.lost.is_empty() && !unit.to.stores_key() {
+        there => there?,
+    };
+    checked.find_in(&there);
+    // To learn the new numbers costs a read of each message in the folder.
+    let is_old = |lost: &Lost| {
+        let ids = lost.id.as_ref().zip(there.others.iter().next());
+        ids.is_some_and(|(id, now)| unit.to.is_renumbered(id, Some(now)))
+    };
+    if !unit.to.stores_key() && checked.lost.iter().any(is_old) {
         let anew = numbered_anew(unit, row, merged, dest).await?;
         checked.lost.retain(|lost| !anew.contains(&lost.row));
     }
