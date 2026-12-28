@@ -15,7 +15,6 @@ coverage/
 .env.*
 !.env.example
 *.pem
-appsettings.*.local.json
 secrets.json
 
 # ---- Tooling / OS / IDE ----
@@ -26,8 +25,6 @@ Thumbs.db
 *.log
 
 # ---- Test / build output ----
-TestResults/
-*.trx
 playwright-report/
 
 # ---- Claude Code local settings (machine-local; not shared) ----

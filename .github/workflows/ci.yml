@@ -229,20 +229,5 @@ jobs:
           persist-credentials: false
       - name: The plan folder is not tracked
         run: plans=$(git ls-files plans) && test -z "$plans"
-      # Task 07.4 replaces this step: then no document may name the old stack.
-      - name: No further document names the old stack
-        run: |
-          git grep -liE '\.NET|dotnet|rabbitmq|redis([^t]|$)|signalr|masstransit|ef core|nginx|serilog|nuget|ASPNETCORE|questpdf' -- '*.md' > now.txt || [ $? -eq 1 ]
-          cat > known.txt <<'LIST'
-          .github/ISSUE_TEMPLATE/bug_report.md
-          .github/PULL_REQUEST_TEMPLATE.md
-          ARCHITECTURE.md
-          CLAUDE.md
-          DESIGN.md
-          FRONTEND-DESIGN.md
-          README.md
-          docs/CONTRIBUTING.md
-          docs/KNOWN-ISSUES.md
-          docs/connectors/gmail-testing.md
-          LIST
-          ! grep -vxFf known.txt now.txt
+      - run: sh scripts/tests/docs.sh
+      - run: sh scripts/tests/cutover.sh

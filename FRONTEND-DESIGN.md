@@ -2,7 +2,7 @@
 
 > **Status:** Locked. Owns *visual identity* — color, type, spacing, components, motion, theming.
 > **Audience:** Claude / agents using the `frontend-design` skill, and frontend engineers.
-> **Pairs with:** `DESIGN.md §13` (Vite + React + TS + SignalR).
+> **Pairs with:** [`DESIGN.md`](DESIGN.md#the-web-page-and-the-command-line), which lists the steps of the page.
 > **Direction (chosen):** **Modern technical · teal/emerald accent · light + dark.**
 
 ---
@@ -23,12 +23,12 @@ The density toggles (dashboard cards⇄list, run-view light⇄dense) are the run
 ## 2. Foundation: Library & Tooling
 
 ### Runtime context (shapes every design choice)
-- **This is a client-rendered SPA: Vite + React 19 + TypeScript.** It is a **pure client** of a separate **ASP.NET Core REST API** (C# backend) — **no Next.js, no SSR, no server components.**
+- **This is a client-rendered SPA: Vite + React 19 + TypeScript.** It is a **pure client** of the **REST API of the same Rust program** — **no Next.js, no SSR, no server components.**
 - **Implications for design:**
   - **All data is fetched client-side** → every data surface needs a **loading/skeleton state**; there is no server-rendered first paint.
-  - **Live data (progress, status) arrives over SignalR** (WebSocket) → design for streaming updates + a **"reconnecting…"** state, not request/response refreshes.
+  - **Live data (progress, status) arrives as server-sent events** (`/api/v1/events`) → design for streaming updates + a **"reconnecting…"** state, not request/response refreshes.
   - **Client-side routing** (e.g., React Router) for the dashboard ↔ wizard navigation.
-  - Served as **static assets** (the API or a tiny container serves the bundle) → keep bundle size reasonable; lazy-load heavy/dense views.
+  - Served as **static assets** (the program holds the bundle inside its file and serves it) → keep bundle size reasonable; lazy-load heavy/dense views.
 
 ### Stack
 - **Tailwind CSS** — utility styling + design tokens (CSS variables for theming).

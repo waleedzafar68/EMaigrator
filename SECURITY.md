@@ -5,8 +5,10 @@ helping keep the project and its users safe.
 
 ## Supported versions
 
-The project is pre-1.0. Security fixes are applied to the `main` branch (the current release line). Please
-test against the latest `main` before reporting.
+The project is before version 1.0. Only the newest release gets security fixes, as a new release. Please check that
+the problem is still there in the newest one before you report it.
+
+0.1.0 gets no fixes any more. [Upgrading](docs/UPGRADING.md#from-v010) says what its users have to do.
 
 ## Reporting a vulnerability
 
@@ -36,5 +38,6 @@ These are core invariants — a violation of any is a security bug worth reporti
 
 - **Message bodies and attachments are never persisted.** Content streams source → destination through
   memory; only minimal metadata is stored, briefly.
-- **Provider credentials are encrypted at rest** and decrypted only in memory by the workers.
-- **Tenancy isolation** is enforced at the data layer; cross-tenant data access is a security bug.
+- **Provider credentials are encrypted at rest** and decrypted only in memory, by the one program that also serves the
+  web page and the command line.
+- **Tenants are separated at the data layer.** Access to the data of another tenant is a security bug.

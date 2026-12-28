@@ -1,115 +1,165 @@
 # Contributing to EMaigrator
 
-Thanks for your interest in contributing! EMaigrator is the open-source, self-hostable email-migration
-engine. This guide covers how to get set up, the development workflow, and the repo-specific mechanics that
-bite on a first build.
+Thank you for helping. This page says how to set up, which commands to run, and which rules a change must keep.
 
-By participating you agree to abide by our [Code of Conduct](../CODE_OF_CONDUCT.md). Contributions are
-accepted under the project's [Apache-2.0 license](../LICENSE).
+By taking part you agree to our [Code of Conduct](../CODE_OF_CONDUCT.md). Contributions are accepted under the
+[Apache-2.0 license](../LICENSE) of the project.
 
-## Ways to contribute
+- [Ways to help](#ways-to-help)
+- [Set up](#set-up)
+- [Run it while you work](#run-it-while-you-work)
+- [The checks](#the-checks)
+- [Rules for a change](#rules-for-a-change)
+- [Dependencies](#dependencies)
+- [A new version](#a-new-version)
 
-- **Report a bug** or request a feature via [GitHub Issues](../../issues) (templates provided).
-- **Report a security vulnerability** privately — see [SECURITY.md](../SECURITY.md). Do **not** open a
-  public issue for security reports.
-- **Send a pull request** for a fix or feature (see the workflow below).
-- Keep **hosted-only** concerns out — billing/quotas, multi-tenant orchestration, branded OAuth, and AI
-  fallback belong in the separate hosted layer, not this engine.
+## Ways to help
 
-## Getting set up
+- **A bug or an idea:** open an [issue](https://github.com/waleedzafar68/EMaigrator/issues). There are templates.
+- **A security hole:** never in a public issue. See [SECURITY.md](../SECURITY.md).
+- **A new error rule:** `ERROR_RULES` in `crates/core/src/catalog.rs` turns an error code into a cause and an advice. A
+  good first change.
+- **A new provider:** see [how to write a connector](connectors/authoring-a-connector.md).
+- **Not here:** hosted-only concerns. Those are billing and plan limits, organizations with several workspaces, and
+  branded sign-in. They belong to a separate layer.
 
-Prerequisites: **.NET 10 SDK**, **Node 24+**, and **Docker Desktop** (for the integration test suites and
-the compose stack).
+## Set up
 
-```bash
-git clone https://github.com/waleedzafar68/EMaigrator.git
-cd EMaigrator
+You need:
 
-# Build + unit-test the engine
-dotnet build src/EMaigrator.sln -c Release
-dotnet test  src/EMaigrator.sln -c Release        # integration suites need Docker running
+- [Rust](https://rustup.rs/) through `rustup`. It installs the version in `rust-toolchain.toml` by itself.
+- A C compiler: Xcode command line tools, `build-essential`, or the C++ build tools of Visual Studio.
+- Node 24, for the web page.
+- PostgreSQL 16 or later for the tests, one that holds nothing you need. With Docker:
 
-# Frontend
-npm --prefix web ci
-npm --prefix web run test -- --run
-
-# Run the whole stack locally (see README for the .env step)
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d   # app at http://localhost:3000
+```sh
+docker run -d --name emaigrator-tests -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:17
 ```
 
-## Development workflow
+Get the code and build it. The web page comes first, because the program holds it:
 
-1. Fork the repo and create a topic branch off `main` (`git checkout -b fix/short-description`).
-2. Make your change with tests. Follow **TDD** where practical; keep commits focused.
-3. Use **[Conventional Commits](https://www.conventionalcommits.org/)** (`fix:`, `feat:`, `docs:`,
-   `refactor:`, `test:`, `chore:`, `ci:`).
-4. Make sure the gates pass locally (see *Tests & CI* below).
-5. Open a PR against `main`, fill in the template, and link any related issue.
+```sh
+git clone https://github.com/waleedzafar68/EMaigrator.git
+cd EMaigrator
+npm --prefix web ci
+npm --prefix web run build
+cargo build --locked
+```
 
-## The build is strict (read before adding a package or project)
+The tests need one variable and [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/):
 
-`src/Directory.Build.props` + `src/Directory.Packages.props` impose one ruleset on every project. Most
-"mystery" build failures are one of these:
+```sh
+export TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+cargo nextest run --workspace --locked
+```
 
-1. **Central Package Management is on.** Every `<PackageReference>` is **versionless**; the version lives
-   only in `src/Directory.Packages.props` as a `<PackageVersion>`. SDK templates emit *versioned*
-   references — strip the version or `restore` fails. Transitive pinning is enabled, so a vulnerable
-   transitive can be force-overridden centrally.
-2. **Warnings are errors + latest-recommended analyzers.** Stock template code routinely trips `CA1848`
-   (`LoggerMessage`), `CA1305` (`IFormatProvider`), `CA1062` (`ArgumentNullException.ThrowIfNull`), etc.
-   **Fix the code — do not weaken the gate.** Only test projects (name ends with `Tests`) relax
-   `CA1707`/`CA1861`.
-3. **NuGet vulnerability audit is error-level** (`NU1902`/`NU1903`), transitively. Adding a package with a
-   known advisory **fails the build** — pin the first-patched version centrally.
-4. **Use the classic `.sln`** (`dotnet new sln --format sln`); the .NET 10 SDK defaults to `.slnx`, but CI,
-   the Dockerfiles, and `scripts/check-vulnerable.ps1` reference `src/EMaigrator.sln` by path.
-5. **Test projects already global-`using Xunit`** via the csproj — a hand-written `global using Xunit;` is
-   a `CS0105` duplicate (an error here).
-6. **EF-generated migrations** are excluded from the analyzer gate via a scoped `.editorconfig`; never
-   hand-edit generated migrations or weaken the global gate to satisfy them.
-7. **Testcontainers** needs the image in the builder constructor (`new PostgreSqlBuilder("postgres:17")`);
-   the parameterless ctor + `WithImage` is `[Obsolete]` → `CS0618` under the strict gate.
-8. **MassTransit stays on the 8.x line** — v9+ is a commercial license, which violates the self-host
-   parity rule. The 8.x pin requires `RabbitMQ.Client ≥ 7.2.1` (async `IConnection`).
+There are about 1,500 tests. The first run compiles for several minutes, and the tests then take about 12 minutes on a
+laptop. Each test that needs a database makes its own, `em_t_…`, and a later run deletes those that are older than an
+hour. So the server needs several GB of free space. To run a part, name it: `cargo nextest run -p emaigrator-core`.
 
-## Composition seams (how the engine is wired into a host)
+## Run it while you work
 
-All three hosts (API, CLI, in-process worker) assemble the **same** engine through two DI extensions. The
-order is invisible at the call site but breaks at runtime, not compile time:
+Make a database, then start the program. Keep the same key as long as you keep the database, or the stored passwords
+cannot be opened any more:
 
-- `services.AddInfrastructure(config, registerBus: false)` registers `ILedger`/`ISecretStore`/
-  `IRateLimiter`/`IJobOrchestrator` + health checks. It does **not** register `IPreflightAnalyzer` or
-  `IErrorCatalog` — the host adds those.
-- **Exactly one MassTransit bus per process.** Pass `registerBus: false` whenever the host owns the bus so
-  it can attach the Worker consumers — every host does.
-- `services.AddEmaigratorWorkers(config)` owns the bus + consumers and **re-registers `IJobOrchestrator`
-  as a singleton bound to `IBus`**. Last-registration-wins, so **`AddEmaigratorWorkers` must be called
-  *after* `AddInfrastructure`**.
-- The Workers bus reads its broker from `ConnectionStrings:RabbitMq`; the API's own bus reads
-  `Infrastructure:RabbitMqConnectionString` (different keys — see `deploy/docker-compose.yml`).
+```sh
+psql postgres://postgres:postgres@localhost:5432/postgres -c 'create database emaigrator_dev'
+export EMAIGRATOR_DATABASE__URL=postgres://postgres:postgres@localhost:5432/emaigrator_dev
+export EMAIGRATOR_SECRETS__MASTER_KEY=$(openssl rand -base64 32)
+cargo run -p emaigrator -- serve
+```
 
-Composition roots: `EMaigrator.Workers/Program.cs`, `EMaigrator.Cli/Hosting/CliHostBuilder.cs`,
-`EMaigrator.Api/AppConfiguration/ApiServiceCollectionExtensions.cs`.
+It answers on `http://localhost:8080` and writes the setup link for the first account to the terminal. To work on the web
+page, start this in a second terminal. It shows each change at once on `http://localhost:5173` and sends the calls of
+the API to the program:
 
-## Adding a connector
+```sh
+npm --prefix web run dev
+```
 
-See **[`connectors/authoring-a-connector.md`](connectors/authoring-a-connector.md)** for the full recipe
-(the skeleton, the `TryAddEnumerable` registration in all three composition roots, the secret/settings key
-table, and the credential-free error-normalization rule).
+To see a whole copy without real mailboxes, use the fake mail servers: `web/e2e` does so in a browser, and
+`crates/emaigrator/tests/whole_path.rs` without one.
 
-## Tests & CI — what runs where
+## The checks
 
-- **`*.Tests`** are pure unit tests (no Docker) — these run in CI. **`EMaigrator.Api.Tests` and the
-  `*.IntegrationTests`** use **Testcontainers** and **require Docker Desktop running**; they are a local
-  gate (CI does not run them, to keep the hosted runner fast and deterministic). Run the full suite
-  locally with Docker up before opening a PR that touches the data/worker/API paths.
-- The continuously-enforced guards are the **NetArchTest** dependency-rule tests in
-  `EMaigrator.Core.Tests` (Core may reference only the BCL) and the **NuGet vulnerability gate**
-  (`scripts/check-vulnerable.ps1`).
-- Web gates: `npm run build`, `npm run test -- --run`, `npm run scan:bundle` (bundle secret-scan), and
-  `npm run e2e` (Playwright vs the real server with fake mail servers; needs `TEST_DATABASE_URL`) all run in CI.
+CI runs all of these for every pull request. Run those that your change can break.
 
-## Reporting issues
+| Command | What it checks |
+|---|---|
+| `cargo fmt --all --check` | The format |
+| `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked` | The lints. A warning is an error |
+| `cargo nextest run --workspace --locked` | The tests |
+| `scripts/findings-check.sh` | That no test for a known fault was lost. Names such as `g76_…` belong to that list |
+| `npm --prefix web run lint` | The lints of the web page |
+| `npm --prefix web run build` | Its types, and the build |
+| `npm --prefix web run scan:bundle` | That the build holds no key or password |
+| `npm --prefix web run test -- --run` | Its unit tests |
+| `sh scripts/tests/docs.sh` | That the documents fit the program |
+| `sh scripts/tests/cutover.sh` | That nothing of the old program is left |
 
-- **Bugs / features:** open a [GitHub Issue](../../issues) using the templates.
-- **Security:** follow [SECURITY.md](../SECURITY.md) — report privately, never in a public issue.
+These need more than a normal set-up:
+
+- **The browser tests** start the real program with fake mail servers. They need `TEST_DATABASE_URL`, and once
+  `npx playwright install chromium` in `web/`:
+
+  ```sh
+  npm --prefix web run build
+  cargo build -p emaigrator --bins --example e2e_server --locked
+  npm --prefix web run e2e
+  ```
+
+- **The SQL checks** need `psql`, `cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres`
+  and an empty database:
+
+  ```sh
+  psql postgres://postgres:postgres@localhost:5432/postgres -c 'create database emaigrator_sql'
+  export DATABASE_URL=postgres://postgres:postgres@localhost:5432/emaigrator_sql
+  scripts/contract-sql.sh
+  cargo sqlx prepare --workspace --check
+  ```
+
+  Then run `unset DATABASE_URL`, or later builds go on asking that database. After a change of a statement leave out
+  `--check`, and commit `.sqlx/`.
+
+- **The wire types.** After a change of a route or its data run `scripts/openapi.sh`, and commit `openapi.json` and
+  `web/src/api/generated.ts`.
+- **The image** is tested by `scripts/tests/image.sh`, `scripts/tests/compose.sh` and `scripts/tests/setup.sh`. Each says
+  in its first lines what it needs.
+
+## Rules for a change
+
+1. Make a branch from `main`, and open a pull request against `main`.
+2. **Write the test first**, and see it fail. Then make it pass.
+3. Use [Conventional Commits](https://www.conventionalcommits.org/) (`fix:`, `feat:`, `docs:`, `refactor:`, `test:`,
+   `chore:`, `ci:`), with one logical change in each.
+4. **Fix the code, do not weaken the gate.** Never change or skip a test, or switch off a lint, only to make a command
+   pass.
+5. **The safety tests cannot be skipped:** no stored body, no data of another tenant, nothing private in the log.
+6. **Change a contract together with everything that uses it:** the API and its types, the event stream, the error codes,
+   the settings and their example file.
+7. **The layers stay.** `core` depends on no other crate of the workspace and on no crate that does I/O. The test
+   `crates/core/tests/layers.rs` has the whole list.
+8. **The tenant is a required argument.** Every function of the store that reads or changes data of a tenant takes
+   `Access` first.
+9. **One place puts the program together:** `build()` in `crates/emaigrator/src/build.rs`, with plain arguments. One list
+   says what is offered: `providers()` in `crates/connectors/src/provider.rs`.
+10. **The web page reaches the API only through the typed functions** in `web/src/api/`.
+
+[CLAUDE.md](../CLAUDE.md) has the patterns that save time, for people and for AI assistants.
+
+## Dependencies
+
+- Versions that more than one crate uses are in `[workspace.dependencies]` of `Cargo.toml`. `Cargo.lock` is committed, and
+  every command runs with `--locked`.
+- Only licences on the list in `deny.toml` are allowed, and never a commercial one. Check with
+  `cargo deny --all-features --locked check bans licenses sources`.
+- After a change of a dependency run `sh scripts/licences.sh`. It writes `THIRD-PARTY-LICENSES`, which travels with the
+  program. Its first lines say what it needs.
+- Known holes in dependencies are looked for in a job of their own, once a week and for each pull request. A new report
+  does not stop your build.
+- A service that the engine needs must have an open-source container that everybody can start.
+
+## A new version
+
+Change the version in `Cargo.toml` only in the commit that gets the tag. `scripts/setup.sh` writes this number into
+`deploy/.env`, so a number without an image would break the quickstart of everybody who takes `main`.

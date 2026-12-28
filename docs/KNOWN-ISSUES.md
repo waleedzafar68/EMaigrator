@@ -1,126 +1,114 @@
-# Known issues
+# Known limits of version 0.2.0
 
-Tracked, non-blocking defects with a known data-safety bound and a fix direction. Update or remove an
-entry when it is fixed.
+What EMaigrator 0.2.0 does not do, or not always well, and what you can do about it. If you come from 0.1.0, read
+[Upgrading](UPGRADING.md#from-v010) instead: it says what to do with the old installation.
 
-## RESOLVED 2026-06-09 — Graph MIME import + custom-folder resolution (`EMaigrator.Connectors.Graph`)
+- [What is not copied](#what-is-not-copied)
+- [What nobody has measured yet](#what-nobody-has-measured-yet)
+- [When a message can arrive twice or be missing](#when-a-message-can-arrive-twice-or-be-missing)
+- [Large migrations](#large-migrations)
+- [Signing in to EMaigrator, mail and log](#signing-in-to-emaigrator-mail-and-log)
+- [Where each point comes from](#where-each-point-comes-from)
 
-Two live-only defects (both shipped green because WireMock validates neither the body nor the live
-`parentFolderId` shape) were root-caused against a live tenant and fixed; verified end-to-end by the gated
-`GraphDestinationLiveTests`. Kept here for the non-obvious root causes:
+## What is not copied
 
-1. **`UnableToDeserializePostBody` on every MIME write.** The folder-scoped endpoint
-   `POST .../mailFolders/{id}/messages` **silently rejects** a `text/plain` base64-MIME body (it only
-   deserializes a JSON `message` resource there — Graph's *JSON* error, distinct from the MIME path's
-   `ErrorMimeContentInvalidBase64String`), despite the docs listing it as a MIME target. A raw `HttpClient`
-   POST bypassing the SDK failed identically, exonerating Kiota and the MIME bytes. **Fix:** import MIME at
-   the **top-level** `POST .../messages` (which Graph accepts → creates a draft in Drafts), then `move` it
-   into the destination folder. Graph marks every MIME-imported message `isDraft=true` with no supported way
-   to clear it after creation (confirmed live + by expert consensus), so we at least preserve source
-   read/unread via the mutable `isRead` (a draft-flag mitigation via FTS export/reimport is a future option).
+1. **Only one direction.** 0.2.0 copies from an IMAP server to Microsoft 365. Amazon WorkMail counts as an IMAP server.
+   Gmail, and Microsoft 365 as the old mailbox, are not offered.
+2. **Only two ways to sign in to mailboxes.** For IMAP it is the password or an app password of each mailbox, so a list of
+   50 mailboxes needs 50 passwords. For Microsoft 365 it is an app that you register, with its client secret. A server
+   that takes only a sign-in in the browser (OAuth) cannot be read.
+3. **The Answered mark, which shows that you replied to a message, is not copied to Microsoft 365. Read state, flag and
+   categories are.**
+4. **Very large messages.** An organization in Microsoft 365 takes messages up to 35 MB, unless its administrator has
+   raised that, to 150 MB at most. **Signed or encrypted messages** over about 3 MB are not copied either: they would have
+   to be sent in parts, and that breaks the signature. The results name each message that was not copied, so you can save
+   it as a file.
+5. **Hidden folders** are not copied. The check before the copy names those that hold mail.
 
-2. **Custom top-level folders never resolved.** Live Graph returns a top-level folder's `parentFolderId` as
-   the mailbox root's **real id** (the literal `"msgfolderroot"` is only a URL alias) and never returns the
-   root itself in the folder list, so `GraphFolderMapper` treated every custom folder as an orphan and
-   dropped it. Well-known folders survived only via name aliases. **Fix:** `GraphMailFolderNode.BuildFromGraph`
-   treats a parent that is absent from the complete fetched set as the root.
+## What nobody has measured yet
 
-## Live Gmail→Exchange validation findings (2026-06-09) — tracked follow-ups
+The tests of 0.2.0 use stand-ins for Amazon WorkMail and Microsoft 365, not the real services. So start with one test
+mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists every open question.
 
-A full live reconcile (a test mailbox, Google Workspace → M365, ~650 labels, **320 messages copied,
-0 write failures**) confirmed the write fix end-to-end and surfaced these. None block the write path:
+6. **Amazon WorkMail.** EMaigrator was not tested with it.
+7. **The date.** EMaigrator tells Microsoft 365 when a message was received. Whether Outlook shows this date everywhere was
+   not checked with 0.2.0.
+8. **The draft mark.** In a test of 0.1.0 on 2026-06-09, Microsoft 365 kept every copied message marked as a draft, and we
+   know no supported way to take that mark away. 0.2.0 imports in the same way. Open a few copied messages in your test
+   mailbox and see how Outlook shows them.
 
-- **Imported messages are drafts — ACCEPTED for v1.** Every MIME-imported message is `isDraft=true`
-  (confirmed 200/200 in one folder); Graph offers no supported way to clear the flag after creation.
-  Read/unread IS preserved (`isRead`). Decision: ship as-is. The FTS export→edit-flags→reimport workaround
-  (Glen Scales) is the documented path if true non-draft fidelity is later required.
-- **Gmail labels map to separate Exchange folders.** A message with multiple labels (e.g. `INBOX` +
-  `IMPORTANT` + `CATEGORY_*`) is copied into EACH corresponding folder — the reconcile diffs per live-dest
-  folder — so the same message lands in several folders. Expected given the label→folder mapping; revisit
-  if single-folder placement is desired.
-- **Reconcile is ~O(folders²) on the folder list.** Each folder scanned re-fetches the whole mailbox folder
-  tree (`FetchFolderNodesAsync`), so a 650-folder mailbox issues ~650 full folder-list fetches. Correct but
-  slow; cache the tree per reconcile run.
-- **RESOLVED 2026-06-09 — Reconcile progress + job status now surface in the UI.** `ReconcileConsumer` now
-  publishes a per-folder `MigrationProgressEvent` carrying a nested `ReconcileProgress`
-  (foldersDone/folderTotal/copied/backfilled/skipped) so the reconcile Run view shows live folder-based
-  progress, and a mode-agnostic `EfJobStatusFinalizer` rolls the parent `jobs.Status` to terminal once all
-  its mailboxes are terminal (idempotent; gates on all-mailboxes-terminal so the resume-completion race
-  below does not regress). Both migrate and reconcile publish a terminal `MigrationProgressEvent` so the
-  SignalR `StatusChanged` fires once. The compose `api` service sets `Cors__AllowedOrigins__0`
-  (`${WEB_ORIGIN:-http://localhost:3000}`) so a cross-origin SPA can negotiate the hub. (The ~O(folders²)
-  folder-list re-fetch and EF Information-level command logging below remain open.)
-- **EF command logging runs at Information in Production**, flooding worker logs with every SQL statement
-  during a run; lower the `Microsoft.EntityFrameworkCore.Database.Command` category level.
+## When a message can arrive twice or be missing
 
-## Reconcile progress is live-stream-only — cold loads start blind (`EMaigrator.Workers` + `EMaigrator.Api`)
+9. **A crash and a message without a Message-ID.** If the program is killed while it writes such a message, the message can
+   arrive twice. Most mail has a Message-ID.
+10. **A half message in Drafts.** If the program is killed at the wrong moment, one incomplete message can stay in the
+    Drafts folder of the new mailbox. The complete one is in its folder. You can delete the one in Drafts.
+11. **Do not run two migrations at the same time into one mailbox under two different addresses of it. EMaigrator tells
+    mailboxes apart by address, so both would write at once, and a message could arrive twice. One after the other is
+    safe.**
+12. **Mail that you sort in the old mailbox between two runs** is copied again, into its new folder. The first copy stays.
+    So sort your mail in the new mailbox, after the last run.
+13. **Mail that you move in the old mailbox while a run ends** can be missed by the count at the end. Leave the old mailbox
+    alone until the results are there.
+14. **Mail that you deleted in the new mailbox** is copied again by a new migration or by "Check and repair".
+15. **Two old mailboxes into one new mailbox:** a message that both hold in the same folder arrives once. The results of the
+    second one count it as already there.
+16. **Two different messages with the same Message-ID** are rare, for example a mail that came directly and through a mailing
+    list. In a second migration for the same mailbox, a new message with the Message-ID of an old one can be missing. Run
+    the first migration again to copy it.
+17. **"Check and repair" of copies that another program made** goes by Message-ID, date and files. When two messages look too
+    much alike, it changes nothing and asks you to compare them. In rare cases it takes one for the other, and then a
+    message is missing or there twice.
 
-**Severity:** low — UX only; no data impact. The per-folder `ReconcileProgress` exists only in the
-SignalR stream: the server never persists running counts or completed-folder history (mailbox counts are
-written once, at `SetTerminalAsync`). The SPA mitigates with a per-migration sessionStorage cache
-(survives refresh in the same tab), but a NEW tab/browser/session shows "Scanning folders…" with no
-counts and no folder history until the next live event — observed live: SENT/INBOX vanished from the
-activity feed after a refresh onto a build that hadn't cached them. **Planned fix (agreed):**
-`ReconcileConsumer` persists the running `ReconcileProgress` snapshot + completed-folder names per
-mailbox (counts/folder names only — no body bytes; new columns must be allow-listed in the Infra
-forbidden-column Theory), the REST progress payload serves it, and the SPA seeds from REST before the
-stream connects. Additive CONTRACTS change. Do NOT deploy mid-run: rebuilding workers redelivers the
-in-flight `ReconcileMailbox` and restarts the run (idempotent but resets a live test). Related cosmetic:
-the reconcile Run view's Throughput tile always reads 0 (events publish `MsgPerMin=0`) — compute a
-client-side rate or hide the tile in reconcile mode. Two further gaps from live re-run testing
-(2026-06-10): **(a) reconcile ignores Pause/Cancel** — `ReconcileConsumer` never checks
-`IMigrationControlGate`, so the Run view's controls have no effect on a reconcile (the migrate batch
-path does check); **(b) reconcile writes no audit rows** — the reconcile copy path marks the ledger but
-never writes `MigrationLogRow`s, so the Results audit table shows "No audit entries yet" for
-reconcile-only jobs. (The re-run lifecycle defects — stale mailbox rows and unguarded double-start —
-were fixed 2026-06-10: `POST /reconcile` now resets rows to Pending and 409s while Running.)
+## Large migrations
 
-## Resume-completion race (`EMaigrator.Workers`)
+18. **Speed.** Microsoft 365 takes about 150 MB in 5 minutes for one mailbox. That is about 1.3 GB of mail an hour, so 50 GB
+    take more than a day. Up to 8 mailboxes run at the same time.
+19. **10,000 mailboxes** fit into one migration. Make several for more.
+20. **Many passwords on the command line.** Linux starts no program with a variable over 131,072 bytes. The list of passwords
+    in `EMAIGRATOR_SECRET_FROM` reaches that at about 2,500 mailboxes. Make several migrations, or use the web page.
+21. **Very many problems in one plan.** An approval with more than about 20,000 choices is refused. Split the migration.
+22. **Very large folders.** A folder with more than about a million messages is left out, and the results name it.
+23. **Servers that keep every folder below INBOX.** If you exclude `INBOX` there, you exclude all mail, because an entry
+    takes the folders below it too. Exclude the single folders.
 
-**Severity:** low — misleading status only. **No data loss, no duplication.**
+## Signing in to EMaigrator, mail and log
 
-**Symptom.** A single `resume` of an already-finished migration can report `Completed` *before* the
-re-seeded items finish.
+24. **Someone who controls ten or more networks can keep an account locked for sign-in. People who are signed in stay signed
+    in.**
+25. **The mail at the end of a run** can come twice when the program stops at that moment. When the mail server refuses it
+    for about 90 minutes, it does not come. The results are always on the page.
+26. **Search in the log.** With a PostgreSQL of your own whose locale is `C`, letters such as Ä are found only in the same
+    case. Choose a UTF-8 locale when you create the database.
 
-**Mechanism.** `resume` reopens the migration to `Running` and re-publishes `StartMigration`, which
-re-seeds `Pending` ledger rows. But `MigrationCompletionConsumer` writes the terminal status the instant
-it observes `Pending == 0` (`counts.Pending == 0` → `SetTerminalAsync`). During a resume there is a
-transient window where the completion consumer can observe `Pending == 0` (the re-seed has not landed
-yet) and write a **premature terminal status**, driven by a lingering/redelivered
-`MigrationProgressEvent`.
+## Where each point comes from
 
-**Why it's safe.** Resume is idempotent: copies are gated by `ILedger.IsDoneAsync` (no re-copy) and
-`SeedPendingAsync` never downgrades a done/failed row. `SetTerminalAsync` is itself idempotent. A
-subsequent `resume` finishes any remaining work. So the only consequence is a temporarily misleading
-status — never a lost or duplicated message.
+For people who work on the code. When you lift a limit, take its point out here.
 
-**Do NOT "fix" by removing the seed-Pending-up-front design** — that design (seed all `Pending` before
-publishing any folder, so `Pending` only ever decreases and `Pending == 0` unambiguously means complete)
-is what eliminates the *original*, worse distributed-completion race. The proper fix belongs in the
-engine: gate the completion consumer so it does not conclude terminal for a *reopened* migration until
-its re-seed / fan-out-complete marker has run, or drain stale progress events on re-enqueue.
-
-**Code sites:** `Consumers/MigrationCompletionConsumer.cs`, `Consumers/StartMigrationConsumer.cs`,
-`Consumers/JobControlConsumer.cs`, `Persistence/EfMigrationStatusWriter.cs` (`SetTerminalAsync`).
-
-## Retry policy has no delayed backoff (`EMaigrator.Workers`)
-
-**Severity:** low — operational. Both transports use `UseMessageRetry(r => r.Immediate(DlqRetryCount))`
-(`WorkerServiceRegistration.cs`), so on a provider `429` the batch retries **immediately** with no
-`Retry-After` honored — the rate-limiter bucket penalty is the only pacing. The `429`'s `Retry-After` is
-dropped because `WriteResult` (a frozen Core contract) has no field for it. Adding delayed/interval retry
-(or the RabbitMQ delayed-message-exchange plugin) is a deferred follow-up that also needs a CONTRACTS
-change to carry `Retry-After`. A maintainer tuning `DlqRetryCount` or diagnosing 429 storms needs this
-context.
-
-## Frontend live API/SignalR integration is not wired (Wave F)
-
-**Severity:** expected — tracked work, not a defect. The SPA (`/web`) calls relative `/api/v1` +
-`/hubs/migrations` with **no Vite dev proxy** and CSP `connect-src 'self'`; only `VITE_USE_MOCKS=1` makes
-it run standalone. Going live (Wave F) requires deciding same-origin (reverse-proxy `/api` + `/hubs` to
-the .NET API) vs cross-origin (then widen the `index.html` CSP `connect-src`, confirm cookie `SameSite`,
-and revisit the hub's no-`accessTokenFactory` stance), plus the tracked items: usage-data wiring,
-API-authoritative `canBatch`, cross-origin WS, per-row dashboard live updates.
+| Point | Test or place |
+|---|---|
+| 1, 2 | `providers_offer_only_the_lead_path` |
+| 3 | `graph_new_4_flag_and_categories_arrive` |
+| 4 | `destination_limits` in `crates/core/src/limits.rs`, `LARGEST_IMPORT` in `crates/connectors/src/graph/write.rs`, `bytes_and_shapes` |
+| 5 | `hidden_folders_are_named_in_the_plan_and_stay_where_they_are` |
+| 6, 7, 8 | The open rows of `docs/live-facts.md`: 00.3, M1 and M2 |
+| 9 | `possible_duplicate` in `crates/engine/src/metrics.rs` |
+| 10 | `lost_draft` in `crates/connectors/src/graph/write.rs`, `a_users_own_draft_is_never_deleted` |
+| 11 | The lane in `crates/engine/src/sql/enqueue_run.sql` |
+| 12 | `without_ids_that_stay_a_moved_message_is_copied_again` |
+| 13 | `crates/engine/src/runner/verify.rs` |
+| 14, 15 | `a_second_job_for_the_same_mailbox_copies_nothing_twice`, `two_mailboxes_may_go_into_one` |
+| 16 | `Numbers` in `crates/engine/src/ledger.rs` |
+| 17 | The tests `limit_…` in `crates/engine/tests/reconcile.rs`, and the head of `crates/engine/src/runner/reconcile.rs` |
+| 18 | `[limits]` and `[engine]` in `deploy/emaigrator.example.toml`, `GRAPH_BYTES_PER_SECOND` in `crates/core/src/preflight.rs` |
+| 19 | `MOST_PAIRS` in `crates/server/src/pairs_csv.rs` |
+| 20 | `source_secrets` in `crates/emaigrator/src/prompt.rs` |
+| 21 | `BODY_LIMIT` in `crates/server/src/router.rs` |
+| 22 | `line` in `crates/connectors/src/imap/mod.rs` |
+| 23 | `in_scope` in `crates/core/src/folder.rs` |
+| 24 | `fifty_failures_lock_the_account_for_every_address` |
+| 25 | The head of `crates/engine/src/runner/email.rs` |
+| 26 | `crates/engine/src/sql/audit.sql` |
 
 ## Run again: a new message can count as one that has left
 

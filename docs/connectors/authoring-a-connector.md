@@ -1,97 +1,118 @@
-# Authoring a connector
+# How to write a connector
 
-A connector is a self-contained assembly (`EMaigrator.Connectors.<Name>`) that adapts one provider's
-SDK to the Core abstractions. It references **only `EMaigrator.Core`** (the dependency rule — enforced
-by NetArchTest). Adding a provider touches **no Core code and no other connector**: you implement one
-plugin, register it, and wire it into the three composition roots.
+A connector reads mail from one provider, writes mail to it, or both. You write a module in `crates/connectors/src/`, name
+it in a few lists, and test it against a fake server. The part that runs the copy, `crates/engine`, needs no change.
 
-The three existing connectors (`Imap`, `Graph`, `Gmail`) are the reference implementations; this is the
-shape they all share.
+Read these three first: `imap/` (source), `graph/` (Microsoft 365, destination and source) and `gmail/` (source). Not all
+of them are offered to users yet. `providers()` says which, see [the places to change](#4-the-places-to-change).
 
-## 1. The file skeleton (~10 files)
+## 1. What you implement
 
-| File | Role |
-|---|---|
-| `<Name>ProviderPlugin : IProviderPlugin` | The one discoverable entry point. Declares `Id`, `SupportedAuth`, `CanBeSource`/`CanBeDestination`, and `CreateSource`/`CreateDestination`. Stateless DI **singleton**. |
-| `<Name>SourceProvider : ISourceProvider` | Reads folders/messages → `CanonicalMessage`. Short-lived, `IAsyncDisposable`. |
-| `<Name>DestinationProvider : IDestinationProvider` | Writes `CanonicalMessage` → provider. Short-lived, `IAsyncDisposable`. |
-| `<Name>ConnectionConfig` (+ `Settings`) | Parses & validates `descriptor.Settings`, pulls the secret from `SecretBundle`. **Redacted `ToString`, no disk cache.** |
-| `<Name>ClientFactory` / `<Name>ServiceFactory` | Builds the vendor client with the **minimal scope** and an **in-memory-only** token. |
-| `<Name>MessageMapper` + folder/label + flag mappers | **Pure static** vendor↔canonical translation. Unit-testable with no network. |
-| `<Name>Constraints` (`ProviderConstraints`) | Folder depth / path-length / reserved-name limits used by preflight. |
-| `<Name>ErrorNormalizer` (+ a normalized-error type) | Maps a vendor failure to a **credential-free, stable signature**. |
-| `<Name>ConfigurationException` | Thrown on bad descriptor/settings. |
-| `ServiceCollectionExtensions.Add<Name>Connector()` | DI registration (below). |
+All traits are in `crates/core/src/connector.rs`. The comment at each function is its contract.
 
-Each connector also ships a **DI-registration + contract-conformance test** (proves
-`Add<Name>Connector()` registers exactly one plugin with the declared `Id`/auth/capabilities), pure
-mapper unit tests, and an HTTP-fixture integration suite (GreenMail for IMAP, WireMock for Graph/Gmail).
+| Trait | What it is | Functions |
+|---|---|---|
+| `MailSource` | One open old mailbox. It never changes that mailbox | `caps`, `list_folders`, `list_messages`, `open`. `list_refs` has a default |
+| `MailDestination` | One open new mailbox | `list_folders`, `ensure_folder`, `write`, `list_entries`, `add_attachments`. `attachments_of` has a default |
 
-## 2. Registration + selection
+`SourceCaps` says what your source can do, for example whether it knows flags or a received date. Say `false` when in
+doubt: the plan then warns the user, and nothing is promised that does not arrive.
 
-Expose exactly one plugin and register it with `TryAddEnumerable` so every connector **appends** into
-`IEnumerable<IProviderPlugin>` (never replaces):
+The engine gets both from a `ConnectorFactory` (`crates/connectors/src/factory.rs`). There is one, `Connectors` in
+`shipped.rs`, and it has a third function, `probe`: the test of a connection. A probe signs in, counts folders and
+messages, and changes nothing. For a destination it also proves the right to write.
 
-```csharp
-public static IServiceCollection Add<Name>Connector(this IServiceCollection services)
-{
-    services.TryAddEnumerable(ServiceDescriptor.Singleton<IProviderPlugin, <Name>ProviderPlugin>());
-    return services;
-}
+## 2. Rules that every connector keeps
+
+**Mail**
+
+- **No body is stored.** `MessageMeta` has no field for one. `list_messages` gives details only, and `open` gives the bytes
+  of one message, in memory. A listing reads a body only to build the key of a message without a Message-ID.
+- **Every source gives a message the same key.** Take the Message-ID with `IdentityKey::from_message_id`, and the content
+  with `content_key` when there is none (`crates/connectors/src/content_key.rs`). A key of your own would copy mail twice.
+- **A failed command is never an empty result.** An `Err` ends the stream, and the folder is read again. One bad message is
+  a `ListItem::Unreadable`, and the stream goes on.
+- **`Gone` only when the server says that the message is not there.** It is then skipped, as if its owner had deleted it.
+
+**Writing**
+
+- **`Ok` only when the message is complete and in its folder.** Put the migration key on the message as the last step
+  before it moves there. What has no key is not finished.
+- **`Attempt::Repeat` looks first.** An answer can be lost after the message arrived. Search the folder for the key, and give
+  `AlreadyThere` when it is found. Report the id of a half-written message with `WriteJournal::draft_created`, so that a
+  repeat can finish or remove it.
+- **`ensure_folder` gives the same folder when it is asked twice.** Paths of folders are unique in one mailbox. Replace the
+  character U+0000 in names, because PostgreSQL stores none.
+
+**Errors**
+
+- **The class alone decides what happens next.** `Throttled` waits, `Transient` tries the message again, `Unavailable` tries
+  the mailbox again, `Rejected` gives up one message, `Gone` skips it, `Fatal` stops the mailbox.
+- **The code is `provider:detail` or `provider:status:detail`**, for example `graph:429`. Take the detail from a list that you
+  know, or from one plain word of the server. Never pass on its text: that can hold an address or a password.
+- **Do not repeat a request in the connector.** The engine does, and it keeps count. Two exceptions: one new token after a
+  401, and a long listing that would otherwise begin anew (`Waits` in `patience.rs`).
+
+**Servers and secrets**
+
+- **Every request goes through the `Pacer` of the mailbox** (`pacer.rs`). It keeps the limits of the provider, and after a
+  "slow down" it halves its speed. Tell it with `throttled`.
+- **A host that a user types is checked by `resolve`** in `hostguard.rs` before anything connects to it. Connect to the
+  addresses that it returns, never to the name.
+- **A fixed address of a provider belongs into `BaseUrls`**, which only tests change. HTTP goes through `Http` in `http.rs`,
+  and it follows no redirect.
+- **Ask for the smallest right that works**, for each side on its own. A token lives in memory only.
+- **No secret in `Debug`, in the log or in an error.** Secrets are `SecretString`.
+
+## 3. The settings and the secret
+
+A connection has a sign-in method, settings and one secret. `ConnectionSpec::parse` in `spec.rs` is the only place that
+reads the settings. It gives all wrong fields back at once, and an unknown key is an error. The web page and the command
+line both use it.
+
+| Provider | Settings | Secret |
+|---|---|---|
+| IMAP, other server | `preset` (`custom`), `host`, `port`, `security` (`implicit` or `starttls`), `accountEmail` | The password |
+| Amazon WorkMail | `preset` (`workmail`), `region`, `accountEmail` | The password |
+| Microsoft 365 | `tenantId`, `clientId`, `accountEmail` | The client secret, its value and not its id |
+
+`accountEmail` may be left out. `port` and `security` have defaults: TLS from the first byte on port 993. The secret is
+the plain text itself, not JSON around it. Gmail will take the whole text of the key file of a service account. A setting
+never holds a secret: settings are stored as they are, secrets are stored encrypted.
+
+## 4. The places to change
+
+1. `crates/core/src/who.rs`: your provider in `ProviderId`, and its sign-in method in `AuthMethod`.
+2. `crates/core/src/limits.rs`: what folder names, paths and message sizes your destination accepts. The plan shows a
+   problem before the copy.
+3. `crates/core/src/catalog.rs`: a rule in `ERROR_RULES` for each error code, with a cause and an advice in plain words.
+4. `crates/connectors/src/spec.rs`: the settings of your provider.
+5. `crates/connectors/src/shipped.rs`: `source`, `destination` and `probe`.
+6. `crates/connectors/src/provider.rs`: `providers()` says what the product offers. The API, the command line and the web page
+   show nothing else. Your provider comes into this list last, after a copy between real mailboxes.
+7. `web/src/wizard/StepConnect.tsx`: the fields of the connection. `web/src/components/ProviderRoute.tsx`: the name.
+   `crates/emaigrator/src/prompt.rs`: how the command line asks for the secret, when it is more than one line.
+
+The compiler names the places in Rust where a `match` over the providers has no answer yet. After a change of the wire
+types run `scripts/openapi.sh`, see [CONTRIBUTING](../CONTRIBUTING.md#the-checks).
+
+## 5. Tests
+
+Tests replace the server, not the connector. `crates/testkit` holds the fakes `FakeImap`, `FakeGraph` and `FakeGmail`. They
+speak the protocol on a local port, and count what is asked of them. `Fault` lets a request fail: a status, a lost
+connection, a slow answer, or a change that happens while its answer is lost. `message()` builds a mail.
+
+Write a fake for your provider, and tests in `crates/connectors/tests/` for at least these cases:
+
+- Every message is listed once, in its folder, and a change during the listing loses none.
+- A message with and without a Message-ID gets the same key as from IMAP.
+- Each known answer of the server has its code and its class, and none of its text reaches the code or the log.
+- A lost answer at each step of a write leaves one complete message after the repeat.
+- A throttle holds back the mailbox, and the wait of the server is kept.
+
+```sh
+cargo nextest run -p emaigrator-connectors
 ```
 
-The host resolves all plugins and selects by `ProviderId.Value` (`ProviderSessionFactory` /
-`ConnectionService`). **Register `Add<Name>Connector()` in ALL THREE composition roots:**
-
-- `EMaigrator.Workers/Program.cs`
-- `EMaigrator.Cli/Hosting/CliHostBuilder.cs`
-- `EMaigrator.Api/AppConfiguration/ApiServiceCollectionExtensions.cs`
-
-## 3. Non-negotiable invariants
-
-- **No body persistence.** Never put body bytes on a persisted field. Set
-  `CanonicalMessage.OpenContentAsync` to a deferred `Func<CancellationToken, Task<Stream>>` the
-  destination opens and disposes on demand.
-- **Populate `IdentityKey` on every read** via the shared `Core/Idempotency/IdentityKey.Compute`
-  (normalized `Message-ID`, else SHA-256 over headers + the **decoded-body** fingerprint — never raw
-  transport bytes). The ledger dedups on it; skipping it breaks resumability.
-- **Error signatures are credential-free.** Derive the signature **only** from the exception type /
-  HTTP status / a *closed* vendor error-code vocabulary — **never** free-text message (it can embed a
-  password or bearer token). This is asserted by the per-connector security gate.
-- **Throttle: surface, don't throw (write path).** On a `429`, return a `WriteResult(false, …)` with a
-  credential-free signature (carrying `Retry-After` where available) so the worker's rate-limiter backs
-  off, rather than faulting the batch. (The connect path may rethrow a sanitized transport error.)
-- **Least-privilege credentials.** Pin the minimal scope; keep secrets/tokens in process memory only;
-  redact `ToString`.
-- **Validate operator-supplied hosts before connecting (anti-SSRF).** Any connector that dials a
-  user-supplied host (custom IMAP/SMTP) must replicate `ImapHostValidator` — block loopback /
-  link-local / `169.254` metadata literals unless an explicit opt-in is set — *before* opening the
-  socket.
-
-## 4. Secret bundle + settings keys (per provider)
-
-Secrets are stored as **connector-shaped JSON** (a flat `Dictionary<string,string>`), not a raw scalar.
-`ProviderSessionFactory` deserializes the stored secret into `SecretBundle.Values`, and the
-connect-test / preflight / run paths all read it the same way. **Storing the wrong key passes
-fake-backed unit tests but fails the real run with an auth error** (this was a real Plan-09 bug). See
-also the secret-bundle note in `CONTRACTS.md §4`.
-
-| Provider | `descriptor.Settings` keys (non-secret) | `SecretBundle.Values` keys (secret) |
-|---|---|---|
-| IMAP (basic) | `accountEmail`, `preset` (+ `region` \| `host`, `useSsl`, `allowPlaintext`, `port`) | `password` |
-| IMAP (XOAUTH2) | `accountEmail`, `preset` (…) | `accessToken` |
-| Graph | `tenantId`, `clientId`, `accountEmail` | `clientSecret` |
-| Gmail (service-account DWD) | `accountEmail` | `serviceAccountJson` |
-
-## 5. Testing notes (per connector)
-
-- **IMAP / GreenMail (Testcontainers).** GreenMail uses a flat `.` folder separator, has no `NAMESPACE`
-  command, drops the connection on folder `DELETE` (reset via `EXPUNGE`), and needs auth **enforced** +
-  seeding via its management REST API. Wait for readiness on the log line
-  `UntilMessageIsLogged("Starting GreenMail API server")`, **not** `UntilPortIsAvailable`. MailKit 4.16
-  drifted (`AppendRequest`, nullable returns).
-- **Graph / WireMock.** MIME import goes through `ToPostRequestInformation` + `SetStreamContent` because
-  the typed `PostAsync` only sends JSON.
-- **Gmail / WireMock.** Fixtures only (paid-Workspace live testing is deferred). The import must
-  re-append `internalDateSource=dateHeader` on the wire because the SDK omits default-valued query
-  params. See [`gmail-testing.md`](gmail-testing.md).
+These tests need no database and no internet. A fake shows what you believe about a provider. So write down what a real
+account showed in [live-facts.md](../live-facts.md), and what is still open.

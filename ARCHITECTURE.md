@@ -1,151 +1,134 @@
-# EMaigrator — Execution & Parallelism Architecture
+# EMaigrator: how a mailbox is copied
 
-> **Status:** Locked. Deep-dive on *how migrations execute concurrently* — elaborates `DESIGN.md §8`, does not repeat it.
-> **Audience:** Backend engineers / agents implementing the workers, orchestration, and rate-limiting.
-> **Read `DESIGN.md` first** for the engine, idempotency ledger, and queue/stack choices.
+EMaigrator is one program and one PostgreSQL. The program serves the web page and the API, and it copies the mail. The
+work queue is a table in the database. [DESIGN.md](DESIGN.md) says what EMaigrator promises and why.
 
----
+- [The parts](#the-parts)
+- [From a click to a copied mailbox](#from-a-click-to-a-copied-mailbox)
+- [The work queue](#the-work-queue)
+- [One mailbox, step by step](#one-mailbox-step-by-step)
+- [What runs at the same time](#what-runs-at-the-same-time)
+- [Limits of the providers](#limits-of-the-providers)
+- [Errors and new tries](#errors-and-new-tries)
+- [Stop, crash and restart](#stop-crash-and-restart)
+- [Live progress](#live-progress)
 
-## 1. Execution Hierarchy
-
-A migration decomposes top-down; parallelism is applied at each level with a cap:
+## The parts
 
 ```
-Migration            = one source→dest MAILBOX PAIR        (the billing unit)
-  └─ FolderTask      = one source folder → dest folder
-       └─ Batch      = N messages (small, e.g. 50–200)
-            └─ Message = one copy operation (the idempotent atom)
+ browser ──► API and web page ──┐                        ┌──► old mailbox (read)
+                                ├──► PostgreSQL ◄── engine
+ command line ──────────────────┘    jobs, work, ledger  └──► new mailbox (write)
 ```
 
-- The **Message** is the atomic, idempotent unit (`DESIGN.md §6`): keyed by canonical identity, checkpointed in the ledger.
-- The **Batch** is the unit of work pulled from the queue and acknowledged.
-- The **FolderTask** is the unit of fan-out within a mailbox.
-- The **Migration** is the unit of scheduling, billing, and (for the operator) progress.
+`emaigrator serve` runs all of it in one process. The commands `run`, `resume` and `reconcile` start the same engine for
+one migration and end with it. More than one process can use one database: the queue gives each mailbox to one of them.
 
----
+Everything that must survive a restart is in PostgreSQL. The server writes no file.
 
-## 2. Where Parallelism Happens (three axes + caps)
+## From a click to a copied mailbox
 
-| Axis | Parallelism | Bound by |
+1. **Check.** The engine reads the folders and message sizes of the old mailbox, compares them with the limits of the new
+   provider and stores the plan.
+2. **Approval.** The user picks a fix for each problem. One transaction sets the migration to Running and puts one item
+   for each mailbox into the work queue.
+3. **Copy.** The engine takes items from the queue and works on each mailbox as described below.
+4. **End.** The transaction that finishes the last mailbox also ends the migration, deletes its passwords and puts the
+   finish mail into the queue.
+
+"Check and repair" starts at step 2 without a plan. It takes the proposed fix for each folder.
+
+## The work queue
+
+The table `work` holds three kinds of items: a mailbox, a check, and a finish mail.
+
+- **Lane.** Only one item of a lane is worked on at a time. The lane of a mailbox is its new address, so two migrations
+  never write into one mailbox at once.
+- **Lease.** A worker takes an item for 60 seconds and renews that every 20 seconds. When no renewal has worked for 45
+  seconds, it stops by itself. After 60 seconds another worker can take the item.
+- **Fence.** Each transaction that writes results begins with the question whether the lease still holds. A worker that
+  lost it writes nothing.
+- **Pause and cancel.** The renewal also brings back what the user wants. So a pause works even when nothing else tells
+  the worker.
+- **Places.** Checks and mails have places of their own and never wait behind long mailboxes.
+
+A signal of the database (`NOTIFY`) wakes the workers at once. It is only a doorbell: workers look every 2 seconds
+without it, so a lost signal costs seconds and nothing else.
+
+## One mailbox, step by step
+
+1. **Claim.** Take the item, load the settings and open both mailboxes.
+2. **List.** Read the folders of the old mailbox and decide the name of each in the new one. Then list the messages and
+   write one row for each into the ledger, 1,000 at a time. A folder that the server refuses is noted, and the others go
+   on.
+3. **Find what is already there.** Read each folder of the new mailbox once. A message with our key is marked as
+   migrated and is not copied. The other folders are searched too, because the user may have moved it.
+4. **Copy.** For each open row: wait for memory, read the message, note in the ledger that a write begins, write it, note
+   the result. The key goes onto the copy last. A copy with the key is therefore complete.
+5. **Verify.** Count the old folder, and look up which of the copies the new mailbox still has. A copy that is missing
+   makes the result "Needs your attention".
+6. **Finish.** Store the result, and end the migration when it was the last mailbox.
+
+A write that was interrupted is looked up before it is tried again. If a half message of ours is in Drafts, it is removed
+first.
+
+**Reconcile** takes the same steps. In step 4 it goes by the new mailbox as it is, and not by the ledger. It copies what
+is missing there, and adds an attachment only when it is certain which message lacks it.
+
+## What runs at the same time
+
+| What | At once | Setting |
 |---|---|---|
-| **Across migrations / mailboxes** | High | Global worker-pool size; per-tenant concurrency cap |
-| **Across folders within a mailbox** | Moderate | Per-mailbox folder-concurrency cap |
-| **Messages within a folder** | Batched | Batch size; the **per-account rate-limit token bucket** ([§5](#5-rate-limit-coordination-the-hard-part)) |
+| Mailboxes | 8 | `engine.max_mailboxes` |
+| Messages of one mailbox | 1 | `engine.copies_per_mailbox` |
+| Memory for messages, for all mailboxes together | 512 MB | `engine.memory_budget_mb` |
 
-The real throttle is **never raw thread count** — it's the **provider rate limit** ([§5](#5-rate-limit-coordination-the-hard-part)). Worker concurrency is sized generously; the token buckets are what actually pace the work.
+A message takes three times its size out of the memory budget. When the budget is used up, the next message waits.
 
-**No cross-message ordering requirement.** Each email is independent and its original timestamp is preserved (`InternalDate` / Graph `receivedDateTime`), so messages within and across folders may be migrated in any order. This is what *permits* free parallelism — the only ceiling is the provider's rate limit.
+The order of the messages does not matter, because each copy keeps its own date. More speed comes from more mailboxes at
+once. One mailbox is limited by the provider, not by the program.
 
----
+## Limits of the providers
 
-## 3. Worker Pool & Horizontal Scaling
+Each provider allows so many requests for each mailbox. A **pacer** in the program holds every request back until it fits.
+Its numbers are in the part `[limits]` of the settings.
 
-- Workers are **stateless MassTransit consumers** (`DESIGN.md §8`) running as background services.
-- **Scale horizontally** by adding worker instances — the queue distributes batches across all consumers (competing-consumers).
-- Each consumer has a **concurrent-message limit** (prefetch) capping how many batches it processes at once.
-- **State lives only in Postgres** (the ledger) and the queue — so any worker can pick up any work, and a dead worker's in-flight batches simply become visible again (un-acked) and are re-delivered.
+When a server still asks for a pause, only that mailbox waits, for as long as the server says, or 10 seconds when it says
+nothing. After that the pacer runs at half the speed, and each request that works makes it a little faster again.
 
-```
-        ┌── worker #1 ──┐
-queue ──┼── worker #2 ──┼──►  (each: prefetch=K concurrent batches)
-        └── worker #N ──┘     add instances → more throughput,
-                              bounded by token buckets (§5)
-```
+The pacers live in the process. Two processes that read the same old mailbox do not know of each other.
 
----
+## Errors and new tries
 
-## 4. Rate-Limit Coordination (the hard part)
+The class of an error decides, never its text:
 
-**The problem:** provider limits are enforced **per account/tenant**, but many workers may hold batches for the *same* account simultaneously. Uncoordinated, they collectively blow the limit and trigger mass 429s — which is exactly how naive migrators stall.
+| Class | Examples | What happens |
+|---|---|---|
+| Throttled | The server asks for a pause | Wait, then the same message again. This never fails a message |
+| Transient | Timeout, an error inside the server | The same message after 5 seconds, 30 seconds and 2 minutes. Then its row is Failed |
+| Unavailable | No connection, the key service is away | The whole mailbox waits and is tried again, for up to 24 hours without any success |
+| Rejected | The message is refused, or too large | Its row is Failed. The next run tries it again |
+| Gone | The message was deleted in the meantime | Its row is Skipped |
+| Fatal | Sign-in refused, no such mailbox, mailbox full | The mailbox is Failed |
 
-**The solution — a shared distributed token bucket per account in Redis:**
+One failure stays as small as it is: a message does not stop its folder, a folder does not stop its mailbox, and a
+mailbox does not stop the others.
 
-- A **token bucket per `(provider, account)`** lives in **Redis**, updated by an **atomic Lua script** (token-bucket / sliding-window). Refill rate = the provider's documented sustained limit; burst capacity for headroom.
-- **Before each provider call, the worker acquires a token** from that account's bucket. No token → the worker backs off and the batch is retried later. Workers stay **fully stateless and uniform** — *any* worker can process *any* account's batches, so load distributes evenly across the pool.
-- Independent buckets per account → **full parallelism across accounts**, strict pacing **within** an account.
-- If a worker dies mid-batch, un-acked batches redeliver to other workers; the **ledger guarantees no double-copy** (`DESIGN.md §6`). No partition pinning to rebalance.
-- **Redis is open-source + container-friendly** (a 4th lightweight container), so this honors the parity principle. It also **doubles as the SignalR backplane** (`DESIGN.md §8`) — progress events from any worker reach a client connected to any API instance.
+Only the runner tries again. The http clients do not, except for one new token after a refused one.
 
-> **Alternative (not chosen):** pin each account's work to a single consumer via a **consistent-hash exchange** keyed by `(provider, account)`, enforcing an *in-process* bucket — this needs no Redis, but caps a high-volume account to one worker's throughput and complicates rebalancing. With Redis available (open-source, already pulling backplane duty), the shared-bucket approach wins on utilization and routing simplicity. Keep partitioning as the fallback if Redis is ever dropped.
+## Stop, crash and restart
 
----
+- **A normal stop** (`docker compose stop`, Ctrl+C) lets the message in progress end, gives every item back and takes at
+  most 25 seconds for it.
+- **After a crash** nobody renews the leases. A minute later the next worker takes the mailbox, finds what has arrived and
+  goes on.
+- **Database away:** the engine waits. After 10 minutes without a working round the process ends, so that Docker starts
+  a new one.
 
-## 5. Backpressure & Adaptive Backoff
+## Live progress
 
-- On **429 / throttle / `Retry-After`**: the account's **Redis token bucket** is **drained/paused for the indicated duration** — *only that account's* work pauses; every other account keeps flowing.
-- Backoff is **adaptive**: repeated throttling lowers the bucket's effective refill rate (multiplicative decrease); sustained success lets it recover toward the cap (additive increase). This auto-tunes to whatever the provider is actually allowing right now.
-- This is the signal behind the UI's **"Slowing to respect provider limits"** chip and the **throttling buffer** baked into the ETA.
+The page listens to `/api/v1/events`, a stream of server-sent events. The first event is the whole state, and each later
+one is a change. The stream compares the rows in the database with what it has told, so it is right after a lost signal
+or a new connection. Any process can serve any migration.
 
----
-
-## 6. Idempotency, Checkpointing & Resume Under Parallelism
-
-- Each message copy is **checkpointed to the ledger** as it completes (or per small batch).
-- **Resume = scan ledger for not-done items in the migration, re-enqueue them.** Works identically whether the interruption was a crash, a deploy, a Pause, or a rate-limit abort.
-- Because checkpoints are per-message and operations are idempotent, **at-least-once delivery is safe** — a redelivered batch re-checks the ledger and skips already-copied messages. No exactly-once machinery needed.
-- **Pause/Resume** = stop pulling new batches for the migration + let in-flight batches drain → resume re-enqueues remaining ledger items.
-
----
-
-## 7. Failure Isolation
-
-Failures are contained at the smallest possible scope so one bad thing never stops a good thing:
-
-| Failure | Containment |
-|---|---|
-| **One poison message** | Parked in the **dead-letter queue** after retries; surfaces in the post-run "needs decision" queue. Its batch/folder/mailbox continues. |
-| **One folder errors** | That FolderTask fails; siblings continue; failure recorded in the ledger. |
-| **One mailbox fails (in a batch)** | That migration is marked failed/partial; the **other 217 mailboxes are unaffected**. |
-| **One worker dies** | Its un-acked batches redeliver to other workers; partitions rebalance; ledger prevents double-work. |
-| **One account is throttled** | Only that account's bucket pauses; other accounts flow. |
-
----
-
-## 8. Configuration Knobs
-
-All tunable (config / per-deployment); sensible defaults shipped:
-
-- **Global max concurrent migrations** (worker-pool sizing).
-- **Per-tenant concurrency cap** (fairness in multi-tenant hosted).
-- **Per-mailbox folder-concurrency cap.**
-- **Batch size** (messages per queue item).
-- **Per-(provider, account) token-bucket** refill rate + burst (defaults per the provider's published limits; adaptive at runtime).
-- **Consumer prefetch** (concurrent batches per worker).
-- **DLQ retry count / backoff schedule** before parking a poison message.
-
----
-
-## 9. Worked Example
-
-*MSP migrates 218 WorkMail mailboxes → Microsoft 365.*
-
-1. 218 **Migrations** enqueued; worker pool picks up as many as the global cap allows (say 16 concurrently).
-2. Each running migration fans out its folders into **FolderTasks**, batched into ~100-message **Batches**.
-3. Batches route by `(Graph, <dest-tenant-account>)` → since all 218 land in **one** destination M365 tenant, the **destination** rate limit is the binding constraint; the consistent-hash partition for that tenant **paces all writes through one token bucket** → no 429 storm.
-4. Source reads hit **218 different WorkMail accounts** → those partition widely → high read parallelism.
-5. Graph throttles → that tenant's bucket backs off adaptively; UI shows `throttled`; ETA already buffered for it.
-6. A worker crashes mid-batch → un-acked batches redeliver; ledger skips the messages already written; **zero duplicates**.
-7. 3 messages exceed size cap → DLQ → post-run "needs decision"; everything else completes.
-8. Operator resolves the 3, clicks **Re-run unfinished** → only those 3 are re-enqueued (idempotent, free).
-
----
-
-## 10. Summary Diagram
-
-```
- Dashboard/API ──enqueue──► [ Migration queue ]   ◄── Redis: SignalR backplane
-                                   │                    + per-account token buckets
-                                   ▼                              ▲
-        ┌──────────────── stateless consumers (any→any) ──────────┼──┐
-        │   acquire token (provider,account) ────────────────────┘  │
-        │     │ folders ‖           │ folders ‖                      │
-        │     ▼ batches            ▼ batches                         │
-        │  read src → canonical → write dst   (streaming, §DESIGN)   │
-        └───────────────┬─────────────────────────┬──────────────────┘
-                        │ checkpoint per msg       │ poison → DLQ
-                        ▼                          ▼
-                 [ Idempotency ledger ]     [ needs-decision queue ]
-                  (Postgres = state)
-                        │
-              resume = re-enqueue not-done items
-```
+A page that cannot connect asks for the state every 10 seconds until the stream is back.

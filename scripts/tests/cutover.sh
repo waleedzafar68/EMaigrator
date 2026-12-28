@@ -1,12 +1,11 @@
 #!/bin/sh
-# Checks that nothing of the old program is left. ONLY=<test> runs one test. The documents are not read here,
-# nor is the word list in ci.yml that names the old stack.
+# Checks that nothing of the old program is left. ONLY=<test> runs one test. docs.sh reads the documents.
 set -eu
 cd "$(dirname "$0")/../.."
 . scripts/tests/lib.sh
 
 # in_tree <options of git grep>: every tracked file but those.
-in_tree() { git grep "$@" -- ':!scripts/tests/' ':!*.md' ':!.github/workflows/ci.yml'; }
+in_tree() { git grep "$@" -- ':!scripts/tests/' ':!*.md'; }
 
 # prints <text> <command...>. Exit code 1 is "no match" of git grep, more is an error.
 prints() {

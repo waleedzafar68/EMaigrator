@@ -19,8 +19,8 @@ Other approaches you thought about.
 
 ## Scope check
 
-- [ ] This is an **engine** concern (not a hosted-only feature — billing, multi-tenancy, branded OAuth, and
-  AI fallback live in the separate hosted layer).
+- [ ] This belongs to the free program. Billing and plan limits, organizations with several workspaces, and branded
+  sign-in belong to the separate hosted layer.
 
 ## Additional context
 

@@ -1,38 +1,46 @@
-# Gmail Connector — Testing & Scope Notes
+# Gmail: what works and how it is tested
 
-## Deferred live-testing risk (DESIGN.md §17)
+Version 0.2.0 does not offer Gmail. The part that reads a Gmail mailbox is written and tested against a fake Google, and it
+is switched off. The part that writes to Gmail is not there. Nothing has run against a real Google Workspace yet.
 
-**Paid Google Workspace live testing is deferred.** Until a real Google migration runs end-to-end,
-the Gmail connector is validated **only against recorded fixtures** (WireMock.Net replaying captured
-Gmail v1 API responses). This is an accepted, documented risk: the recorded shapes may drift from
-live Gmail behavior (label visibility quirks, import edge cases, quota responses). The connector is
-not certified against a live tenant for v1.
+`providers()` in `crates/connectors/src/provider.rs` decides what is offered. Gmail joins that list after a copy from a
+real mailbox.
 
-## Auth & scope
+## Sign-in
 
-- Auth method: **BYO service account + domain-wide delegation (DWD)** — `AuthMethod.GmailServiceAccountDwd`.
-- Config: the impersonated mailbox is supplied via `ConnectionDescriptor.Settings["accountEmail"]`;
-  the service-account JSON key is supplied via `SecretBundle.Values["serviceAccountJson"]`.
-- **OAuth scope is the single, minimal `https://mail.google.com/`.** No narrower scope authorizes
-  both `messages.get?format=raw` (full-fidelity read) and `messages.import` (write with preserved
-  internalDate); `gmail.readonly` cannot write, and `gmail.modify` cannot import arbitrary raw mail.
-  The broad-but-justified single scope is the **least privilege** that satisfies a non-destructive copy.
-- The SA JSON is parsed in-memory only (`GoogleCredential.FromJson`), never written to disk, never
-  logged, and held transiently for the lifetime of the provider.
+The program signs in as a service account that an administrator allows to act for the mailboxes of a Google Workspace
+("domain-wide delegation"). A private `@gmail.com` mailbox has no such administrator, so it cannot be read this way.
 
-## Recording fresh fixtures from a real tenant
+- The secret is the whole text of the JSON key file of the service account.
+- `accountEmail` or the pair of mailboxes says whose mail is read.
+- The program always asks the token server of Google. An address in the key file is ignored.
 
-When a Google Workspace test tenant is available:
+It asks for the smallest rights, for each side on its own (`scope` in `crates/connectors/src/gmail/auth.rs`):
 
-1. In Google Cloud, create a service account; enable **domain-wide delegation**; in the Workspace
-   Admin console authorize the SA client id for scope `https://mail.google.com/` only.
-2. Authenticate as the SA impersonating a seeded test mailbox.
-3. Capture each response body verbatim and save under `src/EMaigrator.Connectors.Gmail.Tests/Fixtures/`:
-   - `GET users/me/labels` → `labels.list.json` (must include system + nested user labels)
-   - `GET users/me/messages?labelIds=<id>` → `messages.list.json`
-   - `GET users/me/messages/{id}?format=raw` → `messages.get.raw.json`
-   - `POST users/me/labels` → `labels.create.json`
-   - `POST users/me/messages/import?internalDateSource=dateHeader` → `messages.import.json`
-   - A throttled call → `error.429.json` (reason `rateLimitExceeded`)
-4. Scrub any real addresses/ids to synthetic values before committing.
-5. Re-run `dotnet test src/EMaigrator.Connectors.Gmail.Tests` — all fixture-driven tests must stay green.
+| Side | Scopes |
+|---|---|
+| Old mailbox | `https://www.googleapis.com/auth/gmail.readonly` |
+| New mailbox, planned | `https://www.googleapis.com/auth/gmail.insert`, `https://www.googleapis.com/auth/gmail.labels`, `https://www.googleapis.com/auth/gmail.readonly` |
+
+## Run the tests
+
+```sh
+cargo nextest run -p emaigrator-connectors --test gmail_source
+```
+
+`FakeGmail` in `crates/testkit/src/gmail.rs` stands in for Google. It checks tokens and scopes, pages its lists, and can
+let any request fail. The tests need no Google account, no database and no internet.
+
+## Before Gmail is offered
+
+A fake knows only what we know. Look at these with a real Google Workspace, and write the result into
+[live-facts.md](../live-facts.md):
+
+1. Create a service account, and allow it the one scope of the old mailbox in the Admin console.
+2. Take a test mailbox with nested labels, a message with several labels, a draft, a chat, spam, and one message without a
+   Message-ID.
+3. Copy it twice. The second run must copy nothing.
+4. Compare the answers of Google with those of the fake: labels, page sizes, and what a "slow down" looks like. Where they
+   differ, change the fake and its test first.
+
+Use made-up mail only. Never commit a key file, an address or an answer that holds one.

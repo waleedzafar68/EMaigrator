@@ -1,5 +1,5 @@
-<!-- Thanks for contributing! Keep hosted-only concerns (billing, multi-tenancy, branded OAuth, AI) out
-     of this engine repo — see CONTRIBUTING.md. -->
+<!-- Thank you for helping. Hosted-only concerns do not belong here: billing and plan limits, organizations with
+     several workspaces, branded sign-in. See docs/CONTRIBUTING.md. -->
 
 ## What & why
 
@@ -18,7 +18,7 @@
 - [ ] Conventional Commit messages (`fix:` / `feat:` / `docs:` …)
 - [ ] Added/updated tests
 - [ ] `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked` passes (warnings are errors)
-- [ ] Unit tests pass; integration suites run locally with Docker if the data/worker/API paths changed
+- [ ] The tests that this change can break pass: `cargo nextest run -p <crate> --locked`, with `TEST_DATABASE_URL` set
 - [ ] `npm --prefix web run test -- --run` + `npm --prefix web run build` pass (for web changes)
 - [ ] No message bodies/attachments persisted; no hosted-only concerns added
 - [ ] Docs updated if behavior or setup changed

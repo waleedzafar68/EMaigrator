@@ -8,13 +8,13 @@ register one, and you can delete it after the migration.
 1. Open the Microsoft Entra admin center, then App registrations, then New registration.
 2. Open API permissions, choose Microsoft Graph, then **Application permissions**, and add **`Mail.ReadWrite`**.
    Add nothing else. EMaigrator does not send mail over Graph and does not need the permission to send.
-3. Click **Grant admin consent** for the tenant.
+3. Decide before you click: **Grant admin consent** lets the app open **every mailbox** of the tenant.
+   - You want a limit: do not click it. First read "Limit which mailboxes the app can touch" on the page
+     [Microsoft 365 (Graph)](https://emaigrator.com/docs/connectors/microsoft-365/), and give the app its access
+     as that page says. Then go on with step 4.
+   - Every mailbox is fine: click **Grant admin consent** for the tenant.
 4. Open Certificates & secrets and make a new client secret. Copy its **Value** at once, not its Secret ID:
    the page shows it only one time.
-
-With this consent the app can reach every mailbox of the tenant. The page
-[Microsoft 365 (Graph)](https://emaigrator.com/docs/connectors/microsoft-365/) shows how to limit it to the
-mailboxes that you migrate.
 
 ## Fill in the connection
 
