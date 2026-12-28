@@ -45,6 +45,9 @@
 //!   is also lost when its repair failed after we wrote the row once, and the user moved it.
 //! - It moved at a source that gives it a new id then (IMAP), or its folder was renamed there. A retention rule moved
 //!   its copy to the online archive. The user moved it to Drafts.
+//! - At a source that keeps its id (Microsoft 365, Gmail): it is a draft that was moved, thrown away or sent after its
+//!   listing. Or its lost copy was written again while it lay in Drafts, and then it moved on. Or it moved, and later the
+//!   whole mailbox got new ids, as after a restore.
 //! - A tool stored the time of the Date field, and the other message came in just that second. When that one goes to
 //!   another folder, only if the ledger does not hold a copy there that a tool made: it has another name, there are
 //!   several, or we wrote or tried to write it.
