@@ -221,12 +221,12 @@ async fn read_names(session: &mut Session) -> Result<Names, MailError> {
     {
         names.add("INBOX".to_owned(), FolderRole::Inbox);
     }
-    let named: HashSet<FolderRole> = folders.iter().map(|folder| folder.role).collect();
+    let given: HashSet<FolderRole> = folders.iter().map(|folder| folder.role).collect();
     for mut folder in folders {
         if folder.role != FolderRole::Inbox && !is_unreadable(&folder.native) {
             folder.path = names.path(&folder.native);
             // `folders` has read the name with the prefix.
-            role_of_the_name(&mut folder, &named);
+            role_of_the_name(&mut folder, &given);
         }
         names.folders.push(folder);
     }

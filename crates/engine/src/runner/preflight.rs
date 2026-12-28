@@ -243,12 +243,10 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
     let pairs = (0..).zip(mailboxes).map(|(at, mailbox)| async move {
         let noted = noted(&mailbox);
         let is_noted = noted.is_some();
+        let sign_in = &sign_ins[&lowercase(&mailbox.dest)];
         let found = match noted {
             Some(error) => Err(error),
-            None => {
-                let sign_in = &sign_ins[&lowercase(&mailbox.dest)];
-                scan_mailbox(engine, job, limits, mailbox, sign_in).await
-            }
+            None => scan_mailbox(engine, job, limits, mailbox, sign_in).await,
         };
         (at, is_noted, found)
     });
