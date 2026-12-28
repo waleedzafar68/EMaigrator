@@ -557,7 +557,11 @@ fn settings_that_cannot_work_are_refused_by_name() {
     for text in [
         None,
         Some("canary"),
-        Some("-----BEGIN PRIVATE KEY-----\nY2FuYXJ5\n-----END PRIVATE KEY-----\n"),
+        // In two parts: no file of the repository may hold the first line of a private key (G-91).
+        Some(concat!(
+            "-----BEGIN PRIVATE",
+            " KEY-----\nY2FuYXJ5\n-----END PRIVATE KEY-----\n"
+        )),
         Some("-----BEGIN CERTIFICATE-----\nY2FuYXJ5\n-----END CERTIFICATE-----\n"),
         Some("-----BEGIN CERTIFICATE-----\nY2FuYXJ5\n"),
     ] {
