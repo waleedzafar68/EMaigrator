@@ -96,14 +96,15 @@ struct Spaces {
 }
 
 impl Spaces {
-    /// Where one prefix is below another one, the longer one counts. An empty one of others, as
-    /// Cyrus has it, tells nothing.
+    /// Where one prefix is below another one, the longer one counts. Cyrus gives the folders of all an
+    /// empty one: then only what is below a prefix of ours is ours, unless the server tells none.
     fn is_of_others(&self, name: &[u8]) -> bool {
         let longest = |prefixes: &[Vec<u8>]| {
             let fitting = prefixes.iter().filter(|prefix| name.starts_with(prefix));
-            fitting.map(Vec::len).max().unwrap_or_default()
+            fitting.map(Vec::len).max()
         };
-        longest(&self.of_others) > longest(&self.own)
+        let ours = longest(&self.own).or(self.own.is_empty().then_some(0));
+        longest(&self.of_others) > ours
     }
 }
 

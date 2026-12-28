@@ -2167,13 +2167,17 @@ fn created(done: &Result<Written, MailError>) -> &str {
     }
 }
 
-/// Cyrus gives the shared folders an empty prefix. Then nothing tells them from ours.
+/// Cyrus gives the shared folders an empty prefix. Then ours are those below a prefix of ours, when it tells one.
 #[tokio::test(start_paused = true)]
-async fn an_empty_prefix_of_others_leaves_no_folder_out() {
+async fn below_an_empty_prefix_of_others_only_ours_count() {
     for (spaces, expected) in [
         (
             "((\"INBOX.\" \".\")) ((\"user.\" \".\")) ((\"\" \".\"))",
-            &["INBOX", "INBOX.Sent", "team"][..],
+            &["INBOX", "INBOX.Sent"][..],
+        ),
+        (
+            "NIL ((\"user.\" \".\")) ((\"\" \".\"))",
+            &["INBOX", "INBOX.Sent", "team"],
         ),
         // It names none of ours, and still tells which ones are not.
         (

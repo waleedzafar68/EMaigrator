@@ -66,6 +66,7 @@ struct Inner {
     /// Capabilities that this server does not have, in capitals.
     without: HashSet<String>,
     prefix: String,
+    shares_the_top: bool,
     finds_no_headers: bool,
     has_bad_envelopes: bool,
 }
@@ -346,6 +347,11 @@ impl FakeImap {
     /// Every folder except INBOX has this in front of its name, for example `INBOX.`.
     pub fn set_prefix(&self, prefix: &str) {
         prefix.clone_into(&mut self.shared.lock().prefix);
+    }
+
+    /// As at Cyrus: `NAMESPACE` gives the folders of all an empty prefix, so only what has the prefix of `set_prefix` is ours.
+    pub fn share_the_top(&self) {
+        self.shared.lock().shares_the_top = true;
     }
 
     /// From now on a search for a header finds nothing, as at a server whose index does not have it (Stalwart 1.3 and `Message-ID`).
@@ -671,6 +677,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                     users,
                     without,
                     prefix,
+                    shares_the_top,
                     finds_no_headers,
                     has_bad_envelopes,
                     ..
@@ -683,7 +690,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                     ("LIST", 3) if argument(1).is_empty() && argument(2) == "*" => {
                         folders(user, separator, has("SPECIAL-USE"))
                     }
-                    ("NAMESPACE", 1) if has("NAMESPACE") => namespace(prefix, separator),
+                    ("NAMESPACE", 1) if has("NAMESPACE") => {
+                        namespace(prefix, separator, *shares_the_top)
+                    }
                     ("CREATE", 2) => create(user, argument(1), separator, prefix),
                     ("DELETE", 2) => delete(user, argument(1)),
                     ("SUBSCRIBE", 2) => match named(user, argument(1)) {
@@ -783,8 +792,12 @@ fn folders(user: &User, separator: char, special_use: bool) -> Reply {
 }
 
 /// As in the example of RFC 2342 with a second own one, and one of others and one for all.
-fn namespace(prefix: &str, separator: char) -> Reply {
+fn namespace(prefix: &str, separator: char, shares_the_top: bool) -> Reply {
     let (prefix, by) = (quoted(&wire::utf7(prefix)), delimiter(separator));
+    if shares_the_top {
+        let line = format!("* NAMESPACE (({prefix} {by})) ((\"user.\" {by})) ((\"\" {by}))\r\n");
+        return (line.into_bytes(), "OK done".to_owned());
+    }
     let line = format!(
         "* NAMESPACE (({prefix} {by})(\"#mh/\" \"/\" \"X-PARAM\" (\"FLAG1\" \"FLAG2\"))) \
          ((\"user/\" \"/\")) ((\"#shared/\" \"/\")(\"#public/\" NIL))\r\n"

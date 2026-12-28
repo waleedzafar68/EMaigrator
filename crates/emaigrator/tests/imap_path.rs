@@ -919,6 +919,33 @@ async fn a_write_that_was_cut_off_takes_no_mail_of_another_second() {
     }
 }
 
+/// Cyrus keeps our folders below `INBOX.` and those of all at the top. No mail of the person goes there, whether we have such a folder or not.
+#[tokio::test]
+async fn mail_never_goes_into_a_shared_folder_at_the_top() {
+    for (folder, mark, has_own) in [
+        ("Archive", "", true),
+        ("Projects", "", false),
+        ("Sent", "", true),
+        ("Sent", "", false),
+        ("Sent", "\\Sent", true),
+    ] {
+        let what = format!("{folder} {mark} {has_own}");
+        let world = world_with(true, '.').await;
+        world.new.set_prefix("INBOX.");
+        world.new.share_the_top();
+        world.new.add_folder(NEW, folder, mark);
+        let own = format!("INBOX.{folder}");
+        if has_own {
+            world.new.add_folder(NEW, &own, "");
+        }
+        world.put(folder, MID, "private");
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed, "{what}");
+        assert_eq!(world.there(folder), [""; 0], "{what}");
+        assert_eq!(world.there(&own), ["private"], "{what}");
+    }
+}
+
 /// Both got the mail, each in its own second and with its own text.
 #[tokio::test]
 async fn two_old_mailboxes_with_one_message_id_both_arrive() {
