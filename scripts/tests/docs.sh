@@ -31,28 +31,38 @@ g105_upgrading_page_has_every_step() {
     emaigrator_redisdata OTEL_EXPORTER_OTLP_ENDPOINT OTEL_SERVICE_NAME Reconcile; do
     has "$page" "$text"
   done
-  finds_nothing grep -nF 'down -v' "$page"
+  finds_nothing grep -nE 'down.* (-v|--volumes)' "$page"
   has README.md "($page)"
   # Each block alone: a reader pastes one at a time.
-  awk '/^```sh$/ { on = 1; n++; next }
-    /^```$/ { if (on && close("sh -n") != 0) { print "block " n " does not parse, or is empty"; bad = 1 } on = 0; next }
-    on { print | "sh -n" }
-    END { if (n < 4) { print "only " n + 0 " blocks"; bad = 1 } exit bad }' "$page"
+  blocks=$(grep -cx '```sh' "$page") || true
+  [ "$blocks" -ge 4 ] || { echo "only $blocks blocks"; return 1; }
+  n=0
+  while [ "$n" -lt "$blocks" ]; do
+    n=$((n + 1))
+    block=$(awk -v want="$n" '/^```sh$/ { n++; on = n == want; next } /^```$/ { on = 0 } on' "$page")
+    [ -n "$block" ] || { echo "block $n is empty"; return 1; }
+    printf '%s\n' "$block" | sh -n || { echo "block $n does not parse"; return 1; }
+  done
 }
 
 g111_open_core_boundary_is_one_text() {
   # shellcheck disable=SC2016 # a price, not a variable
-  finds_nothing grep -nF -e Stripe -e '$20' -e 'per-mailbox base' -e 'Multi-tenant orchestration' DESIGN.md
-  has README.md 'Tenant separation by row **is** part of it.'
+  finds_nothing git grep -niE -e stripe -e '\$[0-9]+ (per|a|for) ' -e 'costs \$[0-9]' -e 'per-mailbox base' \
+    -e 'multi-tenant orchestration' -- '*.md' .github
   finds_nothing git grep -il stripe -- crates web/src
+  has README.md 'Tenant separation by row **is** part of it.'
 }
 
 o14_no_ai_vendor_in_the_design() {
   finds_nothing git grep -niE 'kimi|haiku|openai|anthropic' -- '*.md' .github
   # The help of a local model is part of this repository, so no list of hosted-only features names AI.
-  for file in DESIGN.md CLAUDE.md docs/CONTRIBUTING.md .github/PULL_REQUEST_TEMPLATE.md .github/ISSUE_TEMPLATE/*.md; do
-    ! tr '\n' ' ' <"$file" | grep -oiE 'hosted[- ]only[^.]*' | grep -w AI || { echo "in $file"; return 1; }
+  for file in README.md CLAUDE.md docs/CONTRIBUTING.md .github/PULL_REQUEST_TEMPLATE.md .github/ISSUE_TEMPLATE/feature_request.md; do
+    list=$(tr '\n' ' ' <"$file" | grep -oiE 'hosted[- ]only[^.]*') || { echo "$file has no list that begins with hosted-only"; return 1; }
+    ! printf '%s\n' "$list" | grep -w AI || { echo "in $file"; return 1; }
   done
+  table=$(awk '/Only in the hosted layer/ { on = 1 } on && !/^\|/ { exit } on' DESIGN.md)
+  [ -n "$table" ] || { echo 'DESIGN.md has no table of the hosted layer'; return 1; }
+  ! printf '%s\n' "$table" | grep -w AI || { echo 'in DESIGN.md'; return 1; }
 }
 
 documents_name_no_part_of_the_old_stack() {
