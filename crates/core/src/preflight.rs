@@ -232,8 +232,9 @@ fn mailbox_issues(from: ProviderId, mailbox: &ScannedMailbox, seconds: u64) -> V
         } else {
             (
                 "shared",
-                "They belong to other people or to a group, and the old mailbox only shows them. If you need this \
-                 mail, copy it in the old mailbox into a folder of this mailbox. Then scan again.",
+                "The old mail server says that they belong to other people or to a group. If they are yours, stop \
+                 here and report it. If they are not yours and you need this mail, copy it in the old mailbox into \
+                 a folder of this mailbox. Then scan again.",
             )
         };
         let text = format!(

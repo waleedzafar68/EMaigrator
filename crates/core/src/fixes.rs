@@ -1525,12 +1525,26 @@ mod tests {
             assert_eq!(issue.issue_type, IssueType::HiddenFolders);
             assert_eq!((&issue.options[..], issue.count), (&[][..], count));
             let text = format!(
-                "Mail in shared folders is not copied.{begin} They belong to other people or to a group, and the old \
-                 mailbox only shows them. If you need this mail, copy it in the old mailbox into a folder of this \
-                 mailbox. Then scan again."
+                "Mail in shared folders is not copied.{begin} The old mail server says that they belong to other people \
+                 or to a group. If they are yours, stop here and report it. If they are not yours and you need this \
+                 mail, copy it in the old mailbox into a folder of this mailbox. Then scan again."
             );
             assert_eq!(issue.description, text);
         }
+
+        // Such as the folder above those of others, which has no count.
+        let holds_no_mail = Folder {
+            hidden: true,
+            selectable: false,
+            count: None,
+            ..folder(path("user"))
+        };
+        let one = ScannedMailbox {
+            hidden: vec![holds_no_mail],
+            ..mailbox(1, vec![scanned("Inbox", 2, 0)])
+        };
+        let plan = analyze(ProviderId::Imap, ProviderId::Graph, &[one]);
+        assert_eq!(plan.issues, []);
     }
 
     /// One line for each name, however many mailboxes lack it.
