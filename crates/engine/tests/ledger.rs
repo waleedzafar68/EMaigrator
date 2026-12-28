@@ -919,19 +919,20 @@ async fn ids_are_held_per_destination_folder() {
     let folder = |n: i64| this.folder + n;
     let (from, to) = (folder(0), folder(2));
     let moves = "update ledger set moved_to = $1 where id = $2";
-    let moves = sqlx::query(moves).bind(to).bind(a[1]);
-    moves.execute(&mut *this.c).await.unwrap();
+    let second = sqlx::query(moves).bind(to).bind(a[1]);
+    second.execute(&mut *this.c).await.unwrap();
     assert_eq!(taken(this, a[0]).await, ["5:1:D", "5:3:D", "5:1:E"]);
 
     // For A, which has one destination with B: what the other rows hold, whether their message is there, and whether their copy is.
-    let elsewhere = async |this: &mut TestBox| {
+    let elsewhere = async |this: &mut TestBox, folders: &[i64]| {
         let rows = sqlx::query_as::<_, (String, bool, bool)>(ELSEWHERE);
-        let rows = rows.bind(from).bind(vec![from, from + 1]);
+        let rows = rows.bind(folders[0]).bind(folders);
         rows.fetch_all(&mut *this.c).await.unwrap()
     };
+    let merged = [from, from + 1];
     let row = |id: &str, is_merged, lies_here| (id.to_owned(), is_merged, lies_here);
     assert_eq!(
-        elsewhere(this).await,
+        elsewhere(this, &merged).await,
         [
             row("5:1:D", false, true),
             row("5:3:D", true, true),
@@ -942,12 +943,32 @@ async fn ids_are_held_per_destination_folder() {
     let again = "update ledger set copied_to = moved_to, dest_id = '5:9:E' where id = $1";
     let again = sqlx::query(again).bind(a[1]);
     again.execute(&mut *this.c).await.unwrap();
-    assert_eq!(elsewhere(this).await[0], row("5:9:E", false, false));
+    assert_eq!(
+        elsewhere(this, &merged).await[0],
+        row("5:9:E", false, false)
+    );
+
+    // A message that came from another folder is one of C too, and C had none with its Message-ID.
+    let one =
+        "update ledger set identity_key = 'mid:2@x' where dest_id = '5:3:D' and mailbox_id = $1";
+    let one = sqlx::query(one).bind(this.mailbox);
+    one.execute(&mut *this.c).await.unwrap();
+    assert_eq!(taken(this, a[2]).await, ["5:3:D"]);
+    let moves = sqlx::query(moves).bind(to).bind(a[2]);
+    moves.execute(&mut *this.c).await.unwrap();
+    let there = elsewhere(this, &[to]).await;
+    assert!(there.contains(&row("5:3:D", false, false)), "{there:?}");
+
+    // A message that failed holds no copy.
+    let fails = "update ledger set status = 'Failed' where dest_id = '5:3:D' and mailbox_id = $1";
+    let fails = sqlx::query(fails).bind(this.mailbox);
+    fails.execute(&mut *this.c).await.unwrap();
+    assert_eq!(taken(this, a[2]).await, Vec::<String>::new());
 }
 
 /// `rows_elsewhere`, and of its columns those of the test.
 const ELSEWHERE: &str = concat!(
     "with e as (",
     include_str!("../src/sql/rows_elsewhere.sql"),
-    ") select dest_id, \"is_merged!\", \"lies_here!\" from e order by id"
+    ") select dest_id, \"is_merged!\", \"lies_here!\" from e where dest_id is not null order by id"
 );
