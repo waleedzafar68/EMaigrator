@@ -131,8 +131,10 @@ but it can happen at each kind of destination, Microsoft 365 too.
 
 ## IMAP source: folders that other people share with you
 
-They are not copied, and the check before the run names them. Some mail servers cannot say which folders are shared. Then these are copied too. Leave
-them out in the folder list.
+They are not copied. When there is mail in them, the check before the run says so and names the first three. The folder that holds the shared folders,
+for example `user`, is not copied either. If it has mail of yours, the check names it in the same way.
+
+Some mail servers cannot say which folders are shared. Then these are copied too. To leave them out, write their names into the field "Exclude folders".
 
 ## IMAP and Gmail destinations: the server cannot store which copy is ours
 
