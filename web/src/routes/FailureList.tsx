@@ -15,11 +15,6 @@ export const isForHand = (failure: Results["failures"][number]) =>
 
 /** After a step that only a person can do. */
 export const STAYS = "The page cannot see this, so its warning stays.";
-/** When `messages` that are for a person are done with. */
-export const handledText = (messages: number) => {
-  const them = messages === 1 ? "it" : "them";
-  return `When you have copied ${them} by hand or left ${them} out, this point is done. ${STAYS}`;
-};
 
 /** Its copy is at the destination or may be there, and only a person can tell what is missing. The codes that the server counts in `toCompare`. */
 export const isToCompare = ({ error }: { error: Explained | null }) => ["SAME_MESSAGE_ID", "ATTACHMENTS_DIFFER", "ATTACHMENT_UNREADABLE"].includes(error?.code ?? "");
@@ -55,8 +50,8 @@ function adviceFor(failure: Results["failures"][number]) {
   if (!isForHand(failure)) return null;
   return (
     <>
+      <p>When you have followed this advice, this point is done. {STAYS}</p>
       {isTooLarge(failure) ? <p>Another run does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p> : null}
-      <p>{handledText(failure.count)}</p>
     </>
   );
 }

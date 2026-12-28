@@ -21,7 +21,7 @@ import { hasLimits, scopeLines } from "../wizard/ScopeLines";
 import { headingOf } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
 import { MessageLog } from "./AuditTable";
-import { FailureList, handledText, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
+import { FailureList, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
 import { againLabel, canPassAgain, outsideText, SecondPass, SWITCH, switchTitle } from "./SecondPass";
@@ -262,12 +262,13 @@ const compareOf = ({ folders }: Pick<ResultsData, "folders">) => folders.reduce(
 /** The other failed ones. */
 const uncopiedOf = (results: ResultsData) => results.counts.failed - compareOf(results);
 const sumOf = (failures: ResultsData["failures"]) => failures.reduce((sum, { count: messages }) => sum + messages, 0);
-const tooLargeOf = ({ failures }: ResultsData) => sumOf(failures.filter(isTooLarge));
-/** Nothing is open but what a person has to save or to compare: a new run ends the same way. */
+/** Each message that could not be copied is of this kind. */
+const uncopiedAre = (is: typeof isTooLarge, results: ResultsData) => sumOf(results.failures.filter(is)) === uncopiedOf(results);
+/** Nothing is open but what a person has to do: a new run ends the same way. */
 const isByHand = (outcome: Outcome) => {
   const { mailboxes, results } = outcome;
   if (isMatched(outcome)) return !isSafe(outcome);
-  return results.matched === false && !missingOf(results) && results.counts.failed > 0 && tooLargeOf(results) === uncopiedOf(results) && mailboxes.every(({ error }) => !error);
+  return results.matched === false && !missingOf(results) && results.counts.failed > 0 && uncopiedAre(isForHand, results) && mailboxes.every(({ error }) => !error);
 };
 /** The last day of the mail to copy was over before the run listed any folder, so no other run finds new mail. */
 const isClosed = ({ before, startedAt }: Migration) => before !== null && startedAt !== null && Date.parse(before) <= Date.parse(startedAt);
@@ -299,7 +300,7 @@ function factsOf(outcome: Outcome): string {
   if (isEmpty(outcome)) {
     return staysEmpty(outcome) && hasFolderLists(job) ? `No folder in the old ${mailboxes.length > 1 ? "mailboxes" : "mailbox"} fits the folders that you chose.` : "This migration covered no folder.";
   }
-  if (isByHand(outcome) && failed) return `Not complete: ${count(failed, "message")} ${failed === 1 ? "was" : "were"} too large to copy.`;
+  if (isByHand(outcome) && failed && uncopiedAre(isTooLarge, results)) return `Not complete: ${count(failed, "message")} ${failed === 1 ? "was" : "were"} too large to copy.`;
   const refused = folders.filter(({ error }) => error).length;
   const missing = missingOf(results);
   const facts: string[] = [];
@@ -362,10 +363,13 @@ function lostText(missing: number, owners: string | null) {
   return `${again} If somebody deleted ${them} for good in the new mailbox on purpose, do not use it: it brings ${them} back. Then this point is done.`;
 }
 
+/** When a person is done with `messages` that no other run can copy. */
+const followedText = (messages: number) => `When you have followed that advice${messages === 1 ? "" : " for each of them"}, this point is done. ${STAYS}`;
+
 /** Whose messages failed, and where the reasons stand. */
 function failedText(results: ResultsData, owners: string | null) {
   const failed = uncopiedOf(results);
-  const areLarge = tooLargeOf(results) === failed;
+  const areLarge = uncopiedAre(isTooLarge, results);
   const [messages, are, them] = failed === 1 ? ["message", "is", "it"] : ["messages", "are", "them"];
   const what = `${messages} that could not be copied`;
   const said = [
@@ -375,7 +379,7 @@ function failedText(results: ResultsData, owners: string | null) {
   if (results.failures.length) {
     const all = failed === 1 ? messages : count(failed, "message");
     said.push(`The section Why messages failed says what to do about ${said.length ? them : `the ${all} that could not be copied`}.`);
-    if (sumOf(results.failures.filter(isForHand)) === failed) said.push(handledText(failed));
+    if (uncopiedAre(isForHand, results)) said.push(followedText(failed));
   }
   return said.join(" ");
 }
@@ -486,7 +490,12 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
             <p>{isHand ? <strong className="font-semibold">Keep the {old} until you have done these steps:</strong> : `Before you delete the ${old}:`}</p>
             {/* What a person can only press is not on paper. */}
             <ol className="list-decimal space-y-1 pl-5">
-              {isHand && uncopied ? (
+              {isHand && uncopied && !uncopiedAre(isTooLarge, results) ? (
+                <li>
+                  The section <JumpLink to={["why-failed"]}>Why messages failed</JumpLink> says what to do about the {uncopied === 1 ? "message" : count(uncopied, "message")} that could not be copied.
+                  {failing ? ` ${uncopied === 1 ? "It is" : "They are"} from ${failing}.` : ""} {followedText(uncopied)}
+                </li>
+              ) : isHand && uncopied ? (
                 <li>
                   Save the {uncopied === 1 ? "message that was" : "messages that were"} too large to copy.
                   {failing ? ` ${uncopied === 1 ? "It is" : "They are"} from ${failing}.` : ""}

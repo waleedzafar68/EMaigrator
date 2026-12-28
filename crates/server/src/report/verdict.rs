@@ -272,7 +272,7 @@ impl RunResult {
         of.map(|(_, count)| count).sum::<i64>() == self.not_copied()
     }
 
-    /// Nothing is open but what a person has to save or to compare: a new run ends the same way. The rule of the page.
+    /// Nothing is open but what a person has to do: a new run ends the same way. The rule of the page.
     fn is_by_hand(&self) -> bool {
         let results = &self.results;
         if results.matched == Some(true) {
@@ -280,7 +280,7 @@ impl RunResult {
         }
         results.matched == Some(false)
             && results.counts.failed > 0
-            && self.failed_are_all(is_too_large)
+            && self.failed_are_all(is_for_hand)
             && self.missing() == 0
             && self.mailboxes.iter().all(|row| row.error_code.is_none())
     }
@@ -327,7 +327,7 @@ impl RunResult {
                 "This migration covered no folder.".to_owned()
             };
         }
-        if self.is_by_hand() && failed > 0 {
+        if self.is_by_hand() && failed > 0 && self.failed_are_all(is_too_large) {
             let were = if failed == 1 { "was" } else { "were" };
             let messages = some(failed, "message");
             return format!("Not complete: {messages} {were} too large to copy.");
@@ -428,28 +428,7 @@ impl RunResult {
             only_part: (is_part && may_go)
                 .then(|| format!("Only a part of the mail is covered. {rest}")),
             keep: if is_by_hand {
-                let save = match self.not_copied() {
-                    0 => None,
-                    1 => Some("saved the message that was too large to copy".to_owned()),
-                    _ => Some("saved the messages that were too large to copy".to_owned()),
-                };
-                let compare = match self.to_compare() {
-                    0 => None,
-                    1 => Some("compared the message by hand and nothing is missing".to_owned()),
-                    more => Some(format!(
-                        "compared the {} messages by hand and nothing is missing",
-                        grouped(more)
-                    )),
-                };
-                let shared = (!self.shared().is_empty()).then(|| {
-                    "compared by hand the mail that more than one of them had and nothing is missing"
-                        .to_owned()
-                });
-                let work: Vec<_> = save.into_iter().chain(compare).chain(shared).collect();
-                Some(format!(
-                    "Keep the {old} until you have {}.",
-                    work.join(", and until you have ")
-                ))
+                Some(self.keep_until(old))
             } else {
                 (!is_safe).then(|| format!("Keep the {old} for now."))
             },
@@ -477,6 +456,44 @@ impl RunResult {
                 .then(|| format!("This migration covers only this part of the mail. {rest}")),
             refused,
         }
+    }
+
+    /// What a person has to do before the old mailbox may go, when no other run helps.
+    fn keep_until(&self, old: &str) -> String {
+        let save = match (self.not_copied(), self.failed_are_all(is_too_large)) {
+            (0, _) => None,
+            (1, true) => {
+                Some("saved the message that was too large to copy or left it out".to_owned())
+            }
+            (_, true) => {
+                Some("saved the messages that were too large to copy or left them out".to_owned())
+            }
+            (more, false) => Some(format!(
+                "done what the results page says about the {} that could not be copied",
+                if more == 1 {
+                    "message".to_owned()
+                } else {
+                    some(more, "message")
+                }
+            )),
+        };
+        let compare = match self.to_compare() {
+            0 => None,
+            1 => Some("compared the message by hand and nothing is missing".to_owned()),
+            more => Some(format!(
+                "compared the {} messages by hand and nothing is missing",
+                grouped(more)
+            )),
+        };
+        let shared = (!self.shared().is_empty()).then(|| {
+            "compared by hand the mail that more than one of them had and nothing is missing"
+                .to_owned()
+        });
+        let work: Vec<_> = save.into_iter().chain(compare).chain(shared).collect();
+        format!(
+            "Keep the {old} until you have {}.",
+            work.join(", and until you have ")
+        )
     }
 
     /// The mailboxes of a batch that ended well without any folder.
@@ -554,7 +571,7 @@ impl RunResult {
         let needs_end = !self.is_by_hand();
         let copied: fn(&str) -> String = |it| {
             format!(
-                "When you have copied {it} by hand or left {it} out, this point is done. The results page cannot see this, so its warning stays."
+                "When you have done what the results page says about {it}, this point is done. The results page cannot see this, so its warning stays."
             )
         };
         let compared: fn(&str) -> String =
@@ -640,7 +657,7 @@ impl RunResult {
             open.compare += i64::from(row.to_compare);
             open.missing += i64::from(row.dest_missing.unwrap_or_default());
         }
-        let is_large = self.is_by_hand();
+        let is_large = self.is_by_hand() && self.failed_are_all(is_too_large);
         let shared: HashSet<_> = self
             .shared()
             .into_iter()
@@ -957,8 +974,7 @@ mod tests {
         ];
         large.records_go_at = Some(datetime!(2027-03-27 05:00 UTC));
         let answer = "Not complete: 3 messages were too large to copy.";
-        let keep =
-            "Keep the old mailbox until you have saved the messages that were too large to copy.";
+        let keep = "Keep the old mailbox until you have saved the messages that were too large to copy or left them out.";
         let rows = "The failed messages are in row 1. The message log in the program lists them until the next run, at most until 27 March 2027.";
         assert_eq!(said(&large), [answer, keep, rows, &look]);
         assert_eq!(
@@ -969,8 +985,7 @@ mod tests {
         one.results.counts.failed = 1;
         one.results.failures = vec![(ErrorCode::new("imap:too-big"), 1)];
         let answer = "Not complete: 1 message was too large to copy.";
-        let keep =
-            "Keep the old mailbox until you have saved the message that was too large to copy.";
+        let keep = "Keep the old mailbox until you have saved the message that was too large to copy or left it out.";
         assert_eq!(said(&one)[..2], [answer, keep]);
         // Who has saved them would delete the mail outside the limits.
         one.job.since = Some(datetime!(2026-01-01 00:00 UTC));
@@ -1004,8 +1019,7 @@ mod tests {
         // In a batch another mailbox has to stay for longer.
         large.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
         large.records_go_at = None;
-        let keep =
-            "Keep the old mailboxes until you have saved the messages that were too large to copy.";
+        let keep = "Keep the old mailboxes until you have saved the messages that were too large to copy or left them out.";
         assert_eq!(
             said(&large)[1..7],
             [
@@ -1039,10 +1053,28 @@ mod tests {
         ];
         let answer = "Not complete: 3 messages could not be copied.";
         let rows = "The failed messages are in row 1.";
-        let done = "When you have copied them by hand or left them out, this point is done. The results page cannot see this, so its warning stays.";
         let checked = checked("old mailbox");
-        assert_eq!(said(&job), [answer, KEEP, NEXT, rows, done, &checked]);
-        // Beside something else that is open, the ones that are too large have it too.
+        let look = format!("{checked} Look for new mail there before you delete it.");
+        let keep = "Keep the old mailbox until you have done what the results page says about the 3 messages that could not be copied.";
+        assert_eq!(said(&job), [answer, keep, rows, &look]);
+        let mut batch = job.clone();
+        batch.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
+        let line = "a@example.com: 3 messages could not be copied";
+        assert!(said(&batch).contains(&line.to_owned()));
+        // Not all of them are too large.
+        let mut mixed = job.clone();
+        mixed.results.failures[0].0 = ErrorCode::new("graph:413");
+        assert_eq!(said(&mixed), [answer, keep, rows, &look]);
+        // Beside something else that is open, each point has its own end.
+        let done = "When you have done what the results page says about them, this point is done. The results page cannot see this, so its warning stays.";
+        let missing = "The missing message is in row 2.";
+        let is_missing =
+            "Not complete: 3 messages could not be copied and 1 is missing at the destination.";
+        mixed.results.folders[1].dest_missing = Some(1);
+        assert_eq!(
+            said(&mixed),
+            [is_missing, KEEP, NEXT, rows, done, missing, &checked]
+        );
         let mut large = partial();
         large.results.failures = vec![(ErrorCode::new("graph:413"), 3)];
         large.results.folders[1].dest_missing = Some(1);
@@ -1054,8 +1086,11 @@ mod tests {
             (ErrorCode::new("graph:400:ErrorVirusDetected"), 2),
             (ErrorCode::new("engine:same-message-id"), 1),
         ];
+        let keep = "Keep the old mailbox until you have done what the results page says about the 2 messages that could not be copied, and until you have compared the message by hand and nothing is missing.";
+        assert_eq!(said(&both)[1], keep);
         let row = "The message to compare by hand is in row 1.";
         let compared = "When you have compared it and nothing is missing, this point is done.";
+        both.results.folders[1].dest_missing = Some(1);
         assert_eq!(said(&both)[3..7], [rows, done, row, compared]);
         // Another run can copy one of them.
         job.results.failures[1].0 = ErrorCode::new("graph:400:Unknown");
@@ -1064,7 +1099,10 @@ mod tests {
         job.results.counts.failed = 1;
         job.results.folders[0].counts.failed = 1;
         job.results.failures[0].1 = 1;
-        let done = "When you have copied it by hand or left it out, this point is done. The results page cannot see this, so its warning stays.";
+        let keep = "Keep the old mailbox until you have done what the results page says about the message that could not be copied.";
+        assert_eq!(said(&job)[1], keep);
+        job.results.folders[1].dest_missing = Some(1);
+        let done = "When you have done what the results page says about it, this point is done. The results page cannot see this, so its warning stays.";
         assert_eq!(said(&job)[4], done);
     }
 
@@ -1125,7 +1163,7 @@ mod tests {
         ];
         let answer =
             "Not complete: 1 message was too large to copy. 2 messages to compare by hand.";
-        let keep = "Keep the old mailbox until you have saved the message that was too large to copy, and until you have compared the 2 messages by hand and nothing is missing.";
+        let keep = "Keep the old mailbox until you have saved the message that was too large to copy or left it out, and until you have compared the 2 messages by hand and nothing is missing.";
         let failed = "The failed message is in row 1.";
         assert_eq!(said(&both), [answer, keep, how, failed, rows, &look]);
 
@@ -1204,7 +1242,7 @@ mod tests {
         batch.results.folders[0] = folder("Inbox", [1, 0, 1], Some([2, 1, 0]));
         batch.results.counts.failed = 1;
         batch.results.failures = vec![(ErrorCode::new("graph:413"), 1)];
-        let keep = "Keep the old mailboxes until you have saved the message that was too large to copy, and until you have compared by hand the mail that more than one of them had and nothing is missing.";
+        let keep = "Keep the old mailboxes until you have saved the message that was too large to copy or left it out, and until you have compared by hand the mail that more than one of them had and nothing is missing.";
         let said_now = said(&batch);
         assert_eq!(said_now[1], keep);
         assert!(said_now.contains(&step.to_owned()), "{said_now:?}");

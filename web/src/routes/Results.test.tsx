@@ -76,8 +76,10 @@ const REST = "Look at the rest of its mail in your mail program, and save what y
 const SAVE = "Save its contacts, calendars and mail rules. Only mail was copied.";
 const PROOF = "Download the report as your proof, before 27 March 2099.";
 const STAYS = "The page cannot see this, so its warning stays.";
-/** When a message that no other run can copy is done with. */
-const HANDLED = (them: string) => `When you have copied ${them} by hand or left ${them} out, this point is done. ${STAYS}`;
+/** In the list: when a message that no other run can copy is done with. The advice stands before it. */
+const HANDLED = `When you have followed this advice, this point is done. ${STAYS}`;
+/** In the box, for 1 or more of them. */
+const FOLLOWED = (messages: number) => `When you have followed that advice${messages === 1 ? "" : " for each of them"}, this point is done. ${STAYS}`;
 const ONE_LARGE = `Save the message that was too large to copy. See which one. When you have saved it or left it out, this point is done. ${STAYS}`;
 const LARGE = `Save the messages that were too large to copy. See which ones. When you have saved them or left them out, this point is done. ${STAYS}`;
 const section = (heading: string) => screen.getByRole("heading", { name: heading }).closest("section")!;
@@ -1627,18 +1629,41 @@ describe("Results", () => {
   it("says when a message that no other run can copy is done with", async () => {
     const virus = anExplained({ code: "GRAPH_VIRUS_FOUND", detail: "graph:400:ErrorVirusDetected", diagnosis: "It has a virus.", suggestion: "Leave the message out." });
     const results = (n: number, ...failures: Results["failures"]): Partial<Results> => ({ matched: false, counts: { total: 10, migrated: 10 - n, skipped: 0, failed: n }, failures });
-    const reasons = () => within(section("Why messages failed")).getAllByRole("listitem").map((entry) => entry.textContent?.includes(HANDLED("it")) ? "it" : entry.textContent?.includes(HANDLED("them")) ? "them" : null);
-    await openResults({ job: { status: "Partial" }, results: results(2, { error: virus, count: 2 }) });
-    expect(points()).toEqual([`The section Why messages failed says what to do about the 2 messages that could not be copied. ${HANDLED("them")}`]);
-    expect(reasons()).toEqual(["them"]);
-    cleanup();
+    const reasons = () => within(section("Why messages failed")).getAllByRole("listitem").map((entry) => entry.textContent!.includes(HANDLED));
+    const WHAT = "The section Why messages failed says what to do about";
+    const ALSO: [Results["failures"], number][] = [[[{ error: virus, count: 2 }], 2], [[{ error: virus, count: 1 }, tooLarge(2)], 3]];
+    for (const [failures, n] of ALSO) {
+      await openResults({ job: { status: "Partial" }, results: results(n, ...failures) });
+      expect(says(`Not complete: ${n} messages could not be copied.`)).toBe(true);
+      expect(points()).toEqual([]);
+      expect(steps()).toEqual([`${WHAT} the ${n} messages that could not be copied. ${FOLLOWED(n)}`, DOMAIN, AGAIN, SAVE, PROOF]);
+      // A new run ends the same way.
+      expect(page()).not.toMatch(/Keep the old mailbox for now|Recommended now|copied them by hand/);
+      expect(screen.queryAllByRole("button").filter(isFilled)).toEqual([]);
+      expect(reasons()).toEqual(failures.map(() => true));
+      expect(section("Why messages failed")).toHaveTextContent(`It has a virus.Leave the message out.${HANDLED}`);
+      cleanup();
+    }
     await openResults({ job: { status: "Partial" }, results: results(1, { error: virus, count: 1 }) });
-    expect(points()).toEqual([`The section Why messages failed says what to do about the message that could not be copied. ${HANDLED("it")}`]);
+    expect(says("Not complete: 1 message could not be copied.")).toBe(true);
+    expect(steps()![0]).toBe(`${WHAT} the message that could not be copied. ${FOLLOWED(1)}`);
+    await userEvent.click(within(box()).getByRole("link", { name: "Why messages failed" }));
+    expect(screen.getByRole("heading", { name: "Why messages failed" })).toHaveFocus();
     cleanup();
+    await openResults({ job: { ...batch, status: "Partial" }, boxes: [{ ...done, failed: 2 }, other], results: results(2, { error: virus, count: 2 }) });
+    expect(steps()![0]).toBe(`${WHAT} the 2 messages that could not be copied. They are from a@old.com. ${FOLLOWED(2)}`);
+    cleanup();
+    // Something else is open, so a new run comes first.
+    for (const n of [2, 1]) {
+      await openResults({ job: { status: "Partial" }, results: { ...results(n, { error: virus, count: n }), folders: [aFolder({ destMissing: 1 })] } });
+      expect(points()[0]).toBe(`${WHAT} the ${n === 1 ? "message" : "2 messages"} that could not be copied. ${FOLLOWED(n)}`);
+      expect(steps()).toBeNull();
+      cleanup();
+    }
     // Another run can copy the other one, so only the entry can say it.
     await openResults({ job: { status: "Partial" }, results: results(3, { error: virus, count: 1 }, { error: refused, count: 1 }, tooLarge(1)) });
     expect(points()).toEqual(["The section Why messages failed says what to do about the 3 messages that could not be copied."]);
-    expect(reasons()).toEqual(["it", null, "it"]);
+    expect(reasons()).toEqual([true, false, true]);
   });
 
   it("tells when the only open points are messages that are too large", async () => {
@@ -1659,6 +1684,7 @@ describe("Results", () => {
     expect([until.tagName, until.closest("div")!.contains(box().querySelector("ol"))]).toEqual(["STRONG", true]);
     expect(filled()).toEqual([]);
     expect(screen.getAllByText(/^Another run does not help here/).map((text) => text.textContent)).toEqual([RAISED, NEVER, NEVER, NEVER]);
+    expect(section("Why messages failed")).toHaveTextContent(`${large[0].error.suggestion}${HANDLED}${RAISED}`);
     await userEvent.click(screen.getByRole("button", { name: "See which ones" }));
     expect(screen.getByRole("heading", { name: "Message log" })).toHaveFocus();
     expect(screen.getByRole("checkbox", { name: "Only failed messages" })).toBeChecked();
@@ -1681,7 +1707,7 @@ describe("Results", () => {
       expect(filled()).toHaveLength(1);
       expect(page()).toContain(NEVER);
       expect(steps()).toBeNull();
-      expect(points().includes(`The messages that could not be copied are too large. The section Why messages failed says what to do about them. ${HANDLED("them")}`)).toBe(results.counts!.failed === 4);
+      expect(points().includes(`The messages that could not be copied are too large. The section Why messages failed says what to do about them. ${FOLLOWED(4)}`)).toBe(results.counts!.failed === 4);
       cleanup();
     }
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes: [{ ...done, failed: 1 }, other], results: failed(1, { failures: [tooLarge(1)] }) });
