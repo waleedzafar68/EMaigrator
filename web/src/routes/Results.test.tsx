@@ -897,7 +897,7 @@ describe("Results", () => {
     isBroken = true;
     snapshot("Completed");
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
-    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveFocus()); // the effect runs after the alert is there
     expect(focus.mock.lastCall).toEqual([]); // so that the browser scrolls to it
     isBroken = false;
     snapshot("Completed");
@@ -909,7 +909,7 @@ describe("Results", () => {
     isBroken = true;
     snapshot("Completed");
     await screen.findByRole("alert");
-    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveFocus());
     isBroken = false;
     snapshot("Completed");
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
@@ -934,7 +934,7 @@ describe("Results", () => {
     isBroken = true;
     snapshot("Completed");
     await screen.findByRole("alert");
-    expect(scroll.mock.contexts).toEqual([title]);
+    await waitFor(() => expect(scroll.mock.contexts).toEqual([title]));
   });
 
   describe("two old mailboxes in one new one", () => {
