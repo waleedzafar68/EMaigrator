@@ -142,7 +142,7 @@ impl Desk<'_> {
     }
 
     /// Every row of the job in the six tables that an action writes.
-    async fn rows(&self) -> String {
+    pub async fn rows(&self) -> String {
         self.value(
             "select concat((select jsonb_agg(to_jsonb(t)) from jobs t where id = $job),
                  (select jsonb_agg(to_jsonb(t) order by t.id) from mailboxes t where job_id = $job),
@@ -157,7 +157,7 @@ impl Desk<'_> {
 
     /// A second job like the one of `ready`. Its tests are only written down, because the pacer lets few of them
     /// through in a second.
-    async fn another(&self) -> Self {
+    pub async fn another(&self) -> Self {
         let id = self.app.draft(&self.client).await;
         let desk = Desk { id, ..self.clone() };
         for side in ["from", "to"] {

@@ -99,8 +99,28 @@ async fn copied(app: &TestApp) -> Desk<'_> {
 async fn g85_no_table_holds_a_message_record_after_deletion() {
     let app = TestApp::start().await;
     let desk = copied(&app).await;
-    let credentials = "select count(*) from credentials";
+    let credentials = "select count(*) from credentials where job_id = $job";
     assert_ne!(desk.value(credentials).await, "0");
+    // A second finished job of the same person, with records of its own, in words that are not looked for.
+    let other = desk.another().await;
+    other
+        .sql(
+            "update jobs set status = 'Completed', run_no = 1, include_folders = '[[\"kept\"]]',
+                 exclude_folders = '[[\"kept\"]]' where id = $job;
+             update mailboxes set status = 'Partial', current_folder = '[\"kept\"]' where job_id = $job;
+             insert into folder_fixes (mailbox_id, source_path, action, new_name)
+                 select id, '[\"kept\"]', 'RenameFolder', 'kept' from mailboxes where job_id = $job;
+             insert into folders (mailbox_id, source_path, native, dest_path)
+                 select id, '[\"kept\"]', 'kept', '[\"kept\"]' from mailboxes where job_id = $job",
+        )
+        .await;
+    assert_ne!(other.value(credentials).await, "0");
+    let others = async || {
+        let folders = "select jsonb_agg(to_jsonb(t)) from folders t
+             where mailbox_id in (select id from mailboxes where job_id = $job)";
+        other.rows().await + &other.value(folders).await
+    };
+    let before = others().await;
     let refused = columns_holding(&app.pool, "zqrefused").await.0;
     assert!(
         refused.contains(&"mailboxes.current_folder".to_owned()),
@@ -133,6 +153,7 @@ async fn g85_no_table_holds_a_message_record_after_deletion() {
         assert_eq!(found, (vec![], columns), "{marker}");
     }
     assert_eq!(desk.value(credentials).await, "0");
+    assert_eq!(others().await, before);
 }
 
 /// What the other routes answer after a deletion: `only_a_run_that_has_ended_has_a_report` in `report.rs` (the report),
