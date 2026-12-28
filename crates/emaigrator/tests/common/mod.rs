@@ -196,6 +196,10 @@ impl Running {
         assert!(sent.unwrap().success());
     }
 
+    pub fn still_runs(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
     /// SIGKILL. Returns when the process is gone.
     pub fn kill(mut self) {
         self.child.kill().unwrap();
@@ -302,14 +306,17 @@ fn child_entry() {
         google: url.clone(),
         google_token: url,
     };
-    let wait = std::env::var("CLI_CHILD_WAIT_MS").map_or(cli::LAST_WAIT, |wait| {
-        std::time::Duration::from_millis(wait.parse().unwrap())
-    });
     // The test runner writes to standard output too.
     let mut out = File::create(std::env::var_os("CLI_CHILD_OUT").unwrap()).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let code = runtime.block_on(async {
-        let stop = cli::stop_on_signal(wait);
+        let stop = match std::env::var("CLI_CHILD_WAIT_MS") {
+            Ok(wait) => {
+                let wait = std::time::Duration::from_millis(wait.parse().unwrap());
+                cli::stop_on_signal_after(wait)
+            }
+            Err(_) => cli::stop_on_signal(),
+        };
         cli::run(args, urls, &mut out, &mut std::io::stderr(), stop).await
     });
     std::process::exit(code.into());

@@ -26,8 +26,7 @@ g03_dependabot_watches_cargo_and_not_nuget() {
 }
 
 g91_no_private_key_in_the_tree() {
-  # That file holds the search pattern.
-  prints web/scripts/scan-bundle.mjs in_tree -lE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+  prints '' in_tree -lE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----'
 }
 
 o17_no_masstransit_in_the_tree() { prints '' in_tree -il masstransit; }
@@ -35,7 +34,7 @@ o17_no_masstransit_in_the_tree() { prints '' in_tree -il masstransit; }
 o18_no_mailkit_or_mimekit_in_the_tree() { prints '' in_tree -il -e mailkit -e mimekit; }
 
 o19_no_nuget_manifest_in_the_tree() {
-  prints '' git ls-files '*.csproj' '*.sln' '*.props' '*.cs' '*packages.lock.json'
+  prints '' git ls-files '*.csproj' '*.sln' '*.slnx' '*.props' '*.cs' '*packages.lock.json' ':(icase)*nuget.config'
   prints scripts/setup.ps1 git ls-files '*.ps1'
 }
 

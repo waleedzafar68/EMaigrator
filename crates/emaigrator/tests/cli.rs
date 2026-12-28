@@ -661,7 +661,7 @@ fn ops_new_24_the_starter_profile_is_the_lead_path() {
     let folder = std::env::temp_dir().join(format!("emaigrator-new-{}", Uuid::now_v7()));
     fs::create_dir(&folder).unwrap();
     let path = folder.join("p.json");
-    let new = ["migration", "new", "--profile", "p.json"];
+    let new = ["migration", "new", "-p", "p.json"];
     // Reads no settings: this one would stop every other command.
     let env = [("EMAIGRATOR_CONFIG", "/no/such/file")];
     let made = program(&folder, &new, &env).exits(0);
@@ -1730,7 +1730,7 @@ async fn a_program_that_does_not_stop_is_ended() {
     fakes.mail(1..=3);
     let slow = Fault::Delay(Duration::from_secs(5));
     fakes.graph.fault("POST /messages", 1, slow);
-    let running = start(&fakes, &["run"], &[("CLI_CHILD_WAIT_MS", "300")]);
+    let mut running = start(&fakes, &["run"], &[("CLI_CHILD_WAIT_MS", "300")]);
     until(async || {
         let asked = fakes.graph.requests();
         asked
@@ -1738,6 +1738,9 @@ async fn a_program_that_does_not_stop_is_ended() {
             .any(|line| line.starts_with("POST") && line.ends_with("/messages"))
     })
     .await;
+    // The wait begins with the signal, not with the start.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(running.still_runs());
     running.interrupt();
     let ended = running.end().exits(130);
     let last = ended.err.lines().last().unwrap();

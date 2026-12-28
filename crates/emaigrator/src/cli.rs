@@ -218,14 +218,22 @@ pub async fn run<'a>(
     }
 }
 
-/// Longer than the engine needs to give its leases back, and a delete after it. `serve` needs no more.
-pub const LAST_WAIT: Duration = Duration::from_secs(40);
+/// Longer than the engine needs to give its leases back (25 s), and a delete after it. `serve` needs no more.
+const LAST_WAIT: Duration = Duration::from_secs(40);
+const _: () = assert!(LAST_WAIT.as_secs() > 25 && LAST_WAIT.as_secs() < 180);
 
 const FORCED: &str = "Stopped at once, nothing was cleaned up. The migration and its stored secrets may still be in the \
                       database. If neither you nor a server goes on with it, the first run that starts 30 days from now or later deletes the secrets.";
 
-/// Fires at Ctrl+C and at SIGTERM. A second one, or a program that has not stopped after `last_wait`, ends the process.
-pub fn stop_on_signal(last_wait: Duration) -> CancellationToken {
+/// Fires at Ctrl+C, and on Unix at SIGTERM. A second one, or a program that has not stopped after `LAST_WAIT`, ends the
+/// process.
+pub fn stop_on_signal() -> CancellationToken {
+    stop_on_signal_after(LAST_WAIT)
+}
+
+/// `stop_on_signal` with a wait of its own, for a test.
+#[doc(hidden)]
+pub fn stop_on_signal_after(last_wait: Duration) -> CancellationToken {
     let stop = CancellationToken::new();
     let fired = stop.clone();
     tokio::spawn(async move {

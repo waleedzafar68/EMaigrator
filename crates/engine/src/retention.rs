@@ -17,14 +17,22 @@ use crate::{
 type R<T> = Result<T, StoreError>;
 
 /// The time between two sweeps, and the longest that one may take.
-pub(crate) const HOUR: Duration = Duration::from_hours(1);
+const HOUR: Duration = Duration::from_hours(1);
 /// The time to the next sweep after one that failed.
-pub(crate) const SOON: Duration = Duration::from_mins(10);
+const SOON: Duration = Duration::from_mins(10);
 /// More days than this are for ever, and PostgreSQL has no date so far back.
 const FOR_EVER: u32 = 365_000;
 
-/// The loop of `Engine::run`: the next sweep comes after `every`, or after `soon` when one failed. Returns when
-/// `stop` fires, also within a sweep.
+/// The loop of `Engine::run`.
+pub(crate) async fn keep_hourly(
+    store: &Store,
+    settings: RetentionSettings,
+    stop: &CancellationToken,
+) {
+    keep(store, settings, (HOUR, SOON), stop).await;
+}
+
+/// The next sweep comes after `every`, or after `soon` when one failed. Returns when `stop` fires, also within a sweep.
 #[doc(hidden)]
 pub async fn keep(
     store: &Store,

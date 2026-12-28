@@ -57,7 +57,7 @@ pub fn command(
     let rights = if cfg!(unix) {
         " (owner-only permissions)."
     } else {
-        ". On Windows the file has the rights of its folder."
+        ". On Windows EMaigrator does not change who can read the file."
     };
     console.note(&format!(
         "Created starter profile at '{shown}'{rights} Pass secrets at run time via \

@@ -157,6 +157,37 @@ async fn g87_every_answer_carries_the_security_headers() {
     }
 }
 
+/// One origin, and no other page may read an answer (R-41).
+#[tokio::test(flavor = "multi_thread")]
+async fn no_answer_lets_a_page_of_another_origin_read_it() {
+    let app = TestApp::start().await;
+    let foreign = "http://other.example.com";
+    for origin in [None, Some(app.url.as_str()), Some(foreign)] {
+        for path in [
+            "/",
+            "/health",
+            "/openapi.json",
+            "/api/v1/providers",
+            "/api/v1/auth/login",
+        ] {
+            for method in [Method::GET, Method::POST, Method::OPTIONS] {
+                let mut request = app
+                    .client()
+                    .request(method.clone(), format!("{}{path}", app.url))
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "content-type");
+                if let Some(origin) = origin {
+                    request = request.header("origin", origin);
+                }
+                let answer = request.send().await.unwrap();
+                let mut names = answer.headers().keys();
+                let allowed = names.find(|name| name.as_str().starts_with("access-control-"));
+                assert_eq!(allowed, None, "{method} {path} from {origin:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn api_new_23_hsts_follows_the_public_url() {
     for (public_url, expected) in [
