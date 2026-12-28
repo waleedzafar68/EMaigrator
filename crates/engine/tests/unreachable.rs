@@ -162,6 +162,60 @@ async fn the_hours_of_work_before_a_stop_count() {
     assert_eq!(counted(&db, job).await, 20, "died");
 }
 
+/// A stop leaves the end of the lease ahead. The time until then is no time in which nobody tried.
+#[tokio::test]
+async fn a_lease_that_was_given_back_early_adds_no_hours() {
+    let db = db().await;
+    let job = approved(&db, &[PAIR]).await;
+    fails(&db).await;
+    let lease = claim(&db).await;
+    after(&db, "10 hours").await;
+    let ended = control::end_mailbox(&db.store, &lease, End::GiveBack).await;
+    assert_eq!(ended.unwrap(), Ended::Ready);
+    let ahead = "update work set lease_until = now() + interval '5 hours'";
+    sql(&db, ahead).await;
+    claim(&db).await;
+    assert_eq!(counted(&db, job).await, 10);
+}
+
+/// After a restart the mailbox that was half done goes on, and no other one begins.
+#[tokio::test]
+async fn a_mailbox_that_was_stopped_comes_first_again() {
+    let db = db().await;
+    let other = ("b@old.example.com", "y@new.example.com");
+    approved(&db, &[PAIR, other]).await;
+    let one_by_one = "update work w set run_at = now() - n * interval '1 minute'
+                      from (select id, row_number() over (order by id desc) n from work) o where o.id = w.id";
+    sql(&db, one_by_one).await;
+    let first = claim(&db).await;
+    let ended = control::end_mailbox(&db.store, &first, End::GiveBack).await;
+    assert_eq!(ended.unwrap(), Ended::Ready);
+    assert_eq!(claim(&db).await.mailbox, first.mailbox);
+    assert_ne!(claim(&db).await.mailbox, first.mailbox);
+}
+
+/// A worker that was frozen says it after another one has the mailbox.
+#[tokio::test]
+async fn good_work_of_a_lost_lease_does_not_begin_the_day_anew() {
+    let db = db().await;
+    let job = approved(&db, &[PAIR]).await;
+    fails(&db).await;
+    let old = claim(&db).await;
+    sql(
+        &db,
+        "update work set lease_until = now() - interval '1 second'",
+    )
+    .await;
+    let new = claim(&db).await;
+    after(&db, "10 hours").await;
+    queue::went_on(&db.pool, &old).await.unwrap();
+    assert_eq!(counted(&db, job).await, 10);
+    queue::went_on(&db.pool, &new).await.unwrap();
+    let is_over = "select failing_since is null from work";
+    let is_over = sqlx::query_scalar::<_, bool>(is_over).fetch_one(&db.pool);
+    assert!(is_over.await.unwrap());
+}
+
 /// What `made_progress` is for a message that arrives, for work that brings none.
 #[tokio::test]
 async fn good_work_begins_the_day_anew_and_gives_no_attempt_back() {

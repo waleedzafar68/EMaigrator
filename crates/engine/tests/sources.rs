@@ -14,13 +14,13 @@ use std::{
 };
 
 use common::{Db, FAST, db, finished, scope};
-use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, Waits};
+use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, ImapTls, Waits};
 use emaigrator_core::{
-    AuthMethod, EngineSettings, ErrorCode, FolderPath, GraphSettings, ImapSettings, IssueType,
-    JobStatus, LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
+    Account, AuthMethod, EngineSettings, ErrorCode, FolderPath, GraphSettings, ImapSettings,
+    IssueType, JobStatus, LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
 };
-use emaigrator_engine::{AuditFilter, Engine, NewConnection, Page, Resolution, Scope};
-use emaigrator_testkit::{FakeGmail, FakeGraph, Fault, message};
+use emaigrator_engine::{AuditFilter, Engine, NewConnection, Page, Resolution, Scope, Timing};
+use emaigrator_testkit::{FakeGmail, FakeGraph, FakeImap, Fault, message};
 use tokio::{
     sync::mpsc,
     task::JoinHandle,
@@ -52,15 +52,22 @@ struct World {
     db: Db,
     google: FakeGmail,
     graph: FakeGraph,
+    imap: FakeImap,
     engine: Arc<Engine>,
 }
 
 async fn world() -> World {
-    let (db, google, graph) = (
+    world_at(FAST).await
+}
+
+async fn world_at(timing: Timing) -> World {
+    let (db, google, graph, imap) = (
         db().await,
         FakeGmail::start(OLD).await,
         FakeGraph::start().await,
+        FakeImap::start('/').await,
     );
+    imap.add_user(OLD, "pw");
     for address in [OLD, NEW, OLD_2, NEW_2] {
         graph.add_mailbox(address);
     }
@@ -80,20 +87,26 @@ async fn world() -> World {
         last: [ms(5), ms(10)],
         away: ms(100),
     };
-    let (imap, settings) = (ImapSettings::default(), GraphSettings::default());
+    let for_imap = ImapSettings {
+        allowed_private_hosts: vec!["localhost".into()],
+        allowed_ports: vec![imap.port()],
+        extra_ca_file: Some(imap.ca_file()),
+    };
+    let settings = GraphSettings::default();
     let engine = Engine::with_timing(
         db.store.clone(),
-        Connectors::with_waits(imap, settings, limits, urls, waits).unwrap(),
+        Connectors::with_waits(for_imap, settings, limits, urls, waits).unwrap(),
         None,
         EngineSettings::default(),
         RetentionSettings::default(),
         "http://localhost:8080".into(),
-        FAST,
+        timing,
     );
     World {
         db,
         google,
         graph,
+        imap,
         engine,
     }
 }
@@ -146,7 +159,18 @@ impl World {
                 spec: ConnectionSpec::Gmail { account: None },
                 secret: Some(self.google.key_file().to_string().into()),
             },
-            _ => microsoft(Side::From),
+            ProviderId::Imap => NewConnection {
+                side: Side::From,
+                auth: AuthMethod::ImapBasic,
+                spec: ConnectionSpec::Imap {
+                    host: "localhost".into(),
+                    port: self.imap.port(),
+                    tls: ImapTls::Implicit,
+                    account: Some(Account::parse(OLD).unwrap()),
+                },
+                secret: Some("pw".into()),
+            },
+            ProviderId::Graph => microsoft(Side::From),
         };
         let wanted = Scope {
             typed_for: Some((source.spec.clone(), source.auth)),
@@ -250,8 +274,8 @@ impl World {
         done.await.unwrap();
     }
 
-    /// Two hours pass at each claim that ends without success. Returns how many until the job ends.
-    async fn hours_until_the_end(&self, job: Uuid) -> i32 {
+    /// So many hours pass at each claim that ends without success. Returns how many until the job ends.
+    async fn hours_until_the_end(&self, job: Uuid, each: i32) -> i32 {
         let (stop, run) = self.start();
         let mut hours = 0;
         let mut seen = 0;
@@ -262,8 +286,8 @@ impl World {
                 let attempts = attempts.fetch_one(&self.db.pool).await.unwrap();
                 if attempts.is_some_and(|attempts| attempts != seen) {
                     seen = attempts.unwrap_or_default();
-                    self.hours_pass(2).await;
-                    hours += 2;
+                    self.hours_pass(each).await;
+                    hours += each;
                 }
                 assert!(hours <= 60, "nobody gives this mailbox up");
                 sleep(ms(5)).await;
@@ -311,11 +335,21 @@ async fn a_mailbox_of_microsoft_365_arrives_byte_for_byte() {
     for (folder, raw) in &mails {
         world.put(folder, raw, AT);
     }
+    let read = world.put(&["Inbox"], &mail(5), LATER);
+    world.graph.mark_read(OLD, &read);
     let before = world.mail_of(OLD);
     let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
-    assert_eq!(world.approved(job).await, 12);
+    assert_eq!(world.approved(job).await, 13);
     assert_eq!(world.end(job).await, (JobStatus::Completed, None));
 
+    let states = |address| {
+        let inbox = world.graph.folder(address, &["Inbox"]).into_iter();
+        let states = inbox.map(|found| (found.mime, (found.read, found.received)));
+        states.collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(states(NEW), states(OLD));
+    let later = Some(LATER.to_owned());
+    assert_eq!(states(NEW)[&mail(5)], (true, later));
     let arrived = world.mail_of(NEW);
     assert_eq!(arrived.len(), before.len());
     for ((folder, sent), (into, got)) in before.iter().zip(&arrived) {
@@ -584,8 +618,12 @@ async fn short_failures_a_day_apart_end_no_check() {
 
 /// The other side answers all the time, and slowly: each attempt has much good work to do.
 async fn is_given_up_after_a_day(world: &World, job: Uuid) {
-    let hours = world.hours_until_the_end(job).await;
+    let hours = world.hours_until_the_end(job, 2).await;
     assert!((24..=30).contains(&hours), "{hours}");
+    is_given_up(world, job).await;
+}
+
+async fn is_given_up(world: &World, job: Uuid) {
     assert_eq!(world.status(job).await, JobStatus::Failed);
     let code = world.code(job).await;
     assert_eq!(code.as_deref(), Some("engine:unreachable"));
@@ -664,6 +702,73 @@ async fn a_folder_that_is_never_listed_ends_the_job_after_a_day() {
     let list = format!("GET /mailFolders/{id}/messages");
     world.graph.fault(&list, ALWAYS, Fault::Status(500));
     is_given_up_after_a_day(&world, job).await;
+}
+
+/// Each attempt asks for the refused folder once more. The answer is no good work.
+async fn a_refused_folder_and_a_broken_one(from: ProviderId, timing: Timing) {
+    let world = world_at(timing).await;
+    for n in 0..4 {
+        let folder = format!("F{n}");
+        world.put(&[&folder], &mail(n), AT);
+        world.imap.add_folder(OLD, &folder, "");
+        let at = "01-May-2026 09:30:00 +0000";
+        world.imap.append(OLD, &folder, "", at, &mail(n));
+    }
+    let job = world.job(from, &[(OLD, NEW)]).await;
+    world.approved(job).await;
+    for (folder, status, answer) in [
+        ("F0", 400, "NO [NOPERM] not yours"),
+        ("F2", 500, "NO [UNAVAILABLE] later"),
+    ] {
+        let id = world.graph.add_folder(OLD, &[folder]);
+        let list = format!("GET /mailFolders/{id}/messages");
+        world.graph.fault(&list, ALWAYS, Fault::Status(status));
+        let examine = format!("EXAMINE {folder}");
+        world.imap.answer(&examine, ALWAYS, answer);
+    }
+    let hours = world.hours_until_the_end(job, 6).await;
+    assert!((24..=30).contains(&hours), "{hours}");
+    is_given_up(&world, job).await;
+}
+
+#[tokio::test]
+async fn a_refused_folder_of_microsoft_365_does_not_begin_the_day_anew() {
+    a_refused_folder_and_a_broken_one(ProviderId::Graph, FAST).await;
+}
+
+#[tokio::test]
+async fn a_refused_folder_of_imap_does_not_begin_the_day_anew() {
+    let mut timing = FAST;
+    // This source waits for seconds before it gives up. That is no hour of good work.
+    timing.unit_waits[3] = ms(3_000);
+    a_refused_folder_and_a_broken_one(ProviderId::Imap, timing).await;
+}
+
+/// The new mailbox gives all its lists but one, and that takes longer than the hour of `FAST` in each attempt.
+#[tokio::test]
+async fn an_hour_of_good_work_in_each_attempt_does_not_last_for_weeks() {
+    let world = world().await;
+    for n in 0..3 {
+        world.put(&["Inbox"], &mail(n), AT);
+    }
+    world.graph.add_message(NEW, &["Broken"], &mail(99), AT, 9);
+    let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
+    world.approved(job).await;
+    assert_eq!(world.end(job).await, (JobStatus::Completed, None));
+    world.put(&["Inbox"], &mail(3), AT);
+    let broken = world.graph.add_folder(NEW, &["Broken"]);
+    let broken = format!("GET /mailFolders/{broken}/messages");
+    world.graph.fault(&broken, ALWAYS, Fault::Status(500));
+    let all = "GET /users/x@new.example.com/mailFolders/*/messages";
+    world.graph.fault(all, ALWAYS, Fault::Delay(ms(700)));
+    world.db.store.rerun(world.db.me, job).await.unwrap();
+    // The next two are the last ones with an hour that counts.
+    let many = "update work set attempt = 46 where kind = 'mailbox' and state = 'ready'";
+    let many = sqlx::query(many).execute(&world.db.pool).await.unwrap();
+    assert_eq!(many.rows_affected(), 1);
+    let hours = world.hours_until_the_end(job, 6).await;
+    assert!((24..=36).contains(&hours), "{hours}");
+    is_given_up(&world, job).await;
 }
 
 // ---------- mail that moves, against the truth ----------

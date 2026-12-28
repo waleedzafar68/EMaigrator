@@ -55,6 +55,10 @@ pub(super) const CHUNK: usize = 1000;
 /// So many of the longest waits between two claims: an hour. A claim that lasts longer did good work. One that
 /// always fails at the same folder ends within minutes, after the tries of `call`.
 const GOOD_WORK: u32 = 12;
+/// That hour counts for so many claims in a row without a new copy. A mailbox that is read for an hour each time, and then
+/// always fails at the same place, went on for weeks otherwise. So it ends after three days or more: 48 claims of an hour
+/// and the waits of 5 minutes between them take 52 hours, and then comes the day. With claims of 6 hours it is 13 days.
+const HOURS: i32 = 48;
 /// Counted for a message whose size nobody knows.
 const UNKNOWN_SIZE: u64 = 35 * 1024 * 1024;
 
@@ -359,7 +363,8 @@ impl Hold {
                 () = sleep(self.timing().progress) => {}
             }
             let answered = self.answered.get().map(Instant::elapsed);
-            if answered.is_some_and(|time| time > self.timing().unit_waits[3] * GOOD_WORK) {
+            let hour = self.timing().unit_waits[3] * GOOD_WORK;
+            if self.lease.attempt <= HOURS && answered.is_some_and(|time| time > hour) {
                 // An error is in the log, and the next round tries again.
                 _ = self.went_on().await;
             }
@@ -425,6 +430,8 @@ impl Hold {
     /// After good work that brings no new message: a folder is listed, or this claim lasts for long and both
     /// mailboxes answered at its beginning. While one of them is away, no claim comes so far, so a mailbox that
     /// answers is never given up for two short failures that are a day apart, and one that is away always is.
+    /// One rest: a claim after a failure in which only the two lists of folders are throttled, for a whole day. When it then
+    /// fails before the first folder is listed, the mailbox is given up although it answered.
     async fn went_on(&self) -> R<()> {
         if !self.went_on.load(Ordering::Relaxed) {
             self.db(queue::went_on(self.pool(), &self.lease)).await?;
@@ -696,9 +703,11 @@ impl Unit<'_> {
                 Err(error) if error.class == ErrorClass::Rejected => {
                     self.leave_out(row.id, &error.code).await?;
                 }
-                listed => listed?,
+                listed => {
+                    listed?;
+                    hold.went_on().await?;
+                }
             }
-            hold.went_on().await?;
         }
         let mut tx = hold.fenced().await?;
         hold.db(ledger::mailbox_listed(&mut tx, hold.mailbox, run))
