@@ -40,6 +40,7 @@ const OLD: &str = "a@old.example.com";
 const NEW: &str = "a@new.example.com";
 /// Every message of a test has this date, unless it says another one: twins are as alike as they can be.
 const DATE: &str = "05-Jan-2026 10:00:00 +0000";
+const LATER: &str = "05-Jan-2026 10:00:01 +0000";
 const MID: &str = "<m1@example.com>";
 const TOO_BIG: &str = "NO [TOOBIG] too big";
 
@@ -504,7 +505,7 @@ async fn a_lost_answer_beside_a_renumbered_copy_writes_once() {
         let job = world.job().await;
         assert_eq!(world.end(job).await, JobStatus::Completed);
         world.new.set_uidvalidity(NEW, "Sent", 77);
-        world.put_at("Sent", MID, "two", "05-Jan-2026 10:00:01 +0000");
+        world.put_at("Sent", MID, "two", LATER);
         world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
         assert_eq!(world.rerun(job).await, JobStatus::Completed);
         assert_eq!(world.there("Sent"), ["one", "two"], "{uidplus}");
@@ -725,7 +726,7 @@ async fn mail_new_9_second_job_copies_nothing_twice() {
 /// two apart by their seconds. When these are equal it writes nothing and names both. The first job still knows which one is missing.
 #[tokio::test]
 async fn a_second_job_loses_no_twin_that_the_first_one_could_not_copy() {
-    for (second, is_told_apart) in [(DATE, false), ("05-Jan-2026 10:00:01 +0000", true)] {
+    for (second, is_told_apart) in [(DATE, false), (LATER, true)] {
         let world = world(true).await;
         world.put("INBOX", MID, "one");
         world.put_at("INBOX", MID, "three", second);
@@ -770,7 +771,7 @@ async fn mail_without_a_message_id_is_copied_by_each_job() {
 /// arrive in the folder where it is now, it is taken for that one.
 #[tokio::test]
 async fn mail_that_the_person_moves_is_missed_or_taken_for_another() {
-    for (second, is_taken) in [(DATE, true), ("05-Jan-2026 10:00:01 +0000", false)] {
+    for (second, is_taken) in [(DATE, true), (LATER, false)] {
         let world = world(true).await;
         world.put("INBOX", MID, "one");
         world.put_at("Work", MID, "three", second);
@@ -794,6 +795,45 @@ async fn mail_that_the_person_moves_is_missed_or_taken_for_another() {
         assert_eq!(world.reconcile(job).await, JobStatus::Completed);
         assert_eq!(world.there("INBOX"), ["one"]);
         assert_eq!(world.there("Work"), in_work);
+    }
+}
+
+/// The same with a copy of another tool, which we found and did not write: its second says that it is not `three`.
+#[tokio::test]
+async fn a_found_copy_that_the_person_moves_is_not_taken_for_a_mail_of_another_second() {
+    for was_stopped in [false, true] {
+        let world = world(true).await;
+        world.put("INBOX", MID, "one");
+        world.put_at("Work", MID, "three", LATER);
+        let copy = mail(MID, "one");
+        world.new.append(NEW, "INBOX", "", DATE, &copy);
+        let job = world.job().await;
+        if was_stopped {
+            world.new.fault("APPEND", 1, Fault::Delay(ms(60_000)));
+            let (stop, run) = world.start();
+            while world.writes("Work") == 0 {
+                sleep(ms(5)).await;
+            }
+            stop.cancel();
+            run.await.unwrap();
+        } else {
+            world.new.answer("APPEND", 1, TOO_BIG);
+            assert_eq!(world.end(job).await, JobStatus::Partial);
+        }
+        let uid = world.new.messages(NEW, "INBOX")[0].uid;
+        world.new.remove(NEW, "INBOX", uid);
+        world.new.append(NEW, "Work", "", DATE, &copy);
+
+        let status = if was_stopped {
+            world.end(job).await
+        } else {
+            world.rerun(job).await
+        };
+        assert_eq!(status, JobStatus::Partial, "{was_stopped}");
+        assert_eq!(world.there("Work"), ["one", "three"], "{was_stopped}");
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one"]);
+        assert_eq!(world.there("Work"), ["one", "three"]);
     }
 }
 
@@ -1052,7 +1092,7 @@ impl Dice {
 
 /// The folders of the old mailbox. They become three: `Sent` and `Sent Items` are one.
 const FOLDERS: [&str; 4] = ["INBOX", "Sent", "Sent Items", "Work"];
-const TIMES: [&str; 2] = [DATE, "05-Jan-2026 10:00:01 +0000"];
+const TIMES: [&str; 2] = [DATE, LATER];
 
 fn place(folder: &str) -> &str {
     if folder == "Sent Items" {

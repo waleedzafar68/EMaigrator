@@ -392,8 +392,9 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
             let done = row.status == "Migrated";
             let (begun, written) = (row.status == "Writing", row.attempts > 0);
             let is_draft = written && !done;
-            // One of our own says nothing: that of the tool can lie here all the same.
-            let has_copy = row.dest_id.is_some() && row.attempts == 0;
+            // One of our own says nothing: that of the tool can lie here all the same. And where no copy has our key, the one that the
+            // ledger knows can lie here with a new id.
+            let has_copy = stores_key && row.dest_id.is_some() && row.attempts == 0;
             let copy = row.dest_id.filter(|_| row.status != "Skipped");
             let copy = copy.map(DestId);
             foreign.extend(copy.clone());
