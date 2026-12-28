@@ -230,20 +230,23 @@ repair do not help, only the comparison by hand.
 
 ## Gmail destinations: Google limits what one account takes in a day
 
-Google limits the upload into one mailbox. Its [page on errors of the Gmail API](https://developers.google.com/workspace/gmail/api/guides/handle-errors)
-says that this limit is equal to the one of IMAP, and its [page on bandwidth](https://knowledge.workspace.google.com/admin/gmail/gmail-bandwidth-limits)
-names 500 MB a day for that. So a mailbox of 5 GB can need about 10 days. We have not tested yet how strict Google is.
+Google limits the upload into one mailbox. A mailbox of 5 GB can need about 10 days. You do not have to do anything. When the limit is reached, the
+run waits and goes on by itself. When Google names no time, the program asks again after 10 seconds, and then waits twice as long each time, up to
+one hour. So the wait can go on up to one hour after the limit has ended.
 
-You do not have to do anything. When the limit is reached, the run waits and goes on by itself. When Google names no time, the program asks
-again after 10 seconds, and then waits twice as long each time, up to one hour.
+The number comes from two pages of Google. The [page on errors of the Gmail API](https://developers.google.com/workspace/gmail/api/guides/handle-errors)
+says that the upload limit is the same as for IMAP. The [page on bandwidth](https://knowledge.workspace.google.com/admin/gmail/gmail-bandwidth-limits)
+gives 500 MB a day for IMAP. We have not tested yet how strict Google is.
 
-## Gmail destinations: labels and notes
+## Gmail destinations: labels and dates that change
 
 - Gmail has no folder for archived mail. You find it in All Mail. Archived mail that had labels in the old mailbox also gets the label `Archive`.
-- When Google refuses a message in Sent or Drafts, the new mailbox can keep an empty label `Sent Mail (imported)` or `Drafts (imported)`. You can
-  delete it.
-- The results name the messages whose date or label changed. Only the run that wrote a message knows that. A new migration does not
-  repeat these notes, and neither does a later run that finds the copy after the connection broke.
+- When Google refuses a message in Sent or Drafts, the program tries it again with the label `Sent Mail (imported)` or `Drafts (imported)`. Keep such
+  a label when it has mail in it. When Google refuses the message again, the label can stay empty. You can delete an empty one.
+- When Gmail changed the date or a label of a message, the message has still arrived, and you do not have to do anything. The results page counts
+  these messages under "Copied, with a change", and the message log has a note at each one. Some notes can be missing: a new migration does not
+  repeat them, and a later run that finds the copy after the connection broke may not know of the change. So a message without a note can also have
+  another date or label.
 
 ## IMAP destinations: names of folders
 
