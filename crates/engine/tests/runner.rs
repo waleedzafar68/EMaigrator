@@ -646,12 +646,13 @@ async fn a_throttled_message_waits_and_never_fails() {
     }
 }
 
-/// With two copies at a time the short wait of one message would hide the long one of the other.
+/// With two copies at a time the short wait of one message would hide the long one of the other. So would one that has ended.
 #[tokio::test]
 async fn the_later_end_of_two_waits_is_shown() {
     let (db, fake, job) = one_job(1..=3).await;
     let wait = |retry_after| error(ErrorClass::Throttled { retry_after }, "graph:429");
-    fake.fail("write 1", 1, wait(Some(Duration::from_secs(3600))));
+    fake.fail("write 1", 1, wait(Some(ms(100))));
+    fake.then_fail("write 1", 1, wait(Some(Duration::from_secs(3600))));
     fake.fail("write 3", 1, wait(Some(ms(100))));
     let block = fake.block("write 2");
     let two = EngineSettings {
@@ -689,7 +690,7 @@ async fn a_long_wait_that_we_guess_is_in_the_log() {
         drop(guard);
         let text = log.text();
         let mut lines = text.lines().filter(|line| line.contains(" WARN "));
-        let told = lines.any(|line| line.contains("graph:429") && line.contains("seconds="));
+        let told = lines.any(|line| line.contains("graph:429") && line.contains("seconds=61"));
         assert_eq!(told, is_told, "{text}");
     }
 }

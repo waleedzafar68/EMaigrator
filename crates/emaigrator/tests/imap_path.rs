@@ -660,6 +660,51 @@ async fn the_check_learns_the_new_numbers_of_a_folder() {
     assert_eq!(world.there("INBOX"), ["one", "three"]);
 }
 
+/// The server numbers the folder anew right before it takes `three`. So this copy has a new number, and those before it have old ones. The
+/// person deletes it before the check, and the check still has to learn the numbers of the others.
+#[tokio::test]
+async fn one_missing_copy_with_a_new_number_does_not_stop_the_learning() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    world.put("INBOX", "<m2@example.com>", "two");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    world.put("INBOX", "<m3@example.com>", "three");
+    world.put("Work", "<m4@example.com>", "four");
+    let before = world.writes("INBOX");
+    world.new.fault("APPEND", 1, Fault::Delay(ms(1_000)));
+    // No check before the person has deleted it.
+    world.new.answer("APPEND", 1000, "NO [UNAVAILABLE] later");
+    world.db.store.rerun(world.db.me, job).await.unwrap();
+    let (stop, run) = world.start();
+    let wait = async {
+        while world.writes("INBOX") == before {
+            sleep(ms(10)).await;
+        }
+        world.new.set_uidvalidity(NEW, "INBOX", 77);
+        while world
+            .rows()
+            .await
+            .iter()
+            .filter(|row| row.0 == "Migrated")
+            .count()
+            < 3
+        {
+            sleep(ms(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(40), wait).await.unwrap();
+    stop.cancel();
+    run.await.unwrap();
+    world.new.heal();
+    let three = world.new.messages(NEW, "INBOX").pop().unwrap();
+    assert_eq!(subject(&three.mime), "three");
+    world.new.remove(NEW, "INBOX", three.uid);
+
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    assert_eq!(world.missing("INBOX").await, Some(1));
+}
+
 /// The server marks no folder for sent mail. After the first run a mail program of the person makes one of its own there.
 #[tokio::test]
 async fn a_new_folder_for_sent_mail_takes_no_mail_from_the_one_in_use() {
