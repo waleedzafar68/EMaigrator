@@ -68,6 +68,8 @@ struct Numbers {
     /// answer all that came since is looked at. A search for the Message-ID is not enough: an index
     /// can lag behind, and Stalwart 1.3 never finds this header.
     tried: HashMap<MigrationKey, Next>,
+    /// Their first try has not come to its `APPEND`. So a copy that is there belongs to another message with the same Message-ID.
+    unsent: HashSet<MigrationKey>,
 }
 
 /// The number of the next message in a folder.
@@ -535,6 +537,9 @@ impl ImapDestination {
             date,
             message: LiteralOrLiteral8::Literal(nothing),
         };
+        if let Some(key) = key {
+            self.numbers.lock().await.unsent.remove(&key);
+        }
         let out = match session.append(command, message).await {
             Err(error) if is_passing(&error) => {
                 // It can be there all the same. A twin that is written next must look only at what comes after it.
@@ -572,7 +577,9 @@ impl ImapDestination {
         request: &WriteRequest<'_>,
     ) -> Result<Option<DestId>, MailError> {
         let id = request.meta.message_id.as_deref();
-        if id.and_then(IdentityKey::from_message_id).is_none() {
+        if id.and_then(IdentityKey::from_message_id).is_none()
+            || self.numbers.lock().await.unsent.contains(&request.key)
+        {
             return Ok(None);
         }
         let mut slot = self.mailbox.slot().await;
@@ -687,7 +694,9 @@ impl MailDestination for ImapDestination {
         request: WriteRequest<'_>,
         _journal: &dyn WriteJournal,
     ) -> Result<Written, MailError> {
-        if let Attempt::Repeat { .. } = request.attempt {
+        if let Attempt::First = request.attempt {
+            self.numbers.lock().await.unsent.insert(request.key);
+        } else {
             let found = self.look_first(&to.native, &request).await;
             let found = found.map_err(|error| {
                 if error.class != ErrorClass::Rejected {

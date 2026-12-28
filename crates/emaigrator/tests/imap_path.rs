@@ -453,6 +453,30 @@ async fn mail_new_9_a_lost_answer_after_a_twin_that_failed_loses_none() {
     }
 }
 
+/// Nor when the connection breaks before the second one was sent at all.
+#[tokio::test]
+async fn a_break_right_before_the_first_write_loses_no_twin() {
+    for (uidplus, finds_headers) in SERVERS {
+        let world = world(uidplus).await;
+        if !finds_headers {
+            world.new.find_no_headers();
+        }
+        world.put_twins();
+        let job = world.job().await;
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        world.new.fault("UID SEARCH UID", 3, Fault::DropConnection);
+        let status = "STATUS INBOX (UIDNEXT UIDVALIDITY)";
+        world.new.fault(status, 1, Fault::Delay(ms(0)));
+        world.new.fault(status, 1, Fault::DropConnection);
+        let what = format!("{uidplus} {finds_headers}");
+        assert_eq!(world.end(job).await, JobStatus::Partial, "{what}");
+        assert_eq!(world.there("INBOX"), ["one", "two"], "{what}");
+        assert_eq!(world.rerun(job).await, JobStatus::Completed, "{what}");
+        assert_eq!(world.there("INBOX"), ["one", "two"], "{what}");
+        assert_eq!(world.ids().await, (2, 2), "{what}");
+    }
+}
+
 #[tokio::test]
 async fn mail_new_9_a_cancelled_write_keeps_its_own_copy() {
     for uidplus in BOTH {
