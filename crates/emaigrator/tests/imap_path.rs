@@ -16,7 +16,10 @@ use std::{
     time::Duration,
 };
 
-use emaigrator::profile::{Connection, Profile};
+use emaigrator::{
+    output,
+    profile::{Connection, Profile},
+};
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, ImapTls, Waits};
 use emaigrator_core::{
     Access, AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, JobStatus,
@@ -737,6 +740,33 @@ async fn a_deleted_copy_does_not_take_that_of_its_twin() {
 
     assert_eq!(world.reconcile(job).await, JobStatus::Completed);
     assert_eq!(world.there("INBOX"), ["one", "two"]);
+}
+
+/// Both servers refuse with the same words, and the person must know which password to type again.
+#[tokio::test]
+async fn the_scan_names_the_mailbox_that_refused() {
+    for (is_old, mailbox) in [(true, "Old mailbox"), (false, "New mailbox")] {
+        let world = world(true).await;
+        let job = world.scanning(ProviderId::Imap).await;
+        let server = if is_old { &world.old } else { &world.new };
+        server.answer("AUTHENTICATE", 9, "NO [AUTHENTICATIONFAILED] no");
+        server.answer("LOGIN", 9, "NO [AUTHENTICATIONFAILED] no");
+        let status = world.until_not(job, JobStatus::PreFlight).await;
+        assert_eq!(status, JobStatus::Draft);
+        let stored = world.db.store.job(world.db.me, job).await.unwrap();
+        let codes = [
+            stored.error_code.unwrap(),
+            ErrorCode::new(&world.code(job).await.unwrap()),
+        ];
+        for code in codes {
+            let text = output::explained(&code);
+            let start = format!("{mailbox}: The mail server refused the sign-in. ");
+            assert!(text.starts_with(&start), "{text}");
+            let answer = emaigrator_server::wire::explained(&code);
+            assert_eq!(answer.code, "IMAP_AUTH_FAILED");
+            assert_eq!(format!("{} ", answer.diagnosis), start);
+        }
+    }
 }
 
 const NOT_THE_ACCOUNT: &str = "Destination mailbox at row 2 is not the account of the connection.";

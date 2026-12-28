@@ -317,12 +317,27 @@ async fn scan_mailbox(
     let from = at(Side::From, &mailbox.source).await?;
     let to = at(Side::To, &mailbox.dest).await?;
     let timing = &engine.timing;
-    let source = again(timing, || engine.connectors.source(&from)).await?;
-    let dest = again(timing, || engine.connectors.destination(&to)).await?;
-    let listed = again(timing, || source.list_folders()).await?;
+    // Two servers of one kind refuse with the same codes.
+    let is_one_kind = job.from == job.to;
+    let of = |side| {
+        move |mut error: MailError| {
+            if is_one_kind && !error.code.as_str().starts_with("engine:") {
+                error.code = error.code.of(side);
+            }
+            error
+        }
+    };
+    let (of_old, of_new) = (of(Side::From), of(Side::To));
+    let source = again(timing, || engine.connectors.source(&from)).await;
+    let source = source.map_err(of_old)?;
+    let dest = again(timing, || engine.connectors.destination(&to)).await;
+    let dest = dest.map_err(of_new)?;
+    let listed = again(timing, || source.list_folders()).await;
+    let listed = listed.map_err(of_old)?;
     let (mut hidden, listed): (Vec<_>, Vec<_>) = listed.into_iter().partition(|it| it.hidden);
     // Opening can cost no request: only a read shows that the mailbox is there and that this sign-in may see it.
-    again(timing, || dest.list_folders()).await?;
+    let seen = again(timing, || dest.list_folders()).await;
+    seen.map_err(of_new)?;
     drop(dest);
 
     let scope_missing = job
@@ -370,7 +385,7 @@ async fn scan_mailbox(
                 refused.refused = true;
                 refused
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(of_old(error)),
         };
         folders.push(found);
     }

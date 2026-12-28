@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind, Write};
 
 use emaigrator_core::{
     ErrorCode, FolderPath, Issue, IssueType, JobStatus, Plan, Probe, RemediationAction, Severity,
-    explain,
+    explain, whose,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -310,7 +310,15 @@ fn public_code(code: &ErrorCode) -> &'static str {
 /// What went wrong and what to do, never the text of a server.
 pub fn explained(code: &ErrorCode) -> String {
     match explain(code) {
-        Some(rule) => format!("{} {} ({code})", rule.diagnosis, rule.suggestion),
-        None => format!("An error that this program does not know. ({code})"),
+        Some(rule) => format!(
+            "{}{} {} ({code})",
+            whose(code),
+            rule.diagnosis,
+            rule.suggestion
+        ),
+        None => format!(
+            "{}An error that this program does not know. ({code})",
+            whose(code)
+        ),
     }
 }

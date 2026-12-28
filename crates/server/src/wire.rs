@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use emaigrator_connectors::{ConnectionSpec, ImapTls, ProviderInfo};
 use emaigrator_core::{
     AuthMethod, ErrorCode, Estimate, FolderPath, Issue, JobStatus, MailboxStatus, Mode, ProviderId,
-    RemediationAction, Side, explain, while_waiting,
+    RemediationAction, Side, explain, while_waiting, whose,
 };
 use emaigrator_engine::{AuditRow, ConnectionInfo, JobView, Mailbox};
 use secrecy::SecretString;
@@ -611,10 +611,10 @@ pub fn explained(code: &ErrorCode) -> Explained {
     Explained {
         code: text(rule.map(|rule| rule.public_code), "UNKNOWN_ERROR"),
         detail: code.as_str().to_owned(),
-        diagnosis: text(
-            rule.map(|rule| rule.diagnosis),
-            "An error that this program does not know.",
-        ),
+        diagnosis: whose(code).to_owned()
+            + rule.map_or("An error that this program does not know.", |rule| {
+                rule.diagnosis
+            }),
         suggestion: text(
             rule.map(|rule| rule.suggestion),
             "Try again. If it happens again, report the problem with this code.",

@@ -1,7 +1,7 @@
 //! The error codes and the rule each one reaches. The codes are stored, so a line here does not change.
 
 use emaigrator_core::{
-    ERROR_RULES, ErrorCode, ErrorRule, RemediationAction, explain, while_waiting,
+    ERROR_RULES, ErrorCode, ErrorRule, RemediationAction, Side, explain, while_waiting, whose,
 };
 
 /// Each rule's public code and the codes the connectors and the engine send for it.
@@ -470,4 +470,20 @@ fn code_vectors() {
     assert_eq!(code.to_string(), "graph:413:too_big__");
     assert_eq!(ErrorCode::new("a.b-c_d").as_str(), "a.b-c_d");
     assert_eq!(ErrorCode::new(&"é".repeat(200)).as_str(), "_".repeat(96));
+}
+
+#[test]
+fn a_code_can_name_the_mailbox_that_it_is_of() {
+    let code = ErrorCode::new("imap:auth-failed");
+    assert_eq!((code.side(), whose(&code)), ((code.as_str(), None), ""));
+    for (side, stored, words) in [
+        (Side::From, "imap:auth-failed:old-mailbox", "Old mailbox: "),
+        (Side::To, "imap:auth-failed:new-mailbox", "New mailbox: "),
+    ] {
+        let of = code.of(side);
+        assert_eq!(of.as_str(), stored);
+        assert_eq!(of.side(), (code.as_str(), Some(side)));
+        assert_eq!(whose(&of), words);
+        assert_eq!(explain(&of).unwrap().public_code, "IMAP_AUTH_FAILED");
+    }
 }

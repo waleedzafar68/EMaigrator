@@ -2,6 +2,8 @@ use std::{fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
+use crate::Side;
+
 /// `provider:detail` or `provider:status:detail`. Only `A-Z a-z 0-9 : _ . -`, at most 96 bytes.
 /// Never holds server text, an address or a secret, so it may be stored, logged and shown.
 /// No `Deserialize`: `new` is the only way in, also for a code read from the database.
@@ -29,7 +31,30 @@ impl ErrorCode {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The same error, with a word at the end that says which mailbox of a pair it is of. For a job whose two sides have one
+    /// provider: its codes do not tell.
+    #[must_use]
+    pub fn of(&self, side: Side) -> Self {
+        let end = match side {
+            Side::From => OF_OLD,
+            Side::To => OF_NEW,
+        };
+        Self::new(&format!("{self}{end}"))
+    }
+
+    /// The code without that word, and the side that it named.
+    pub fn side(&self) -> (&str, Option<Side>) {
+        let ends = [(OF_OLD, Side::From), (OF_NEW, Side::To)];
+        let found = ends
+            .iter()
+            .find_map(|(end, side)| Some((self.0.strip_suffix(end)?, Some(*side))));
+        found.unwrap_or((&self.0, None))
+    }
 }
+
+const OF_OLD: &str = ":old-mailbox";
+const OF_NEW: &str = ":new-mailbox";
 
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use regex::{RegexSet, RegexSetBuilder};
 
-use crate::{ErrorCode, ErrorRule, RemediationAction, Severity};
+use crate::{ErrorCode, ErrorRule, RemediationAction, Severity, Side};
 
 use RemediationAction::{None as Nothing, RetryWithBackoff as Retry, SkipMessage as Skip};
 use Severity::{Blocker, Info, Warning};
@@ -126,8 +126,17 @@ pub fn explain(code: &ErrorCode) -> Option<&'static ErrorRule> {
             .build()
             .ok()
     });
-    let first = SET.as_ref()?.matches(code.as_str()).into_iter().next()?;
+    let first = SET.as_ref()?.matches(code.side().0).into_iter().next()?;
     ERROR_RULES.get(first)
+}
+
+/// What stands before the diagnosis: which mailbox of the pair it is about, when the code says it.
+pub fn whose(code: &ErrorCode) -> &'static str {
+    match code.side().1 {
+        None => "",
+        Some(Side::From) => "Old mailbox: ",
+        Some(Side::To) => "New mailbox: ",
+    }
 }
 
 /// The advice for a mailbox that waits for its next try: without the sentences that order a new run, because this one goes
