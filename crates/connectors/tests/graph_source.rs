@@ -966,8 +966,9 @@ async fn bad_messages_at_the_beginning_stop_nothing() {
         // The whole folder is bad, and another one is not.
         (6, 0, 0, 1),
         (20, 0, 0, 1),
-        // There is no other message to ask, and the folder answers.
+        // There is no other message to ask, or not enough, and the folder answers.
         (3, 0, 0, 0),
+        (10, 0, 0, 0),
     ] {
         // Those of `fill` need no `/$value`, so the last one cannot be bad then.
         for what in 0..if last > 0 { 1 } else { 2 } {
@@ -1589,6 +1590,7 @@ async fn an_answer_that_is_no_mail_is_never_a_message() {
         ("[{\"error\":1}]", false),
         ("\"error\":1", false),
         ("null", false),
+        ("<soap:Envelope>x</soap:Envelope>", false),
         (": x", false),
         ("--boundary\r\nContent-Type: text/plain\r\n\r\nx", false),
         ("<x@y>\r\nFrom: a@b.example\r\n\r\nx", false),

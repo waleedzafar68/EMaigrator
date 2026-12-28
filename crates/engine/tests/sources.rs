@@ -584,13 +584,16 @@ async fn short_failures(
 
 #[tokio::test]
 async fn short_failures_a_day_apart_end_no_listing_of_many_folders() {
-    let world = world().await;
+    // No claim lasts for the hour that is good work too.
+    let mut timing = FAST;
+    timing.unit_waits[3] = ms(3_000);
+    let world = world_at(timing).await;
     for n in 0..8 {
         world.put(&[&format!("F{n}")], &mail(n), AT);
     }
     let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
     world.approved(job).await;
-    // Quick ones: only the folders that are finished show that the mailbox is there.
+    // Only the folders that are finished show that the mailbox is there.
     short_failures(&world, job, &[ms(1); 6], None).await;
 }
 
