@@ -18,7 +18,8 @@
 //!
 //! A destination that stores no key (`MailDestination::stores_key`) shows only the Message-ID of a copy, so there the rules above are for all
 //! copies, our own too, and mode `Migrate` uses them as well, without the files. The rows look in turns (`TURNS`), and no row takes an
-//! entry that another one holds, may hold or waits for. An id never survives a move there, so a copy that the person moved is lost.
+//! entry that another one holds, may hold or waits for. No id survives a move at an IMAP server, so a copy that the person
+//! moved is lost there. At Gmail each one does.
 //!
 //! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
 //!
@@ -73,8 +74,9 @@
 //! - Missing, and counts as copied: the person deleted its copy, or moved a copy of the other message to the folder where this one goes.
 //!   After that the server numbered the folder anew, or this one was not copied yet, and both came in one second. Or four answers of the
 //!   server in a row were lost for the other message, and then one for this one.
-//! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. The person moved its copy. It moved
-//!   at the source after a lost answer, or between two folders that become one there. An answer that came too late was applied after the search.
+//! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. The person moved its copy (at
+//!   Gmail: before a row had its id). It moved at the source after a lost answer, or between two folders that become one there. An answer
+//!   that came too late was applied after the search.
 //! - Mode `Migrate` compares no files, so the copy of another tool counts also when it lacks one.
 //!
 //! Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as one
@@ -133,7 +135,7 @@ impl Row {
     /// `now`: an entry of the folder. The id of the copy is from before the server numbered this folder anew.
     fn is_renumbered(&self, to: &dyn MailDestination, now: Option<&DestEntry>) -> bool {
         let ids = self.copy.as_ref().zip(now);
-        ids.is_some_and(|(copy, now)| to.is_renumbered(copy, &now.id))
+        ids.is_some_and(|(copy, now)| to.is_renumbered(copy, Some(&now.id)))
     }
 
     /// `None`: its copy was here or in another folder, and nothing that is here now can be it.
@@ -712,9 +714,11 @@ impl<'a> Found<'a> {
                 there.push(entry.id.clone());
             }
         }
+        let now = entries.first().map(|entry| &entry.id);
         for row in self.rows.here.iter().chain(&self.rows.others) {
             if seen.entries.contains_key(&row.message.identity) {
-                seen.held.extend(row.copy.clone());
+                let copy = row.copy.iter();
+                (seen.held).extend(copy.filter(|id| to.is_renumbered(id, now)).cloned());
             }
         }
         seen

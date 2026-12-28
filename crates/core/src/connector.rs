@@ -130,9 +130,10 @@ pub trait MailDestination: Send + Sync {
     fn stores_key(&self) -> bool {
         true
     }
-    /// Only for a destination that stores no key. `now`: any id that a folder shows now. `true`: `id` is from before the server numbered this
-    /// folder anew, so its message can be there under another id. `false`: a copy with this id that the folder does not show is not there any more.
-    fn is_renumbered(&self, _id: &DestId, _now: &DestId) -> bool {
+    /// Only for a destination that stores no key. `now`: any id that a folder shows now, `None` when it shows nothing. `true`: `id` is, or can be,
+    /// from before the server numbered this folder anew, so its message can be there under another id. `false`: a copy with this id that the
+    /// folder does not show is not there any more.
+    fn is_renumbered(&self, _id: &DestId, _now: Option<&DestId>) -> bool {
         false
     }
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError>;

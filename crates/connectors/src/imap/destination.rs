@@ -598,8 +598,9 @@ impl MailDestination for ImapDestination {
         false
     }
 
-    fn is_renumbered(&self, id: &DestId, now: &DestId) -> bool {
-        parts_of(now).is_some_and(|(uidvalidity, _, native)| is_old(id, uidvalidity, native))
+    fn is_renumbered(&self, id: &DestId, now: Option<&DestId>) -> bool {
+        let is_old = |(uidvalidity, _, native): (_, _, &str)| is_old(id, uidvalidity, native);
+        now.is_none_or(|now| parts_of(now).is_some_and(is_old))
     }
 
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {

@@ -522,7 +522,7 @@ pub(super) struct Route {
 #[derive(Default)]
 pub(super) struct Seen {
     pub(super) entries: HashMap<IdentityKey, Vec<DestId>>,
-    /// The ids that the ledger had for them. After the server numbered the folder anew they are other ones, and count once all the same.
+    /// The ids that the ledger had for them before the server numbered the folder anew. They are other ones now, and count once all the same.
     pub(super) held: HashSet<DestId>,
 }
 

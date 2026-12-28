@@ -394,7 +394,10 @@ async fn an_id_from_before_a_new_uidvalidity_is_told_from_one_that_is_gone() {
         ("6:1:a", false),
         ("nonsense", false),
     ] {
-        assert_eq!(to.is_renumbered(&id(known), &now), is_renumbered, "{known}");
+        let told = to.is_renumbered(&id(known), Some(&now));
+        assert_eq!(told, is_renumbered, "{known}");
+        // An empty folder does not say how it is numbered.
+        assert!(to.is_renumbered(&id(known), None), "{known}");
     }
 }
 
