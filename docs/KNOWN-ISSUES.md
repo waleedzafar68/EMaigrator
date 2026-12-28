@@ -3,6 +3,25 @@
 What EMaigrator 0.2.0 does not do, or not always well, and what you can do about it. If you come from 0.1.0, read
 [Upgrading](UPGRADING.md#from-v010) instead: it says what to do with the old installation.
 
+**Find your case:**
+
+| What you see | Points |
+|---|---|
+| A message is there twice | 9, 11, 12, 17 |
+| A message is missing | 4, 5, 16, 17, 22, 23 |
+| A message that you deleted is back | 14 |
+| The count at the end does not fit | 13, 15 |
+| Copied messages look like drafts, or have a wrong date | 7, 8 |
+| An incomplete message is in Drafts | 10 |
+| The Answered mark is missing | 3 |
+| Your own mail server is refused | 2 |
+| The copy takes very long | 18 |
+| An old migration cannot run again | 27 |
+| An account is locked for sign-in | 24 |
+| The mail about the end of a run came twice or not at all | 25 |
+
+**All points:**
+
 - [What is not copied](#what-is-not-copied)
 - [What nobody has measured yet](#what-nobody-has-measured-yet)
 - [When a message can arrive twice or be missing](#when-a-message-can-arrive-twice-or-be-missing)
@@ -16,13 +35,16 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
    Gmail, and Microsoft 365 as the old mailbox, are not offered.
 2. **Only two ways to sign in to mailboxes.** For IMAP it is the password or an app password of each mailbox, so a list of
    50 mailboxes needs 50 passwords. For Microsoft 365 it is an app that you register, with its client secret. A server
-   that takes only a sign-in in the browser (OAuth) cannot be read.
-3. **The Answered mark, which shows that you replied to a message, is not copied to Microsoft 365. Read state, flag and
-   categories are.**
-4. **Very large messages.** An organization in Microsoft 365 takes messages up to 35 MB, unless its administrator has
-   raised that, to 150 MB at most. **Signed or encrypted messages** over about 3 MB are not copied either: they would have
-   to be sent in parts, and that breaks the signature. The results name each message that was not copied, so you can save
-   it as a file.
+   that takes only a sign-in in the browser (OAuth) cannot be read. A mail server in your own network is refused until you
+   name it in `deploy/.env`, for example `EMAIGRATOR_IMAP__ALLOWED_PRIVATE_HOSTS=mail.example.internal`. Use its name,
+   because a private IP address is always refused. A port other than 993 or 143 needs `EMAIGRATOR_IMAP__ALLOWED_PORTS`.
+3. **The Answered mark**, which shows that you replied to a message, is not copied to Microsoft 365. Read state, flag and
+   categories are.
+4. **Very large messages, and signed or encrypted messages over about 3 MB.** An organization in Microsoft 365 takes
+   messages up to 35 MB, unless its administrator has raised that, to 150 MB at most. Signed or encrypted messages over
+   about 3 MB are not copied either: they would have to be sent in parts, and that breaks the signature. The same limit of
+   about 3 MB holds for the text of a message without its attachments, and for a message whose structure is damaged. The
+   results name each message that was not copied, so you can save it as a file.
 5. **Hidden folders** are not copied. The check before the copy names those that hold mail.
 
 ## What nobody has measured yet
@@ -43,11 +65,12 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
    arrive twice. Most mail has a Message-ID.
 10. **A half message in Drafts.** If the program is killed at the wrong moment, one incomplete message can stay in the
     Drafts folder of the new mailbox. The complete one is in its folder. You can delete the one in Drafts.
-11. **Do not run two migrations at the same time into one mailbox under two different addresses of it. EMaigrator tells
-    mailboxes apart by address, so both would write at once, and a message could arrive twice. One after the other is
-    safe.**
+11. **Two migrations at the same time into one mailbox** under two different addresses of it: do not run them. EMaigrator
+    tells mailboxes apart by address, so both would write at once, and a message could arrive twice. One after the other
+    is safe.
 12. **Mail that you sort in the old mailbox between two runs** is copied again, into its new folder. The first copy stays.
-    So sort your mail in the new mailbox, after the last run.
+    The same happens to all mail of a folder that you rename there. So sort your mail in the new mailbox, after the last
+    run.
 13. **Mail that you move in the old mailbox while a run ends** can be missed by the count at the end. Leave the old mailbox
     alone until the results are there.
 14. **Mail that you deleted in the new mailbox** is copied again by a new migration or by "Check and repair".
@@ -55,7 +78,7 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
     second one count it as already there.
 16. **Two different messages with the same Message-ID** are rare, for example a mail that came directly and through a mailing
     list. In a second migration for the same mailbox, a new message with the Message-ID of an old one can be missing. Run
-    the first migration again to copy it.
+    the first migration again to copy it. That works for 90 days (point 27).
 17. **"Check and repair" of copies that another program made** goes by Message-ID, date and files. When two messages look too
     much alike, it changes nothing and asks you to compare them. In rare cases it takes one for the other, and then a
     message is missing or there twice.
@@ -74,20 +97,26 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
 
 ## Signing in to EMaigrator, mail and log
 
-24. **Someone who controls ten or more networks can keep an account locked for sign-in. People who are signed in stay signed
-    in.**
+24. **A locked account.** Someone who controls ten or more networks can keep an account locked for sign-in. People who are
+    signed in stay signed in.
 25. **The mail at the end of a run** can come twice when the program stops at that moment. When the mail server refuses it
     for about 90 minutes, it does not come. The results are always on the page.
 26. **Search in the log.** With a PostgreSQL of your own whose locale is `C`, letters such as Ä are found only in the same
     case. Choose a UTF-8 locale when you create the database.
+27. **After 90 days.** The program deletes its records of the messages 90 days after the last run. Then you cannot run this
+    migration again. Start a new one: it finds the copies that are there. `EMAIGRATOR_RETENTION__LEDGER_DAYS` changes the
+    number.
 
 ## Where each point comes from
 
 For people who work on the code. When you lift a limit, take its point out here.
 
+<details>
+<summary>Tests and places in the code</summary>
+
 | Point | Test or place |
 |---|---|
-| 1, 2 | `providers_offer_only_the_lead_path` |
+| 1, 2 | `providers_offer_only_the_lead_path`, `g84_only_the_operator_can_open_more` |
 | 3 | `graph_new_4_flag_and_categories_arrive` |
 | 4 | `destination_limits` in `crates/core/src/limits.rs`, `LARGEST_IMPORT` in `crates/connectors/src/graph/write.rs`, `bytes_and_shapes` |
 | 5 | `hidden_folders_are_named_in_the_plan_and_stay_where_they_are` |
@@ -95,7 +124,7 @@ For people who work on the code. When you lift a limit, take its point out here.
 | 9 | `possible_duplicate` in `crates/engine/src/metrics.rs` |
 | 10 | `lost_draft` in `crates/connectors/src/graph/write.rs`, `a_users_own_draft_is_never_deleted` |
 | 11 | The lane in `crates/engine/src/sql/enqueue_run.sql` |
-| 12 | `without_ids_that_stay_a_moved_message_is_copied_again` |
+| 12 | `without_ids_that_stay_a_moved_message_is_copied_again`, the head of `crates/engine/src/runner/reconcile.rs` |
 | 13 | `crates/engine/src/runner/verify.rs` |
 | 14, 15 | `a_second_job_for_the_same_mailbox_copies_nothing_twice`, `two_mailboxes_may_go_into_one` |
 | 16 | `Numbers` in `crates/engine/src/ledger.rs` |
@@ -109,6 +138,9 @@ For people who work on the code. When you lift a limit, take its point out here.
 | 24 | `fifty_failures_lock_the_account_for_every_address` |
 | 25 | The head of `crates/engine/src/runner/email.rs` |
 | 26 | `crates/engine/src/sql/audit.sql` |
+| 27 | `crates/engine/src/sql/old_ledgers.sql` |
+
+</details>
 
 ## Run again: a new message can count as one that has left
 

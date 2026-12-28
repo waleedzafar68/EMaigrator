@@ -15,7 +15,7 @@ EMaigrator is written anew. It is now one program in one image, with PostgreSQL 
 - **One direction:** from Amazon WorkMail, or another IMAP server, to Microsoft 365. It copies mail and folders, and it only reads the old mailbox.
 - **One image** for amd64 and arm64: `waleedzafar68/emaigrator:0.2.0`. It runs without root and has no shell.
 - **The command line as a download** for Linux, macOS and Windows. It checks, copies, resumes and reconciles without the web page, and needs a PostgreSQL database too.
-- **A check before the copy.** It lists the problems that it finds and proposes fixes. On the web page nothing is copied before you approve the plan.
+- **A check before the copy.** It lists the problems that it finds and proposes fixes. On the web page a new copy starts only after you approve the plan. "Check and repair" makes no plan and starts at once.
 - **Pause, resume, run again.** Reconcile compares with the new mailbox and copies what is missing there.
 - **Results:** the count of both mailboxes, a log of the messages for 90 days, and a report as CSV or PDF that you can save.
 - **Less stored data.** Stored passwords are encrypted. They are deleted when the run ends, or on a later day that you choose, 14 days at most. A button on the results page deletes the folder names, subjects and message ids too.

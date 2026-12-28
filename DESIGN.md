@@ -141,8 +141,10 @@ PostgreSQL is the only place with data. The tables are in `crates/engine/migrati
 
 There is no filter that searches subjects for names. It would miss some. A switch that is off keeps its promise.
 
-Every migration belongs to a tenant. Every function of the store that reads or changes data of a tenant takes `Access` as
-its first argument: one tenant, or the system itself. So a forgotten filter does not compile.
+Every migration belongs to a tenant. A function of the store that reads or changes a migration takes `Access`: one tenant,
+or the system itself. Most SQL statements take only the id of the migration. So the function first reads the migration with
+`Access`, and answers `NotFound` for one of another tenant. The compiler does not check this. The test
+`another_tenants_id_is_404_on_every_route` does, for every route with an id.
 
 ## Security
 

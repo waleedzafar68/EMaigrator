@@ -34,7 +34,7 @@ allowed_ports = []           # besides 993 and 143
 # extra_ca_file = "/etc/emaigrator/ca.pem"   # one more trusted certificate authority, PEM
 
 [graph]
-import_mode = "standard"     # or beta-import-mime
+import_mode = "standard"     # the only value in 0.2.0
 
 [retention]
 log_days = 30

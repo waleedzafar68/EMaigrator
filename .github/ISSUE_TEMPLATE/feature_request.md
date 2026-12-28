@@ -19,8 +19,8 @@ Other approaches you thought about.
 
 ## Scope check
 
-- [ ] This belongs to the free program. Billing and plan limits, organizations with several workspaces, and branded
-  sign-in belong to the separate hosted layer.
+- [ ] This belongs to the free program. Hosted-only, in a separate layer: billing and plan limits, organizations with
+  several workspaces, and branded sign-in.
 
 ## Additional context
 

@@ -52,15 +52,18 @@ live in a separate layer and must **not** land here (convention 8).
   together, for the server, the command line and the tests. Give a new part to it as an argument.
 - **One list of providers.** `providers()` in `crates/connectors/src/provider.rs` is what the API, the web page and the
   command line offer. Code for a direction can be there and switched off.
-- **The tenant is an argument.** Every function of the store that touches data of a tenant takes `Access` first
-  (`crates/core/src/who.rs`). `Access::System` is for the engine itself and never for a request.
+- **The tenant is an argument.** A function of the store that touches a migration takes `Access` (`crates/core/src/who.rs`)
+  and reads the job with it before a statement that takes only the id. The compiler does not check that.
+  `Access::System` is for the engine itself and never for a request.
 - **Settings** are types in `crates/core/src/settings.rs`. `crates/emaigrator/src/settings.rs` loads and checks them, and
   `deploy/emaigrator.example.toml` shows each one with its default. Change the three together.
 - **SQL** is one file for each statement in `crates/engine/src/sql/`, and line 1 is its `prepare` comment. After a change:
   `cargo sqlx prepare --workspace`, and commit `.sqlx/`. A migration in `crates/engine/migrations/` that was released is
   never edited. Add a new one.
-- **Every transaction that writes results begins with `fence`**, and locks go in the order `jobs`, `work`, `mailboxes`,
-  `folders`, `ledger`.
+- **A transaction that writes results begins with `fence`.** One that also changes the job begins with `lock_job`, and
+  `fence` comes second. Locks go in the order `jobs`, `work`, `mailboxes`, `folders`, `ledger`.
+- **No query without an end.** A connection can go silent. A query of a worker goes through `Hold::db`, `in_lease` or
+  `within` (`crates/engine/src/runner/`).
 - **Errors.** A connector returns a class and a code (`MailError`). The class decides what happens. `ERROR_RULES` in
   `crates/core/src/catalog.rs` turns the code into words for people. A new code gets its rule in the same change. Text
   from a mail server is never shown or logged.
@@ -72,6 +75,7 @@ live in a separate layer and must **not** land here (convention 8).
   that costs too much to begin again.
 - **Web page.** Components reach the API only through the typed functions in `web/src/api/`, never with `fetch`. After a
   change of a route or a wire type run `scripts/openapi.sh`, and commit `openapi.json` and `web/src/api/generated.ts`.
+  A step of the wizard takes the migration from the shell with `useWizard()` and does not load it again.
 - **The program holds the web page.** `npm run build` comes before `cargo build`, or the page is an old one or missing.
 
 ## Commands

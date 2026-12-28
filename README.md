@@ -10,8 +10,11 @@ This repository is the free program, licensed under [Apache-2.0](LICENSE).
 **What to know before you start:**
 
 - Version 0.2.0 copies to Microsoft 365 only. Gmail and other destinations are not part of it.
-- It was not tested with Amazon WorkMail. WorkMail is read over IMAP, like every other server.
-- Try it with one test mailbox first, and read the [known limits](docs/KNOWN-ISSUES.md).
+- Its tests use stand-ins for Amazon WorkMail and Microsoft 365, not the real services. WorkMail is read over IMAP, like
+  every other server.
+- Copied messages may stay marked as drafts. Microsoft 365 did that in a test of 0.1.0, and 0.2.0 imports in the same way.
+- You need the password or an app password of each old mailbox, and an app that you register in Microsoft 365.
+- Try it with one test mailbox first, look at the result in Outlook, and read the [known limits](docs/KNOWN-ISSUES.md).
 
 ## What it does with your mail
 
@@ -30,6 +33,8 @@ This repository is the free program, licensed under [Apache-2.0](LICENSE).
 
 You need [Docker](https://docs.docker.com/get-started/get-docker/) with Compose 2.24 or later, and git.
 
+**On Windows**, use this in place of the third command: `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1`
+
 ```sh
 git clone --branch v0.2.0 https://github.com/waleedzafar68/EMaigrator.git
 cd EMaigrator
@@ -38,8 +43,7 @@ docker compose -f deploy/docker-compose.yml up -d --wait
 ```
 
 `setup.sh` writes `deploy/.env` with a new password and a new key. Keep a copy of that file somewhere else: without the
-key nobody can open the stored passwords. On Windows, the third command is
-`powershell -ExecutionPolicy Bypass -File scripts\setup.ps1`.
+key nobody can open the stored passwords.
 
 Now make the first account:
 
@@ -47,14 +51,17 @@ Now make the first account:
 docker compose -f deploy/docker-compose.yml logs emaigrator
 ```
 
-Open the address after `Setup link:` and choose a password. You are the admin. The link is good for 7 days. Without an
-account, each start writes a new link, and only the newest one works. The page also takes the code after `#setup=`.
+It worked when the log has a line with `Setup link:`. Open the address after it and choose a password. You are the admin.
+The link is good for 7 days. Without an account, each start writes a new link, and only the newest one works. The page
+also takes the code after `#setup=`.
 
 Then connect the mailboxes. For Microsoft 365 you register an app of your own first:
 [how to connect Microsoft 365](docs/connectors/microsoft-365.md).
 
 **A port is in use?** Put another one into `deploy/.env`, for example `WEB_PORT=3001`. Run
-`docker compose -f deploy/docker-compose.yml down`, then the last command of the quickstart again.
+`docker compose -f deploy/docker-compose.yml down`, then `docker compose -f deploy/docker-compose.yml up -d --wait`.
+
+**It does not start?** `docker compose -f deploy/docker-compose.yml logs emaigrator` says why.
 
 **To stop it:** `docker compose -f deploy/docker-compose.yml down`. The data stays.
 
@@ -75,6 +82,19 @@ already? Then the script changes nothing and prints the lines to add. On Windows
 
 You have a proxy of your own? In `deploy/.env`, set `WEB_ORIGIN` to its https address, and `TRUSTED_PROXIES` to the
 addresses from which it reaches EMaigrator. [`deploy/.env.example`](deploy/.env.example) explains every name.
+
+## Documents
+
+| Document | What is in it |
+|---|---|
+| [Connect Microsoft 365](docs/connectors/microsoft-365.md) | The app that you register, and its settings |
+| [Upgrading](docs/UPGRADING.md) | Back up, upgrade, go back, and the way from v0.1.0 |
+| [Known limits](docs/KNOWN-ISSUES.md) | What 0.2.0 does not do, or not well |
+| [Changelog](CHANGELOG.md) | What is new in each version |
+| [Every setting](deploy/emaigrator.example.toml) | With its default. [`deploy/.env.example`](deploy/.env.example) has the names for Docker |
+| [Design](DESIGN.md) and [Architecture](ARCHITECTURE.md) | Why it is built like this, and how a mailbox is copied |
+| [Contributing](docs/CONTRIBUTING.md) and [a new connector](docs/connectors/authoring-a-connector.md) | For work on the code |
+| [Security](SECURITY.md) | How to report a hole |
 
 ## On the command line
 
@@ -115,8 +135,17 @@ docker compose -f deploy/docker-compose.yml run --rm --user "$(id -u)" -v "$PWD/
 - To run it without a question, put the two secrets into `EMAIGRATOR_SECRET_FROM` and `EMAIGRATOR_SECRET_TO` before.
 - `preflight` in place of `run` only looks for problems. `run --accept-fixes` takes every proposed fix.
 - `run` prints the id of the migration. `status`, `resume`, `reconcile` and `report` take it with `--id`.
-- Exit codes: 0 done, 2 wrong usage, 3 no connection, 4 problems found before the copy, 5 failed, 6 done in part,
-  7 wrong settings or profile, 130 stopped.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done |
+| 2 | Wrong usage |
+| 3 | No connection |
+| 4 | Problems found before the copy |
+| 5 | Failed |
+| 6 | Done in part |
+| 7 | Wrong settings or profile |
+| 130 | Stopped |
 
 There are also [downloads](https://github.com/waleedzafar68/EMaigrator/releases) for Linux, macOS and Windows. They need
 a PostgreSQL 16 or later of your own.
@@ -132,19 +161,6 @@ cargo build --release --locked -p emaigrator
 ```
 
 The program is `target/release/emaigrator`. To work on the code, read [CONTRIBUTING](docs/CONTRIBUTING.md).
-
-## Documents
-
-| Document | What is in it |
-|---|---|
-| [Connect Microsoft 365](docs/connectors/microsoft-365.md) | The app that you register, and its settings |
-| [Upgrading](docs/UPGRADING.md) | Back up, upgrade, go back, and the way from v0.1.0 |
-| [Known limits](docs/KNOWN-ISSUES.md) | What 0.2.0 does not do, or not well |
-| [Changelog](CHANGELOG.md) | What is new in each version |
-| [Every setting](deploy/emaigrator.example.toml) | With its default. [`deploy/.env.example`](deploy/.env.example) has the names for Docker |
-| [Design](DESIGN.md) and [Architecture](ARCHITECTURE.md) | Why it is built like this, and how a mailbox is copied |
-| [Contributing](docs/CONTRIBUTING.md) and [a new connector](docs/connectors/authoring-a-connector.md) | For work on the code |
-| [Security](SECURITY.md) | How to report a hole |
 
 ## What is free and what is hosted
 

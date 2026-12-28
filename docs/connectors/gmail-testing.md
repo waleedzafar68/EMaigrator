@@ -39,7 +39,8 @@ A fake knows only what we know. Look at these with a real Google Workspace, and 
 1. Create a service account, and allow it the one scope of the old mailbox in the Admin console.
 2. Take a test mailbox with nested labels, a message with several labels, a draft, a chat, spam, and one message without a
    Message-ID.
-3. Copy it twice. The second run must copy nothing.
+3. On your branch, add Gmail to `providers()` and give it an arm in `ConnectionSpec::parse`. Then copy the mailbox twice.
+   The second run must copy nothing.
 4. Compare the answers of Google with those of the fake: labels, page sizes, and what a "slow down" looks like. Where they
    differ, change the fake and its test first.
 

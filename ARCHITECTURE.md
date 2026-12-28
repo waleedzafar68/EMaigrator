@@ -91,7 +91,8 @@ once. One mailbox is limited by the provider, not by the program.
 ## Limits of the providers
 
 Each provider allows so many requests for each mailbox. A **pacer** in the program holds every request back until it fits.
-Its numbers are in the part `[limits]` of the settings.
+Its numbers are in the part `[limits]` of the settings. IMAP servers name no such number. There the pacer limits only the
+open sessions of a mailbox (`imap_connections`).
 
 When a server still asks for a pause, only that mailbox waits, for as long as the server says, or 10 seconds when it says
 nothing. After that the pacer runs at half the speed, and each request that works makes it a little faster again.
@@ -111,10 +112,12 @@ The class of an error decides, never its text:
 | Gone | The message was deleted in the meantime | Its row is Skipped |
 | Fatal | Sign-in refused, no such mailbox, mailbox full | The mailbox is Failed |
 
-One failure stays as small as it is: a message does not stop its folder, a folder does not stop its mailbox, and a
-mailbox does not stop the others.
+One failure stays as small as it is: a message does not stop its folder, a folder that the old mailbox refuses does not stop
+its mailbox, and a mailbox does not stop the others. One exception: a folder that the new mailbox refuses to make ends the
+mailbox, and the results name the folder.
 
-Only the runner tries again. The http clients do not, except for one new token after a refused one.
+Only the runner tries again. The http clients do not, except for one new token after a refused one. A long listing goes on
+by itself after a short failure, because it would otherwise begin anew.
 
 ## Stop, crash and restart
 

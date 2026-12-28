@@ -2,27 +2,39 @@
 
 Back up, then change the version. If something goes wrong, the old version and the backup bring you back.
 
+**You have v0.1.0? Go straight to [From v0.1.0](#from-v010).** The sections "Back up", "Upgrade" and "Go back" are for
+0.2.0 and later.
+
 This page is for the installation with Docker. Run the commands in the folder of EMaigrator, one block after the
 other. On Windows use Git Bash or WSL: PowerShell before 7.4 damages a backup file, and no PowerShell knows `<`.
 
+**When a line of a block fails, the lines after it do not run.** Solve the problem and paste the whole block again.
+
+- [From v0.1.0](#from-v010)
+  - [Back to v0.1.0](#back-to-v010)
 - [Back up](#back-up)
 - [Upgrade](#upgrade)
 - [Go back](#go-back)
-- [From v0.1.0](#from-v010)
 - [A port is in use](#a-port-is-in-use)
 - [The program without Docker](#the-program-without-docker)
 
 ## Back up
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec -T postgres pg_dump -U emaigrator -Fc emaigrator > emaigrator.dump
+docker compose -f deploy/docker-compose.yml exec -T postgres pg_dump -U emaigrator -Fc emaigrator > emaigrator.part &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f /dev/null < emaigrator.part &&
+  { [ ! -s emaigrator.dump ] || mv emaigrator.dump "emaigrator-$(date +%Y%m%d-%H%M%S).dump"; } &&
+  mv emaigrator.part emaigrator.dump
 ```
+
+No error means that the backup is whole. An earlier backup stays: its name gets the date on which it was replaced.
 
 Copy two files to another disk or computer: `emaigrator.dump` and `deploy/.env`. The backup is of no use for stored
 passwords without the `SECRET_MASTER_KEY` in `deploy/.env`: nobody can open them then.
 
-Keep both files where only you can read them. The backup holds the addresses, the folder names and the subjects of
-your migrations. It holds no mail, because EMaigrator stores none.
+Keep both files where only you can read them. The backup holds the accounts of EMaigrator, the addresses and folder names
+of your migrations, the subjects if you chose to keep them, and encrypted passwords of mailboxes. It holds no mail,
+because EMaigrator stores none.
 
 ## Upgrade
 
@@ -36,9 +48,9 @@ Check out its tag, for example `git checkout v0.2.1`. In `deploy/.env`, change `
 for example `EMAIGRATOR_VERSION=0.2.1`. Then start it:
 
 ```sh
-docker compose -f deploy/docker-compose.yml pull
-docker compose -f deploy/docker-compose.yml up -d --wait
-curl -fsS http://localhost:3000/health
+docker compose -f deploy/docker-compose.yml pull &&
+  docker compose -f deploy/docker-compose.yml up -d --wait &&
+  curl -fsS http://localhost:3000/health
 ```
 
 The last command answers `{"status":"ok"}`. With another `WEB_PORT`, put that number in place of 3000.
@@ -49,32 +61,40 @@ It does not start? `docker compose -f deploy/docker-compose.yml logs emaigrator`
 
 ## Go back
 
-The database only changes forward. An old version therefore needs the backup that you made with it.
+The database only changes forward. An old version therefore needs the backup that you made with it. If you made another
+backup since then, use the file with the date in its name in place of `emaigrator.dump`.
 
 What you did after the backup is gone from the program: accounts, migrations, results. Mail that was copied since then
 stays in the new mailboxes. The next run finds it there and does not copy it again.
 
-First check that the backup can be read. This lists what is in it:
+First check that the whole backup can be read. This prints nothing when it is good:
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore --list < emaigrator.dump
+docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f /dev/null < emaigrator.dump
 ```
 
-Go on only if that ended without an error, because the next commands delete the database of today:
+Go on only if both are true:
+
+- That command ended without an error.
+- The line `SECRET_MASTER_KEY` in `deploy/.env` is the one from the time of the backup.
+
+**The next commands delete the database of today:**
 
 ```sh
-docker compose -f deploy/docker-compose.yml stop emaigrator
-docker compose -f deploy/docker-compose.yml exec -T postgres dropdb -U emaigrator --force emaigrator
-docker compose -f deploy/docker-compose.yml exec -T postgres createdb -U emaigrator emaigrator
-docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -U emaigrator -d emaigrator --exit-on-error < emaigrator.dump
+docker compose -f deploy/docker-compose.yml stop emaigrator &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres dropdb -U emaigrator --if-exists --force emaigrator &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres createdb -U emaigrator emaigrator &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -U emaigrator -d emaigrator --exit-on-error < emaigrator.dump
 ```
 
-Check out the tag of the old version, and put its number into `EMAIGRATOR_VERSION` in `deploy/.env`. The line
-`SECRET_MASTER_KEY` must be the one from the time of the backup. Then:
+Check out the tag of the old version, and put its number into `EMAIGRATOR_VERSION` in `deploy/.env`. Then:
 
 ```sh
 docker compose -f deploy/docker-compose.yml up -d --wait
 ```
+
+It worked when `curl -fsS http://localhost:3000/health` answers `{"status":"ok"}`. With another `WEB_PORT`, put that number
+in place of 3000. Then sign in and look for your migrations.
 
 **On another computer:** get the same version there, put your `deploy/.env` in its place, start it once with the last
 command, then do the steps of this section.
@@ -84,41 +104,101 @@ command, then do the steps of this section.
 0.2.0 is a new program with a new database. It takes nothing over: no accounts, no migrations, no stored passwords, no
 results. The old database stays on your computer as it is, so you can go back.
 
-First let running migrations end, or cancel them. Then save the old database and stop the old version. Do this before
-you check out the new one. If you changed `POSTGRES_USER` or `POSTGRES_DB`, put your names in place of `emaigrator`.
+0.2.0 needs Docker Compose 2.24 or later. `docker compose version` shows yours. Update it before you stop the old version.
+
+First let running migrations end, or cancel them. Then save the old database, before you check out the new version. If you
+changed `POSTGRES_USER` or `POSTGRES_DB`, put your names in place of `emaigrator`.
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec -T postgres pg_dump -U emaigrator -Fc emaigrator > emaigrator-v0.1.0.dump
-docker compose -f deploy/docker-compose.yml down
-[ ! -f deploy/.env ] || mv deploy/.env deploy/.env.v0.1.0
+[ ! -s emaigrator-v0.1.0.dump ] &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres pg_dump -U emaigrator -Fc emaigrator > emaigrator-v0.1.0.part &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f /dev/null < emaigrator-v0.1.0.part &&
+  mv emaigrator-v0.1.0.part emaigrator-v0.1.0.dump
 ```
 
-Then start the new version. `setup.sh` writes a new `deploy/.env`:
+The file `emaigrator-v0.1.0.dump` appears only when the backup is whole, and this never replaces one that is there. For a
+newer backup, give the old file another name first. Copy the file to another disk or computer.
+
+Then stop the old version. This stops nothing as long as there is no backup:
 
 ```sh
-git fetch --tags
-git checkout v0.2.0
-sh scripts/setup.sh
-docker compose -f deploy/docker-compose.yml up -d --wait
+[ -s emaigrator-v0.1.0.dump ] &&
+  docker compose -f deploy/docker-compose.yml down &&
+  { [ ! -f deploy/.env ] || grep -q '^EMAIGRATOR_VERSION=' deploy/.env || mv deploy/.env deploy/.env.v0.1.0; }
 ```
 
-The next step is the first account: see the [quickstart](../README.md#quickstart). Copy the settings that you still
-need, such as `WEB_PORT`, from `deploy/.env.v0.1.0` by hand. Leave the old passwords and keys there.
+Then get the new version. `setup.sh` writes a new `deploy/.env`. If you used 0.2.0 here before, its old file comes back:
 
-Containers of v0.1.0 still run, because you checked out 0.2.0 too early?
-`docker compose -f deploy/docker-compose.yml down --remove-orphans` stops them all and deletes no data. Then start again.
+```sh
+git fetch --tags &&
+  git checkout v0.2.0 &&
+  { [ -f deploy/.env ] || [ ! -f deploy/.env.v0.2.0 ] || mv deploy/.env.v0.2.0 deploy/.env; } &&
+  { grep -qs '^EMAIGRATOR_VERSION=' deploy/.env || sh scripts/setup.sh; }
+```
+
+Git refuses the checkout when you changed a file of the repository: `git stash` puts your change aside. Then paste the
+block again.
+
+Did you change `WEB_PORT`? Copy that line from `deploy/.env.v0.1.0` into the new `deploy/.env` now. Leave the old passwords,
+keys and `WEB_ORIGIN` there: `WEB_ORIGIN` means something else now. Copy `COMPOSE_PROJECT_NAME` now or never, because
+another name is another, empty installation. Then start it:
+
+```sh
+grep -q '^EMAIGRATOR_VERSION=' deploy/.env &&
+  docker compose -f deploy/docker-compose.yml up -d --wait
+```
+
+It worked when `curl -fsS http://localhost:3000/health` answers `{"status":"ok"}`. With another `WEB_PORT`, put that number
+in place of 3000. The next step is the first account: see the [quickstart](../README.md#quickstart).
+
+**Containers of v0.1.0 still run, because you checked out 0.2.0 too early?** Go back to the old files and start only the old
+database. This deletes no data:
+
+```sh
+git checkout v0.1.0 &&
+  docker compose -f deploy/docker-compose.yml down --remove-orphans &&
+  docker compose -f deploy/docker-compose.yml up -d --wait postgres
+```
+
+Then begin again with the backup at the top of this section.
 
 ### What to do with the old mailboxes and passwords
 
-- **A mailbox that v0.1.0 copied in part: start it as Reconcile**, not as a new copy. On the web page, choose "Check and
-  repair" as the first step. v0.1.0 left no mark on its copies, so a new copy would bring that mail a second time.
-  Reconcile also compares the Message-ID of each mail. The command line cannot start this: its `reconcile` needs a
-  migration that 0.2.0 made.
+- **A mailbox that v0.1.0 copied in part: choose "Check and repair" on the web page as the first step**, not a new copy. A
+  new copy would bring that mail a second time, because v0.1.0 left no mark on its copies. "Check and repair" (Reconcile)
+  also compares the Message-ID of each mail. The command line cannot start this: its `reconcile` needs a migration that
+  0.2.0 made.
 - **v0.1.0 never deleted stored passwords.** When you no longer need it, delete its three volumes:
   `docker volume rm emaigrator_pgdata emaigrator_rabbitdata emaigrator_redisdata`. Delete `emaigrator-v0.1.0.dump` and
   `deploy/.env.v0.1.0` too. With a `COMPOSE_PROJECT_NAME` of your own, the names of the volumes begin with that.
 - **Did v0.1.0 run with its default keys?** That is so when it had no `deploy/.env`, or none with a `SECRET_MASTER_KEY`
-  of your own. Then change the passwords of the mailboxes, and make a new client secret for the Microsoft 365 app.
+  of your own. Then change the passwords of the mailboxes. For the Microsoft 365 app, make a new client secret and delete
+  the old one under Certificates & secrets: the old one works until you delete it or it expires.
+
+### Back to v0.1.0
+
+Your migrations of 0.2.0 stay in its own volume.
+
+```sh
+git checkout v0.1.0 &&
+  docker compose -f deploy/docker-compose.yml down --remove-orphans &&
+  { ! grep -qs '^EMAIGRATOR_VERSION=' deploy/.env || mv deploy/.env deploy/.env.v0.2.0; } &&
+  { [ ! -f deploy/.env.v0.1.0 ] || mv deploy/.env.v0.1.0 deploy/.env; } &&
+  docker compose -f deploy/docker-compose.yml up -d
+```
+
+It worked when `curl -fsS http://localhost:8080/health` answers with `"status":"Healthy"`. That can take a minute. With another
+`API_PORT`, put that number in place of 8080.
+
+To return to 0.2.0 later:
+
+```sh
+docker compose -f deploy/docker-compose.yml down &&
+  { [ ! -f deploy/.env ] || grep -q '^EMAIGRATOR_VERSION=' deploy/.env || mv deploy/.env deploy/.env.v0.1.0; } &&
+  { [ ! -f deploy/.env.v0.2.0 ] || mv deploy/.env.v0.2.0 deploy/.env; } &&
+  git checkout v0.2.0 &&
+  docker compose -f deploy/docker-compose.yml up -d --wait
+```
 
 ### What is different
 
@@ -128,8 +208,10 @@ Containers of v0.1.0 still run, because you checked out 0.2.0 too early?
 - **The log of a migration begins with the first message that was read.** v0.1.0 showed the newest mail first.
 - **The command line has no `--match` any more.** `reconcile` always compares by its own mark, then by Message-ID.
 - **Logs go to standard error.** `docker compose -f deploy/docker-compose.yml logs emaigrator` shows them.
+- **Some names in an old `deploy/.env` are not read any more**, and no message says so. The list:
 
-These names in an old `deploy/.env` are not read any more, and no message says so:
+<details>
+<summary>Names in an old deploy/.env that are not read any more</summary>
 
 | Name | Now |
 |---|---|
@@ -143,23 +225,10 @@ These names in an old `deploy/.env` are not read any more, and no message says s
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `EMAIGRATOR_TELEMETRY__OTLP_ENDPOINT`. It sends traces only, over HTTP |
 | `OTEL_SERVICE_NAME` | Nothing. The name is always `emaigrator` |
 
+</details>
+
 Metrics are on a page of their own when `EMAIGRATOR_TELEMETRY__METRICS_LISTEN` is set. Every setting is in
 [`deploy/emaigrator.example.toml`](../deploy/emaigrator.example.toml).
-
-### Back to v0.1.0
-
-Your migrations of 0.2.0 stay in its own volume.
-
-```sh
-docker compose -f deploy/docker-compose.yml down
-mv deploy/.env deploy/.env.v0.2.0
-git checkout v0.1.0
-[ ! -f deploy/.env.v0.1.0 ] || mv deploy/.env.v0.1.0 deploy/.env
-docker compose -f deploy/docker-compose.yml up -d
-```
-
-To return to 0.2.0 later, run `down`, move the `deploy/.env` files back the same way, check out `v0.2.0` and run
-`docker compose -f deploy/docker-compose.yml up -d --wait`.
 
 ## A port is in use
 
@@ -176,6 +245,6 @@ With a [download](https://github.com/waleedzafar68/EMaigrator/releases) and your
 
 1. Stop the program, and back up its database with `pg_dump -Fc`. Keep the settings file or the `EMAIGRATOR_` variables
    too: they hold the master key.
-2. Put the new program in place of the old one, and start it. `serve`, `run`, `resume` and `reconcile` bring the
-   database up to date, and `emaigrator migrate` does only that.
+2. Put the new program in place of the old one, and start it. `serve`, `preflight`, `run`, `resume` and `reconcile`
+   bring the database up to date, and `emaigrator migrate` does only that.
 3. To go back, restore the backup into an empty database and start the old program.

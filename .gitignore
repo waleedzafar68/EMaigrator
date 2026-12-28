@@ -17,6 +17,10 @@ coverage/
 *.pem
 secrets.json
 
+# ---- Backups of the database (docs/UPGRADING.md); they hold addresses ----
+*.dump
+*.part
+
 # ---- Tooling / OS / IDE ----
 .idea/
 *.swp

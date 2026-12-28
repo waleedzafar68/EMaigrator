@@ -1,7 +1,8 @@
 # How to write a connector
 
 A connector reads mail from one provider, writes mail to it, or both. You write a module in `crates/connectors/src/`, name
-it in a few lists, and test it against a fake server. The part that runs the copy, `crates/engine`, needs no change.
+it in a few lists, and test it against a fake server. The part that runs the copy, `crates/engine`, needs only the two
+changes of [step 8](#4-the-places-to-change).
 
 Read these three first: `imap/` (source), `graph/` (Microsoft 365, destination and source) and `gmail/` (source). Not all
 of them are offered to users yet. `providers()` says which, see [the places to change](#4-the-places-to-change).
@@ -56,7 +57,8 @@ messages, and changes nothing. For a destination it also proves the right to wri
 **Servers and secrets**
 
 - **Every request goes through the `Pacer` of the mailbox** (`pacer.rs`). It keeps the limits of the provider, and after a
-  "slow down" it halves its speed. Tell it with `throttled`.
+  "slow down" it halves its speed. Tell it with `throttled`. IMAP servers name no such limit. There the pacer limits only
+  the open sessions of a mailbox (`imap_connections`).
 - **A host that a user types is checked by `resolve`** in `hostguard.rs` before anything connects to it. Connect to the
   addresses that it returns, never to the name.
 - **A fixed address of a provider belongs into `BaseUrls`**, which only tests change. HTTP goes through `Http` in `http.rs`,
@@ -76,9 +78,10 @@ line both use it.
 | Amazon WorkMail | `preset` (`workmail`), `region`, `accountEmail` | The password |
 | Microsoft 365 | `tenantId`, `clientId`, `accountEmail` | The client secret, its value and not its id |
 
-`accountEmail` may be left out. `port` and `security` have defaults: TLS from the first byte on port 993. The secret is
-the plain text itself, not JSON around it. Gmail will take the whole text of the key file of a service account. A setting
-never holds a secret: settings are stored as they are, secrets are stored encrypted.
+`accountEmail` may be left out. `port` and `security` have defaults: TLS from the first byte on port 993, or port 143 when
+`security` is `starttls`. The secret is the plain text itself, not JSON around it. Gmail will take the whole text of the
+key file of a service account. A setting never holds a secret: settings are stored as they are, secrets are stored
+encrypted.
 
 ## 4. The places to change
 
@@ -89,11 +92,21 @@ never holds a secret: settings are stored as they are, secrets are stored encryp
 4. `crates/connectors/src/spec.rs`: the settings of your provider.
 5. `crates/connectors/src/shipped.rs`: `source`, `destination` and `probe`.
 6. `crates/connectors/src/provider.rs`: `providers()` says what the product offers. The API, the command line and the web page
-   show nothing else. Your provider comes into this list last, after a copy between real mailboxes.
+   show nothing else. Your provider comes into this list last. For the trial copy between real mailboxes add it on your
+   branch, because the program refuses a provider that is not in the list. Merge the entry only after that copy worked.
 7. `web/src/wizard/StepConnect.tsx`: the fields of the connection. `web/src/components/ProviderRoute.tsx`: the name.
    `crates/emaigrator/src/prompt.rs`: how the command line asks for the secret, when it is more than one line.
+8. `crates/engine`: a new file in `migrations/` that adds your provider and its sign-in method to the CHECK constraints of
+   `jobs` and `connections`, and an arm in `keeps_secret()` in `src/secrets.rs`. Without that arm each edit of the
+   connection drops the saved secret.
+9. Places that the compiler does not name: `one_secret_per_mailbox` in `crates/core/src/who.rs`, `messages_per_minute` in
+   `crates/core/src/preflight.rs`, `REFUSED_BY` and `SECRETS` in `web/src/routes/RunAgain.tsx`.
+10. The speed and the addresses: `Rates` in `crates/connectors/src/pacer.rs` with its number in `LimitSettings`
+    (`crates/core/src/settings.rs`), `BaseUrls` in `crates/connectors/src/factory.rs`, and the allowed hosts in `http.rs`
+    beside it.
 
-The compiler names the places in Rust where a `match` over the providers has no answer yet. After a change of the wire
+The compiler names the places in Rust where a `match` over the providers has no answer yet. It does not name
+`ConnectionSpec::parse`, nor `destination` and `test` in `shipped.rs`: change these by hand. After a change of the wire
 types run `scripts/openapi.sh`, see [CONTRIBUTING](../CONTRIBUTING.md#the-checks).
 
 ## 5. Tests

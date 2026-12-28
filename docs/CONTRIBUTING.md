@@ -20,7 +20,7 @@ By taking part you agree to our [Code of Conduct](../CODE_OF_CONDUCT.md). Contri
 - **A new error rule:** `ERROR_RULES` in `crates/core/src/catalog.rs` turns an error code into a cause and an advice. A
   good first change.
 - **A new provider:** see [how to write a connector](connectors/authoring-a-connector.md).
-- **Not here:** hosted-only concerns. Those are billing and plan limits, organizations with several workspaces, and
+- **Not here:** hosted-only concerns, which are billing and plan limits, organizations with several workspaces, and
   branded sign-in. They belong to a separate layer.
 
 ## Set up
@@ -96,6 +96,10 @@ CI runs all of these for every pull request. Run those that your change can brea
 | `npm --prefix web run test -- --run` | Its unit tests |
 | `sh scripts/tests/docs.sh` | That the documents fit the program |
 | `sh scripts/tests/cutover.sh` | That nothing of the old program is left |
+| `shellcheck scripts/*.sh scripts/tests/*.sh` | The shell scripts |
+| `python3 scripts/live/tests/test_count.py` | The counter of the live runs |
+
+CI also searches the history for keys with gitleaks, and refuses a file in `plans/`.
 
 These need more than a normal set-up:
 
@@ -123,12 +127,12 @@ These need more than a normal set-up:
 
 - **The wire types.** After a change of a route or its data run `scripts/openapi.sh`, and commit `openapi.json` and
   `web/src/api/generated.ts`.
-- **The image** is tested by `scripts/tests/image.sh`, `scripts/tests/compose.sh` and `scripts/tests/setup.sh`. Each says
-  in its first lines what it needs.
+- **The image** is tested by `scripts/tests/image.sh`, `scripts/tests/compose.sh` and `scripts/tests/setup.sh`, and the
+  scripts of a release by `scripts/tests/release.sh`. Each says in its first lines what it needs.
 
 ## Rules for a change
 
-1. Make a branch from `main`, and open a pull request against `main`.
+1. Fork the repository, make a branch from `main`, and open a pull request against `main`.
 2. **Write the test first**, and see it fail. Then make it pass.
 3. Use [Conventional Commits](https://www.conventionalcommits.org/) (`fix:`, `feat:`, `docs:`, `refactor:`, `test:`,
    `chore:`, `ci:`), with one logical change in each.
@@ -139,8 +143,8 @@ These need more than a normal set-up:
    the settings and their example file.
 7. **The layers stay.** `core` depends on no other crate of the workspace and on no crate that does I/O. The test
    `crates/core/tests/layers.rs` has the whole list.
-8. **The tenant is a required argument.** Every function of the store that reads or changes data of a tenant takes
-   `Access` first.
+8. **The tenant is a required argument.** A function of the store that reads or changes a migration takes `Access`, and
+   reads the job with it before a statement that takes only the id.
 9. **One place puts the program together:** `build()` in `crates/emaigrator/src/build.rs`, with plain arguments. One list
    says what is offered: `providers()` in `crates/connectors/src/provider.rs`.
 10. **The web page reaches the API only through the typed functions** in `web/src/api/`.
