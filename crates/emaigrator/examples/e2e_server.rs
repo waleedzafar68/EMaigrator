@@ -35,8 +35,8 @@ const MAIL: [(&str, &str, u32); 6] = [
     ("batch-b@example.com", "INBOX", 2),
 ];
 /// Each test has a destination of its own in each round of `--repeat-each`: a second copy finds its mail there.
-const TESTS: [&str; 8] = [
-    "wizard", "reload", "phone", "lost", "pause", "keyboard", "batch-a", "batch-b",
+const TESTS: [&str; 9] = [
+    "wizard", "reload", "phone", "lost", "pause", "keyboard", "batch-a", "batch-b", "delete",
 ];
 const ROUNDS: u32 = 10;
 
