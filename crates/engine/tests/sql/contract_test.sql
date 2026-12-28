@@ -126,7 +126,20 @@ update folders set role = 'drafts' where id = :fid;
 execute moved_here(:'d_mailbox_id', :nid, 6, '{9:1}', '{mid:1}');
 select pg_temp.ok(:ROW_COUNT = 0 and (select moved_to is null from ledger where id = :l1), 'a draft that was sent is another message'); rollback;
 
--- a destination that stores no key: the ledger says where the copies lie and whose they are
+-- a destination that stores no key: a refused write leaves nothing there, and the ledger says where the copies lie and whose they are
+begin; insert into ledger (mailbox_id, folder_id, run_no, identity_key, source_ref, dest_id) values (:'d_mailbox_id', :fid, 1, 'mid:4', '9:4', 'of-a-tool') returning id as l4 \gset
+execute begin_write(:l4) \gset w_
+update ledger set dest_id = 'note' where id = :l4;
+execute write_refused(:l4);
+select pg_temp.ok((select attempts = 0 and dest_id is null from ledger where id = :l4), 'a message that was only refused counts as never written');
+execute begin_write(:l4) \gset w_
+update ledger set dest_id = 'note' where id = :l4;
+execute begin_write(:l4) \gset w_
+execute write_refused(:l4);
+select pg_temp.ok((select attempts = 1 and dest_id = 'note' from ledger where id = :l4), 'a refusal says nothing about the try before it');
+execute finish_row(:l4, 'Migrated', 'dest-4', null, 1);
+execute write_refused(:l4);
+select pg_temp.ok((select attempts = 1 and dest_id = 'dest-4' from ledger where id = :l4), 'a refusal changes no row that is done'); rollback;
 begin; insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["Old"]', 'Old', '["Old"]') returning id as kid \gset
 insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["New"]', 'New', '["New"]') returning id as nid \gset
 execute folder_dest(:kid, 'INBOX.Old');

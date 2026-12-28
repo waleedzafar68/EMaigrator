@@ -86,11 +86,11 @@
 //! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. An answer was lost, the server had
 //!   numbered the folder anew at any time since our last write into it, and its search finds no Message-ID. The person moved its copy (at
 //!   Gmail: before a row had its id). It moved at the source after a lost answer, or between two folders that become one there, or the
-//!   server numbered the folder of its copy anew after the move. An answer that came too late was applied after the search. Mode
+//!   server numbered the folder of its copy anew after the move. An answer that came too late was applied after the search. The person moved the
+//!   copy of the other message before the server told its number, and then an answer was lost for this one. Mode
 //!   `Migrate`: the copy of the person or of a tool has another second. The server stores another second than ours: after a lost answer, and
 //!   in each new migration, which then writes the whole mailbox again.
-//! - The row stays open: the server refused the other message for good and numbered the folder anew. The ledger knows that the other one was
-//!   sent, not that each try was refused.
+//! - The row stays open: an answer was lost for the other message, the server then refused that one for good and numbered the folder anew.
 //! - Mode `Migrate` compares no files, so the copy of another tool counts also when it lacks one.
 //!
 //! Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as one

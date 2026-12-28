@@ -139,7 +139,8 @@ pub trait MailDestination: Send + Sync {
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError>;
     /// Finds or makes the folder and its parents. Asking twice gives the same id. One resolver for all calls (G-14).
     async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError>;
-    /// `Ok` only when the message is complete and in its folder (G-31).
+    /// `Ok` only when the message is complete and in its folder (G-31). At a destination that stores no key `Rejected` says that nothing of
+    /// it has arrived.
     async fn write(
         &self,
         to: &Folder,

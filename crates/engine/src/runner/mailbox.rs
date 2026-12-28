@@ -1292,7 +1292,15 @@ async fn try_row(
             taken: &taken,
         };
         let journal = Journal { hold, row: row.id };
-        unit.to.write(&route.dest, request, &journal).await
+        let done = unit.to.write(&route.dest, request, &journal).await;
+        let is_refused = |error: &MailError| error.class == ErrorClass::Rejected;
+        if done.as_ref().is_err_and(is_refused) && !unit.to.stores_key() {
+            // Then no other message with this Message-ID has to leave a copy to this one.
+            let mut tx = hold.fenced().await?;
+            hold.db(ledger::write_refused(&mut tx, row.id)).await?;
+            hold.db(tx.commit()).await?;
+        }
+        done
     };
     match caught(row.id, write).await? {
         Written::Created(id) | Written::AlreadyThere(id) => Ok(Some(id)),

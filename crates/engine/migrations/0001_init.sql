@@ -168,7 +168,7 @@ create table ledger (
     message_id   text   check (octet_length(message_id) <= 998),
     status       text   not null default 'Pending' check (status in ('Pending','Writing','Migrated','Skipped','Failed')),
     dest_id      text,
-    attempts     int    not null default 0,            -- writes ever started; never reset, see begin_write
+    attempts     int    not null default 0,            -- writes ever started, see begin_write; less those of write_refused
     run_no       int    not null,                      -- run that last changed the row
     error_code   text,
     size_bytes   bigint,

@@ -1058,23 +1058,39 @@ async fn after_new_numbers_other_mail_can_count_for_a_deleted_copy() {
     assert_eq!(world.there("INBOX"), ["of the list"]);
 }
 
-/// Known limit: two old folders become one, the server refuses one of two twins for good, and it gives the folder new numbers. The ledger
-/// knows only that the refused one was sent, so nobody can say whose copy is there. Both stay open, and nothing is lost without a word.
+/// Two old folders become one, the server refuses one of two twins, and it gives the folder new numbers. Nothing of the refused one can be
+/// there, so the copy is that of the other one. When an answer for the refused one was lost before, nobody can say that, and both are told.
 #[tokio::test]
-async fn a_refused_twin_can_keep_the_other_one_open() {
-    let world = world(true).await;
-    world.put("Sent", MID, "one");
-    world.put("Sent Items", MID, "three");
-    let job = world.job().await;
-    world.new.answer("APPEND", 1, TOO_BIG);
-    assert_eq!(world.end(job).await, JobStatus::Partial);
-    world.new.set_uidvalidity(NEW, "Sent", 77);
-    for _ in 0..2 {
+async fn a_refused_message_holds_no_copy_back() {
+    for was_lost in [false, true] {
+        let world = world(true).await;
+        world.put("Sent", MID, "one");
+        world.put("Sent Items", MID, "three");
+        let job = world.job().await;
+        if was_lost {
+            world.new.fault("APPEND", 1, Fault::DropConnection);
+        }
         world.new.answer("APPEND", 1, TOO_BIG);
-        assert_eq!(world.reconcile(job).await, JobStatus::Partial);
-        let code = world.rows().await.remove(1).1;
-        assert_eq!(code.as_deref(), Some("engine:same-message-id"));
-        assert_eq!(world.there("Sent"), ["three"]);
+        assert_eq!(world.end(job).await, JobStatus::Partial);
+        world.new.set_uidvalidity(NEW, "Sent", 77);
+        let of_three = if was_lost {
+            ("Failed", Some("engine:same-message-id"))
+        } else {
+            ("Migrated", None)
+        };
+        for _ in 0..2 {
+            world.new.answer("APPEND", 1, TOO_BIG);
+            assert_eq!(world.reconcile(job).await, JobStatus::Partial);
+            let (status, code) = world.rows().await.remove(1);
+            assert_eq!((status.as_str(), code.as_deref()), of_three);
+            assert_eq!(world.there("Sent"), ["three"]);
+        }
+        if !was_lost {
+            // The server takes larger messages now.
+            world.new.heal();
+            assert_eq!(world.rerun(job).await, JobStatus::Completed);
+            assert_eq!(world.there("Sent"), ["one", "three"]);
+        }
     }
 }
 

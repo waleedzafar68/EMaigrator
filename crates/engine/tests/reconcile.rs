@@ -1866,6 +1866,17 @@ async fn a_row_that_is_left_alone_keeps_its_draft() {
     assert_eq!(ids_of_rows(&db, job).await, ["draft", "-"]);
 }
 
+/// Where copies have our key, a refusal can leave half a message in Drafts. Only the id in the row tells the next write of it.
+#[tokio::test]
+async fn a_refused_message_keeps_its_draft() {
+    let (db, fake, job) = pair(&[(INBOX, msgs([1]))], &[]).await;
+    let refused = error(ErrorClass::Rejected, "graph:400:x");
+    fake.fail("answer to write 1", 1, refused);
+    assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+    let row = "select attempts || ' ' || dest_id from ledger l join mailboxes m on m.id = l.mailbox_id where m.job_id = $1";
+    assert_eq!(ask(&db, job, row).await, "1 id-1");
+}
+
 /// Both came in one second, and the server does not say what one of the copies holds.
 #[tokio::test]
 async fn twins_whose_files_the_server_does_not_show_are_left_alone() {

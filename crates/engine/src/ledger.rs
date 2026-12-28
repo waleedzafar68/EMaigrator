@@ -568,6 +568,14 @@ pub async fn taken_ids(c: &mut PgConnection, row: i64) -> sqlx::Result<Vec<DestI
     Ok(ids.fetch_all(c).await?.into_iter().map(DestId).collect())
 }
 
+/// Takes the last `begin_write` back: the destination refused the message, and stores no key.
+pub async fn write_refused(c: &mut PgConnection, row: i64) -> sqlx::Result<()> {
+    sqlx::query_file!("src/sql/write_refused.sql", row)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
 pub async fn note_draft(c: &mut PgConnection, row: i64, id: &DestId) -> sqlx::Result<()> {
     sqlx::query_file!("src/sql/note_draft.sql", row, id.0)
         .execute(c)
