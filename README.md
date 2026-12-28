@@ -98,3 +98,30 @@ hosted-only features out of this repository.
 [Apache License 2.0](LICENSE). See [`NOTICE`](NOTICE) for third-party attribution, including QuestPDF's
 revenue-gated Community License (used for the PDF migration report) — self-hosters and commercial deployers
 are responsible for their own QuestPDF license compliance.
+
+## Check a release
+
+From version 0.2.0 on, the image and the downloads are signed by the workflow that built them. To check that, install
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 and put your version in place of 0.2.0.
+
+The image:
+
+```bash
+cosign verify waleedzafar68/emaigrator:0.2.0 \
+  --certificate-identity https://github.com/waleedzafar68/EMaigrator/.github/workflows/release.yml@refs/tags/v0.2.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+A download, in the folder with the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the release page:
+
+```bash
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity https://github.com/waleedzafar68/EMaigrator/.github/workflows/release.yml@refs/tags/v0.2.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+- **macOS:** the program is not notarised by Apple, so macOS blocks it when a browser downloaded it. After the check
+  above, allow it with `xattr -d com.apple.quarantine emaigrator`.
+- **If you scan the image:** the program holds a list of its crates. The list also names some that are not in the
+  program, such as `ring`, `quinn` and `sqlx-mysql`. A finding about one of these is not about this image.

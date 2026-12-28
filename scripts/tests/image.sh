@@ -71,6 +71,27 @@ o26_minimal_image_has_all_the_program_needs() {
   exits 0 docker exec "$app" /emaigrator health
 }
 
+g07_binary_prints_the_workspace_version() {
+  exits 0 docker run --rm --name "$app-version" "$IMAGE" --version
+  version=$(sed -n '/^\[workspace.package]$/,/^$/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+  [ -n "$version" ] && [ "$said" = "emaigrator $version" ] || { echo "not version $version: $said"; return 1; }
+}
+
+command_line() {
+  docker run --rm --name "$app-cli" --network "$app" -e "EMAIGRATOR_DATABASE__URL=postgres://postgres@$db:5432/cli" \
+    -e EMAIGRATOR_DATABASE__PASSWORD -e EMAIGRATOR_SECRETS__MASTER_KEY "$IMAGE" "$@"
+}
+standard_error() { { "$@" >/dev/null; } 2>&1; }
+
+ops_new_12_command_line_runs_from_the_image() {
+  # Empty: the server has filled the other one already.
+  docker exec "$db" createdb -h 127.0.0.1 -U postgres cli
+  exits 0 command_line migrate
+  # Only a database that was asked can say this.
+  exits 7 standard_error command_line status --id 00000000-0000-7000-8000-000000000000
+  says 'No migration with id 00000000-0000-7000-8000-000000000000.'
+}
+
 # The version that the other jobs of the CI test with.
 postgres=$(sed -n 's/^ *image: \(postgres:.*\)/\1/p' .github/workflows/ci.yml | head -n 1)
 POSTGRES_PASSWORD=$(openssl rand -hex 16)
@@ -94,4 +115,6 @@ run_tests \
   g02_image_builds_from_source_and_answers_health \
   g90_container_runs_as_non_root \
   o26_minimal_image_has_all_the_program_needs \
+  g07_binary_prints_the_workspace_version \
+  ops_new_12_command_line_runs_from_the_image \
   g90_health_command_needs_no_shell

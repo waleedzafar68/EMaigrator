@@ -96,6 +96,7 @@ fn every_job_of_the_contract_exists() {
         "echo untouched > deploy/.env",
         "IMAGE=emaigrator:dev sh scripts/tests/image.sh",
         "sh scripts/tests/setup.sh",
+        "sh scripts/tests/release.sh",
         "IMAGE=emaigrator:dev sh scripts/tests/compose.sh",
         r#"test "$(cat deploy/.env)" = untouched"#,
     ];
