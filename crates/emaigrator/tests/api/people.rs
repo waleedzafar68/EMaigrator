@@ -843,6 +843,19 @@ async fn a_request_whose_body_ends_after_a_removal_does_nothing() {
     assert_eq!(status, 200);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_session_cannot_be_read_again_does_nothing() {
+    let app = TestApp::start().await;
+    app.admin().await;
+    let (_, id) = app.person("second@example.com", true).await;
+    let ask = "POST /api/v1/auth/invites";
+    let body = r#"{"email":"third@example.com"}"#;
+    let fault = app.sql("alter table sessions rename to elsewhere");
+    let (status, answer) = app.late(id, ask, "application/json", body, fault).await;
+    assert_eq!((status, &answer["code"]), (500, &json!("INTERNAL")));
+    assert_eq!(app.count("one_time_codes where kind = 'invite'").await, 0);
+}
+
 /// Both are past the look at the session.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invite_that_waits_for_a_removal_is_not_made() {
