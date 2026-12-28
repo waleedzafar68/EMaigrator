@@ -786,3 +786,36 @@ async fn the_data_of_a_job_with_moved_mail_can_be_deleted() {
         }
     }
 }
+
+/// The draft was sent, and somebody deleted its copy. The check stops after the folder that shows it now, and goes on
+/// with the drafts.
+#[tokio::test]
+async fn a_check_that_goes_on_does_not_miss_the_copy_of_a_sent_draft() {
+    let world = copied(&[("Sent", 2), ("Drafts", 1)]).await;
+    world.move_it("Drafts", 1, "Sent");
+    assert_eq!(world.again().await, COMPLETED);
+    world.fake.remove(NEW, &["Drafts"], 1);
+    for stops in [false, true] {
+        let drafts = world.fake.block("list_messages Drafts");
+        let sent_in = world.fake.sign_ins().len();
+        let person = async {
+            drafts.reached().await;
+            let sent = world.fake.block("list_messages Sent");
+            drop(drafts);
+            sent.reached().await;
+            if stops {
+                let away = error(ErrorClass::Unavailable, "graph:connect-failed");
+                world.fake.fail("list_messages Drafts", 5, away);
+            }
+            drop(sent);
+        };
+        let (end, ()) = tokio::join!(world.copy_again(), person);
+        // Both ends of the claim, and the second look of the check at the destination.
+        let went_on = world.fake.sign_ins().len() - sent_in > 3;
+        assert_eq!((end, went_on), (COMPLETED, stops));
+        assert_eq!(
+            world.folders().await,
+            ["Drafts [0, 0, 1, 0, 0, 0]", "Sent [2, 0, 2, 0, 2, 0]"]
+        );
+    }
+}

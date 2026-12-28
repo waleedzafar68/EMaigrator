@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use emaigrator_core::{
-    DestId, ErrorClass, ErrorCode, Folder, FolderPath, IdentityKey, ListItem, ListQuery, MailError,
-    MigrationKey, SourceRef, Window, in_scope, standard_folder,
+    DestId, ErrorClass, ErrorCode, Folder, FolderPath, FolderRole, IdentityKey, ListItem,
+    ListQuery, MailError, MigrationKey, SourceRef, Window, in_scope, standard_folder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 use time::OffsetDateTime;
@@ -25,6 +25,7 @@ struct Lost {
 
 struct Checked {
     folder: i64,
+    is_drafts: bool,
     /// Before the first listing.
     since: OffsetDateTime,
     source_count: usize,
@@ -204,15 +205,17 @@ async fn note_new_folders(
 
 /// A message that is gone from its folder is still missing when the source has it in another one. `moved`: what the folders
 /// of this claim showed. `counted`: the folders of an earlier claim, which are read again only when they can say more.
+/// A draft that is in another folder was sent (`ledger::moved_here`).
 async fn find_live(
     unit: &Unit<'_>,
     incomplete: &mut [Checked],
     counted: Vec<(i64, Folder)>,
     mut moved: HashSet<SourceRef>,
 ) -> R<()> {
-    let may_be_there = |row: &Lost| !row.is_live && !moved.contains(&row.at);
-    let ids_survive = unit.from.caps().ids_survive_moves;
-    if ids_survive && incomplete.iter().any(|it| it.lost.iter().any(may_be_there)) {
+    let mail = incomplete.iter_mut().filter(|it| !it.is_drafts);
+    let mut lost: Vec<_> = mail.flat_map(|it| &mut it.lost).collect();
+    let is_unknown = |row: &&mut Lost| !row.is_live && !moved.contains(&row.at);
+    if unit.from.caps().ids_survive_moves && lost.iter().any(is_unknown) {
         for (id, folder) in counted {
             match unit.hold.call(|| live_refs(unit, &folder)).await {
                 Err(error) if error.class == ErrorClass::Rejected => {
@@ -222,7 +225,7 @@ async fn find_live(
             }
         }
     }
-    for row in incomplete.iter_mut().flat_map(|it| &mut it.lost) {
+    for row in &mut lost {
         row.is_live |= moved.contains(&row.at);
     }
     Ok(())
@@ -386,6 +389,7 @@ async fn compare(
     let new: Vec<_> = live.iter().filter(|at| !known.contains(at)).collect();
     Ok(Checked {
         folder: folder.id,
+        is_drafts: folder.role == FolderRole::Drafts,
         since,
         source_count: live.len(),
         has_new: has_new(unit, &new, moved).await?,
