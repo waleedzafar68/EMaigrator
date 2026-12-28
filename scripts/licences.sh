@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes THIRD-PARTY-LICENSES, the licences of everything that is inside the program: the crates that are linked for
-# Linux, the npm packages of the web app, the Rust standard library, musl, the fonts. Run it after a change of a
-# dependency or of Rust. The release compares its result with the committed file. It needs:
+# any of the five downloads, the npm packages of the web app, the Rust standard library, musl, the fonts. Run it after
+# a change of a dependency or of Rust. The release compares its result with the committed file. It needs:
 # - cargo install --locked cargo-about --version 0.9.3 --features cli
 # - npm ci in web/
 # - the sources of the standard library: rustup component add rust-src. Homebrew has them already.
@@ -65,7 +65,9 @@ cargo metadata --format-version 1 --locked > "$work/metadata"
   rule=$(printf %78s '' | tr ' ' -)
   part() { printf '\n%s\n%s\n\n' "$rule" "$1"; }
   part 'The Rust standard library (MIT, parts of it BSD-2-Clause and Unicode-3.0)'
-  sed -n '/<h2.*Out-of-tree/q; s/.*<b>Copyright:<.b> \(.*\)<.p>/Copyright \1/p' "$rust"/share/doc/rust*/COPYRIGHT-library.html | sort -u
+  sed -n '/<h2.*Out-of-tree/q; s/.*<b>Copyright:<.b> \(.*\)<.p>/Copyright \1/p' "$rust"/share/doc/rust*/COPYRIGHT-library.html > "$work/holders"
+  [ -s "$work/holders" ]
+  sort -u "$work/holders"
   echo
   # Without the empty line for a holder: they stand above.
   cat "$rust/share/doc/cargo/LICENSE-MIT" "$rust"/share/doc/rust*/licenses/BSD-2-Clause.txt "$rust"/share/doc/rust*/licenses/Unicode-3.0.txt > "$work/rust"
@@ -79,7 +81,7 @@ cargo metadata --format-version 1 --locked > "$work/metadata"
   done < "$work/files"
 
   part 'musl 1.2.5 (MIT)'
-  git clone -q -c advice.detachedHead=false --depth 1 --branch v1.2.5 git://git.musl-libc.org/musl "$work/musl"
+  git clone -q -c advice.detachedHead=false --depth 1 --branch v1.2.5 https://git.musl-libc.org/git/musl "$work/musl"
   cat "$work/musl/COPYRIGHT"
 
   printf '\n%s\n' "$rule"
