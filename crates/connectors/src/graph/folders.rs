@@ -168,10 +168,17 @@ impl Tree {
             at.map(|at| (at, length))
         };
         // Without a folder of that role, as with `archive`, all names of the role still mean one folder.
+        let shown = |at: &usize| !self.nodes[*at].folder.hidden;
         find(&|folder| folder.role == role)
-            .or_else(|| self.child(0, &path.0[length - 1]).map(|at| (at, length)))
             .or_else(|| {
-                find(&|folder| folder.path.depth() == 1 && known_role(folder.path.name()) == role)
+                let child = self.child(0, &path.0[length - 1]).filter(shown);
+                child.map(|at| (at, length))
+            })
+            .or_else(|| {
+                find(&|folder| {
+                    let is_top = folder.path.depth() == 1 && !folder.hidden;
+                    is_top && known_role(folder.path.name()) == role
+                })
             })
             .unwrap_or((0, 0))
     }
@@ -367,9 +374,17 @@ impl GraphMailbox {
     async fn ensure_in(&self, tree: &mut Tree, path: &FolderPath) -> Result<Folder, MailError> {
         let (mut at, length) = tree.start(path);
         for name in &path.segments()[length..] {
-            at = match tree.child(at, name) {
-                Some(child) => child,
-                None => self.create(tree, at, name).await?,
+            let mut name = name.clone();
+            at = loop {
+                let child = match tree.child(at, &name) {
+                    Some(child) => child,
+                    None => self.create(tree, at, &name).await?,
+                };
+                // Outlook does not show it, so nobody would find the mail.
+                if !tree.nodes[child].folder.hidden {
+                    break child;
+                }
+                name.push('_');
             };
         }
         Ok(tree.nodes[at].folder.clone())
@@ -379,7 +394,12 @@ impl GraphMailbox {
         let path = children_of(&tree.nodes[parent].folder);
         let body = Body::Json(json!({ "displayName": name }));
         let at = match self.call(Method::POST, &path, body).await {
-            Ok(reply) => tree.add(parent, read(&reply)?),
+            // Nobody asked for a hidden one. Else a server that always says so would get folders without end.
+            Ok(reply) => {
+                let made = read::<Item>(&reply)?;
+                let is_hidden = None;
+                tree.add(parent, Item { is_hidden, ..made })
+            }
             Err(error) if is_clash(&error) => {
                 self.read_new_children(tree, parent).await?;
                 let found = tree.child(parent, name);

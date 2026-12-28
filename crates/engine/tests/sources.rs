@@ -404,6 +404,32 @@ async fn hidden_folders_are_named_in_the_plan_and_stay_where_they_are() {
     }
 }
 
+/// Outlook does not show it, and who deletes the old mailbox would never see the mail in it.
+#[tokio::test]
+async fn a_hidden_folder_of_the_new_mailbox_gets_no_mail() {
+    let world = world().await;
+    let folders: [&[&str]; 3] = [&["Files"], &["Files", "Sub"], &["Inbox"]];
+    for (n, folder) in (1..).zip(folders) {
+        world.put(folder, &mail(n), AT);
+    }
+    world.graph.add_folder(NEW, &["Files"]);
+    world.graph.hide(NEW, &["Files"]);
+    let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
+    assert_eq!(world.approved(job).await, 3);
+    // The copy, then check and repair twice.
+    for run in 0..3 {
+        assert_eq!(world.end(job).await, (JobStatus::Completed, None), "{run}");
+        let found: BTreeSet<_> = world.mail_of(NEW).into_iter().map(|one| one.0).collect();
+        let shown: [&[&str]; 3] = [&["Files_"], &["Files_", "Sub"], &["Inbox"]];
+        let shown = shown.map(|path| path.iter().map(ToString::to_string).collect());
+        assert_eq!(found, BTreeSet::from(shown), "{run}");
+        assert_eq!(world.mail_of(NEW).len(), 3);
+        let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+        assert_eq!((results.counts.total, results.matched), (3, Some(true)));
+        world.db.store.reconcile(world.db.me, job).await.unwrap();
+    }
+}
+
 /// Bad for good: Microsoft 365 answers 500 for each of them, always.
 #[tokio::test]
 async fn bad_messages_stop_neither_the_scan_nor_the_job() {

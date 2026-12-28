@@ -699,10 +699,10 @@ async fn missing_fields_of_a_folder_are_filled_in() {
         if is_top_list(ask) {
             let bare = json!({"id": "n", "displayName": "", "isHidden": null});
             let full = json!({"id": "f/?#", "displayName": "F", "childFolderCount": 0,
-                "totalItemCount": 5, "isHidden": true});
+                "totalItemCount": 5});
             return Some((200, json!({"value": [bare, full]})));
         }
-        let below = json!({"value": [{"id": "x", "displayName": "X", "totalItemCount": -1}, {"id": "y", "displayName": null}]});
+        let below = json!({"value": [{"id": "x", "displayName": "X", "totalItemCount": -1, "isHidden": true}, {"id": "y", "displayName": null}]});
         is_children_of(ask, "n").then_some((200, below))
     })
     .await;
@@ -717,9 +717,9 @@ async fn missing_fields_of_a_folder_are_filled_in() {
         shown,
         [
             (text("(unnamed)"), false, None),
-            (text("F"), true, Some(5)),
+            (text("F"), false, Some(5)),
             // No count of children is no proof that there are none.
-            (text("(unnamed)/X"), false, None),
+            (text("(unnamed)/X"), true, None),
             (text("(unnamed)/(unnamed)"), false, None),
             (text("Inbox"), false, None),
         ]
@@ -735,6 +735,37 @@ async fn missing_fields_of_a_folder_are_filled_in() {
     )));
     let user = "/v1.0/users/a%2F..%2Fb%3Fc%23d%40example.com/mailFolders/inbox?";
     assert_eq!(count(&requests, &format!("GET {user}")), 1);
+}
+
+/// Outlook does not show such a folder, so nobody would find the mail in it.
+#[tokio::test]
+async fn a_hidden_folder_never_takes_the_mail_of_one_that_people_see() {
+    let (fake, client) = start().await;
+    let hidden: [&[&str]; 4] = [&["Files"], &["Files_"], &["Work", "Sub"], &["Archiv"]];
+    for names in hidden {
+        fake.add_folder(USER, names);
+        fake.hide(USER, names);
+    }
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["files", "Sub"], &["files__", "Sub"]),
+        (&["Files"], &["files__"]),
+        (&["Work", "Sub"], &["Work", "Sub_"]),
+        (&["Archiv"], &["Archiv_"]),
+        // Made while the mailbox is open. The server says that the name is taken.
+        (&["New"], &["New_"]),
+    ];
+    let mailbox = client.open();
+    mailbox.list_folders().await.unwrap();
+    fake.add_folder(USER, &["New"]);
+    fake.hide(USER, &["New"]);
+    for mailbox in [mailbox, client.open()] {
+        for (asked, given) in cases {
+            let folder = ensure(&mailbox, asked).await;
+            assert_eq!((&folder.path, folder.hidden), (&path(given), false));
+        }
+    }
+    // Four of these are new, and one clashed.
+    assert_eq!(posts(&fake), 6);
 }
 
 /// The database refuses U+0000. The name as the program shows it finds the folder again.
