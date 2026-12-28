@@ -1046,7 +1046,7 @@
     },
     "/api/v1/migrations/{id}/explain": {
       "post": {
-        "summary": "200 also when the model gives no usable answer. 404 when `[ai]` is not set, when no failure of this job has the code, or\nwhen the code has a rule of its own.",
+        "summary": "Asks the local AI model about one error code of this migration: of a message, a folder, a mailbox or the migration. 200\nalso when the model gives no usable answer. 404 when `[ai]` is not set, when the migration does not have the code, when the\ncode has an explanation of its own, or when it holds other signs than letters, digits, `:` and `-`.",
         "operationId": "explain",
         "parameters": [
           {

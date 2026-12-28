@@ -308,8 +308,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 200 also when the model gives no usable answer. 404 when `[ai]` is not set, when no failure of this job has the code, or
-         *     when the code has a rule of its own.
+         * Asks the local AI model about one error code of this migration: of a message, a folder, a mailbox or the migration. 200
+         *     also when the model gives no usable answer. 404 when `[ai]` is not set, when the migration does not have the code, when the
+         *     code has an explanation of its own, or when it holds other signs than letters, digits, `:` and `-`.
          */
         post: operations["explain"];
         delete?: never;

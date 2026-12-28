@@ -109,8 +109,9 @@ pub(crate) async fn results(
     }))
 }
 
-/// 200 also when the model gives no usable answer. 404 when `[ai]` is not set, when no failure of this job has the code, or
-/// when the code has a rule of its own.
+/// Asks the local AI model about one error code of this migration: of a message, a folder, a mailbox or the migration. 200
+/// also when the model gives no usable answer. 404 when `[ai]` is not set, when the migration does not have the code, when the
+/// code has an explanation of its own, or when it holds other signs than letters, digits, `:` and `-`.
 #[utoipa::path(post, path = "/api/v1/migrations/{id}/explain", params(("id" = Uuid, Path)),
     request_body = ExplainRequest, responses(
     (status = 200, body = AiExplanation), (status = 400, body = ApiErrorBody), (status = 401, body = ApiErrorBody),
@@ -124,15 +125,18 @@ pub(crate) async fn explain(
 ) -> Result<Json<AiExplanation>, ApiError> {
     let not_found = || ApiError::new(Code::NotFound);
     let ai = app.settings.ai.as_ref().ok_or_else(not_found)?;
-    let (job, mailboxes, results) = app.store.results(access(&user), id).await?;
-    let failures = results.failures.into_iter().map(|(code, _)| code);
-    let folders = results.folders.into_iter().filter_map(|row| row.error);
-    let mailboxes = mailboxes.into_iter().filter_map(|row| row.error_code);
-    let mut codes = failures
-        .chain(folders)
-        .chain(mailboxes)
-        .chain(job.error_code);
-    let code = codes.find(|code| code.as_str() == body.code && ai::can_ask(code));
+    // A block, so that the results of a large job do not stay in memory while the model works.
+    let code = {
+        let (job, mailboxes, results) = app.store.results(access(&user), id).await?;
+        let failures = results.failures.into_iter().map(|(code, _)| code);
+        let folders = results.folders.into_iter().filter_map(|row| row.error);
+        let mailboxes = mailboxes.into_iter().filter_map(|row| row.error_code);
+        let mut codes = failures
+            .chain(folders)
+            .chain(mailboxes)
+            .chain(job.error_code);
+        codes.find(|code| code.as_str() == body.code && ai::can_ask(code))
+    };
     let answer = ai::ask(ai::LIMIT, ai, &code.ok_or_else(not_found)?).await;
     let (cause, advice) = answer.map(|answer| (answer.cause, answer.advice)).unzip();
     Ok(Json(AiExplanation {
