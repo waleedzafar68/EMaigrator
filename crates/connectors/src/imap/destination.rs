@@ -516,6 +516,10 @@ impl ImapDestination {
     }
 
     /// The copy that an earlier try has left, when its answer was lost.
+    ///
+    /// Known limit: where the place of the first try says nothing, because the server does not tell it
+    /// or has numbered the folder anew since, only the search is left. When that does not find this
+    /// header either, the message is written again and is there twice.
     async fn look_first(
         &self,
         native: &str,
