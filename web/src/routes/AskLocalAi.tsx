@@ -13,6 +13,8 @@ const GENERAL = ["UNKNOWN_ERROR", "GRAPH_REQUEST_REFUSED", "GMAIL_REQUEST_REFUSE
 /** The server sends no code with other signs to the model: a mail server could have put a name or an address into it. */
 const isPlain = (detail: string) => /^[a-z0-9:-]+$/i.test(detail);
 
+const REGION = "w-0 min-w-[min(100%,65ch)] not-empty:mt-2";
+
 /** `isNew`: also when an answer is known. */
 export type AskAi = (code: string, isNew: boolean) => Promise<AiExplanation>;
 
@@ -59,9 +61,9 @@ function Ask({ ask, code, hasAdvice }: { ask: AskAi; code: string; hasAdvice: bo
   const [isUnusable, setIsUnusable] = useState(false);
   return (
     // Not on paper: a printed page is kept as a proof, and this is a guess.
-    <div className="pt-1 print:hidden">
+    <div className="pt-1 pb-2 print:hidden">
       <Button
-        type="button" variant="outline" size="sm" aria-disabled={busy}
+        type="button" variant="outline" size="sm" aria-disabled={busy} className="aria-disabled:opacity-50"
         onClick={() => {
           if (busy) return;
           setIsUnusable(false);
@@ -71,26 +73,28 @@ function Ask({ ask, code, hasAdvice }: { ask: AskAi; code: string; hasAdvice: bo
         {busy ? "Asking the local AI…" : answer ? "Ask again" : "Ask the local AI"}
       </Button>
       {error ? <div className="mt-2"><ErrorAlert {...errorAlertProps(error)} /></div> : null}
-      {/* It is there from the start: a screen reader reads what changes in it. The width does not move the columns of the folder table. */}
-      <div role="status" className="w-0 min-w-[min(100%,65ch)] space-y-2 not-empty:mt-2">
+      {/* Both regions are there from the start: a screen reader reads what changes in them, and each as a whole. The width does not move the columns of the folder table. */}
+      <div role="status" className={REGION}>
         {busy ? (
-          <p className="text-fg-muted">
-            <Loader2 size={16} aria-hidden className="mr-2.5 inline animate-spin" />
-            This can take up to a minute. The answer appears here. The question changes nothing in your mailboxes.
+          <p className="flex items-start gap-2 text-fg-muted">
+            <Loader2 size={16} aria-hidden className="mt-0.5 shrink-0 animate-spin" />
+            <span>This can take up to a minute. {answer ? "A new answer replaces the one below." : "The answer appears here."} The question changes nothing in your mailboxes.</span>
           </p>
-        ) : !isUnusable ? null : answer ? <p>The new question gave no usable answer. This is the earlier one:</p> : (
+        ) : !isUnusable ? null : answer ? <p>The local AI gave no usable answer this time. This is its earlier answer:</p> : (
           <p>
             The local AI gave no usable answer. {hasAdvice ? "Follow the advice above. " : ""}
-            If the model was still loading, it can help to ask again in a few minutes.
+            Perhaps the local AI was still starting. Then it can help to ask again in two minutes.
           </p>
         )}
+      </div>
+      <div aria-live="polite" aria-atomic="true" className={REGION}>
         {answer ? (
-          <div className="space-y-1 border-l-2 border-border pl-3">
+          <div className="space-y-1 border-l-2 border-input pl-3">
             <p className="font-semibold">This is a guess by an AI model. It can be wrong.</p>
             <p>Do not delete, move or change mail because of it.{hasAdvice ? " If it differs from the advice above, follow the advice above." : ""}</p>
-            <p className="font-medium">What {code} could mean:</p>
+            <p className="pt-2 font-medium">What the error code {code} could mean:</p>
             <p>{answer.cause}</p>
-            {hasAdvice ? <><p className="font-medium">What you could try:</p><p>{answer.advice}</p></> : null}
+            {hasAdvice ? <><p className="pt-2 font-medium">What you could try:</p><p>{answer.advice}</p></> : null}
           </div>
         ) : null}
       </div>

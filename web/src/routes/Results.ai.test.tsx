@@ -9,15 +9,16 @@ import { openStep, ready } from "../test/wizard";
 
 const LABEL = "This is a guess by an AI model. It can be wrong.";
 const CARE = "Do not delete, move or change mail because of it.";
-const LOADING = "If the model was still loading, it can help to ask again in a few minutes.";
+const LOADING = "Perhaps the local AI was still starting. Then it can help to ask again in two minutes.";
 const NONE = `The local AI gave no usable answer. Follow the advice above. ${LOADING}`;
-const EARLIER = "The new question gave no usable answer. This is the earlier one:";
+const EARLIER = "The local AI gave no usable answer this time. This is its earlier answer:";
 const WAIT = "This can take up to a minute. The answer appears here. The question changes nothing in your mailboxes.";
+const WAIT_AGAIN = "This can take up to a minute. A new answer replaces the one below. The question changes nothing in your mailboxes.";
 const ASK = "Ask the local AI";
 const AGAIN = "Ask again";
 /** All that the page says about a code. */
 const guess = (code: string, cause = "The item was not saved.") =>
-  `${LABEL}${CARE} If it differs from the advice above, follow the advice above.What ${code} could mean:${cause}What you could try:Run the job again.`;
+  `${LABEL}${CARE} If it differs from the advice above, follow the advice above.What the error code ${code} could mean:${cause}What you could try:Run the job again.`;
 const START = "2026-12-27T10:00:00Z";
 const answer = (change?: Partial<AiExplanation>) =>
   json(200, { ok: true, cause: "The item was not saved.", advice: "Run the job again.", model: "granite4.2:3b", ...change });
@@ -52,6 +53,9 @@ async function openResults(
 
 /** The box that says this. */
 const box = (text: string | RegExp) => screen.getAllByText(text).at(-1)!.parentElement!;
+/** A screen reader reads each of the two regions as a whole: how the question stands, and the guess with its warning. */
+const regions = (part: HTMLElement) => [within(part).getByRole("status"), part.querySelector('[aria-live="polite"][aria-atomic="true"]')!];
+const said = (part: HTMLElement) => regions(part).map((region) => region.textContent);
 const asks = (text: string | RegExp) => within(box(text)).queryByRole("button", { name: ASK });
 
 describe("AskLocalAi", () => {
@@ -78,9 +82,8 @@ describe("AskLocalAi", () => {
     await userEvent.click(asks(/About graph:400:ErrorItemSave/)!);
     const label = await screen.findByText(LABEL);
     expect(page.sent()).toEqual([["POST /explain", { code: "graph:400:ErrorItemSave" }]]);
-    const said = label.closest<HTMLElement>("[role=status]")!;
-    expect(said.textContent).toBe(guess("graph:400:ErrorItemSave"));
-    expect(box(/About graph:400:ErrorItemSave/)).toContainElement(said);
+    expect(box(/About graph:400:ErrorItemSave/)).toContainElement(label);
+    expect(said(box(/About graph:400:ErrorItemSave/))).toEqual(["", guess("graph:400:ErrorItemSave")]);
   });
 
   it("has no new element without the setting", async () => {
@@ -101,19 +104,23 @@ describe("AskLocalAi", () => {
     let end: (answer: Response) => void = () => {};
     const page = await openResults({}, () => new Promise((resolve) => { end = resolve; }));
     const button = asks(/About graph:unknown/)!;
-    const said = within(box(/About graph:unknown/)).getByRole("status");
-    expect(said).toBeEmptyDOMElement();
-    expect(said.className).not.toMatch(/hidden/); // it would not exist for a screen reader until the answer is in it
+    const part = box(/About graph:unknown/);
+    const before = regions(part);
+    for (const region of before) {
+      expect(region).toBeEmptyDOMElement();
+      expect(region.className).not.toMatch(/hidden/); // it would not exist for a screen reader until there is a text in it
+    }
     await userEvent.click(button);
     expect(button).toHaveTextContent("Asking the local AI…");
     expect(button).toHaveAttribute("aria-disabled", "true");
-    expect(said.textContent).toBe(WAIT);
+    expect(said(part)).toEqual([WAIT, ""]);
     await userEvent.click(button);
     expect(page.sent()).toHaveLength(1);
     end(none());
-    await waitFor(() => expect(said.textContent).toBe(NONE));
+    await waitFor(() => expect(said(part)).toEqual([NONE, ""]));
     expect(button).toHaveTextContent(ASK);
     expect(button).toHaveFocus();
+    expect(regions(part).map((region, i) => region === before[i])).toEqual([true, true]);
   });
 
   it("keeps the answer until the next question has one", async () => {
@@ -121,41 +128,43 @@ describe("AskLocalAi", () => {
     let end: (answer: Response) => void = () => {};
     await openResults({}, () => next());
     const button = asks(/About graph:unknown/)!;
-    const said = within(box(/About graph:unknown/)).getByRole("status");
+    const part = box(/About graph:unknown/);
+    const before = regions(part);
     await userEvent.click(button);
-    await waitFor(() => expect(said.textContent).toBe(guess("graph:unknown")));
+    await waitFor(() => expect(said(part)).toEqual(["", guess("graph:unknown")]));
+    expect(regions(part).map((region, i) => region === before[i])).toEqual([true, true]);
     expect(button).toHaveTextContent(AGAIN);
 
     next = () => new Promise((resolve) => { end = resolve; });
     await userEvent.click(button);
-    expect(said.textContent).toBe(WAIT + guess("graph:unknown"));
+    expect(said(part)).toEqual([WAIT_AGAIN, guess("graph:unknown")]);
     end(none());
-    await waitFor(() => expect(said.textContent).toBe(EARLIER + guess("graph:unknown")));
+    await waitFor(() => expect(said(part)).toEqual([EARLIER, guess("graph:unknown")]));
 
     next = broken;
     await userEvent.click(button);
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
-    expect(said.textContent).toBe(guess("graph:unknown"));
+    expect(said(part)).toEqual(["", guess("graph:unknown")]);
 
     next = () => answer({ cause: "It is too old." });
     await userEvent.click(button);
-    await waitFor(() => expect(said.textContent).toBe(guess("graph:unknown", "It is too old.")));
+    await waitFor(() => expect(said(part)).toEqual(["", guess("graph:unknown", "It is too old.")]));
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("shows each answer beside its own code", async () => {
     const end: ((answer: Response) => void)[] = [];
     await openResults({ failures: [unknown, failure("GRAPH_REQUEST_REFUSED", "graph:400:ErrorItemSave"), failure("GMAIL_REQUEST_REFUSED", "gmail:400:badRequest")] }, () => new Promise((resolve) => { end.push(resolve); }));
-    const [first, second, third] = [/About graph:unknown/, /About graph:400/, /About gmail:400/].map((text) => within(box(text)).getByRole("status"));
+    const [first, second, third] = [/About graph:unknown/, /About graph:400/, /About gmail:400/].map((text) => box(text));
     await userEvent.click(asks(/About graph:unknown/)!);
     await userEvent.click(asks(/About graph:400/)!);
     end[1]!(answer({ cause: "The second." }));
     end[0]!(answer({ cause: "The first." }));
-    await waitFor(() => expect(first!.textContent).toBe(guess("graph:unknown", "The first.")));
-    expect(second!.textContent).toBe(guess("graph:400:ErrorItemSave", "The second."));
+    await waitFor(() => expect(said(first!)).toEqual(["", guess("graph:unknown", "The first.")]));
+    expect(said(second!)).toEqual(["", guess("graph:400:ErrorItemSave", "The second.")]);
     await userEvent.click(asks(/About gmail:400/)!); // nothing that is known fits it
     end[2]!(answer({ cause: "The third." }));
-    await waitFor(() => expect(third!.textContent).toBe(guess("gmail:400:badRequest", "The third.")));
+    await waitFor(() => expect(said(third!)).toEqual(["", guess("gmail:400:badRequest", "The third.")]));
   });
 
   it("reads the job again when the server does not know the code any more", async () => {
@@ -192,7 +201,7 @@ describe("AskLocalAi", () => {
     /** Of the wide table, in its order. */
     const cells = () => screen.getAllByText("About the folder").map((text) => text.closest("td")).filter((cell) => cell !== null);
     const press = (row: number) => userEvent.click(within(cells()[row]!).getByRole("button", { name: /local AI|Ask again/ }));
-    const said = (row: number) => within(cells()[row]!).getByRole("status").textContent;
+    const both = () => [said(cells()[0]!), said(cells()[1]!)];
 
     it("is one question, and only the rows that asked have the answer", async () => {
       let end: () => void = () => {};
@@ -227,7 +236,7 @@ describe("AskLocalAi", () => {
       await press(0);
       await press(1);
       end();
-      await waitFor(() => expect([said(0), said(1)]).toEqual([guess("imap:command-no"), guess("imap:command-no")]));
+      await waitFor(() => expect(both()).toEqual([["", guess("imap:command-no")], ["", guess("imap:command-no")]]));
       expect(page.sent()).toHaveLength(3);
     });
 
@@ -236,15 +245,15 @@ describe("AskLocalAi", () => {
       let end: () => void = () => {};
       const page = await openResults({ failures: [], folders }, () => next(), ten);
       await press(0);
-      await waitFor(() => expect(said(0)).toBe(guess("imap:command-no")));
+      await waitFor(() => expect(said(cells()[0]!)).toEqual(["", guess("imap:command-no")]));
       await press(1);
       next = () => new Promise((resolve) => { end = () => resolve(none()); });
       await press(0);
       await press(1);
       end();
-      await waitFor(() => expect([said(0), said(1)]).toEqual([EARLIER + guess("imap:command-no"), EARLIER + guess("imap:command-no")]));
+      await waitFor(() => expect(both()).toEqual([[EARLIER, guess("imap:command-no")], [EARLIER, guess("imap:command-no")]]));
       await press(2);
-      await waitFor(() => expect(said(2)).toBe(guess("imap:command-no")));
+      await waitFor(() => expect(said(cells()[2]!)).toEqual(["", guess("imap:command-no")]));
       expect(page.sent()).toHaveLength(2);
     });
 
@@ -252,7 +261,7 @@ describe("AskLocalAi", () => {
       await openResults({ failures: [], folders: folders.slice(0, 1) }, answer, ten);
       const narrow = screen.getAllByText("About the folder").map((text) => text.closest("th")).find((cell) => cell !== null)!;
       await userEvent.click(within(narrow).getByRole("button", { name: ASK }));
-      await waitFor(() => expect(within(narrow).getByRole("status").textContent).toBe(guess("imap:command-no")));
+      await waitFor(() => expect(said(narrow)).toEqual(["", guess("imap:command-no")]));
     });
   });
 
@@ -261,8 +270,8 @@ describe("AskLocalAi", () => {
     await openResults({ matched: null, failures: [], folders: [] }, answer, { job: { dataDeletedAt: "2026-12-27T12:00:00Z" } });
     expect(screen.getAllByRole("button", { name: ASK })).toHaveLength(1);
     await userEvent.click(asks("About the mailbox")!);
-    const said = (await screen.findByText(LABEL)).closest("[role=status]")!;
-    expect(said.textContent).toBe(`${LABEL}${CARE}What imap:command-ok could mean:The item was not saved.`);
+    await screen.findByText(LABEL);
+    expect(said(box("About the mailbox"))).toEqual(["", `${LABEL}${CARE}What the error code imap:command-ok could mean:The item was not saved.`]);
   });
 
   it("does not name an advice that the page does not have", async () => {
