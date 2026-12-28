@@ -301,9 +301,10 @@ impl GraphMailbox {
                 messages_of(folder)
             );
             // A folder that does not answer has no message to ask for.
-            if let Ok(page) = patient(&[], || self.get::<Page<Named>>(&path)).await {
-                let ids = page.value.into_iter().enumerate();
-                found.extend(ids.map(|(place, named)| ((place + n) % FROM_EACH, named)));
+            if let Ok(mut page) = patient(&[], || self.get::<Page<Named>>(&path)).await {
+                let first = n % page.value.len().max(1);
+                page.value.rotate_left(first);
+                found.extend(page.value.into_iter().enumerate());
             }
         }
         found.sort_by_key(|(turn, _)| *turn);

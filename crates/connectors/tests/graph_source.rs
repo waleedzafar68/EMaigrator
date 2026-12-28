@@ -1013,15 +1013,16 @@ async fn good_messages_behind_bad_ones_are_found() {
 #[tokio::test(start_paused = true)]
 async fn good_messages_behind_the_bad_end_of_every_folder_are_found() {
     tick(50);
-    let run = |(others, is_newest): (usize, bool)| async move {
+    // Bad ones of the inbox, other folders, and in each of them so many old and so many new messages.
+    let run = |(here, others, old, new, is_newest): (usize, usize, usize, usize, bool)| async move {
         let fake = start().await;
-        let ids = fill(&fake, &INBOX, 1);
+        let ids = fill(&fake, &INBOX, here);
         let mut bad = ids.clone();
         for n in 0..others {
             // Of 8 and of 9 o'clock.
             let name = format!("Folder {n}");
-            let old = fill_without_id(&fake, &[&name], 30);
-            let new = fill(&fake, &[&name], 30);
+            let old = fill_without_id(&fake, &[&name], old);
+            let new = fill(&fake, &[&name], new);
             bad.extend(if is_newest { new } else { old });
         }
         for id in bad {
@@ -1031,20 +1032,16 @@ async fn good_messages_behind_the_bad_end_of_every_folder_are_found() {
         let source = open(fake.urls()).await;
         let inbox = folder(&*source, &INBOX).await;
         let shown = pattern(&*source, &inbox, WITH_FILES).await;
-        assert_eq!(signs(&ids, &shown), "u", "{others} {is_newest}");
+        let what = format!("{here} {others} {old} {new} {is_newest}");
+        assert_eq!(signs(&ids, &shown), "u".repeat(here), "{what}");
     };
-    join_all(
-        [
-            (1, true),
-            (1, false),
-            (2, true),
-            (2, false),
-            (12, true),
-            (12, false),
-        ]
-        .map(run),
-    )
-    .await;
+    let mut cases = Vec::new();
+    for others in [1, 2, 12] {
+        cases.extend([(1, others, 30, 30, true), (1, others, 30, 30, false)]);
+    }
+    // The only good ones are the oldest or the newest quarter of the only other folder.
+    cases.extend([(12, 1, 15, 45, true), (12, 1, 45, 15, false)]);
+    join_all(cases.into_iter().map(run)).await;
 }
 
 /// Only the files are away, and all the other messages of the mailbox are outside the dates.
