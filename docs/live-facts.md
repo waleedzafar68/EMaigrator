@@ -108,7 +108,7 @@ The run is `crates/emaigrator/tests/live.rs`. Its mail is invented.
 | R13 | Does the connection test refuse an app that may only read? | `connect test --side to` with such an app: exit code and error code | open | |
 | R14 | Does another tool count the same? | `Get-EXOMailboxFolderStatistics`: the count, and the reason for each difference | open | |
 
-Folders have numbers in place of names. The three counts of a folder must be the same.
+Folders have numbers in place of names. The three counts of a folder must be the same. One row can differ: the draft that the kill of step 6 left in Drafts, 0, 0, 1.
 
 | Folder | Source count | `Migrated` rows of the report | Destination count |
 |---|---|---|---|
