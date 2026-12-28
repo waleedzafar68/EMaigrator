@@ -60,6 +60,7 @@ same<Api.ApproveRequest["resolutions"][number], Wire["IssueAnswer"]>(true);
 same<Api.FolderResult, Wire["FolderResult"]>(true);
 same<Api.Results, Wire["Results"]>(true);
 same<Api.Results["failures"][number], Wire["Failures"]>(true);
+same<Api.Results["notes"][number], Wire["Failures"]>(true);
 same<Api.ExplainRequest, Wire["ExplainRequest"]>(true);
 same<Api.AiExplanation, Wire["AiExplanation"]>(true);
 same<Api.AuditEntry, Wire["AuditEntry"]>(true);

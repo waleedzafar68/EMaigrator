@@ -10,7 +10,7 @@ use axum::{
     response::IntoResponse,
 };
 use emaigrator_connectors::{ConnectionSpec, FieldErrors};
-use emaigrator_core::{Access, JobStatus};
+use emaigrator_core::{Access, ErrorCode, JobStatus};
 use emaigrator_engine::{AuditFilter, Job, Mailbox, Page, StoreError};
 use serde::Deserialize;
 use time::{Duration, OffsetDateTime, UtcOffset};
@@ -92,16 +92,20 @@ pub(crate) async fn results(
     JobId(id): JobId,
 ) -> Result<Json<Results>, ApiError> {
     let run = load(&app, access(&user), id).await?;
-    let failures = run.results.failures.iter().map(|(code, count)| Failures {
-        error: explained(code),
-        count: *count,
-    });
+    let list = |of: &[(ErrorCode, i64)]| {
+        let all = of.iter().map(|(code, count)| Failures {
+            error: explained(code),
+            count: *count,
+        });
+        all.collect()
+    };
     Ok(Json(Results {
         status: run.job.status,
         counts: run.results.counts.into(),
         matched: run.results.matched,
         checked_at: run.results.checked_at,
-        failures: failures.collect(),
+        failures: list(&run.results.failures),
+        notes: list(&run.results.notes),
         folders: run.results.folders.into_iter().map(Into::into).collect(),
         duration_seconds: run.duration.map(Duration::whole_seconds),
         log_deletes_at: run.records_go_at,

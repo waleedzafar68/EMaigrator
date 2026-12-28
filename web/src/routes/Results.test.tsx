@@ -494,6 +494,40 @@ describe("Results", () => {
     expect(screen.getByRole("heading", { name: "Why messages failed" })).toHaveFocus();
   });
 
+  it("mail_new_16_notes_say_what_changed_and_are_no_failures", async () => {
+    const redated = anExplained({
+      code: "GMAIL_DATE_FROM_HEADER", detail: "gmail:date-from-header", helpUrl,
+      diagnosis: "The message has arrived, but Gmail may show another date for it.", suggestion: "Nothing to do.",
+    });
+    const notes = [{ error: redated, count: 2 }];
+    await openResults({ results: { notes, aiHelp: true } });
+    await waitFor(() => expect(tick()).not.toBeNull());
+    expect(says(TRUE)).toBe(true);
+    const list = section("Copied, with a change");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+    expect(list).toHaveTextContent("2 messages with this note: The message has arrived, but Gmail may show another date for it.Nothing to do.");
+    expect(within(list).getByRole("link")).toHaveAttribute("href", helpUrl);
+    // Nobody has to do anything about it, and it has the colour of no problem.
+    expect(within(list).queryByRole("button")).not.toBeInTheDocument();
+    expect(list.querySelector("[class*=throttled], [class*=warning], [class*=error], [class*=destructive]")).toBeNull();
+    expect(numbers()).toMatchObject({ Copied: "10", Failed: "0" });
+    expect(screen.queryByRole("heading", { name: "Why messages failed" })).not.toBeInTheDocument();
+    cleanup();
+
+    await openResults({ job: { status: "Partial" }, results: { matched: false, counts: { total: 10, migrated: 9, skipped: 0, failed: 1 }, failures: [tooLarge(1)], notes } });
+    const failed = screen.getByRole("heading", { name: "Why messages failed" });
+    expect(failed.compareDocumentPosition(screen.getByRole("heading", { name: "Copied, with a change" }))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(points()).not.toContainEqual(expect.stringContaining("date"));
+    cleanup();
+
+    // After "Delete my data" the program has no list of failures either.
+    for (const some of [{}, { job: { dataDeletedAt: "2027-03-27T12:00:00Z" }, results: { notes } }]) {
+      await openResults(some);
+      expect(screen.queryByRole("heading", { name: "Copied, with a change" })).not.toBeInTheDocument();
+      cleanup();
+    }
+  });
+
   it("f12_failure_links_to_its_help_page", async () => {
     await openResults({
       job: { status: "Partial" },

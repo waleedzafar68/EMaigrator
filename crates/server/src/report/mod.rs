@@ -4,8 +4,11 @@ use emaigrator_core::{FolderPath, JobStatus, Mode, ProviderId};
 use emaigrator_engine::{FolderResult, Job, Mailbox};
 use time::OffsetDateTime;
 
-use crate::routes::results::RunResult;
-use verdict::has_new_mail;
+use crate::{
+    routes::results::RunResult,
+    wire::{Explained, explained},
+};
+use verdict::{has_new_mail, some};
 
 pub mod csv;
 pub(crate) mod pdf;
@@ -156,8 +159,22 @@ fn steps(job: &Job) -> Vec<&'static str> {
     steps
 }
 
-/// What the reader needs who compares two columns of this table.
+/// What the reader needs who compares two columns of this table, and then what is worth knowing about messages that arrived.
 fn table_notes(run: &RunResult) -> Vec<String> {
+    let mut notes = column_notes(run);
+    notes.extend(run.results.notes.iter().map(|(code, count)| {
+        let Explained {
+            diagnosis,
+            suggestion,
+            ..
+        } = explained(code);
+        let of = some(*count, "message");
+        format!("Worth knowing about {of}: {diagnosis} {suggestion}")
+    }));
+    notes
+}
+
+fn column_notes(run: &RunResult) -> Vec<String> {
     let mut notes = Vec::new();
     if run.not_copied() > 0 {
         let text = "Failed messages are not counted under Missing at destination.";

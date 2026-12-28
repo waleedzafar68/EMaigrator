@@ -966,6 +966,8 @@ export interface components {
             logDeletesAt: string | null;
             /** @description `null` until every folder is verified. Show a tick only for `true`. */
             matched: boolean | null;
+            /** @description Of messages that arrived, with a change worth knowing. They are no failures. */
+            notes: components["schemas"]["Failures"][];
             status: components["schemas"]["JobStatus"];
         };
         /** @description `PUT scope` as a form. A file always makes a batch. */

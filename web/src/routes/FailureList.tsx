@@ -1,5 +1,6 @@
+import { Info } from "lucide-react";
 import type { Explained, Results } from "../api/types";
-import { ExplainedAlert } from "../components/ErrorAlert";
+import { ExplainedAlert, HelpLink } from "../components/ErrorAlert";
 import { count } from "../wizard/format";
 import { type AskAi, AskLocalAi } from "./AskLocalAi";
 
@@ -75,6 +76,31 @@ function Reasons({ id, heading, show, askAi, onShow, failures, help }: { id: str
             >
               <AskLocalAi ask={askAi} error={failure.error} />
             </ExplainedAlert>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** What changed in messages that arrived, one entry for each change. They are no failures, so nothing here asks for a step of its own. */
+export function NoteList({ notes }: Pick<Results, "notes">) {
+  if (!notes.length) return null;
+  return (
+    <section className="space-y-3">
+      <div>
+        <h3 className="font-semibold">Copied, with a change</h3>
+        <p className="max-w-prose">These messages were copied, and they do not count as failed. The message log shows which ones they are.</p>
+      </div>
+      <ul className="space-y-3">
+        {notes.map(({ error, count: number }) => (
+          <li key={error.detail} className="flex items-start gap-2 rounded-[6px] border border-border bg-surface-raised p-3 text-sm">
+            <Info size={16} className="mt-0.5 shrink-0 text-fg-muted" aria-hidden />
+            <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+              <p>{count(number, "message")} with this note: {error.diagnosis}</p>
+              {error.suggestion ? <p>{error.suggestion}</p> : null}
+              {error.helpUrl ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
+            </div>
           </li>
         ))}
       </ul>

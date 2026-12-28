@@ -22,7 +22,7 @@ import { bare, headingOf } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
 import { type AskAi, AskLocalAi, useAskAi } from "./AskLocalAi";
 import { failedLabel, MessageLog } from "./AuditTable";
-import { FailureList, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
+import { FailureList, isForHand, isToCompare, isTooLarge, NoteList, STAYS } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
 import { DeleteData } from "./DeleteData";
@@ -592,7 +592,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
 
 function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Outcome & Sources & Pick<RunAgainProps, "onRefused" | "onStarted"> & { onShowFailed: () => void }) {
   const { job, mailboxes, results } = outcome;
-  const { counts, folders, failures } = results;
+  const { counts, folders, failures, notes } = results;
   const [now] = useState(Date.now);
   const isDone = mailboxes.every(hasEnded);
   const repairs = repaired(job);
@@ -624,6 +624,7 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
       <MailboxErrors {...outcome} askAi={askAi} />
       <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} askAi={askAi} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} askAi={askAi} onShow={onShowFailed} />}
+      {job.dataDeletedAt ? null : <NoteList notes={notes} />}
       {staysEmpty(outcome) ? null : (
         <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} lead={leadOf(outcome, now)} purpose={purposeOf(outcome, now)} onRefused={onRefused} onStarted={onStarted} />
       )}

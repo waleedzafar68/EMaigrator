@@ -1725,6 +1725,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mail_new_16_the_notes_stand_below_the_table() {
+        let whole = row("Inbox", [7, 0, 0], Some([7, 7, 0]));
+        let mut job = run(JobStatus::Completed, Some(true), vec![whole]);
+        let without = all(&job);
+        job.results.notes = vec![(ErrorCode::new("gmail:date-from-header"), 2)];
+        let with = all(&job);
+        let note = "Worth knowing about 2 messages: The message has arrived, but Gmail may show another date for it than the old mailbox.";
+        assert!(
+            with.contains(note) && !without.contains("Worth knowing"),
+            "{with}"
+        );
+        let answer = "Every message that this migration covers is at the destination.";
+        assert!(with.contains(answer) && with.contains("Status in the program: Complete."));
+        check_places(&job);
+    }
+
     /// Their copies are not lost, so they are in no number of the failed ones. The row names them itself.
     #[test]
     fn messages_to_compare_stand_apart_from_the_failed_ones() {

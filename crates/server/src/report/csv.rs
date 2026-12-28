@@ -527,6 +527,30 @@ mod tests {
         assert_eq!(note(&job), format!("\"{more}\"\r\n"));
     }
 
+    /// They change no other line.
+    #[test]
+    fn mail_new_16_the_notes_stand_below_the_table() {
+        let mut job = partial();
+        let (head, table) = parts(&job);
+        job.results.notes = vec![
+            (ErrorCode::new("gmail:date-from-header"), 1200),
+            (ErrorCode::new("gmail:label-replaced"), 1),
+        ];
+        let (now, mut shown) = parts(&job);
+        assert_eq!(now, head);
+        let notes = shown.split_off(table.len());
+        assert_eq!(shown, table);
+        assert_eq!(
+            notes,
+            [
+                "\"Worth knowing about 1,200 messages: The message has arrived, but Gmail may show another date for it than the \
+                 old mailbox. Nothing to do. Gmail takes the date from the message itself, and nobody can change it there.\"",
+                "\"Worth knowing about 1 message: The message has arrived, but Gmail did not accept one of its labels. Look for \
+                 it in All Mail. Sent mail may be under Sent Mail (imported), and drafts under Drafts (imported).\"",
+            ]
+        );
+    }
+
     #[test]
     fn a_duration_has_one_decimal_at_most() {
         for (seconds, text) in [

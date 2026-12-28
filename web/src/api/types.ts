@@ -126,6 +126,7 @@ export interface Results {
   /** The oldest moment at which a folder was compared in this run. Mail that came later is not in the answer. Null when no folder was compared. */
   checkedAt: string | null;
   failures: { error: Explained; count: number }[];
+  notes: { error: Explained; count: number }[]; // arrived, with a change worth knowing
   durationSeconds: number | null; logDeletesAt: string | null;
   aiHelp: boolean; // true when [ai] is set
 }

@@ -424,6 +424,8 @@ pub struct Results {
     #[schema(required)]
     pub checked_at: Option<OffsetDateTime>,
     pub failures: Vec<Failures>,
+    /// Of messages that arrived, with a change worth knowing. They are no failures.
+    pub notes: Vec<Failures>,
     #[schema(required)]
     pub duration_seconds: Option<i64>,
     #[serde(with = "rfc3339::option")]
@@ -962,6 +964,7 @@ mod tests {
             matched: None,
             checked_at: None,
             failures: vec![],
+            notes: vec![],
             duration_seconds: None,
             log_deletes_at: None,
             ai_help: false,

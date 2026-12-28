@@ -216,6 +216,34 @@ async fn g22_failures_carry_a_diagnosis_and_a_suggestion() {
     assert_eq!(shown["matched"], json!(null));
 }
 
+/// Worth knowing, and no failure: no other part of the answer changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_new_16_a_note_is_no_failure() {
+    let app = TestApp::start().await;
+    let desk = partial(&app).await;
+    let before = desk.results().await;
+    assert_eq!(before["notes"], json!([]));
+    desk.sql("update ledger set error_code = 'gmail:date-from-header' where status = 'Migrated'")
+        .await;
+    let mut shown = desk.results().await;
+    let notes = shown["notes"].take();
+    let note = explain(&ErrorCode::new("gmail:date-from-header")).unwrap();
+    assert_eq!(notes.as_array().map(Vec::len), Some(1), "{notes}");
+    assert_eq!(notes[0]["count"], 3);
+    assert_eq!(notes[0]["error"]["code"], "GMAIL_DATE_FROM_HEADER");
+    assert_eq!(notes[0]["error"]["diagnosis"], note.diagnosis);
+    shown["notes"] = json!([]);
+    assert_eq!(shown, before);
+
+    // The log names it with the message, which is no failed one.
+    assert_eq!(desk.found("?failuresOnly=true").await, 1);
+    let (log, _) = desk.audit("").await;
+    let of_note = |row: &&Value| row["error"]["code"] == "GMAIL_DATE_FROM_HEADER";
+    let named: Vec<_> = log.iter().filter(of_note).collect();
+    assert_eq!(named.len(), 3);
+    assert!(named.iter().all(|row| row["status"] == "Migrated"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wrk_new_19_a_page_opened_later_shows_the_failures() {
     let app = TestApp::start().await;
