@@ -762,14 +762,12 @@ impl<'a> Found<'a> {
     fn matched(&mut self, entries: &[DestEntry], turn: Option<Turn>) -> Matched {
         // A copy that we made, or began to make, is whole. So its files say nothing, and those of the messages in other folders are not known.
         let is_ours = turn.is_some_and(|turn| turn < Turn::New);
-        let is_bare = is_ours || self.names.is_none();
-        let bare: Vec<_> = entries.iter().filter(|_| is_bare).cloned().collect();
-        let bare = bare.into_iter().map(|entry| DestEntry {
-            attachments: Attachments::Known(Vec::new()),
-            ..entry
-        });
-        let bare: Vec<_> = bare.collect();
-        let entries = if is_bare { &bare[..] } else { entries };
+        let needs = match self.names {
+            _ if is_ours => Needs::Nothing,
+            None => Needs::Second,
+            Some(_) => Needs::Files,
+        };
+        let is_bare = needs != Needs::Files;
 
         let rows = self.rows;
         // What the row has here, and whether it looks for its copy now. One that has had its turn still waits for a copy. One whose
@@ -818,8 +816,7 @@ impl<'a> Found<'a> {
                 self.taken.insert(entry.id.clone());
             }
         }
-        let is_new = self.names.is_none() && turn == Some(Turn::New);
-        match_rows(&wanted, entries, &self.taken, is_new)
+        match_rows(&wanted, entries, &self.taken, needs)
     }
 
     /// Gives the rows what `matched` has found for them.
@@ -921,14 +918,24 @@ struct Matched {
 /// To compare more files with one another than this, only for one Message-ID, takes too long.
 const MOST_PAIRS: usize = 10_000;
 
+/// What an entry needs besides the Message-ID to be the copy of a message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Needs {
+    /// Its files, where they can tell something.
+    Files,
+    Nothing,
+    /// Nothing says that the message has a copy, and nobody compares files. A wrong match loses a message then, and a
+    /// missed one only doubles it. So an entry of another second is not its copy.
+    Second,
+}
+
 /// Pure: what the destination folder has for each message without a copy, by Message-ID. `taken`: entries
-/// that have a row. `needs_second`: nothing says that the message has a copy, and nobody compares files. A wrong match
-/// loses a message then, and a missed one only doubles it, so an entry of another second is not its copy.
+/// that have a row.
 fn match_rows(
     all: &[Wanted<'_>],
     entries: &[DestEntry],
     taken: &HashSet<DestId>,
-    needs_second: bool,
+    needs: Needs,
 ) -> Matched {
     let mut groups: HashMap<_, (Vec<_>, Vec<_>)> = HashMap::new();
     for (at, wanted) in all.iter().enumerate() {
@@ -953,7 +960,7 @@ fn match_rows(
         }
         let is_free = |at: &usize| entries[*at].key.is_none() && !taken.contains(&entries[*at].id);
         let mut free: Vec<_> = there.iter().copied().filter(is_free).collect();
-        if needs_second && !free.is_empty() {
+        if needs == Needs::Second && !free.is_empty() {
             let open = twins.iter().map(|&at| &all[at]);
             let open = open.filter(|wanted| !wanted.has_copy && !wanted.is_other);
             let dates: HashSet<_> = open.map(|wanted| second(wanted.message.date)).collect();
@@ -962,7 +969,7 @@ fn match_rows(
                 date.is_none() || dates.contains(&None) || dates.contains(&date)
             });
         }
-        match_group(all, &twins, entries, &there, free, &mut found);
+        match_group(all, &twins, entries, &there, free, needs, &mut found);
     }
     found
 }
@@ -975,6 +982,7 @@ fn match_group(
     entries: &[DestEntry],
     there: &[usize],
     mut free: Vec<usize>,
+    needs: Needs,
     found: &mut Matched,
 ) {
     let is_open = |at: &usize| !all[*at].has_copy && !all[*at].is_other;
@@ -996,6 +1004,7 @@ fn match_group(
     }
     let files = |at: usize| all[at].files.unwrap_or_default();
     let shown = |at: usize| match &entries[at].attachments {
+        _ if needs != Needs::Files => Some(&[][..]),
         Attachments::Known(files) => Some(&files[..]),
         Attachments::Unknown => None,
     };
@@ -1929,7 +1938,7 @@ mod tests {
             ..entry(n, *date)
         });
         let entries: Vec<_> = entries.collect();
-        let mut found = match_rows(&wanted, &entries, &HashSet::new(), false);
+        let mut found = match_rows(&wanted, &entries, &HashSet::new(), Needs::Files);
         found.rows.truncate(rows.len());
         (found.rows, found.ask.len())
     }
@@ -2098,7 +2107,7 @@ mod tests {
                 has_copy: false,
                 is_other: false,
             });
-            match_rows(&wanted, &[entry(0, 1)], &HashSet::new(), false).rows
+            match_rows(&wanted, &[entry(0, 1)], &HashSet::new(), Needs::Files).rows
         };
         let unclear = [Match::Unclear; 2];
         assert_eq!(copies(&message(2, 1, 1)), [one(0), Match::Missing]);
@@ -2124,7 +2133,7 @@ mod tests {
             has_copy: false,
             is_other: false,
         });
-        let found = match_rows(&wanted, &[entry(0, 1)], &HashSet::new(), false);
+        let found = match_rows(&wanted, &[entry(0, 1)], &HashSet::new(), Needs::Files);
         assert_eq!(found.rows, unclear, "two unknown sizes are not equal");
     }
 
@@ -2225,20 +2234,20 @@ mod tests {
             ..entry(0, 1)
         };
         let entries = [ours, entry(1, 1)];
-        let found = match_rows(&wanted, &entries, &HashSet::new(), false);
+        let found = match_rows(&wanted, &entries, &HashSet::new(), Needs::Files);
         assert_eq!(found.rows[1], Match::Unclear);
         // What a row holds is not free.
         let taken = HashSet::from([entries[1].id.clone()]);
-        let found = match_rows(&wanted, &entries, &taken, false);
+        let found = match_rows(&wanted, &entries, &taken, Needs::Files);
         assert_eq!(found.rows[1], Match::Missing);
         assert_eq!(found.crowd, [3, 3]);
         // The same for a message that has its Message-ID alone.
-        let found = match_rows(&wanted[1..], &entries, &HashSet::new(), false);
+        let found = match_rows(&wanted[1..], &entries, &HashSet::new(), Needs::Files);
         assert_eq!(found.rows, [one(1)]);
         // The copy that a row holds has the right date, so this tool keeps dates, and the other entry is a stranger.
         let entries = [entry(0, 1), entry(1, 9)];
         let taken = HashSet::from([entries[0].id.clone()]);
-        let found = match_rows(&wanted, &entries, &taken, false);
+        let found = match_rows(&wanted, &entries, &taken, Needs::Files);
         assert_eq!(found.rows[1], Match::Unclear);
     }
 
@@ -2435,7 +2444,7 @@ mod tests {
                 is_other: false,
             });
             let wanted: Vec<_> = wanted.collect();
-            match_rows(&wanted, entries, &HashSet::new(), true).rows
+            match_rows(&wanted, entries, &HashSet::new(), Needs::Second).rows
         };
         let (first, later) = (Some(1), Some(2));
         assert_eq!(found(&[first], &[entry(0, 9)]), [Missing]);
@@ -2463,7 +2472,12 @@ mod tests {
             has_copy: false,
             is_other: false,
         });
-        let found = match_rows(&wanted, &[entry(0, 1), entry(1, 1)], &HashSet::new(), false);
+        let found = match_rows(
+            &wanted,
+            &[entry(0, 1), entry(1, 1)],
+            &HashSet::new(),
+            Needs::Files,
+        );
         assert_eq!(found.rows, [one(0), Match::Unclear]);
     }
 }
