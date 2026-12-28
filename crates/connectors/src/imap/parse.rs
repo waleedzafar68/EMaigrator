@@ -229,14 +229,7 @@ pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
     found.sort_by_key(|(_, folder)| folder.role != FolderRole::Inbox);
     let named: HashSet<FolderRole> = found.iter().map(|(_, folder)| folder.role).collect();
     for (_, folder) in &mut found {
-        if folder.role != FolderRole::None || is_unreadable(&folder.native) {
-            continue;
-        }
-        let role = role_of_the_name(&folder.path);
-        // Where the server itself names the folder for sent mail, no other one is it.
-        if role != FolderRole::Inbox && !named.contains(&role) {
-            folder.role = role;
-        }
+        role_of_the_name(folder, &named);
     }
     part_equal_paths(&mut found);
     Some(found.into_iter().map(|(_, folder)| folder).collect())
@@ -425,15 +418,22 @@ fn special_use(attribute: &str) -> FolderRole {
     }
 }
 
-/// Only at the top, or right below INBOX, where some servers keep all folders. `Clients/Trash` is
-/// a folder of the user.
-fn role_of_the_name(path: &FolderPath) -> FolderRole {
-    match path.segments() {
+/// The role that its name gives to a folder. Only at the top, or right below INBOX, where some servers
+/// keep all folders. `Clients/Trash` is a folder of the user. `named`: the roles that are given.
+pub fn role_of_the_name(folder: &mut Folder, named: &HashSet<FolderRole>) {
+    if folder.role != FolderRole::None || is_unreadable(&folder.native) {
+        return;
+    }
+    let role = match folder.path.segments() {
         [top, name] if top.eq_ignore_ascii_case("INBOX") => known_role(name),
-        _ => match standard_folder(path) {
-            (role, length) if length == path.depth() => role,
+        _ => match standard_folder(&folder.path) {
+            (role, length) if length == folder.path.depth() => role,
             _ => FolderRole::None,
         },
+    };
+    // Where the server itself names the folder for sent mail, no other one is it.
+    if role != FolderRole::Inbox && !named.contains(&role) {
+        folder.role = role;
     }
 }
 

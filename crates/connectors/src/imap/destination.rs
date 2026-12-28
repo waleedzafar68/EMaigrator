@@ -2,7 +2,11 @@
 //!
 //! Nothing here deletes, except the test of the connection, and that only the folder it has made.
 
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU32,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use emaigrator_core::{
@@ -30,7 +34,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use super::{
     client::{Session, Stage, error},
-    parse::{encoded, folders, is_unreadable, path_of},
+    parse::{encoded, folders, is_unreadable, path_of, role_of_the_name},
     source::{
         ImapSource, Slot, body, enter, examine, fetch, fetch_one, incomplete, list, message, search,
     },
@@ -206,9 +210,12 @@ async fn read_names(session: &mut Session) -> Result<Names, MailError> {
     {
         names.add("INBOX".to_owned(), FolderRole::Inbox);
     }
+    let named: HashSet<FolderRole> = folders.iter().map(|folder| folder.role).collect();
     for mut folder in folders {
         if folder.role != FolderRole::Inbox && !is_unreadable(&folder.native) {
             folder.path = names.path(&folder.native);
+            // `folders` has read the name with the prefix.
+            role_of_the_name(&mut folder, &named);
         }
         names.folders.push(folder);
     }

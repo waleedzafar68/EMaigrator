@@ -757,6 +757,23 @@ async fn mail_never_goes_into_a_folder_of_somebody_else() {
     assert_eq!(setup.sent("CREATE"), ["CREATE user"]);
 }
 
+/// Else a second migration would not find what the first one has copied.
+#[tokio::test]
+async fn a_standard_folder_below_a_prefix_is_found_by_its_name() {
+    for prefix in ["mail/", "INBOX/", ""] {
+        let setup = Setup::new('/').await;
+        setup.fake.set_prefix(prefix);
+        let first = setup.open().await;
+        let made = first.ensure_folder(&path(&["Sent Items"])).await.unwrap();
+        assert_eq!(made.native, format!("{prefix}Sent Items"));
+        let later = setup.open().await;
+        for name in ["Sent", "Sent Items"] {
+            let sent = later.ensure_folder(&path(&[name])).await.unwrap();
+            assert_eq!((sent.native, sent.role), (made.native.clone(), made.role));
+        }
+    }
+}
+
 /// The plan says that two names of one standard folder become one, so they must.
 #[tokio::test]
 async fn a_standard_folder_that_is_new_is_made_once() {
