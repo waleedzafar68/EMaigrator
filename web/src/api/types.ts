@@ -114,7 +114,7 @@ export interface ApproveRequest { scanNo: number; resolutions: { issueId: string
 // ---------- results ----------
 export interface FolderResult extends Counts {
   mailboxId: string; source: FolderPath; dest: FolderPath;
-  toCompare: number; // of `failed`: the message is there, and a person has to compare it with its copy
+  toCompare: number; // of `failed`: the copy is there or may be there, and a person has to compare
   sourceCount: number | null; destFound: number | null; destMissing: number | null; // null until verified
   error: Explained | null; // the source refused to list this folder, so its mail is not copied
 }

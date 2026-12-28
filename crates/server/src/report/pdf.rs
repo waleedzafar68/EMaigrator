@@ -688,12 +688,17 @@ impl Row {
                 names.push(cut);
             }
         }
-        let (source, first) = pen.cell(&row.source, source);
+        let room = source;
+        let (mut source, first) = pen.cell(&row.source, room);
         let (dest, second) = if row.dest == row.source {
             (source.clone(), first)
         } else {
             pen.cell(&row.dest, dest)
         };
+        if row.to_compare > 0 {
+            let count = format!("{} to compare", grouped(row.to_compare.into()));
+            source.push(pen.fit(&count, room, false).0);
+        }
         // A sign that was only measured, and is not in the row, does not count.
         if std::mem::replace(&mut pen.lacks_sign, lacked) {
             for text in names.iter().chain(&source).chain(&dest) {
@@ -710,7 +715,7 @@ impl Row {
 
     fn height(&self) -> f32 {
         let lines = [&self.owner, &self.source, &self.dest].map(Vec::len);
-        #[expect(clippy::cast_precision_loss, reason = "two at most")]
+        #[expect(clippy::cast_precision_loss, reason = "three at most")]
         let more = lines.into_iter().max().unwrap_or(1).max(1) as f32 - 1.0;
         ROW + more * MORE + 0.5
     }
@@ -1714,6 +1719,44 @@ mod tests {
             pen.fit("999999", (ROW_NUMBER - 2.0 * GAP) / BODY, false).0,
             "999999"
         );
+    }
+
+    /// Their copies are not lost, so they are in no number of the failed ones. The row names them itself.
+    #[test]
+    fn messages_to_compare_stand_apart_from_the_failed_ones() {
+        let mut inbox = row("Inbox", [7, 0, 3], Some([10, 7, 0]));
+        inbox.to_compare = 2;
+        let whole = row("Sent", [1, 0, 0], Some([1, 1, 0]));
+        let mut job = run(JobStatus::Partial, Some(false), vec![inbox, whole]);
+        let numbers = |page: &[Line], name: &str| {
+            let line = line_of(page, name).into_iter().map(|(_, text)| text);
+            let mut line: Vec<_> = line.collect();
+            line.split_off(line.len() - 6)
+        };
+        let page = pages(&job).remove(0);
+        assert_eq!(numbers(&page, "1"), ["7", "0", "1", "10", "7", "0"]);
+        assert_eq!(numbers(&page, "TOTAL"), ["8", "0", "1", "11", "8", "0"]);
+        // Below the name of the folder, and above the next row.
+        let at = |text: &str| page.iter().find(|line| plain(&line.text) == text).unwrap();
+        let (name, count) = (at("Inbox"), at("2 to compare"));
+        assert!(((count.x - name.x).abs() < 0.1) && count.y > name.y && count.y < at("Sent").y);
+        assert_eq!(
+            texts(&page)
+                .iter()
+                .filter(|text| text.ends_with(" to compare"))
+                .count(),
+            1
+        );
+        // Also when both names need two lines, and there is a column for the mailbox.
+        let long = path(&["a rather long name of a folder"; 4].join("/"));
+        for folder in &mut job.results.folders {
+            (folder.source, folder.dest) = (long.clone(), long.clone());
+            folder.counts.failed = i32::MAX;
+            folder.to_compare = i32::MAX;
+        }
+        check_places(&job);
+        job.mailboxes.push(mailbox(2, "b@old.com", "b@new.com"));
+        check_places(&job);
     }
 
     #[test]

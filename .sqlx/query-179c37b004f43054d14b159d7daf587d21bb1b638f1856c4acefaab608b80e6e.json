@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare email_facts(uuid, int)\n-- $1 job, $2 run. No row: nobody to write to, sent already, or a newer run has begun: the counts of this one are gone.\nselect u.email, j.from_provider, j.to_provider, c.settings ->> 'kind' as source_kind, e.status,\n       sum(m.migrated)::int as migrated, sum(m.skipped)::int as skipped, sum(m.failed)::int as failed,\n       count(*) filter (where m.status <> 'Completed')::int as unfinished, count(*)::int as mailboxes,\n       bool_or(m.error_code = 'engine:source-changed') as source_changed,\n       bool_and(j.data_deleted_at is null and not exists (select from folders f where f.mailbox_id = m.id)) as no_folder,\n       -- Mail of two old mailboxes in one new one. Only A to Z are folded, as in core.\n       count(*) filter (where m.total > 0) > count(distinct lower(m.dest_account collate \"C\")) filter (where m.total > 0) as shared,\n       (select count(*)::int from ledger l join mailboxes b on b.id = l.mailbox_id where b.job_id = $1 and b.started_at is not null and l.status = 'Failed'\n          and l.error_code in ('engine:same-message-id', 'engine:attachments-differ', 'engine:attachment-unreadable')) as to_compare\nfrom job_emails e join jobs j on j.id = e.job_id and j.run_no = e.run_no\njoin users u on u.id = j.created_by join mailboxes m on m.job_id = j.id\nleft join connections c on c.job_id = j.id and c.side = 'from'\nwhere e.job_id = $1 and e.run_no = $2 and e.sent_at is null\ngroup by u.email, j.from_provider, j.to_provider, c.settings, e.status\n",
+  "query": "-- prepare email_facts(uuid, int)\n-- $1 job, $2 run. No row: nobody to write to, sent already, or a newer run has begun: the counts of this one are gone.\nselect u.email, j.from_provider, j.to_provider, c.settings ->> 'kind' as source_kind, e.status,\n       sum(m.migrated)::int as migrated, sum(m.skipped)::int as skipped, sum(m.failed)::int as failed,\n       count(*) filter (where m.status <> 'Completed')::int as unfinished, count(*)::int as mailboxes,\n       bool_or(m.error_code = 'engine:source-changed') as source_changed,\n       bool_and(j.data_deleted_at is null and not exists (select from folders f where f.mailbox_id = m.id)) as no_folder,\n       -- The deletion takes the codes, and with them how many a person has to compare.\n       bool_and(j.data_deleted_at is not null and j.mode = 'reconcile') as is_mixed,\n       -- Mail of two old mailboxes in one new one. Only A to Z are folded, as in core.\n       count(*) filter (where m.total > 0) > count(distinct lower(m.dest_account collate \"C\")) filter (where m.total > 0) as shared,\n       (select count(*)::int from ledger l join mailboxes b on b.id = l.mailbox_id where b.job_id = $1 and b.started_at is not null and l.status = 'Failed'\n          and l.error_code in ('engine:same-message-id', 'engine:attachments-differ', 'engine:attachment-unreadable')) as to_compare\nfrom job_emails e join jobs j on j.id = e.job_id and j.run_no = e.run_no\njoin users u on u.id = j.created_by join mailboxes m on m.job_id = j.id\nleft join connections c on c.job_id = j.id and c.side = 'from'\nwhere e.job_id = $1 and e.run_no = $2 and e.sent_at is null\ngroup by u.email, j.from_provider, j.to_provider, c.settings, e.status\n",
   "describe": {
     "columns": [
       {
@@ -97,12 +97,18 @@
       },
       {
         "ordinal": 12,
-        "name": "shared",
+        "name": "is_mixed",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
         "ordinal": 13,
+        "name": "shared",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
         "name": "to_compare",
         "type_info": "Int4",
         "origin": "Expression"
@@ -128,8 +134,9 @@
       null,
       null,
       null,
+      null,
       null
     ]
   },
-  "hash": "9ba777220cd9ff36b966dd44f074fd9cf45cc752aca5bbbdc5a136c0be16f116"
+  "hash": "179c37b004f43054d14b159d7daf587d21bb1b638f1856c4acefaab608b80e6e"
 }

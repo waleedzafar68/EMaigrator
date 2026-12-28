@@ -332,21 +332,47 @@ async fn messages_to_compare_by_hand_have_their_line() {
     let server = FakeSmtp::start(&[]).await;
     let desk = Desk::start(server.port(), SmtpTls::None).await;
     desk.hold_mails().await;
-    let job = desk.over("Partial", &[[5, 0, 3]]).await;
+    // This run did not get to the second one, and what an earlier run left there is in no number.
+    let job = desk.over("Partial", &[[5, 0, 4], [0, 0, 0]]).await;
     desk.sql(
-        "update mailboxes set started_at = now();
+        "update mailboxes set started_at = now() where position = 0;
          insert into ledger (mailbox_id, folder_id, identity_key, source_ref, status, run_no, error_code)
              select mailbox_id, id, code, 'r', 'Failed', 1, code from folders,
-                 unnest(array['engine:same-message-id', 'engine:attachments-differ', 'graph:500']) code",
+                 unnest(array['engine:same-message-id', 'engine:attachments-differ', 'engine:attachment-unreadable', 'graph:500']) code",
     )
     .await;
     desk.let_go().await;
     desk.mail_is_over(job).await;
     let (_, _, text) = read(&server.mails()[0]);
     assert!(
-        text.contains("\nFailed: 1\nTo compare by hand: 2\n\nResults"),
+        text.contains("\nFailed: 1\nTo compare by hand: 3\n\nResults"),
         "{text}"
     );
+}
+
+/// "Delete my data" takes the codes, so nobody can tell the two kinds apart any more. The words of the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_deletion_the_mail_does_not_call_all_of_them_failed() {
+    let server = FakeSmtp::start(&[]).await;
+    let desk = Desk::start(server.port(), SmtpTls::None).await;
+    desk.hold_mails().await;
+    for (mode, deleted_at, failed, line) in [
+        ("reconcile", "now()", 2, "\nFailed or to compare: 2\n"),
+        ("reconcile", "now()", 0, "\nFailed: 0\n"),
+        ("reconcile", "null", 2, "\nFailed: 2\n"),
+        // A copy has nothing to compare.
+        ("migrate", "now()", 2, "\nFailed: 2\n"),
+    ] {
+        let job = desk.over("Partial", &[[5, 0, failed]]).await;
+        desk.sql(&format!(
+            "update jobs set mode = '{mode}', data_deleted_at = {deleted_at} where id = '{job}'"
+        ))
+        .await;
+        desk.let_go().await;
+        desk.mail_is_over(job).await;
+        let (_, _, text) = read(server.mails().last().unwrap());
+        assert!(text.contains(line), "{mode} {deleted_at} {failed}: {text}");
+    }
 }
 
 /// "Complete" alone would let a person delete the old mailbox with the new mail in it.

@@ -102,7 +102,7 @@ fn is_unread(row: &FolderResult) -> bool {
     row.error.is_none() && row.source_count.is_none()
 }
 
-/// The failed messages of a folder that are not at the destination.
+/// The failed messages of a folder but those that a person has to compare.
 pub(super) fn not_copied(row: &FolderResult) -> i32 {
     (row.counts.failed - row.to_compare).max(0)
 }
@@ -191,7 +191,7 @@ impl RunResult {
         self.sum(|row| row.dest_missing.unwrap_or_default())
     }
 
-    /// Failed messages that are there: a person has to compare them.
+    /// Failed messages whose copy is there or may be there: a person has to compare.
     pub fn to_compare(&self) -> i64 {
         self.sum(|row| row.to_compare)
     }
@@ -299,7 +299,7 @@ impl RunResult {
         }
     }
 
-    /// Without the messages to compare: they are at the destination.
+    /// Without the messages to compare: their copies are there or may be there.
     fn facts(&self, refused: usize) -> String {
         const PART: &str = "not every folder was compared";
         let (matched, missing) = (self.results.matched, self.missing());

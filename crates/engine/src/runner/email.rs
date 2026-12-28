@@ -111,6 +111,11 @@ impl Engine {
             [facts.migrated, facts.skipped, facts.failed].map(Option::unwrap_or_default);
         let compare = facts.to_compare.unwrap_or_default();
         let failed = (failed - compare).max(0);
+        let failed_label = if facts.is_mixed == Some(true) && failed > 0 {
+            "Failed or to compare"
+        } else {
+            "Failed"
+        };
         let compare = match compare {
             0 => String::new(),
             some => format!("To compare by hand: {some}\n"),
@@ -140,7 +145,7 @@ impl Engine {
             subject: format!("Your {from} → {to} migration {end}"),
             text: format!(
                 "Your migration from {from} to {to} {end}.\n\n\
-                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\nFailed: {failed}\n{compare}{changed}{shared}\n\
+                 Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\n{failed_label}: {failed}\n{compare}{changed}{shared}\n\
                  Results and report: {url}/migrations/{job}/results\n"
             ),
         }))

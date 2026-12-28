@@ -813,7 +813,18 @@ async fn a_folder_that_the_new_mailbox_refuses_is_named() {
     assert_eq!(code(&mailbox), Some("graph:409:ErrorFolderExists"));
     assert_eq!(mailbox.current_folder, projects);
 
-    // An error that is about no folder names none.
+    // An error that is about no folder names none: the folders of the new mailbox cannot be read.
+    db.store.rerun(db.me, job).await.unwrap();
+    let unread = error(ErrorClass::Rejected, "graph:400:SomethingElse");
+    fake.fail("list_folders at the destination", 1, unread);
+    let asked = calls(&fake, "ensure_folder").len();
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Failed);
+    // The connector reads them for the first folder too, and nobody could tell the two refusals apart.
+    assert_eq!(calls(&fake, "ensure_folder").len(), asked);
+    let mailbox = first(&db, job).await;
+    assert_eq!(code(&mailbox), Some("graph:400:SomethingElse"));
+    assert_eq!(mailbox.current_folder, None);
+
     db.store.rerun(db.me, job).await.unwrap();
     let denied = error(ErrorClass::Fatal, "graph:403:ErrorAccessDenied");
     fake.fail("ensure_folder Projects/2024", 1, denied);

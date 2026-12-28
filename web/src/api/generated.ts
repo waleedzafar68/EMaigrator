@@ -639,7 +639,7 @@ export interface components {
             sourceCount: number | null;
             /**
              * Format: int64
-             * @description Of `failed`: the message is there, and a person has to compare it with its copy.
+             * @description Of `failed`: the copy is there or may be there, and a person has to compare.
              */
             toCompare: number;
         };

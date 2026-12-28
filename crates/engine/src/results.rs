@@ -16,7 +16,7 @@ pub struct FolderResult {
     pub source: FolderPath,
     pub dest: FolderPath,
     pub counts: Counts,
-    /// Of `counts.failed`: the message is there, and a person has to compare it with its copy.
+    /// Of `counts.failed`: the copy is there or may be there, and a person has to compare.
     pub to_compare: i32,
     /// The three are `None` until this run has checked the folder.
     pub source_count: Option<i32>,

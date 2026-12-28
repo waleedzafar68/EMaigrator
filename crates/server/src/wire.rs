@@ -389,7 +389,7 @@ pub struct FolderResult {
     pub dest: FolderPath,
     #[serde(flatten)]
     pub counts: Counts,
-    /// Of `failed`: the message is there, and a person has to compare it with its copy.
+    /// Of `failed`: the copy is there or may be there, and a person has to compare.
     pub to_compare: i64,
     /// The three are `null` until the folder is verified.
     #[schema(required)]

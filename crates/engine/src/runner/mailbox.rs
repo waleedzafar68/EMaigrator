@@ -641,6 +641,8 @@ impl Unit<'_> {
         }
         hold.db(tx.commit()).await?;
 
+        // First, or a refusal of this reading would pass for a refusal of the first folder. Microsoft 365 reads it once.
+        hold.call(|| self.to.list_folders()).await?;
         for row in &rows {
             let dest = self.make_folder(row).await?;
             dests.insert(row.id, dest);
