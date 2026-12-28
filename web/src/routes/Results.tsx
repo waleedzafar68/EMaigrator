@@ -24,6 +24,7 @@ import { MessageLog } from "./AuditTable";
 import { FailureList, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
+import { DeleteData } from "./DeleteData";
 import { againLabel, canPassAgain, hasEnded, outsideText, SecondPass, SWITCH, switchTitle } from "./SecondPass";
 
 const focusOn = (...ids: string[]) => ids.map((id) => document.getElementById(id)).find((heading) => heading)?.focus();
@@ -177,7 +178,7 @@ function Page({ first }: { first: Migration }) {
   };
   return (
     <div className="max-w-[1000px] space-y-8" {...keepFocus}>
-      <Announcer link={link} text={outcome ? `${heading}. ${verdictOf(outcome)}` : `${heading}.`} />
+      <Announcer link={link} text={outcome ? `${heading}. ${verdictOf(outcome)}` : !hasRun && job.dataDeletedAt ? `${heading}. ${deletedText(job.dataDeletedAt)}` : `${heading}.`} />
       <div className="space-y-4">
         <div>
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -202,6 +203,7 @@ function Page({ first }: { first: Migration }) {
         ) : !hasRun ? (
           <div className="space-y-4">
             <p>Nothing was copied. Keep the old {job.mailboxCount > 1 ? "mailboxes" : "mailbox"}.</p>
+            {job.dataDeletedAt ? <p>{deletedText(job.dataDeletedAt)}</p> : null}
             <NewJobLink />
           </div>
         ) : isDoubted && unread ? <Unread error={unread} retry={look} />
@@ -226,8 +228,18 @@ function Page({ first }: { first: Migration }) {
         </div>
       ) : null}
       {hasRun && !isDeleted && !(held && isEmpty(held)) ? (
-        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome)} asked={asked} />
+        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome)} asked={asked} keptUntil={held?.results.logDeletesAt} />
       ) : null}
+      {/* Last: what a person reads and keeps comes before what ends it. */}
+      {isRunning || isDeleted || (hasRun && !held) ? null : (
+        <div {...hidden} hidden={isLost} className="space-y-3 [&_button]:transition-colors">
+          <h3 className="font-semibold print:hidden">Delete the records</h3>
+          <DeleteData
+            job={job} isOpen={held !== null && !isSafe(held) && !hasNothing(held)} hasReport={held !== null && !isEmpty(held)}
+            onDeleted={() => { title.current?.focus(); look(); }} // the stream says nothing of a deletion
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -283,6 +295,8 @@ const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissi
 /** "a, b and c" */
 const joined = (parts: string[]) => [parts.slice(0, -1).join(", "), ...parts.slice(-1)].filter(Boolean).join(" and ");
 
+const deletedText = (at: string) => `The records of this migration were deleted on ${localDay(at)}.`;
+
 /** Whether all mail arrived, with every fact that holds. The report says the same. What a person has to compare was copied, so it stands by itself. */
 function verdictOf(outcome: Outcome): string {
   const said = factsOf(outcome);
@@ -298,7 +312,7 @@ function factsOf(outcome: Outcome): string {
   const { job, mailboxes, results } = outcome;
   const { matched, folders } = results;
   const failed = uncopiedOf(results);
-  if (job.dataDeletedAt) return `The records of this migration were deleted on ${localDay(job.dataDeletedAt)}.`;
+  if (job.dataDeletedAt) return deletedText(job.dataDeletedAt);
   if (matched) {
     return isSafe(outcome) ? "Every message that this migration covers is at the destination."
       : "The check found a copy of every message, but it cannot always tell apart mail that more than one of the old mailboxes had.";

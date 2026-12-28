@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Download, Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
 import { deleteData, reportUrl } from "../api/migrations";
-import type { MailboxProgress, Migration, Results } from "../api/types";
+import type { Migration } from "../api/types";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { Button } from "../components/ui/button";
@@ -10,15 +10,15 @@ import { useAction } from "../lib/useAction";
 
 interface Props {
   job: Migration;
-  /** `null` when the job never ran: it has no report then. */
-  results: Results | null;
-  mailboxes: MailboxProgress[];
+  /** By the rule of the results page: after the deletion it can no longer name what is open. */
+  isOpen: boolean;
+  hasReport: boolean;
   /** The records are gone, by this button or before it. */
   onDeleted: () => void;
 }
 
 /** "Delete my data" for a job that has ended: a button, and a panel that asks once. */
-export function DeleteData({ job, results, mailboxes, onDeleted }: Props) {
+export function DeleteData({ job, isOpen, hasReport, onDeleted }: Props) {
   const [isAsking, setIsAsking] = useState(false);
   const { run, busy, error, forget } = useAction();
   const opener = useRef<HTMLButtonElement>(null);
@@ -39,16 +39,12 @@ export function DeleteData({ job, results, mailboxes, onDeleted }: Props) {
     }
   }, onDeleted);
 
-  const { from, to } = job.connections;
   const goes = [
     "the folder names",
     job.includeFolders.length || job.excludeFolders.length ? "the folder filter" : null,
     "the message ids",
     job.storeSubjects ? "the subjects" : null,
-    from?.hasSecret || to?.hasSecret || mailboxes.some(({ hasSecret }) => hasSecret) ? "the stored passwords" : null,
   ].filter((part) => part !== null);
-  // What the page can name now, and not after the deletion.
-  const isOpen = results !== null && (results.counts.failed > 0 || (results.matched !== true && results.folders.length > 0));
 
   return (
     <div className="space-y-3 print:hidden">
@@ -70,9 +66,9 @@ export function DeleteData({ job, results, mailboxes, onDeleted }: Props) {
               <strong className="font-semibold">Messages are still open in this migration. After the deletion this page can no longer say which ones.</strong>
             </p>
           ) : null}
-          {results ? (
+          {hasReport ? (
             <div>
-              <p>The report cannot be made after the deletion. Download it first:</p>
+              <p className="max-w-prose">The report cannot be made after the deletion. Download it first:</p>
               <p className="flex flex-wrap gap-x-5 gap-y-1">
                 {([["pdf", "Report to print (PDF)"], ["csv", "Report as a table (CSV)"]] as const).map(([format, text]) => (
                   // `download`: a refusal does not take the place of the page.
@@ -83,8 +79,9 @@ export function DeleteData({ job, results, mailboxes, onDeleted }: Props) {
               </p>
             </div>
           ) : null}
-          <p>
-            This deletes {goes.slice(0, -1).join(", ")} and {goes.at(-1)} of this migration from the EMaigrator database. It does not touch any mail.{" "}
+          <p className="max-w-prose">
+            {/* Also the passwords that are over their days, which the page does not see. */}
+            This deletes {goes.join(", ")} and any stored passwords of this migration from the EMaigrator database. It does not touch any mail.{" "}
             {job.isBatch ? "The mailbox addresses" : "The two mailbox addresses"}, the counts and the other settings stay, so that this page still works.{" "}
             Backups of the database keep the old records until you delete them. This migration cannot run again afterwards.
           </p>

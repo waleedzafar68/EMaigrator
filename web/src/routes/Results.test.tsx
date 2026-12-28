@@ -1959,4 +1959,93 @@ describe("Results", () => {
     expect(screen.getByRole("link", { name: "See what to do next" }).closest(".print\\:hidden")).not.toBeNull();
     for (const element of [box(), section("Messages"), section("Folders"), screen.getByRole("heading", { name: "Message log" })]) expect(element.closest(".print\\:hidden")).toBeNull();
   });
+
+  const DELETED = "The records of this migration were deleted on 27 March 2027.";
+  const STILL_OPEN = "Messages are still open in this migration. After the deletion this page can no longer say which ones.";
+  const opener = () => screen.queryByRole("button", { name: "Delete the records now" });
+  const gone = (save: (change: Partial<Migration>) => Response) => {
+    save({ dataDeletedAt: "2027-03-27T12:00:00Z" });
+    return new Response(null, { status: 204 });
+  };
+
+  it.each<[string, string, RegExp]>([
+    ["only a person can go on", "GRAPH_MESSAGE_TOO_LARGE", /See which one.*Why messages failed/s],
+    ["a second pass is recommended", "GRAPH_REQUEST_REFUSED", /again in step 6/],
+  ])("g57_delete_now_asks_once_then_deletes: the page after it points to nothing that is gone, %s", async (_, code, pointers) => {
+    let isGone = false;
+    const counts = { total: 10, migrated: 9, skipped: 0, failed: 1 };
+    const { sent } = await openResults({ job: { status: "Partial" } }, {
+      "GET /results": () => json(200, someResults(isGone ? { matched: null, folders: [], failures: [], checkedAt: null, logDeletesAt: null, counts }
+        : { matched: false, logDeletesAt: LAST, failures: [tooLarge(1, code)], counts })),
+      "DELETE /data": (save) => { isGone = true; return gone(save); },
+    });
+    // The report first, the deletion last.
+    for (const before of ["Download the report", "Message log"]) {
+      expect(screen.getByRole("heading", { name: before }).compareDocumentPosition(opener()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    expect(isFilled(opener()!)).toBe(false);
+    expect(page()).toMatch(pointers);
+    await userEvent.click(opener()!);
+    expect(sent()).toEqual([]);
+    await userEvent.click(screen.getByRole("button", { name: "Delete the records" }));
+    await waitFor(() => expect(says(DELETED)).toBe(true));
+    expect(sent()).toEqual([["DELETE /data", undefined]]);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    expect(screen.getAllByRole("status")[0]).toHaveTextContent(DELETED);
+    expect(screen.queryByRole("button", { name: /Delete the records|Run a second pass|See which/ })).not.toBeInTheDocument();
+    for (const name of ["Delete the records", "Message log", "Download the report", "Why messages failed", "How to switch to the new mailbox"]) {
+      expect(screen.queryByRole("heading", { name })).not.toBeInTheDocument();
+    }
+    expect(page()).not.toMatch(/See which|step \d|Why messages failed|How to switch|[Mm]essage log|Download the report|Message records are kept/);
+    for (const link of document.querySelectorAll("main a[href^='#']")) {
+      expect(document.getElementById(link.getAttribute("href")!.slice(1))).not.toBeNull();
+    }
+  });
+
+  const none = { total: 0, migrated: 0, skipped: 0, failed: 0 };
+  it.each<[string, Parameters<typeof openResults>[0], boolean, boolean]>([
+    ["all copied", {}, false, true],
+    ["only a person can go on", { job: { status: "Partial" }, results: { matched: false, failures: [tooLarge(1)], counts: { total: 10, migrated: 9, skipped: 0, failed: 1 } } }, true, true],
+    ["two old mailboxes in one new one", { job: batch, boxes: [done, { ...other, dest: done.dest }] }, true, true],
+    ["not compared", { job: { status: "Partial" }, results: { matched: null } }, true, true],
+    ["the run stopped", { job: { status: "Failed" }, boxes: [{ ...done, status: "Failed" }], results: { matched: null, folders: [], counts: none } }, true, true],
+    ["no folder was covered", { results: { matched: null, folders: [], counts: none } }, false, false],
+  ])("g85_panel_says_what_stays: it warns by the rule of the page, %s", async (_, options, warns, hasReport) => {
+    await openResults(options);
+    await userEvent.click(await screen.findByRole("button", { name: "Delete the records now" }));
+    const panel = screen.getByRole("group", { name: "Delete the records" });
+    expect(panel.textContent!.startsWith(STILL_OPEN)).toBe(warns);
+    expect(within(panel).queryAllByRole("link", { name: /^Report/ })).toHaveLength(hasReport ? 2 : 0);
+  });
+
+  it("offers no deletion while a run goes on", async () => {
+    await openResults({ job: { status: "Running", finishedAt: null } });
+    expect(opener()).not.toBeInTheDocument();
+  });
+
+  it("g57_delete_now_asks_once_then_deletes: also a migration that was cancelled before its first run", async () => {
+    const { asked, sent } = await openResults({ job: { status: "Cancelled", startedAt: null, finishedAt: null } }, { "DELETE /data": gone });
+    await userEvent.click(opener()!);
+    const panel = screen.getByRole("group", { name: "Delete the records" });
+    expect(within(panel).queryByRole("link")).not.toBeInTheDocument();
+    expect(panel).not.toHaveTextContent("still open");
+    await userEvent.click(screen.getByRole("button", { name: "Delete the records" }));
+    await waitFor(() => expect(says(DELETED)).toBe(true));
+    expect(sent()).toEqual([["DELETE /data", undefined]]);
+    expect(opener()).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    expect(screen.getAllByRole("status")[0]).toHaveTextContent(DELETED);
+    expect(asked("GET /results") + asked("GET /audit")).toBe(0);
+  });
+
+  it("says beside the message log who can read it, and until when", async () => {
+    const kept = "Message records are kept in your own database, readable for anyone who can open it, until 27 March 2099.";
+    await openResults();
+    expect(within(section("Message log")).getByText(kept)).toBeInTheDocument();
+    for (const logDeletesAt of [null, "2020-01-01T00:00:00Z"]) {
+      cleanup();
+      await openResults({ results: { logDeletesAt } });
+      expect(page()).not.toContain("Message records are kept");
+    }
+  });
 });

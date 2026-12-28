@@ -2,18 +2,17 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fakeServer, refusal } from "../test/app";
-import { aFolder, aMailbox, aMigration, someResults } from "../test/fixtures";
-import { m365, ready, workmail } from "../test/wizard";
+import { aMigration } from "../test/fixtures";
+import { ready } from "../test/wizard";
 import { DeleteData } from "./DeleteData";
 
-const gone = { hasSecret: false };
 /** A job that has ended, with nothing but the records that every job has. */
-const job = aMigration({ ...ready, status: "Completed", connections: { from: { ...workmail, ...gone }, to: { ...m365, ...gone } } });
+const job = aMigration({ ...ready, status: "Completed" });
 
 function open(change: Partial<Parameters<typeof DeleteData>[0]> = {}, answers: Parameters<typeof fakeServer>[0] = {}) {
   const calls = fakeServer(answers);
   const onDeleted = vi.fn();
-  const view = render(<DeleteData job={job} results={someResults()} mailboxes={[]} onDeleted={onDeleted} {...change} />);
+  const view = render(<DeleteData job={job} isOpen={false} hasReport onDeleted={onDeleted} {...change} />);
   return { calls, onDeleted, ...view };
 }
 
@@ -89,7 +88,7 @@ describe("DeleteData", () => {
     open();
     await press("Delete the records now");
     expect(panel()).toHaveTextContent(
-      "This deletes the folder names and the message ids of this migration from the EMaigrator database. It does not touch any mail. "
+      "This deletes the folder names, the message ids and any stored passwords of this migration from the EMaigrator database. It does not touch any mail. "
       + "The two mailbox addresses, the counts and the other settings stay, so that this page still works. "
       + "Backups of the database keep the old records until you delete them. This migration cannot run again afterwards.",
     );
@@ -100,36 +99,21 @@ describe("DeleteData", () => {
   });
 
   it("g85_panel_says_what_stays: it names only what the migration has", async () => {
-    const all = "the folder names, the folder filter, the message ids, the subjects and the stored passwords of";
-    const full = { ...job, storeSubjects: true, excludeFolders: [["Junk"]], connections: { from: workmail, to: m365 } };
-    expect(await shown({ job: full })).toContain(all);
-    expect(await shown({ job: { ...job, includeFolders: [["INBOX"]] } })).toContain("the folder names, the folder filter and the message ids of");
-    // A password of one mailbox of a batch.
-    const batch = await shown({ job: { ...job, isBatch: true }, mailboxes: [aMailbox(), aMailbox({ id: "b2", hasSecret: true })] });
-    expect(batch).toContain("the folder names, the message ids and the stored passwords of");
+    const full = { ...job, storeSubjects: true, excludeFolders: [["Junk"]] };
+    expect(await shown({ job: full })).toContain("the folder names, the folder filter, the message ids, the subjects and any stored passwords of");
+    expect(await shown({ job: { ...job, includeFolders: [["INBOX"]] } })).toContain("the folder names, the folder filter, the message ids and any stored passwords of");
+    const batch = await shown({ job: { ...job, isBatch: true } });
     expect(batch).toContain("The mailbox addresses, the counts");
     expect(batch).not.toContain("two");
   });
 
   it("g85_panel_says_what_stays: it warns when something is open", async () => {
-    const counts = { total: 10, migrated: 9, skipped: 0, failed: 1 };
-    for (const results of [
-      someResults({ matched: false, counts }),
-      someResults({ matched: false, folders: [aFolder({ destMissing: 1 })] }),
-      someResults({ matched: null, folders: [aFolder({ sourceCount: null })] }),
-      // Failed, and the folders are not listed.
-      someResults({ matched: null, counts, folders: [] }),
-    ]) {
-      const text = await shown({ results });
-      expect(text).toMatch(new RegExp(`^${STILL_OPEN}`));
-    }
-    expect(await shown({ results: someResults() })).not.toContain(STILL_OPEN);
-    // No folder was in the scope: there is nothing to name.
-    expect(await shown({ results: someResults({ matched: null, folders: [], counts: { total: 0, migrated: 0, skipped: 0, failed: 0 } }) })).not.toContain(STILL_OPEN);
+    expect(await shown({ isOpen: true })).toMatch(new RegExp(`^${STILL_OPEN}`));
+    expect(await shown()).not.toContain(STILL_OPEN);
   });
 
-  it("g85_panel_says_what_stays: a migration that never ran has no report", async () => {
-    open({ results: null });
+  it("g85_panel_says_what_stays: without a report it offers none", async () => {
+    open({ hasReport: false });
     await press("Delete the records now");
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(panel()).not.toHaveTextContent("report");
