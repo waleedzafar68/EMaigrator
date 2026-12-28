@@ -3603,22 +3603,18 @@ impl Random<'_> {
             assert_eq!(status, "Migrated", "{what}: {n}");
             assert!(used.insert(id), "{what}: {id} answers for two");
             let copy = &after[id].1;
-            let is_own = |copy: &Copy| content(&self.known[&copy.n]) == content(msg);
+            let is_equal = |n: &u32| content(&self.known[n]) == content(msg);
             // Beside a message that nobody can read, two copies can look alike. Then its own one is there, and free.
-            let is_like = |(at, other): &(String, Copy)| {
-                *at == after[id].0
+            let is_free = |(at, other): &(String, Copy)| {
+                is_equal(&other.n)
+                    && *at == after[id].0
                     && other.message_id == copy.message_id
                     && other.files == copy.files
                     && self.known[&other.n].received == self.known[&copy.n].received
                     && rows.values().all(|(_, _, held)| *held != other.id)
             };
-            let has_free = || {
-                after
-                    .values()
-                    .any(|there| is_own(&there.1) && is_like(there))
-            };
             assert!(
-                is_own(copy) || self.faults && has_free(),
+                is_equal(&copy.n) || self.faults && after.values().any(is_free),
                 "{what}: {n} has {}",
                 copy.n
             );
@@ -3631,7 +3627,6 @@ impl Random<'_> {
                 .get(n)
                 .map(|(_, _, id)| id)
                 .filter(|id| before.contains_key(*id));
-            let is_equal = |n| content(&self.known[n]) == content(msg);
             let has_equal = |had: &String| rows.iter().any(|(n, row)| row.2 == *had && is_equal(n));
             assert!(
                 had.is_none_or(|had| had == id || self.moves && has_equal(had)),
