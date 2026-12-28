@@ -124,17 +124,44 @@ API-authoritative `canBatch`, cross-origin WS, per-row dashboard live updates.
 
 ## IMAP and Gmail destinations: the server cannot store which copy is ours
 
-A copy in such a mailbox shows only its Message-ID, so the program knows less there than at a Microsoft 365 destination.
+A copy in such a mailbox shows only its Message-ID, a code that the first mail program gives to each message. So the program knows less there
+than at a Microsoft 365 destination. A run takes a message in the folder for the copy when both the Message-ID and the received time are the same, to
+the second. A check and repair is less strict: when only one message there has the Message-ID, it counts whatever its received time is.
+
+A message can be there twice:
 
 - A new migration of the same mailbox copies again mail that you moved to another folder in the new mailbox, mail without a Message-ID,
   and at a Gmail destination archived mail that brought labels.
-- Two messages with one Message-ID in one folder are told apart by the second in which they came. When one of them failed and both came in
-  one second, a new migration copies neither of them and reports both with `engine:same-message-id`. Use Run again on the first migration:
-  it knows which one is missing.
-- At an IMAP destination, a later run also reports moved mail as missing, and a check and repair copies it again.
-- Do not move mail in the new mailbox before the migration has ended Completed: when a message with the same Message-ID, which
-  came in the same second, still has to arrive in the folder you move it to, a later run takes the moved mail for it.
+- A copy that a person or another tool made before does not count in a run when it has another received time. The mail is copied again.
+- When two old mailboxes go into one new one, a mail that both of them have arrives twice if they got it at different seconds.
+- At an IMAP destination, a later run also reports mail that you moved in the new mailbox as missing, and a check and repair copies it again.
+- When you move mail in an old IMAP mailbox after it was copied, the next run copies it again into its new folder.
+- When the connection breaks during a write, the program looks for the copy before it writes again. It cannot find it when the message has no
+  Message-ID. Nor can it when the server gave all messages of the folder new numbers during the run and cannot search for a Message-ID.
 
-## IMAP destinations: folder names that differ only in upper and lower case
+A message can be missing although it counts as copied. Each of these cases needs two different messages with one Message-ID, and all but the first one
+need the same second too:
 
-The check before the run says that `Foo` and `foo` become one folder. Many IMAP servers keep both, and then you get both.
+- In a check and repair, mail in the folder that is no copy of the message can count as its copy: mail that you put there yourself, or that came from
+  another old mailbox or another migration.
+- You move a copy in the new mailbox before the migration has ended Completed, and the other message still has to arrive in the folder where you
+  put it. A later run takes the moved copy for it. So wait with moving until the migration is Completed.
+- A migration does not know the copies of another migration or of another old mailbox into the same account. So the copy of the one message can
+  count for the other one, also when the first message is no longer in the old mailbox.
+- You delete one of the two copies, and the server gives all messages of the folder new numbers. When the two copies look alike, a later run can
+  name the wrong message as missing.
+
+When the program cannot tell which of two such messages is there, it copies neither and reports `engine:same-message-id`. If that was a new
+migration, use Run again on the first one: it knows which message is missing.
+
+## IMAP destinations: names of folders
+
+- The check before the run says that `Foo` and `foo` become one folder. Many IMAP servers keep both, and then you get both.
+- A name cannot hold the character with which the server separates the levels. An underscore takes its place: where that character is a dot,
+  `Dr. Smith` becomes `Dr_ Smith`. The same happens to `*`, `%` and control characters when the folder is not there yet, because some servers refuse
+  them.
+
+## IMAP destinations: messages with NUL bytes
+
+A few old messages hold bytes with the value zero. The IMAP standard does not allow them in a normal upload, and the program sends them as they are.
+A server can refuse such a message, and then it is reported, or change these bytes.
