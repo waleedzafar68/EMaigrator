@@ -28,6 +28,8 @@ export function useRun(first: Migration): {
   forget: () => void;
   /** Reads the job now: it is not as this page shows it. */
   look: () => void;
+  /** The records of the job are deleted, which the stream does not tell. `isNow`: by this page, so today. */
+  gone: (isNow: boolean) => void;
   /** A run can have ended that this page has not seen, and the job is not read yet. */
   isDoubted: boolean;
   /** Why the job could not be read. */
@@ -50,6 +52,11 @@ export function useRun(first: Migration): {
     void readJob();
     readMailboxesSoon();
   }, [readJob, readMailboxesSoon]);
+  const gone = useCallback((isNow: boolean) => {
+    // Before the read, which can be slow or fail. A day that is no date: not known until the read.
+    tellJob([[id, { dataDeletedAt: isNow ? new Date().toISOString() : "unknown" }]]);
+    look();
+  }, [id, tellJob, look]);
 
   const job = jobs!.items[0];
   const isRunning = isLive(job);
@@ -103,5 +110,5 @@ export function useRun(first: Migration): {
     [run, watch, id, readJob, take],
   );
 
-  return { job, mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget, look, isDoubted, unread: jobUnread };
+  return { job, mailboxes: mailboxes?.items ?? [], link, act, busy, error, forget, look, gone, isDoubted, unread: jobUnread };
 }

@@ -1,97 +1,157 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { AlertTriangle, Download, Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
 import { deleteData, reportUrl } from "../api/migrations";
 import type { Migration } from "../api/types";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { errorAlertProps } from "../components/states/fromApiError";
-import { Button } from "../components/ui/button";
+import { Button, buttonVariants } from "../components/ui/button";
 import { useAction } from "../lib/useAction";
+import { localDay } from "../wizard/format";
+import { outsideText } from "./SecondPass";
 
 interface Props {
   job: Migration;
-  /** By the rule of the results page: after the deletion it can no longer name what is open. */
-  isOpen: boolean;
-  hasReport: boolean;
-  /** The records are gone, by this button or before it. */
-  onDeleted: () => void;
+  /** The page has a message log and folder numbers, and so a report. */
+  hasLog: boolean;
+  /** Every folder was compared. */
+  isCompared: boolean;
+  /** When the log is deleted by itself. */
+  keptUntil: string | null;
+  /** By the rule of the results page: something is open, and after the deletion it can no longer name it. */
+  warning: { isByHand: boolean } | null;
+  /** A second pass would still copy something. */
+  needsPass: boolean;
+  /** Reads the job now. */
+  onAsk: () => void;
+  /** The records are gone. `isNow`: by this button, not before it. */
+  onDeleted: (isNow: boolean) => void;
 }
 
+/** A held Enter clicks again and again. */
+const once = (event: KeyboardEvent) => { if (event.repeat && event.key === "Enter") event.preventDefault(); };
+
 /** "Delete my data" for a job that has ended: a button, and a panel that asks once. */
-export function DeleteData({ job, isOpen, hasReport, onDeleted }: Props) {
+export function DeleteData({ job, hasLog, isCompared, keptUntil, warning, needsPass, onAsk, onDeleted }: Props) {
   const [isAsking, setIsAsking] = useState(false);
+  const [now] = useState(Date.now);
   const { run, busy, error, forget } = useAction();
   const opener = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (isAsking) panel.current?.focus(); }, [isAsking]);
+  const wasAsking = useRef(false);
+  const warningId = useId();
+  const finalId = useId();
+  useEffect(() => {
+    if (isAsking) panel.current?.focus();
+    else if (wasAsking.current) opener.current?.focus(); // it is back only now
+    wasAsking.current = isAsking;
+  }, [isAsking]);
 
   const close = () => {
     if (busy) return; // the server is at work, and its answer has to be seen
     forget();
     setIsAsking(false);
-    opener.current?.focus();
   };
   const remove = () => void run(async () => {
     try {
       await deleteData(job.id);
+      return true;
     } catch (failure) {
-      if (!(failure instanceof ApiError && failure.code === "DATA_DELETED")) throw failure;
+      if (!(failure instanceof ApiError)) throw failure;
+      if (failure.code === "DATA_DELETED") return false;
+      if (failure.status === 409) onAsk(); // the job is not as this page shows it
+      throw failure;
     }
   }, onDeleted);
 
-  const goes = [
-    "the folder names",
-    job.includeFolders.length || job.excludeFolders.length ? "the folder filter" : null,
-    "the message ids",
-    job.storeSubjects ? "the subjects" : null,
-  ].filter((part) => part !== null);
+  const until = keptUntil && Date.parse(keptUntil) > now ? keptUntil : null; // the server can come to it some time after that day
+  const boxes = job.isBatch ? "mailboxes" : "mailbox";
 
   return (
     <div className="space-y-3 print:hidden">
-      <Button
-        ref={opener} type="button" variant="outline" aria-expanded={isAsking}
-        onClick={() => (isAsking ? panel.current?.focus() : setIsAsking(true))}
-      >
-        <Trash2 aria-hidden /> Delete the records now
-      </Button>
+      <p className="max-w-prose">
+        {!hasLog ? "Here you can delete any folder names and passwords that are stored for this migration. No mail is deleted."
+          : until ? `The message log and the folder numbers are kept in your own database, readable for anyone who can open it, until ${localDay(until)}. Here you can delete them earlier, with any stored passwords. No mail is deleted.`
+          : "Here you can delete the message log, the folder numbers and any stored passwords of this migration. No mail is deleted."}
+      </p>
       {isAsking ? (
         <div
-          ref={panel} role="group" aria-label="Delete the records" tabIndex={-1}
+          ref={panel} role="group" aria-label="Delete the stored records" tabIndex={-1}
           onKeyDown={(event) => { if (event.key === "Escape") close(); }}
-          className="space-y-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] text-sm"
+          className="space-y-4 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] [&_p]:max-w-prose"
         >
-          {isOpen ? (
-            <p className="flex items-start gap-2">
-              <AlertTriangle size={16} aria-hidden className="mt-0.5 shrink-0 text-warning" />
-              <strong className="font-semibold">Messages are still open in this migration. After the deletion this page can no longer say which ones.</strong>
-            </p>
-          ) : null}
-          {hasReport ? (
-            <div>
-              <p className="max-w-prose">The report cannot be made after the deletion. Download it first:</p>
-              <p className="flex flex-wrap gap-x-5 gap-y-1">
-                {([["pdf", "Report to print (PDF)"], ["csv", "Report as a table (CSV)"]] as const).map(([format, text]) => (
-                  // `download`: a refusal does not take the place of the page.
-                  <a key={format} href={reportUrl(job.id, format)} download className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
-                    <Download size={14} aria-hidden /> {text}
-                  </a>
-                ))}
-              </p>
+          {warning ? (
+            <div id={warningId} className="flex items-start gap-2">
+              <AlertTriangle size={16} aria-hidden className="mt-1 shrink-0 text-warning" />
+              <div className="min-w-0 space-y-1">
+                <p className="font-semibold">This page cannot confirm that all mail was copied. Keep the old {boxes} for now.</p>
+                <p>
+                  After the deletion, this page can no longer show which messages and folders you still have to look at.
+                  {warning.isByHand ? "" : " To copy what is missing, you would then have to start a new migration."}
+                </p>
+              </div>
             </div>
           ) : null}
-          <p className="max-w-prose">
-            {/* Also the passwords that are over their days, which the page does not see. */}
-            This deletes {goes.join(", ")} and any stored passwords of this migration from the EMaigrator database. It does not touch any mail.{" "}
-            {job.isBatch ? "The mailbox addresses" : "The two mailbox addresses"}, the counts and the other settings stay, so that this page still works.{" "}
-            Backups of the database keep the old records until you delete them. This migration cannot run again afterwards.
-          </p>
+          <div>
+            <p id={finalId} className="font-semibold">This cannot be undone. This migration cannot run {job.status === "Cancelled" && !job.startedAt ? "" : "again "}afterwards.</p>
+            {needsPass && !outsideText(job, now) ? <p>If you still need a second pass, do it first. After the deletion, new mail needs a new migration.</p> : null}
+          </div>
+          {hasLog ? (
+            <div className="space-y-2">
+              {warning ? (
+                <>
+                  <p>Save what you need first. Afterwards it cannot be made again.</p>
+                  <p>The report has the numbers of each folder {isCompared ? "on both sides" : "that was compared"}. It does not list single messages.</p>
+                </>
+              ) : <p>The report cannot be made after the deletion. Download it first. It does not list single messages.</p>}
+              <div className="flex flex-wrap gap-2">
+                {([["pdf", "Report to print (PDF)"], ["csv", "Report as a table (CSV)"]] as const).map(([format, text]) => (
+                  // `download`: a refusal does not take the place of the page. The second click of a double click on the button before does nothing.
+                  <a
+                    key={format} href={reportUrl(job.id, format)} download className={buttonVariants({ variant: "outline" })}
+                    onClick={(event) => { if (event.detail > 1) event.preventDefault(); else onAsk(); }}
+                    onAuxClick={({ button }) => { if (button === 1) onAsk(); }}
+                  >
+                    <Download aria-hidden /> {text}
+                  </a>
+                ))}
+              </div>
+              {warning ? <p>To keep a list of messages, print this page. Empty the search first, and press Load more under Message log until you see all that you need.</p> : null}
+            </div>
+          ) : null}
+          <div>
+            <p className="font-semibold">This is deleted:</p>
+            <ul className="list-disc pl-5">
+              {hasLog ? <li>the message log, with the Message-ID, folder, date and result of each message{job.storeSubjects ? ", and the subjects that are still stored" : ""}</li> : null}
+              <li>{hasLog ? "the folder names and the folder numbers" : "any folder names"}</li>
+              {job.includeFolders.length || job.excludeFolders.length ? <li>your choice of folders</li> : null}
+              <li>any stored passwords and keys of this migration</li>
+            </ul>
+          </div>
+          <div>
+            <p className="font-semibold">This stays:</p>
+            <ul className="list-disc pl-5">
+              <li>the {job.isBatch ? "" : "two "}mailbox addresses, the totals of each mailbox and the other settings</li>
+              <li>the old records in any backups of the EMaigrator database, until you delete those backups</li>
+            </ul>
+          </div>
+          <p>No mail is deleted, in the old or the new {boxes}.</p>
           {error ? <ErrorAlert {...errorAlertProps(error)} /> : null}
           <div className="flex flex-wrap gap-2">
-            <Button type="button" variant="destructive" aria-disabled={busy} onClick={remove}>{busy ? "Deleting…" : "Delete the records"}</Button>
-            <Button type="button" variant="outline" aria-disabled={busy} onClick={close}>Cancel</Button>
+            <Button
+              type="button" variant="destructive" aria-disabled={busy} aria-describedby={warning ? `${warningId} ${finalId}` : finalId}
+              onKeyDown={once} onClick={(event) => { if (event.detail <= 1) remove(); }}
+            >
+              {busy ? "Deleting…" : "Delete for good"}
+            </Button>
+            <Button type="button" variant="outline" aria-disabled={busy} onKeyDown={once} onClick={close}>Keep the records</Button>
           </div>
         </div>
-      ) : null}
+      ) : (
+        <Button ref={opener} type="button" variant="outline" onKeyDown={once} onClick={() => { onAsk(); setIsAsking(true); }}>
+          <Trash2 aria-hidden /> Delete the stored records…
+        </Button>
+      )}
     </div>
   );
 }

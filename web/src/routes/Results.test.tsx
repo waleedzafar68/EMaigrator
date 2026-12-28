@@ -573,11 +573,14 @@ describe("Results", () => {
     const failed: Partial<Migration> = { status: "Partial", dataDeletedAt: "2027-03-27T12:00:00Z" };
     const first = await openResults({ job: failed, results: { matched: null, folders: [], checkedAt: null, logDeletesAt: null } });
     expect(says("The records of this migration were deleted on 27 March 2027.")).toBe(true);
-    expect(says("The numbers below stay, but this page can no longer tell whether the mailboxes match. The mail itself was not touched.")).toBe(true);
+    expect(says("Deleted: the message log, the folder names and numbers, and any stored passwords. No mail was deleted.")).toBe(true);
+    expect(says("The mailbox addresses, the numbers below and the other settings stay. This page can no longer tell whether the mailboxes match, and it can no longer name single messages.")).toBe(true);
+    expect(says("Any backups of the database keep the old records until you delete those backups.")).toBe(true);
+    expect(box().parentElement!.querySelector("svg.lucide-trash2")).not.toBeNull();
     expect(tick()).toBeNull();
     expect(numbers()).toMatchObject({ Copied: "10" });
     expect(says(KEEP)).toBe(true);
-    expect(says("The data of this migration was deleted, so it cannot run again. Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice.")).toBe(true);
+    expect(says("The records of this migration were deleted, so it cannot run again. Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice.")).toBe(true);
     expect(isFilled(newJob(section("Check again")))).toBe(true);
     await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
     expect(screen.getByRole("heading", { name: "Check again" })).toHaveFocus();
@@ -589,9 +592,9 @@ describe("Results", () => {
     expect(says(KEEP)).toBe(false);
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Copy complete");
     expect(isFilled(newJob(section("Copy more mail")))).toBe(false); // nothing is open
-    expect(says("The data of this migration was deleted, so it cannot run again. To copy new mail, start a new migration.")).toBe(true);
+    expect(says("The records of this migration were deleted, so it cannot run again. To copy new mail, start a new migration.")).toBe(true);
     // There is no report any more, and the server has forgotten the folder lists.
-    const FORGOTTEN = "If this migration was set to copy only some folders, check the rest of its mail. This page no longer knows it.";
+    const FORGOTTEN = "If this migration was set to copy only some folders, look at the other folders of the old mailbox and save what you need. This page can no longer say which folders were left out.";
     expect(steps()).toEqual([FORGOTTEN, ONLY_DOMAIN, ANEW, SAVE]);
     expect(box().querySelector("ol .print\\:hidden")).toBeNull(); // no grey line says it on paper
     cleanup();
@@ -1209,7 +1212,7 @@ describe("Results", () => {
     const { asked } = await openResults({}, {
       "POST /rerun": (save) => {
         save({ dataDeletedAt: "2027-03-27T12:00:00Z" });
-        return refusal(409, "DATA_DELETED", "The data of this migration was deleted.");
+        return refusal(409, "DATA_DELETED", "The records of this migration were deleted.");
       },
     });
     const before = asked("GET /results");
@@ -1961,11 +1964,17 @@ describe("Results", () => {
   });
 
   const DELETED = "The records of this migration were deleted on 27 March 2027.";
-  const STILL_OPEN = "Messages are still open in this migration. After the deletion this page can no longer say which ones.";
-  const opener = () => screen.queryByRole("button", { name: "Delete the records now" });
+  const OPEN = "Delete the stored records…";
+  const SECTION = "Delete the stored records";
+  const opener = () => screen.queryByRole("button", { name: OPEN });
+  const warning = () => screen.getByRole("group", { name: SECTION }).textContent!.startsWith("This page cannot confirm that all mail was copied.");
   const gone = (save: (change: Partial<Migration>) => Response) => {
     save({ dataDeletedAt: "2027-03-27T12:00:00Z" });
     return new Response(null, { status: 204 });
+  };
+  const deleteNow = async () => {
+    await userEvent.click(opener()!);
+    await userEvent.click(screen.getByRole("button", { name: "Delete for good" }));
   };
 
   it.each<[string, string, RegExp]>([
@@ -1979,73 +1988,115 @@ describe("Results", () => {
         : { matched: false, logDeletesAt: LAST, failures: [tooLarge(1, code)], counts })),
       "DELETE /data": (save) => { isGone = true; return gone(save); },
     });
-    // The report first, the deletion last.
-    for (const before of ["Download the report", "Message log"]) {
-      expect(screen.getByRole("heading", { name: before }).compareDocumentPosition(opener()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    }
+    // The report first, which has to be saved, then the deletion, before the log, which can be long.
+    const follows = (before: Element, after: Element) => Boolean(before.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(follows(screen.getByRole("heading", { name: "Download the report" }), opener()!)).toBe(true);
+    expect(follows(opener()!, screen.getByRole("heading", { name: "Message log" }))).toBe(true);
     expect(isFilled(opener()!)).toBe(false);
     expect(page()).toMatch(pointers);
     await userEvent.click(opener()!);
     expect(sent()).toEqual([]);
-    await userEvent.click(screen.getByRole("button", { name: "Delete the records" }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete for good" }));
     await waitFor(() => expect(says(DELETED)).toBe(true));
+    await screen.findAllByRole("term");
     expect(sent()).toEqual([["DELETE /data", undefined]]);
     expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
     expect(screen.getAllByRole("status")[0]).toHaveTextContent(DELETED);
-    expect(screen.queryByRole("button", { name: /Delete the records|Run a second pass|See which/ })).not.toBeInTheDocument();
-    for (const name of ["Delete the records", "Message log", "Download the report", "Why messages failed", "How to switch to the new mailbox"]) {
+    expect(screen.queryByRole("button", { name: /Delete |Run a second pass|See which/ })).not.toBeInTheDocument();
+    for (const name of [SECTION, "Message log", "Download the report", "Why messages failed", "How to switch to the new mailbox"]) {
       expect(screen.queryByRole("heading", { name })).not.toBeInTheDocument();
     }
-    expect(page()).not.toMatch(/See which|step \d|Why messages failed|How to switch|[Mm]essage log|Download the report|Message records are kept/);
+    expect(page()).not.toMatch(/See which|step \d|Why messages failed|How to switch|under Message log|Download the report|Here you can delete/);
     for (const link of document.querySelectorAll("main a[href^='#']")) {
       expect(document.getElementById(link.getAttribute("href")!.slice(1))).not.toBeNull();
     }
   });
 
+  it.each<[string, () => Promise<Response>]>([
+    ["fails", () => Promise.resolve(refusal(500, "INTERNAL", "Something went wrong."))],
+    ["is slow", () => new Promise<Response>(() => {})],
+  ])("says that the records are gone, also when the read of the job after the deletion %s", async (_, answer) => {
+    let isGone = false;
+    await openResults({}, { "GET ": () => (isGone ? answer() : json(200, aMigration(ended))), "DELETE /data": (save) => { isGone = true; return gone(save); } });
+    await deleteNow();
+    await waitFor(() => expect(page()).toContain("The records of this migration were deleted on "));
+    expect(screen.getAllByRole("status")[0]).toHaveTextContent("The records of this migration were deleted on ");
+    expect(screen.queryByRole("button", { name: /Delete |Run a second pass/ })).not.toBeInTheDocument();
+    for (const name of [SECTION, "Message log", "Download the report"]) expect(screen.queryByRole("heading", { name })).not.toBeInTheDocument();
+    expect(page()).not.toContain(TRUE);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+  });
+
+  it("says no day when the records were gone before, until the job is read", async () => {
+    let isGone = false;
+    await openResults({}, {
+      "GET ": () => (isGone ? new Promise<Response>(() => {}) : json(200, aMigration(ended))),
+      "DELETE /data": () => { isGone = true; return refusal(409, "DATA_DELETED", "The records of this migration were deleted."); },
+    });
+    await deleteNow();
+    await waitFor(() => expect(page()).toContain("The records of this migration were deleted."));
+    expect(screen.getAllByRole("status")[0]).toHaveTextContent("The records of this migration were deleted.");
+    expect(page()).not.toMatch(/deleted on|Invalid Date/);
+  });
+
   const none = { total: 0, migrated: 0, skipped: 0, failed: 0 };
+  const noFolder = { matched: null, folders: [], counts: none };
   it.each<[string, Parameters<typeof openResults>[0], boolean, boolean]>([
     ["all copied", {}, false, true],
     ["only a person can go on", { job: { status: "Partial" }, results: { matched: false, failures: [tooLarge(1)], counts: { total: 10, migrated: 9, skipped: 0, failed: 1 } } }, true, true],
     ["two old mailboxes in one new one", { job: batch, boxes: [done, { ...other, dest: done.dest }] }, true, true],
     ["not compared", { job: { status: "Partial" }, results: { matched: null } }, true, true],
-    ["the run stopped", { job: { status: "Failed" }, boxes: [{ ...done, status: "Failed" }], results: { matched: null, folders: [], counts: none } }, true, true],
-    ["no folder was covered", { results: { matched: null, folders: [], counts: none } }, false, false],
+    ["the run stopped", { job: { status: "Failed" }, boxes: [{ ...done, status: "Failed" }], results: noFolder }, true, true],
+    ["no folder was covered", { results: noFolder }, false, false],
+    ["no folder was covered, and the source changed", { boxes: [{ ...done, error: changed }], results: noFolder }, true, false],
   ])("g85_panel_says_what_stays: it warns by the rule of the page, %s", async (_, options, warns, hasReport) => {
     await openResults(options);
-    await userEvent.click(await screen.findByRole("button", { name: "Delete the records now" }));
-    const panel = screen.getByRole("group", { name: "Delete the records" });
-    expect(panel.textContent!.startsWith(STILL_OPEN)).toBe(warns);
-    expect(within(panel).queryAllByRole("link", { name: /^Report/ })).toHaveLength(hasReport ? 2 : 0);
+    await userEvent.click(await screen.findByRole("button", { name: OPEN }));
+    expect(warning()).toBe(warns);
+    expect(within(screen.getByRole("group", { name: SECTION })).queryAllByRole("link", { name: /^Report/ })).toHaveLength(hasReport ? 2 : 0);
   });
 
-  it("offers no deletion while a run goes on", async () => {
+  it("reads the job once when the panel opens", async () => {
+    const { asked } = await openResults();
+    await screen.findAllByRole("term");
+    const before = asked("GET ");
+    await userEvent.click(opener()!);
+    await waitFor(() => expect(asked("GET ")).toBe(before + 1));
+  });
+
+  it("offers no deletion while a run goes on, or before the results are read", async () => {
     await openResults({ job: { status: "Running", finishedAt: null } });
     expect(opener()).not.toBeInTheDocument();
+    for (const answer of [() => new Promise<Response>(() => {}), () => refusal(500, "INTERNAL", "Something went wrong.")]) {
+      cleanup();
+      await openResults({}, { "GET /results": answer });
+      expect(opener()).not.toBeInTheDocument();
+    }
+  });
+
+  it("keeps the deletion out of reach while the result is in doubt", async () => {
+    let reads = 0;
+    const { snapshot } = await openResults({}, { "GET ": () => (++reads > 2 ? new Promise<Response>(() => {}) : json(200, aMigration(ended))) });
+    await screen.findAllByRole("term");
+    expect(opener()!.closest("[inert]")).toBeNull();
+    snapshot("Completed");
+    expect(document.querySelector("[inert] button, [inert] h3")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: OPEN })?.closest("[inert]")).not.toBeNull();
   });
 
   it("g57_delete_now_asks_once_then_deletes: also a migration that was cancelled before its first run", async () => {
     const { asked, sent } = await openResults({ job: { status: "Cancelled", startedAt: null, finishedAt: null } }, { "DELETE /data": gone });
+    expect(says("Here you can delete any folder names and passwords that are stored for this migration. No mail is deleted.")).toBe(true);
     await userEvent.click(opener()!);
-    const panel = screen.getByRole("group", { name: "Delete the records" });
+    const panel = screen.getByRole("group", { name: SECTION });
     expect(within(panel).queryByRole("link")).not.toBeInTheDocument();
-    expect(panel).not.toHaveTextContent("still open");
-    await userEvent.click(screen.getByRole("button", { name: "Delete the records" }));
+    expect(warning()).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "Delete for good" }));
     await waitFor(() => expect(says(DELETED)).toBe(true));
     expect(sent()).toEqual([["DELETE /data", undefined]]);
     expect(opener()).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
     expect(screen.getAllByRole("status")[0]).toHaveTextContent(DELETED);
     expect(asked("GET /results") + asked("GET /audit")).toBe(0);
-  });
-
-  it("says beside the message log who can read it, and until when", async () => {
-    const kept = "Message records are kept in your own database, readable for anyone who can open it, until 27 March 2099.";
-    await openResults();
-    expect(within(section("Message log")).getByText(kept)).toBeInTheDocument();
-    for (const logDeletesAt of [null, "2020-01-01T00:00:00Z"]) {
-      cleanup();
-      await openResults({ results: { logDeletesAt } });
-      expect(page()).not.toContain("Message records are kept");
-    }
   });
 });

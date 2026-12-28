@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
-import { AlertTriangle, Check, Download, HelpCircle } from "lucide-react";
+import { AlertTriangle, Check, Download, Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
 import { getMailboxes, getMigration, getResults, reportUrl } from "../api/migrations";
 import type { Explained, MailboxProgress, Migration, Results as ResultsData } from "../api/types";
@@ -18,7 +18,7 @@ import { useTitle } from "../lib/useTitle";
 import { count, day, formatElapsed, localDay, nameOf, repaired, some, timeOf } from "../wizard/format";
 import { isLive, isOpen } from "../wizard/ResumeStep";
 import { hasLimits, scopeLines } from "../wizard/ScopeLines";
-import { headingOf } from "../wizard/StepRun";
+import { bare, headingOf } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
 import { MessageLog } from "./AuditTable";
 import { FailureList, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
@@ -119,7 +119,7 @@ function useOutcome({ id, status, finishedAt, dataDeletedAt }: Migration, isWant
 
 function Page({ first }: { first: Migration }) {
   const navigate = useNavigate();
-  const { job, mailboxes, link, look, isDoubted, unread } = useRun(first);
+  const { job, mailboxes, link, look, gone, isDoubted, unread } = useRun(first);
   const isHere = useRef(false);
   useEffect(() => {
     isHere.current = true;
@@ -178,7 +178,7 @@ function Page({ first }: { first: Migration }) {
   };
   return (
     <div className="max-w-[1000px] space-y-8" {...keepFocus}>
-      <Announcer link={link} text={outcome ? `${heading}. ${verdictOf(outcome)}` : !hasRun && job.dataDeletedAt ? `${heading}. ${deletedText(job.dataDeletedAt)}` : `${heading}.`} />
+      <Announcer link={link} text={outcome ? `${heading}. ${verdictOf(outcome)}` : job.dataDeletedAt ? `${heading}. ${deletedText(job.dataDeletedAt)}` : `${heading}.`} />
       <div className="space-y-4">
         <div>
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -206,15 +206,21 @@ function Page({ first }: { first: Migration }) {
             {job.dataDeletedAt ? <p>{deletedText(job.dataDeletedAt)}</p> : null}
             <NewJobLink />
           </div>
-        ) : isDoubted && unread ? <Unread error={unread} retry={look} />
-          : held ? (
-            <div className="relative">
-              {isDoubted ? <div className="absolute inset-x-0 top-0"><Loading /></div> : null}
-              <div {...hidden}><Verdict {...held} sources={sources} onShowFailed={showFailed} /></div>
-            </div>
-          )
-          : error ? <Unread error={error} retry={retry} />
-          : <Loading />}
+        ) : (
+          <>
+            {/* The deletion is final, so the page says it before it has read the rest. */}
+            {job.dataDeletedAt && !held ? <p>{deletedText(job.dataDeletedAt)}</p> : null}
+            {isDoubted && unread ? <Unread error={unread} retry={look} />
+              : held ? (
+                <div className="relative">
+                  {isDoubted ? <div className="absolute inset-x-0 top-0"><Loading /></div> : null}
+                  <div {...hidden}><Verdict {...held} sources={sources} onShowFailed={showFailed} /></div>
+                </div>
+              )
+              : error ? <Unread error={error} retry={retry} />
+              : <Loading />}
+          </>
+        )}
       </div>
 
       {held ? (
@@ -227,19 +233,22 @@ function Page({ first }: { first: Migration }) {
           {isDeleted || isEmpty(held) ? null : <Downloads {...held} onAsk={look} />}
         </div>
       ) : null}
-      {hasRun && !isDeleted && !(held && isEmpty(held)) ? (
-        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome)} asked={asked} keptUntil={held?.results.logDeletesAt} />
-      ) : null}
-      {/* Last: what a person reads and keeps comes before what ends it. */}
+      {/* After the report, which has to be saved first, and before the log, which can be long. */}
       {isRunning || isDeleted || (hasRun && !held) ? null : (
         <div {...hidden} hidden={isLost} className="space-y-3 [&_button]:transition-colors">
-          <h3 className="font-semibold print:hidden">Delete the records</h3>
+          <h3 className="font-semibold print:hidden">Delete the stored records</h3>
           <DeleteData
-            job={job} isOpen={held !== null && !isSafe(held) && !hasNothing(held)} hasReport={held !== null && !isEmpty(held)}
-            onDeleted={() => { title.current?.focus(); look(); }} // the stream says nothing of a deletion
+            job={job} hasLog={held !== null && !isEmpty(held)} isCompared={held !== null && held.results.matched !== null} keptUntil={held?.results.logDeletesAt ?? null}
+            warning={held && !isSafe(held) && !staysEmpty(held) ? { isByHand: isByHand(held) } : null}
+            needsPass={held !== null && canPassAgain(job) && !staysEmpty(held)}
+            onAsk={look}
+            onDeleted={(isNow) => { title.current?.focus(); gone(isNow); }}
           />
         </div>
       )}
+      {hasRun && !isDeleted && !(held && isEmpty(held)) ? (
+        <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome)} asked={asked} />
+      ) : null}
     </div>
   );
 }
@@ -266,11 +275,10 @@ const isSafe = (outcome: Outcome) => isMatched(outcome) && !sharedOf(outcome.mai
 /** The check has found every copy that the log names. */
 const isProven = ({ mailboxes, results: { matched, folders, counts } }: Outcome) =>
   matched !== null && !sharedOf(mailboxes).length && folders.reduce((sum, { destFound }) => sum + (destFound ?? 0), 0) === counts.migrated + counts.skipped;
-/** A job that cannot run again shows what went wrong without the advice, which is mostly to run it again. */
+/** A job that cannot run again shows what went wrong without the advice. */
 function withAdvice(outcome: Outcome): Outcome {
   const { job, mailboxes, results } = outcome;
   if (!job.dataDeletedAt) return outcome;
-  const bare = <T extends { error: Explained | null }>(row: T): T => (row.error ? { ...row, error: { ...row.error, suggestion: "" } } : row);
   // What to do about a message that is too large needs no run.
   const failures = results.failures.map((row) => (isTooLarge(row) ? row : bare(row)));
   return { job, mailboxes: mailboxes.map(bare), results: { ...results, folders: results.folders.map(bare), failures } };
@@ -295,7 +303,8 @@ const missingOf = ({ folders }: ResultsData) => folders.reduce((sum, { destMissi
 /** "a, b and c" */
 const joined = (parts: string[]) => [parts.slice(0, -1).join(", "), ...parts.slice(-1)].filter(Boolean).join(" and ");
 
-const deletedText = (at: string) => `The records of this migration were deleted on ${localDay(at)}.`;
+/** `at` is no date when another window has deleted and the job is not read yet. */
+const deletedText = (at: string) => `The records of this migration were deleted${Date.parse(at) ? ` on ${localDay(at)}` : ""}.`;
 
 /** Whether all mail arrived, with every fact that holds. The report says the same. What a person has to compare was copied, so it stands by itself. */
 function verdictOf(outcome: Outcome): string {
@@ -452,7 +461,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
   const of = (names: string[]) => (sources ? `${some(names)}: ` : "");
   const why = reasonsOf(outcome).filter((reason) => !isUnread(reason));
   const refused = folders.filter(({ error }) => error).map(({ mailboxId, source }) => pathText(source) + (sources ? ` (${sources.get(mailboxId)})` : ""));
-  const [Icon, cls] = isDeleted ? [HelpCircle, "text-fg-muted"] as const : isSafe(outcome) ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
+  const [Icon, cls] = isDeleted ? [Trash2, "text-fg-muted"] as const : isSafe(outcome) ? [Check, "text-success"] as const : [AlertTriangle, "text-warning"] as const;
   // The headline has the numbers.
   const reasons: ReactNode[] = [...(isDeleted || matched ? [] : [
     refused.length ? `${refused.length === 1 ? "Folder" : "Folders"} that could not be read: ${some(refused)}. The table Folders says what to do.` : null,
@@ -492,7 +501,13 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
           </p>
         )}
         {staysEmpty(outcome) ? <NewJobLink /> : null}
-        {isDeleted ? <p>The numbers below stay, but this page can no longer tell whether the mailboxes match. The mail itself was not touched.</p> : null}
+        {isDeleted ? (
+          <>
+            <p>Deleted: the message log, the folder names and numbers, and any stored passwords. No mail was deleted.</p>
+            <p>The mailbox addresses, the numbers below and the other settings stay. This page can no longer tell whether the mailboxes match, and it can no longer name single messages.</p>
+            <p>Any backups of the database keep the old records until you delete those backups.</p>
+          </>
+        ) : null}
         {reasons.length ? <ul className="list-disc space-y-1 pl-5">{reasons.map((text, i) => <li key={i}>{text}</li>)}</ul> : null}
         {untouched.length ? (
           <div className="flex items-start gap-2">
@@ -536,7 +551,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
               {shared.length ? <li>{sharedText(shared)} Then this point is done. {STAYS}</li> : null}
               {hasLimits(job) ? <li>Look at the rest of {its} mail in your mail program, and save what you need. This page says nothing about that mail.</li> : null}
               {/* The deletion takes the folder lists, and leaves the dates. */}
-              {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
+              {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, look at the other folders of the {old} and save what you need. This page can no longer say which folders were left out.</li> : null}
               {/* Else new mail goes on to a mailbox that is about to go. */}
               <li>
                 If new mail for your domain still goes to the {old}, switch the domain first. Keep the {old} for at least 72 hours after the switch.
@@ -650,7 +665,7 @@ function Again({ job, mailboxes, isRepair, needsRun, lead, purpose, onRefused, o
     return (
       <NextStep heading={needsRun ? "Check again" : "Copy more mail"}>
         <p className="text-sm">
-          The data of this migration was deleted, so it cannot run again.{" "}
+          The records of this migration were deleted, so it cannot run again.{" "}
           {needsRun ? "Start a new migration for the same mailboxes. Mail that is already there is found and not copied twice." : "To copy new mail, start a new migration."}
         </p>
         <NewJobLink isMain={needsRun} />

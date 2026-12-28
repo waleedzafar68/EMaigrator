@@ -93,14 +93,11 @@ export interface MessageLogProps {
   isProven?: boolean;
   /** Counts how often the page asked for the failed messages. */
   asked?: number;
-  /** When the records of this job are deleted by themselves. */
-  keptUntil?: string | null;
 }
 
 /** Every message of a job. It is read again from its start when a run begins or ends, because rows can appear behind a page that was read. */
-export function MessageLog({ job, sources, missing, hasToCompare = false, isProven = false, asked = 0, keptUntil = null }: MessageLogProps) {
+export function MessageLog({ job, sources, missing, hasToCompare = false, isProven = false, asked = 0 }: MessageLogProps) {
   const { id, finishedAt, storeSubjects } = job;
-  const [now] = useState(Date.now);
   const isRunning = isLive(job);
   const [text, setText] = useState("");
   const [failuresOnly, setFailuresOnly] = useState(false);
@@ -186,10 +183,6 @@ export function MessageLog({ job, sources, missing, hasToCompare = false, isProv
         {isRunning || isProven || missing || !copied ? null : (
           <p className="text-sm text-fg-muted">Copied: by this run or an earlier one. It does not say that the message is still there.</p>
         )}
-        {/* The server can come to it some time after that day. */}
-        {keptUntil && Date.parse(keptUntil) > now ? (
-          <p className="text-sm text-fg-muted">Message records are kept in your own database, readable for anyone who can open it, until {localDay(keptUntil)}.</p>
-        ) : null}
       </div>
       {/* On paper they say that the log below is not whole. */}
       <div className={`flex flex-wrap items-end gap-x-4 gap-y-2 ${q || failuresOnly ? "" : "print:hidden"}`}>
