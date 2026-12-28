@@ -121,7 +121,20 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-- **macOS:** the program is not notarised by Apple, so macOS blocks it when a browser downloaded it. After the check
-  above, allow it with `xattr -d com.apple.quarantine emaigrator`.
+The last command says `OK` for your archive. On macOS use `shasum -a 256` in place of `sha256sum`. On Windows, in
+PowerShell, write the cosign command on one line without the `\`, and in place of the last command run this. It shows
+the line of your file when the checksum is right, and nothing when it is wrong:
+
+```powershell
+Select-String (Get-FileHash emaigrator-0.2.0-x86_64-pc-windows-msvc.zip).Hash SHA256SUMS
+```
+
+The list of ingredients, `emaigrator-0.2.0.cdx.json`, has a signature of its own. Check it with the same cosign command
+and these two names: `emaigrator-0.2.0.cdx.json` and `emaigrator-0.2.0.cdx.json.sigstore.json`.
+
+- **macOS:** the program is not notarised by Apple, so macOS can block it when a browser downloaded it. After the check
+  above, unpack the archive and allow the folder:
+  `xattr -r -d com.apple.quarantine emaigrator-0.2.0-aarch64-apple-darwin`. On a Mac with an Intel processor the name
+  has `x86_64` in place of `aarch64`.
 - **If you scan the image:** the program holds a list of its crates. The list also names some that are not in the
   program, such as `ring`, `quinn` and `sqlx-mysql`. A finding about one of these is not about this image.
