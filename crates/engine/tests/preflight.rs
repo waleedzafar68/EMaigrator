@@ -25,7 +25,7 @@ use sqlx::AssertSqlSafe;
 use time::macros::datetime;
 use tokio::{
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -1594,17 +1594,20 @@ async fn passing_faults_cost_no_attempt() {
     // It breaks after one message, so a folder that does not start from zero counts 3.
     fake.fail("list_messages Inbox before 2", 1, transient.clone());
     fake.fail("list_messages Sent", 1, transient);
-    fake.fail("list_messages Archive", 3, throttled);
+    fake.fail("list_messages Archive", 5, throttled);
     let job = ready(&db, &[A]).await;
     db.store.start_preflight(db.me, job).await.unwrap();
+    let begin = Instant::now();
     let running = start(engine(&db, &fake));
     let found = ended(&db, job).await;
+    // The server names no time, so each wait is twice as long as the one before.
+    assert!(begin.elapsed() >= FAST.throttle * (1 + 2 + 4 + 8 + 16));
     running.stop().await;
     assert_eq!(found.status, JobStatus::AwaitingApproval);
     assert_eq!(items(&db, job).await, "done 1");
     assert_eq!(found.plan.unwrap().estimate.message_count, 8);
     assert_eq!(called(&fake, &sign_in), 2);
-    for (folder, reads) in [("Inbox", 2), ("Sent", 2), ("Archive", 4), ("Projects", 1)] {
+    for (folder, reads) in [("Inbox", 2), ("Sent", 2), ("Archive", 6), ("Projects", 1)] {
         let call = format!("list_messages {folder}");
         assert_eq!(called(&fake, &call), reads, "{folder}");
     }

@@ -630,16 +630,20 @@ async fn api_new_10_counts_are_in_the_table_during_the_run() {
 
 #[tokio::test]
 async fn a_throttled_message_waits_and_never_fails() {
-    let (db, fake, job) = one_job(1..=5).await;
-    fake.fail("write 3", 5, throttled());
-    let start = Instant::now();
-    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
-    assert_eq!(first(&db, job).await.counts, counts(5, 5, 0, 0));
-    assert_eq!(times(&fake, "write 3"), 6);
-    // The server names no time, so each wait is twice as long as the one before.
-    assert!(start.elapsed() >= FAST.throttle * (1 + 2 + 4 + 8 + 16));
-    let attempt = "select attempt::text from work where job_id = $1 and kind = 'mailbox'";
-    assert_eq!(ask(&db, job, attempt).await, "0");
+    // The second one is about no single message.
+    for call in ["write 3", "ensure_folder Inbox"] {
+        let (db, fake, job) = one_job(1..=5).await;
+        fake.fail(call, 5, throttled());
+        let start = Instant::now();
+        assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+        assert_eq!(first(&db, job).await.counts, counts(5, 5, 0, 0));
+        assert_eq!(times(&fake, call), 6);
+        // The server names no time, so each wait is twice as long as the one before.
+        let least = FAST.throttle * (1 + 2 + 4 + 8 + 16);
+        assert!(start.elapsed() >= least, "{call}");
+        let attempt = "select attempt::text from work where job_id = $1 and kind = 'mailbox'";
+        assert_eq!(ask(&db, job, attempt).await, "0");
+    }
 }
 
 /// With two copies at a time the short wait of one message would hide the long one of the other.

@@ -730,18 +730,21 @@ async fn what_never_arrived_is_written_again() {
 /// Google refused the last try, so nothing of ours is there, and mail of somebody else that comes later is not ours.
 #[tokio::test]
 async fn after_a_refusal_no_later_mail_counts_as_the_copy() {
-    // Whether an earlier try got no answer.
-    for lost in [false, true] {
+    // Whether an earlier try got no answer. Sent mail is refused with the label of Google, and then with the one in its place.
+    for (from, lost) in [("Inbox", false), ("Inbox", true), ("Sent Items", false)] {
         let setup = Setup::new().await;
         setup.google.add_label("Label_1", "Other");
         let to = setup.open().await;
-        let inbox = folder(&*to, &["Inbox"]).await;
+        let inbox = folder(&*to, &[from]).await;
         let (ours, journal) = (mail(Some(MID), "ours"), Journal::default());
         if lost {
             setup.google.fault(IMPORT, 1, Fault::DropConnection);
             write(&*to, &inbox, &ours, &journal).await.unwrap_err();
         }
-        setup.google.refuse(IMPORT, 413, "uploadTooLarge");
+        let refusals = if from == "Inbox" { 1 } else { 2 };
+        for _ in 0..refusals {
+            setup.google.refuse(IMPORT, 400, "invalidArgument");
+        }
         let refused = repeat(&*to, &inbox, &ours, &journal, &[]).await;
         assert_eq!(refused.unwrap_err().class, ErrorClass::Rejected);
         let theirs = message(Some(MID), "s", "theirs", &[]);
@@ -755,7 +758,7 @@ async fn after_a_refusal_no_later_mail_counts_as_the_copy() {
         let copy = id(&setup.google.messages()[0].id);
         setup.google.set_labels(&copy.0, &["Label_1"]);
         let again = repeat(&*to, &inbox, &ours, &journal, &[]).await;
-        assert_eq!(again.unwrap(), Written::AlreadyThere(copy), "{lost}");
+        assert_eq!(again.unwrap(), Written::AlreadyThere(copy), "{from} {lost}");
         assert_eq!(setup.count(), 2);
     }
 }
@@ -1217,13 +1220,15 @@ async fn a_list_of_a_label_that_fails_is_no_empty_one() {
     ] {
         for name in ["blue", "Archive"] {
             let of = folder(&*to, &[name]).await;
-            let fault = Fault::Status(status);
-            setup
-                .google
-                .fault("GET /messages?labelIds=Label_1", 100, fault);
-            let listed = to.list_entries(&of).try_collect::<Vec<_>>().await;
-            assert_eq!(listed.unwrap_err().class, class, "{name}");
-            setup.google.heal();
+            for list in [to.list_entries(&of), to.list_ids(&of)] {
+                let fault = Fault::Status(status);
+                setup
+                    .google
+                    .fault("GET /messages?labelIds=Label_1", 100, fault);
+                let listed = list.try_collect::<Vec<_>>().await;
+                assert_eq!(listed.unwrap_err().class, class, "{name}");
+                setup.google.heal();
+            }
         }
     }
 }
