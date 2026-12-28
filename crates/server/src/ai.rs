@@ -8,13 +8,19 @@ use reqwest::{Client, Response, redirect::Policy, retry};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout, timeout_at},
+};
+use tracing::Instrument;
 
 use crate::{report::pdf::turns_text, router::ANSWER_TIME};
 
 /// For everything, also the wait for the turn.
 pub(crate) const LIMIT: Duration = Duration::from_secs(50);
 const _: () = assert!(LIMIT.as_secs() < ANSWER_TIME.as_secs());
+/// After `LIMIT`. Longer than that, a server that hangs would keep the help from everybody.
+const LOADING: Duration = Duration::from_secs(120);
 const MOST_READ: usize = 64 * 1024;
 /// Their rules fit any refusal and tell nothing about the cause. `AskLocalAi.tsx` has the same list, for the button.
 const GENERAL: [&str; 3] = [
@@ -58,21 +64,34 @@ pub(crate) fn can_ask(code: &ErrorCode) -> bool {
     !has_own_rule && code.as_str().chars().all(is_plain)
 }
 
-/// `None`: no usable answer within `limit`. One question at a time, because a small machine answers slowly.
+/// `None`: no usable answer within `limit`. One question at a time, because a small machine answers slowly. Known limit: the
+/// turns go by time only, so one person who asks again and again can keep all others waiting.
 pub async fn ask(limit: Duration, ai: &AiSettings, code: &ErrorCode) -> Option<Answer> {
     static ONE_QUESTION: Semaphore = Semaphore::const_new(1);
-    let answer = async {
-        let _turn = ONE_QUESTION.acquire().await.ok()?;
-        explain(&client(ai)?, ai, code).await
+    let until = Instant::now() + limit;
+    let Ok(turn) = timeout_at(until, ONE_QUESTION.acquire()).await else {
+        tracing::warn!("the AI server was busy with another question for {limit:?}");
+        return None;
     };
-    timeout(limit, answer).await.unwrap_or_else(|_| {
-        tracing::warn!("the AI server gave no answer within {limit:?}");
-        None
-    })
+    let turn = turn.ok()?;
+    let (ai, code) = (ai.clone(), code.clone());
+    let mut question = Box::pin(async move {
+        let _turn = turn;
+        explain(&client(&ai)?, &ai, &code).await
+    });
+    if let Ok(answer) = timeout_at(until, &mut question).await {
+        return answer;
+    }
+    tracing::warn!("the AI server gave no answer within {limit:?}");
+    // Ollama stops loading a model when nobody waits for it. So this question waits on, and a later one finds the model
+    // loaded. It keeps its turn. A person who leaves earlier ends it.
+    tokio::spawn(timeout(LOADING, question).in_current_span());
+    None
 }
 
 fn client(ai: &AiSettings) -> Option<Client> {
     let mut client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .redirect(Policy::none())
         .retry(retry::never());
     // The proxy variables of the environment are for the way out. An `http` address is on this computer or beside it.
@@ -135,13 +154,14 @@ async fn read(mut answer: Response) -> Option<Answer> {
     })
 }
 
-/// One line, without signs that turn the text around. `None` when nothing is left or more than `most` letters.
+/// One line, without signs that turn the text around. `None` when it has no letter and no digit, or more than `most` signs.
 fn clean(text: &str, most: usize) -> Option<String> {
     let parts =
         text.split(|sign: char| sign.is_whitespace() || sign.is_control() || turns_text(sign));
     let parts: Vec<_> = parts.filter(|part| !part.is_empty()).collect();
     let line = parts.join(" ");
-    (1..=most).contains(&line.chars().count()).then_some(line)
+    let is_seen = line.chars().any(char::is_alphanumeric);
+    (is_seen && line.chars().count() <= most).then_some(line)
 }
 
 #[cfg(test)]
@@ -169,6 +189,12 @@ mod tests {
         SECRET_UNREADABLE KEY_SERVICE_FAILED MESSAGE_CRASHED ATTACHMENT_UNREADABLE ATTACHMENTS_DIFFER
         SAME_MESSAGE_ID MAIL_NOT_SENT
     ";
+
+    /// The page says "up to a minute", and a small machine needs most of it.
+    #[test]
+    fn a_question_has_fifty_seconds() {
+        assert_eq!(LIMIT, Duration::from_secs(50));
+    }
 
     #[test]
     fn each_general_refusal_is_in_both_lists() {

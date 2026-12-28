@@ -4,13 +4,24 @@
     reason = "test helpers, not reached by allow-unwrap-in-tests"
 )]
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
 
 use emaigrator::settings::load_from;
 use emaigrator_core::{AiSettings, ErrorCode};
 use emaigrator_server::ai::ask;
 use reqwest::Method;
 use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
 use crate::{
@@ -145,6 +156,7 @@ async fn after_the_deletion_only_the_code_of_a_mailbox_can_be_asked() {
         (&shown["failures"], &shown["folders"]),
         (&json!([]), &json!([]))
     );
+    assert_eq!(shown["aiHelp"], true);
     let boxes = desk.get("/mailboxes").await.is(200);
     let code = "gmail:400:invalidArgument";
     assert_eq!(boxes[0]["error"]["detail"], code);
@@ -243,6 +255,7 @@ async fn f20_a_bad_answer_is_not_shown() {
         ("one more field", says(&run)),
         ("no cause", both("", ADVICE)),
         ("a blank cause", both(" \n\u{202E}", ADVICE)),
+        ("a cause that nobody sees", both("\u{200B}.", ADVICE)),
         ("no advice", both(CAUSE, "")),
         ("a long cause", both(&long(401), ADVICE)),
         ("a long advice", both(CAUSE, &long(601))),
@@ -278,7 +291,7 @@ async fn f20_a_bad_answer_is_not_shown() {
     );
 
     let code = ErrorCode::new(NOT_SAVED);
-    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", silent.local_addr().unwrap());
     let since = Instant::now();
     let none = ask(Duration::from_millis(200), &settings(&url), &code).await;
@@ -318,12 +331,87 @@ async fn a_small_machine_gets_one_question_at_a_time() {
     // The wait for the turn counts too.
     change(&server, both(CAUSE, ADVICE).set_delay(wait * 5)).await;
     let short = async {
-        tokio::time::sleep(wait / 2).await;
+        sleep(wait / 2).await;
         ask(wait / 2, &ai, &code).await
     };
     let (first, second) = tokio::join!(ask(LONG, &ai, &code), short);
     assert!(first.is_some() && second.is_none());
     assert_eq!(asked(&server).await, 1);
+}
+
+/// Loads its model like Ollama: only while somebody waits, and then it stays loaded.
+#[derive(Clone, Default)]
+struct Loading {
+    asked: Arc<AtomicUsize>,
+    left: Arc<AtomicUsize>,
+    is_loaded: Arc<AtomicUsize>,
+}
+
+impl Loading {
+    async fn start(time: Duration) -> (Self, AiSettings) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ai = settings(&format!("http://{}/v1", listener.local_addr().unwrap()));
+        let model = Self::default();
+        let me = model.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(me.clone().answer(stream, time));
+            }
+        });
+        (model, ai)
+    }
+
+    async fn answer(self, mut stream: TcpStream, time: Duration) {
+        let mut seen = Vec::new();
+        // The last sign of the question.
+        while !seen.ends_with(b"}") {
+            assert_ne!(stream.read_buf(&mut seen).await.unwrap(), 0);
+        }
+        self.asked.fetch_add(1, SeqCst);
+        if self.is_loaded.load(SeqCst) == 0 {
+            // `wiremock` does not tell when the asker goes.
+            if timeout(time, stream.read_u8()).await.is_ok() {
+                self.left.fetch_add(1, SeqCst);
+                return;
+            }
+            self.is_loaded.store(1, SeqCst);
+        }
+        let content = json!({ "cause": CAUSE, "advice": ADVICE }).to_string();
+        let body = json!({ "choices": [{ "message": { "content": content } }] }).to_string();
+        let length = body.len();
+        let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}");
+        stream.write_all(answer.as_bytes()).await.unwrap();
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (self.asked.load(SeqCst), self.left.load(SeqCst))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_goes_on_loading_after_the_limit() {
+    let (model, ai) = Loading::start(Duration::from_secs(3)).await;
+    let (code, short) = (ErrorCode::new(NOT_SAVED), Duration::from_secs(1));
+    assert!(ask(short, &ai, &code).await.is_none());
+    // The first one still has the turn. This one leaves nothing behind.
+    assert!(ask(short, &ai, &code).await.is_none());
+    assert_eq!(model.counts(), (1, 0), "asked once, and nobody has left");
+    assert!(ask(LONG, &ai, &code).await.is_some());
+    assert_eq!(model.counts(), (2, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_leaves_before_the_limit_ends_the_question() {
+    let (model, ai) = Loading::start(LONG).await;
+    let code = ErrorCode::new(NOT_SAVED);
+    let gone = timeout(Duration::from_millis(500), ask(LONG, &ai, &code)).await;
+    assert!(gone.is_err());
+    let left = async {
+        while model.counts() != (1, 1) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), left).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -337,6 +425,8 @@ async fn o13_request_is_bound_to_the_schema() {
     assert_eq!(requests[0].headers["content-type"], "application/json");
     let body: Value = requests[0].body_json().unwrap();
     assert_eq!(body["model"], MODEL);
+    let prompt = body["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("Never advise to delete, move or change mail."));
     assert_eq!(body["temperature"], 0);
     assert_eq!(body["reasoning_effort"], "none");
     assert_eq!(body["max_tokens"], 400);
@@ -370,7 +460,19 @@ async fn o15_one_client_serves_a_local_and_a_remote_address() {
     }
 }
 
-/// The program itself, with its environment and its log.
+/// The program itself, with its environment and its log. Gives the answer to one question.
+async fn explain_with(program: &Server, app: &TestApp, desk: &Desk<'_>) -> Value {
+    let client = app.client();
+    let sign_in = client.post(format!("{}/api/v1/auth/login", program.url));
+    let sign_in = sign_in.json(&json!({ "email": ADMIN, "password": PASSWORD }));
+    assert_eq!(sign_in.send().await.unwrap().status(), 200);
+    let url = format!("{}/api/v1/migrations/{}/explain", program.url, desk.id);
+    let request = client.post(url).json(&json!({ "code": NOT_SAVED }));
+    let answer = request.send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    answer.json().await.unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proxy_does_not_see_the_question_and_the_log_no_key() {
     let app = TestApp::start().await;
@@ -387,25 +489,31 @@ async fn a_proxy_does_not_see_the_question_and_the_log_no_key() {
         ("EMAIGRATOR_AI__API_KEY", "hunter2"),
     ];
     let other = Server::start(&app.pool, &env).await;
-    let client = app.client();
-    let sign_in = client.post(format!("{}/api/v1/auth/login", other.url));
-    let sign_in = sign_in.json(&json!({ "email": ADMIN, "password": PASSWORD }));
-    assert_eq!(sign_in.send().await.unwrap().status(), 200);
-    let explain = async || -> Value {
-        let url = format!("{}/api/v1/migrations/{}/explain", other.url, desk.id);
-        let request = client.post(url).json(&json!({ "code": NOT_SAVED }));
-        let answer = request.send().await.unwrap();
-        assert_eq!(answer.status(), 200);
-        answer.json().await.unwrap()
-    };
-    assert_eq!(explain().await["ok"], true);
+    assert_eq!(explain_with(&other, &app, &desk).await["ok"], true);
     assert_eq!(asked(&proxy).await, 0);
     let words = "no model of this name on tiger-7";
     change(&server, ResponseTemplate::new(404).set_body_string(words)).await;
-    assert_eq!(explain().await, NOTHING());
+    assert_eq!(explain_with(&other, &app, &desk).await, NOTHING());
     let log = other.text();
     assert!(log.contains("404"), "{log}");
     for private in ["hunter2", "tiger-7", CAUSE] {
         assert!(!log.contains(private), "{private}: {log}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_has_no_key_when_nobody_listens() {
+    let app = TestApp::start().await;
+    let desk = failed(&app).await;
+    // Port 1 is of a service that no system runs any more.
+    let env = [
+        ("EMAIGRATOR_AI__URL", "http://127.0.0.1:1/v1"),
+        ("EMAIGRATOR_AI__MODEL", MODEL),
+        ("EMAIGRATOR_AI__API_KEY", "hunter2"),
+    ];
+    let other = Server::start(&app.pool, &env).await;
+    assert_eq!(explain_with(&other, &app, &desk).await, NOTHING());
+    let log = other.text();
+    assert!(log.contains("the AI server cannot be reached"), "{log}");
+    assert!(!log.contains("hunter2"), "{log}");
 }
