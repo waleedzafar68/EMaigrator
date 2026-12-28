@@ -46,9 +46,10 @@ here_only() {
   pid=$(running)
   # Without a process id lsof would show the ports of every program.
   open=$(lsof -nP -a -p "${pid:-0}" -iTCP -sTCP:LISTEN -Fn | sed -n 's/^n//p')
-  [ -n "$open" ] || { stop; fail "no port of the server was found, so it was stopped"; }
+  # The reason comes first: a server that does not end is still open.
+  [ -n "$open" ] || { say "no port of the server was found"; stop; fail "it was stopped"; }
   ! echo "$open" | grep -qvE '^(127\.0\.0\.1|\[::1\]):' ||
-    { stop; fail "the server listens on more than this Mac, so it was stopped"; }
+    { say "the server listens on more than this Mac"; stop; fail "it was stopped"; }
 }
 
 # boot: an empty server waits for its settings. recovery: it takes the mailbox. run: the mail server.

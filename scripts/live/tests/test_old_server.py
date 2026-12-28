@@ -41,10 +41,10 @@ class OldServer(unittest.TestCase):
         self.folder.mkdir(mode=0o700)
         self.addCleanup(self.run_script, "stop", None)
 
-    def run_script(self, what, code):
+    def run_script(self, what, code, path=""):
         # The tools of macOS only: the TLS of its Perl does not understand a newer Python.
         done = subprocess.run(["sh", str(SCRIPT), what, str(self.folder)], capture_output=True, text=True, timeout=120,
-                              env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+                              env={"PATH": path + "/usr/bin:/bin:/usr/sbin:/sbin"})
         if code is not None:
             self.assertEqual(done.returncode, code, done.stderr)
         return done
@@ -98,6 +98,15 @@ class OldServer(unittest.TestCase):
     def test_a_server_that_ended_is_not_judged_by_the_ports_of_others(self):
         self.ready("127.0.0.1", last=1)
         self.assertIn("no port of the server", self.run_script("start", 2).stderr)
+
+    def test_without_an_answer_of_lsof_the_server_is_stopped(self):
+        self.ready("127.0.0.1")
+        tools = self.folder.parent / "tools"
+        tools.mkdir()
+        (tools / "lsof").write_text("#!/bin/sh\nexit 1\n")
+        (tools / "lsof").chmod(0o700)
+        self.assertIn("no port of the server", self.run_script("start", 2, f"{tools}:").stderr)
+        self.assertFalse((self.folder / "pid").exists())
 
     def test_a_folder_others_can_read_is_refused(self):
         self.program()

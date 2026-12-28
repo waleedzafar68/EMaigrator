@@ -8,6 +8,7 @@
   count.py look                               write 20 messages of `make` as a page, to compare by eye
 
 Exit code: 0 good, 1 `compare` found a difference, 2 wrong use or a missing variable, 3 no result.
+For `compare` it is also good when only the one draft is left that the kill of the run can leave.
 
 It needs Python 3.9 or later and nothing else. The variables are the `LIVE_*` ones of `env.example`.
 The old mailbox is at WorkMail (`LIVE_WORKMAIL_*`) or at another IMAP server (`LIVE_IMAP_*`), never both.
@@ -651,6 +652,7 @@ def compare():
     # First the numbers that `source` gave, then what only the destination has.
     order = sorted(pairs, key=lambda key: (not pairs[key][0], key))
     totals, rows, empty = collections.Counter(), [], 0
+    known = {m[0] for f in left["folders"] for m in f["messages"]} - {None}
     for key in order:
         ours, theirs = pairs[key]
         mine = [Message(m[0], m[3], "\\Seen" in m[1], m[4]) for f in ours for m in f["messages"]]
@@ -667,6 +669,9 @@ def compare():
         totals.update(numbers)
         totals.update({"alone": not (ours and theirs), "doubt": doubt, "read": len(read), "date": len(date),
                        "named": named})
+        # A kill between the import of a message and the note of its id leaves the draft: one, of a message we know.
+        if extra and extra[0].id in known and all(f["role"] == "drafts" and len(f["path"]) == 1 for f in theirs):
+            totals.update({"draft": 1, "draft_alone": not ours})
         note = "" if ours and theirs else f", no folder at the {'destination' if ours else 'source'}"
         note += ", the folder holds more than its list shows" if doubt else ""
         nr = ours[0]["nr"] if ours else len(rows) + 1
@@ -685,14 +690,16 @@ def compare():
           f"destination {apart[1]}")
     print(f"messages without a Message-ID that got one at the destination {totals['named']}")
     print(f"other read mark {totals['read']}, other received date {totals['date']}")
-    if totals["missing"] or totals["extra"] or totals["alone"] or totals["doubt"] or lost:
+    if (totals["missing"] or totals["extra"] > totals["draft"] or totals["alone"] > totals["draft_alone"]
+            or totals["doubt"] or lost):
         print("RESULT: NOT the same. compare.json in LIVE_DIR names the folders and the messages")
         return 1
     if totals["read"] or totals["date"]:
         print(f"RESULT: every message is there, but read marks differ for {totals['read']} and received dates for "
               f"{totals['date']}. compare.json in LIVE_DIR names them")
         return 1
-    print("RESULT: the same on both sides")
+    print("RESULT: the same, apart from 1 draft that the kill of step 6 left in Drafts" if totals["draft"] else
+          "RESULT: the same on both sides")
     return 0
 
 

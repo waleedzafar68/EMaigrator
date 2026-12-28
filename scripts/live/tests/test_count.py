@@ -5,6 +5,7 @@ Every test starts from a mailbox that arrived complete, breaks one thing and wan
 import base64
 import collections
 import contextlib
+import copy
 import email.message
 import hashlib
 import http.server
@@ -368,6 +369,58 @@ class Compare(Case):
         self.graph.at("Drafts").mails += mails("other", 1)
         self.compare(1, "folder-07 source 0, destination 1, missing 0, extra 1, no folder at the source")
         self.assertIn("in Drafts 1, in Deleted Items 0", self.run_count("dest"))
+
+    DRAFT = "RESULT: the same, apart from 1 draft that the kill of step 6 left in Drafts"
+
+    def test_the_one_draft_of_the_kill_is_good(self):
+        self.graph.at("Drafts").mails += mails("i", 1)
+        shown = self.compare(0, "folder-07 source 0, destination 1, missing 0, extra 1, no folder at the source")
+        self.assertEqual(shown.splitlines()[-1], self.DRAFT)
+        # Also when the old mailbox has a folder for drafts.
+        self.imap.add(["Drafts"])
+        self.assertIn(self.DRAFT, self.compare(0, "folder-01 source 0, destination 1, missing 0, extra 1"))
+        self.imap.add(["Leer"])
+        self.assertIn("RESULT: NOT the same", self.run_all(1))
+
+    def test_drafts_is_the_standard_folder_and_not_a_name(self):
+        with mock.patch.dict(STANDARD, drafts="Entwürfe"):
+            self.graph.folders.remove(self.graph.at("Drafts"))
+            self.graph.at("Entwürfe").mails += mails("i", 1)
+            self.assertIn(self.DRAFT, self.run_all())
+            # A word for drafts in another language, but only a folder of the person.
+            self.graph.at("Brouillons").mails.append(self.graph.at("Entwürfe").mails.pop())
+            self.assertIn("RESULT: NOT the same", self.run_all(1))
+
+    def test_a_draft_beside_any_other_fault_is_red(self):
+        def one_more(*path):
+            return lambda: self.graph.at(*path).mails.extend(mails("i", 1))
+
+        faults = {
+            "a second draft": lambda: self.graph.at("Drafts").mails.extend(mails("s", 1)),
+            "the same draft twice": one_more("Drafts"),
+            "an extra one elsewhere": one_more("Inbox"),
+            "a missing one": lambda: self.graph.at("Inbox").mails.pop(),
+            "a folder missing": lambda: self.graph.folders.remove(self.graph.at("Projekte", "2024")),
+            "an empty folder missing": lambda: self.imap.add(["Leer"]),
+            "a folder with more than its list": lambda: self.graph.at("Inbox").more.update(totalItemCount=99),
+            "a read mark": lambda: self.graph.at("Inbox").mails.__setitem__(0, mail("<i1@example.com>", flags="")),
+        }
+        self.graph.at("Drafts").mails += mails("i", 1)
+        for what, fault in faults.items():
+            with self.subTest(what):
+                before = copy.deepcopy((self.graph.folders, self.imap.folders))
+                fault()
+                self.assertNotIn(self.DRAFT, self.run_all(1))
+                self.graph.folders, self.imap.folders = before
+        self.assertIn(self.DRAFT, self.run_all())
+        self.graph.at("Drafts").mails.clear()
+        one_more("Drafts", "below")()
+        self.assertIn("RESULT: NOT the same", self.run_all(1))
+
+    def run_all(self, code=0):
+        self.run_count("source")
+        self.run_count("dest")
+        return self.run_count("compare", code=code)
 
     def test_a_folder_missing(self):
         self.graph.folders.remove(self.graph.at("Grüße"))
