@@ -190,10 +190,11 @@ mod tests {
         SAME_MESSAGE_ID MAIL_NOT_SENT
     ";
 
-    /// The page says "up to a minute", and a small machine needs most of it.
+    /// The page says "up to a minute", and a small machine needs most of it. The help page names both times.
     #[test]
-    fn a_question_has_fifty_seconds() {
+    fn a_question_has_fifty_seconds_and_the_loading_two_minutes_more() {
         assert_eq!(LIMIT, Duration::from_secs(50));
+        assert_eq!(LOADING, Duration::from_secs(120));
     }
 
     #[test]
