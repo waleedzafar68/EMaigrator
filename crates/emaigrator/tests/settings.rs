@@ -445,7 +445,9 @@ fn the_address_and_the_name_of_a_model_belong_together() {
         |url, model| format!("{BASE}[ai]\nurl = {url:?}\nmodel = {model:?}\napi_key = \"\"\n");
     let ai = loads(&file(url.1, model.1), &[]).ai.unwrap();
     assert!(ai.api_key.is_none());
-    assert_eq!(refused(&file(url.1, ""), &[]), ["ai.model: is missing"]);
+    for blank in ["", " "] {
+        assert_eq!(refused(&file(url.1, blank), &[]), ["ai.model: is missing"]);
+    }
     assert!(loads(BASE, &[]).ai.is_none());
 }
 
@@ -462,6 +464,8 @@ fn the_key_of_a_model_does_not_cross_the_network_in_plain_text() {
         "http://ai.example.com/v1",
         "http://192.168.1.10:11434/v1",
         "http://localhost.example.com/v1",
+        "http://notlocalhost/v1",
+        "http://[2001:db8::1]/v1",
     ] {
         assert_eq!(
             refused(BASE, &load(url, SECRET)),
@@ -479,6 +483,15 @@ fn the_key_of_a_model_does_not_cross_the_network_in_plain_text() {
         let ai = loads(BASE, &load(url, SECRET)).ai.unwrap();
         assert!(!format!("{ai:?}").contains(SECRET));
         assert_eq!(ai.api_key.unwrap().expose_secret(), SECRET, "{url}");
+    }
+    // It goes into a header.
+    for key in ["hunter2\n", "hunter 2", "hünter2", "hunter2\u{200b}"] {
+        assert_eq!(
+            refused(BASE, &load("https://ai.example.com/v1", key)),
+            [
+                "ai.api_key: must hold only letters without accents, digits and signs, and no blank or line end"
+            ]
+        );
     }
     for url in [
         "localhost:11434/v1",

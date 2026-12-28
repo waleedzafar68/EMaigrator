@@ -258,7 +258,14 @@ fn model(ai: &mut AiSettings) -> Vec<SettingsError> {
         .api_key
         .take()
         .filter(|key| !key.expose_secret().is_empty());
-    if ai.model.is_empty() {
+    let key = ai.api_key.as_ref().map_or("", ExposeSecret::expose_secret);
+    if !key.chars().all(|sign| sign.is_ascii_graphic()) {
+        errors.push(error(
+            "ai.api_key",
+            "must hold only letters without accents, digits and signs, and no blank or line end",
+        ));
+    }
+    if ai.model.trim().is_empty() {
         errors.push(error("ai.model", "is missing"));
     }
     let url = url::Url::parse(&ai.url).ok().filter(|url| {
