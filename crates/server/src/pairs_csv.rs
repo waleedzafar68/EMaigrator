@@ -105,7 +105,7 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
         }
     }
     if !errors.is_empty() {
-        errors.extend(check(pairs, None).err().into_iter().flatten());
+        errors.extend(check(pairs, None, None).err().into_iter().flatten());
         errors.truncate(MOST_ERRORS);
         return Err(errors);
     }
@@ -193,11 +193,13 @@ impl Rows {
     }
 }
 
-/// For each row the first of: blank, invalid, duplicate, no password. Up to 100 texts, in the order of the rows.
+/// For each row the first of: blank, invalid, duplicate, another destination, no password. Up to 100 texts, in the order of the rows.
 /// `with_secret`: the source accounts that need no new password. `None`: no pair needs one.
+/// `only_dest`: the account of a destination whose password opens no other mailbox. Several old mailboxes may go into it.
 pub fn check(
     pairs: Vec<RawPair>,
     with_secret: Option<&[Account]>,
+    only_dest: Option<&Account>,
 ) -> Result<Vec<Pair>, Vec<String>> {
     let (mut good, mut errors) = (Vec::with_capacity(pairs.len()), Vec::new());
     let mut seen = HashSet::new();
@@ -211,10 +213,16 @@ pub fn check(
         let folded = source.to_ascii_lowercase();
         let has_secret = known.as_ref().is_none_or(|known| known.contains(&folded));
         let first = seen.insert(folded);
+        let is_other = only_dest.is_some_and(|only| !only.as_str().eq_ignore_ascii_case(dest));
         let error = if source.is_empty() || dest.is_empty() {
             format!("Row {row}: a mailbox is missing.")
         } else {
             match (Account::parse(source), Account::parse(dest)) {
+                (Ok(_), Ok(_)) if first && is_other => {
+                    format!(
+                        "Destination mailbox at row {row} is not the account of the connection."
+                    )
+                }
                 (Ok(from), Ok(to)) if first => {
                     let secret = pair.secret;
                     let source_secret = secret.filter(|text| !text.expose_secret().is_empty());
@@ -252,7 +260,7 @@ mod tests {
 
     /// Each pair as `source destination`, or the texts.
     fn read(text: impl AsRef<[u8]>) -> Result<Vec<String>, Vec<String>> {
-        let pairs = check(read_csv(text.as_ref())?, None)?;
+        let pairs = check(read_csv(text.as_ref())?, None, None)?;
         let shown = pairs
             .iter()
             .map(|pair| format!("{} {}", pair.source.as_str(), pair.dest.as_str()));
@@ -429,7 +437,7 @@ mod tests {
 
     /// Each password, `-` for none.
     fn passwords(text: impl AsRef<[u8]>) -> Vec<String> {
-        let pairs = check(read_csv(text.as_ref()).unwrap(), None).unwrap();
+        let pairs = check(read_csv(text.as_ref()).unwrap(), None, None).unwrap();
         let shown = pairs.into_iter().map(|pair| match pair.source_secret {
             Some(secret) => secret.expose_secret().to_owned(),
             None => "-".to_owned(),
@@ -562,7 +570,7 @@ mod tests {
     #[test]
     fn a_pair_without_a_password_is_named_once_and_last() {
         let known = ["Own@o.c", "kept@o.c"].map(|text| Account::parse(text).unwrap());
-        let asked = |text: &str| check(read_csv(text.as_bytes())?, Some(&known));
+        let asked = |text: &str| check(read_csv(text.as_bytes())?, Some(&known), None);
         let file = format!(
             "{H},source_password\nown@O.c,a@n.c,\nKEPT@o.c,b@n.c\nnew@o.c,c@n.c,x\nlacks@o.c,d@n.c,\n\
              ,e@n.c,\nlacks@o.c,f@n.c,\nbad,g@n.c,\n"

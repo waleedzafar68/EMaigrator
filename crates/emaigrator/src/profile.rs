@@ -199,7 +199,7 @@ impl Profile {
         if self.0.contains_key("scope") {
             let raw: RawScope = self.part("scope")?;
             if raw.pairs.len() > 1 {
-                let pairs = many(raw.pairs, from)?.into_iter();
+                let pairs = many(raw.pairs, from, None)?.into_iter();
                 return Ok(pairs.map(|pair| pair.source).collect());
             }
         }
@@ -217,7 +217,7 @@ impl Profile {
                 ));
             }
             [pair] => vec![one(pair, from, to)?],
-            _ => many(pairs, from)?,
+            _ => many(pairs, from, Some(to))?,
         };
         let (since, before) = (moment("since", raw.since)?, moment("before", raw.before)?);
         if since
@@ -279,14 +279,20 @@ fn one(pair: &RawPair, from: &Connection, to: &Connection) -> Result<Pair, Failu
 }
 
 /// The same rules as for the pairs of the web app. Nothing says yet which passwords are there.
-fn many(pairs: Vec<RawPair>, from: &Connection) -> Result<Vec<Pair>, Failure> {
+fn many(
+    pairs: Vec<RawPair>,
+    from: &Connection,
+    to: Option<&Connection>,
+) -> Result<Vec<Pair>, Failure> {
     let rows = (1..).zip(pairs).map(|(row, pair)| pairs_csv::RawPair {
         row,
         source: pair.sourcemailbox,
         dest: pair.destmailbox,
         secret: None,
     });
-    let pairs = pairs_csv::check(rows.collect(), None)
+    let only_dest = to.filter(|to| to.auth.one_secret_per_mailbox());
+    let only_dest = only_dest.map(|to| &to.account);
+    let pairs = pairs_csv::check(rows.collect(), None, only_dest)
         .map_err(|problems| wrong("scope", &format!("pairs: {}", problems.join(" "))))?;
     let account = from.account.as_str();
     let mut sources = pairs.iter().map(|pair| pair.source.as_str());

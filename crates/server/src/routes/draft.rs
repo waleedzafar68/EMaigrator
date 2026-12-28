@@ -518,7 +518,7 @@ pub(crate) async fn set_scope(
         .map(|pairs| pairs.iter().map(|pair| pair.row).collect::<Vec<_>>());
     let rows = rows.unwrap_or_default();
     let pairs = match pairs {
-        Ok(pairs) if finished => check(pairs, None),
+        Ok(pairs) if finished => check(pairs, None, None),
         Ok(pairs) if scope.is_batch && pairs.is_empty() => {
             Err(vec!["at least one mailbox pair is required".to_owned()])
         }
@@ -527,7 +527,11 @@ pub(crate) async fn set_scope(
         }
         Ok(pairs) => {
             let with_secret = app.store.accounts_with_secret(access, id).await?;
-            check(pairs, with_secret.as_deref())
+            let connections = app.store.view(access, id).await?.connections;
+            let to = connections.iter().find(|one| one.side == Side::To);
+            let to = to.filter(|to| to.auth.one_secret_per_mailbox());
+            let only_dest = to.and_then(|to| to.spec.default_account());
+            check(pairs, with_secret.as_deref(), only_dest)
         }
         Err(errors) => Err(errors),
     };

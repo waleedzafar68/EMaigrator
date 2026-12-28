@@ -5,6 +5,9 @@
 mod common;
 #[path = "../../engine/tests/common/mod.rs"]
 mod engine;
+#[allow(dead_code)]
+#[path = "api/support.rs"]
+mod support;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,14 +16,16 @@ use std::{
     time::Duration,
 };
 
+use emaigrator::profile::{Connection, Profile};
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, ImapTls, Waits};
 use emaigrator_core::{
-    AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, JobStatus, LimitSettings,
-    ProviderId, RemediationAction, RetentionSettings, Side,
+    Access, AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, JobStatus,
+    LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
 };
 use emaigrator_engine::{Engine, NewConnection, Resolution, Scope};
 use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
 use engine::{Db, FAST, account, db, scope};
+use serde_json::{Value, json};
 use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
@@ -732,6 +737,79 @@ async fn a_deleted_copy_does_not_take_that_of_its_twin() {
 
     assert_eq!(world.reconcile(job).await, JobStatus::Completed);
     assert_eq!(world.there("INBOX"), ["one", "two"]);
+}
+
+const NOT_THE_ACCOUNT: &str = "Destination mailbox at row 2 is not the account of the connection.";
+
+/// `PATCH /endpoints` and the profile refuse this destination until it is switched on, so both tests go past that.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap_destination_takes_one_account() {
+    let app = support::TestApp::start().await;
+    app.imap.add_user("a@new.example.com", support::SECRET);
+    let client = app.admin().await;
+    let job = app.draft(&client).await;
+    let store = &app.state.store;
+    let (imap, system) = (ProviderId::Imap, Access::System);
+    store.set_providers(system, job, imap, imap).await.unwrap();
+    let put = async |path: &str, body: &Value| {
+        let url = format!("{}/api/v1/migrations/{job}/{path}", app.url);
+        let answer = client.put(url).json(body).send().await.unwrap();
+        (
+            answer.status().as_u16(),
+            answer.json::<Value>().await.unwrap(),
+        )
+    };
+    for (side, account) in [("from", OLD), ("to", NEW)] {
+        let (status, body) = put(&format!("connection/{side}"), &app.imap_side(account)).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let scope = |second: &str| {
+        let pair = |from: &str, to: &str| json!({ "sourceMailbox": from, "destMailbox": to, "sourceSecret": "pw" });
+        let source = app.imap_side(OLD);
+        json!({
+            "isBatch": true,
+            "pairs": [pair(OLD, NEW), pair("b@old.example.com", second)],
+            "sourceConnection": { "auth": source["auth"], "settings": source["settings"] },
+        })
+    };
+    let (status, body) = put("scope", &scope("b@new.example.com")).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (400, &json!("VALIDATION_FAILED")),
+        "{body}"
+    );
+    assert_eq!(body["fields"]["pairs"], json!([NOT_THE_ACCOUNT]));
+    // Two old mailboxes into the one account are fine.
+    let (status, body) = put("scope", &scope("A@New.example.com")).await;
+    assert_eq!((status, &body["mailboxCount"]), (200, &json!(2)), "{body}");
+}
+
+#[test]
+fn imap_destination_takes_one_account_from_a_profile() {
+    let side = |side, address| Connection {
+        side,
+        auth: AuthMethod::ImapBasic,
+        spec: ConnectionSpec::Imap {
+            host: "imap.example.com".into(),
+            port: 993,
+            tls: ImapTls::Implicit,
+            account: Some(account(address)),
+        },
+        account: account(address),
+    };
+    let scope = |second: &str| {
+        let pairs = json!([
+            { "sourceMailbox": OLD, "destMailbox": NEW },
+            { "sourceMailbox": "b@old.example.com", "destMailbox": second },
+        ]);
+        let profile = json!({ "scope": { "pairs": pairs } }).to_string();
+        let profile = Profile::parse(&profile).unwrap();
+        profile.scope(&side(Side::From, OLD), &side(Side::To, NEW))
+    };
+    let refused = scope("b@new.example.com").unwrap_err();
+    assert_eq!(refused.exit as u8, 7);
+    assert!(refused.text.contains(NOT_THE_ACCOUNT), "{}", refused.text);
+    assert_eq!(scope("A@New.example.com").unwrap().pairs.len(), 2);
 }
 
 // ---------- many short histories, against the truth ----------
