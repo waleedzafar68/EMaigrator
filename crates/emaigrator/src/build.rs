@@ -79,9 +79,9 @@ pub(crate) fn database(error: &sqlx::Error) -> String {
     match error {
         sqlx::Error::Database(answer) => {
             let mut text = format!("The database refused: {}.", answer.message());
-            // A wrong password: only the first start sets it, so a new one in the file does not help.
+            // A wrong password. With Docker only the first start sets it, so a new one in deploy/.env does not help.
             if answer.code().as_deref() == Some("28P01") {
-                text.push_str(" database.password (with Docker: POSTGRES_PASSWORD in deploy/.env) must be the one of the first start.");
+                text.push_str(" Check database.password, or the password in database.url. With Docker: POSTGRES_PASSWORD in deploy/.env must be the one of the first start.");
             }
             text
         }
@@ -116,7 +116,7 @@ mod tests {
         let text = database(&refusal("28P01"));
         assert_eq!(
             text,
-            "The database refused: no. database.password (with Docker: POSTGRES_PASSWORD in deploy/.env) must be the one of the first start."
+            "The database refused: no. Check database.password, or the password in database.url. With Docker: POSTGRES_PASSWORD in deploy/.env must be the one of the first start."
         );
         assert_eq!(database(&refusal("42501")), "The database refused: no.");
     }
