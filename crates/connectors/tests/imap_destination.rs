@@ -688,7 +688,8 @@ async fn imap_special_folder_is_found_in_any_language() {
     assert_eq!(setup.sent("CREATE"), [""; 0]);
 }
 
-/// Else the next run would write into the other one, and miss the copies there.
+/// Else the next run would write into the other one, and miss the copies there. The one with just this name goes first: we can have made it,
+/// and another program the other one.
 #[tokio::test]
 async fn of_two_folders_for_one_standard_name_each_run_takes_the_same() {
     for names in [["Sent", "Sent Items"], ["Sent Items", "Sent"]] {
@@ -696,9 +697,20 @@ async fn of_two_folders_for_one_standard_name_each_run_takes_the_same() {
         for name in names {
             setup.fake.add_folder(USER, name, "");
         }
+        for (asked, expected) in [
+            ("Sent Items", "Sent Items"),
+            ("Sent", "Sent"),
+            ("Gesendet", "Sent"),
+        ] {
+            let to = setup.open().await;
+            let sent = to.ensure_folder(&path(&[asked])).await.unwrap();
+            assert_eq!(sent.native, expected);
+        }
+        // The mark of the server says more than a name.
+        setup.fake.add_folder(USER, "Outbox 2", "\\Sent");
         let to = setup.open().await;
         let sent = to.ensure_folder(&path(&["Sent Items"])).await.unwrap();
-        assert_eq!(sent.native, "Sent");
+        assert_eq!(sent.native, "Outbox 2");
     }
 }
 

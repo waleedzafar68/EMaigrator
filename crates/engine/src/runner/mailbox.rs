@@ -492,6 +492,7 @@ pub(super) struct Unit<'h> {
     pub(super) names: Mutex<HashMap<i64, Names>>,
     /// As they were at the beginning of this claim.
     pub(super) source_folders: OnceCell<Vec<Folder>>,
+    dest_folders: OnceCell<Vec<Folder>>,
 }
 
 /// A message that the listing did not show is not there: nobody knows its attachments.
@@ -580,6 +581,7 @@ async fn work(hold: &Hold) -> R<()> {
         moved: OnceCell::new(),
         names: Mutex::default(),
         source_folders: OnceCell::new(),
+        dest_folders: OnceCell::new(),
     };
     // To open a mailbox may ask nobody. Before any work: while one side is away the other one still answers, and
     // what it brings must not look like progress.
@@ -589,7 +591,8 @@ async fn work(hold: &Hold) -> R<()> {
     // Without a folder in scope there is nothing to make in the new mailbox, so an answer of it ends nothing.
     if folders.iter().any(is_inside) {
         // Also before the first folder is made, or a refusal of this reading would pass for a refusal of that folder.
-        hold.call(|| unit.to.list_folders()).await?;
+        let there = hold.call(|| unit.to.list_folders()).await?;
+        _ = unit.dest_folders.set(there);
     }
     _ = unit.source_folders.set(folders.clone());
     _ = hold.answered.set(Instant::now());
@@ -732,6 +735,20 @@ impl Unit<'_> {
     /// Finds or makes the destination folder. When it is refused, the mailbox ends and names the folder.
     async fn make_folder(&self, row: &FolderRow) -> R<Folder> {
         let hold = self.hold;
+        // Without our key the copies are found only where they lie. A folder that somebody else has made since can fit the path better.
+        let mut there = self.dest_folders.get().into_iter().flatten();
+        let is_own =
+            |folder: &&Folder| folder.selectable && row.dest_ref.as_ref() == Some(&folder.native);
+        if !self.to.stores_key()
+            && let Some(own) = there.find(is_own)
+        {
+            // The number is that of the beginning of this claim.
+            let count = None;
+            return Ok(Folder {
+                count,
+                ..own.clone()
+            });
+        }
         let make = || async {
             let made = self.to.ensure_folder(&row.dest).await;
             if matches!(&made, Err(error) if error.class == ErrorClass::Rejected) {

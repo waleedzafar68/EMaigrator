@@ -104,9 +104,10 @@ impl Names {
         let (named, below) = path.segments().split_at_checked(length.max(1))?;
         let of_role = |folder: &&Folder| folder.role == role && folder.selectable;
         // Without a mark of the server two names can have one role. The choice must be the same in
-        // each run, whatever the order of the list.
+        // each run, whatever the order of the list and whatever another program has added: so the
+        // one with just this name goes first.
         let there = self.folders.iter().filter(of_role);
-        let there = there.min_by_key(|folder| &folder.native);
+        let there = there.min_by_key(|folder| (folder.path.segments() != named, &folder.native));
         let start = match (role, there) {
             (FolderRole::None, _) | (_, None) => Start::New(role, named.last()?),
             (_, Some(there)) => Start::There(there.clone()),

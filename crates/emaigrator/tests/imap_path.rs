@@ -570,6 +570,43 @@ async fn the_check_learns_the_new_numbers_of_a_folder() {
     assert_eq!(world.there("INBOX"), ["one", "three"]);
 }
 
+/// The server marks no folder for sent mail. After the first run a mail program of the person makes one of its own there.
+#[tokio::test]
+async fn a_new_folder_for_sent_mail_takes_no_mail_from_the_one_in_use() {
+    // What was there, what comes, and where the mail goes. A new migration finds its folder only by the name.
+    for (before, later, used, has_name) in [
+        (None, "Sent", "Sent Items", true),
+        (Some("Gesendet"), "Sent Items", "Gesendet", false),
+    ] {
+        let world = world(true).await;
+        if let Some(before) = before {
+            world.new.add_folder(NEW, before, "");
+        }
+        world.put("Sent Items", MID, "one");
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        assert_eq!(world.there(used), ["one"]);
+        world.new.add_folder(NEW, later, "");
+
+        world.put("Sent Items", "<m2@example.com>", "two");
+        assert_eq!(world.rerun(job).await, JobStatus::Completed);
+        world.new.set_uidvalidity(NEW, used, 77);
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        assert_eq!(world.there(used), ["one", "two"]);
+        assert_eq!(world.there(later), [""; 0]);
+        if has_name {
+            let second = world.job().await;
+            assert_eq!(world.end(second).await, JobStatus::Completed);
+            assert_eq!(world.there(used), ["one", "two"]);
+            assert_eq!(world.there(later), [""; 0]);
+        }
+        // Nothing can lie in it any more, so another one has to do.
+        world.new.add_folder(NEW, used, "\\Noselect");
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        assert_eq!(world.there(later), ["one", "two"]);
+    }
+}
+
 /// The server has no such name for a folder, so its copies are found by the name that the ledger has kept.
 #[tokio::test]
 async fn a_folder_with_another_name_at_the_server_is_found_by_the_check() {
