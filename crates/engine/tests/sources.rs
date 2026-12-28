@@ -623,6 +623,53 @@ async fn mail_that_is_deleted_in_both_mailboxes_does_not_come_back() {
     }
 }
 
+/// The person does it after the repair has begun, and before the folder has its turn.
+#[tokio::test]
+async fn mail_that_is_deleted_in_both_mailboxes_during_a_repair_does_not_come_back() {
+    for (from, trash) in [
+        (ProviderId::Graph, "Deleted Items"),
+        (ProviderId::Gmail, "TRASH"),
+    ] {
+        let world = world().await;
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            ids.push(if from == ProviderId::Gmail {
+                let at = MS + i64::try_from(n).unwrap() * 1000;
+                world.google.add_message(&["INBOX"], at, &mail(n))
+            } else {
+                world.put(&["Inbox"], &mail(n), AT)
+            });
+        }
+        let job = world.job(from, &[(OLD, NEW)]).await;
+        let left_out = "update jobs set exclude_folders = jsonb_build_array(jsonb_build_array($2)) where id = $1";
+        let left_out = sqlx::query(left_out).bind(job).bind(trash);
+        left_out.execute(&world.db.pool).await.unwrap();
+        world.approved(job).await;
+        assert_eq!(world.end(job).await, (JobStatus::Completed, None));
+        world.db.store.reconcile(world.db.me, job).await.unwrap();
+        // The first look at the copies comes after the listing of the old mailbox.
+        let (google, id) = (world.google.clone(), ids[0].clone());
+        let copies = "GET /users/x@new.example.com/mailFolders/*/messages";
+        world.graph.before(copies, 0, move |graph| {
+            if from == ProviderId::Gmail {
+                google.relabel(&id, &[trash]);
+            } else {
+                graph.move_message(OLD, &id, &[trash]);
+            }
+            for copy in graph.folder(NEW, &["Inbox"]) {
+                if copy.mime == mail(0) {
+                    graph.remove(NEW, &["Inbox"], &copy.id);
+                }
+            }
+        });
+        assert_eq!(world.end(job).await, (JobStatus::Completed, None));
+        assert_eq!(world.mail_of(NEW).len(), 3, "{from:?}");
+        let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+        let ended = (results.counts.total, results.matched);
+        assert_eq!(ended, (3, Some(true)), "{from:?}");
+    }
+}
+
 /// Check and repair asks for the files of each message, and for six of them nobody ever answers.
 #[tokio::test]
 async fn bad_files_do_not_stop_check_and_repair() {

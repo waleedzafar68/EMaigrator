@@ -406,9 +406,12 @@ async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names:
     }
     // `open` finds a message by its id in every folder, also in one that the job leaves out, and a draft that was sent.
     let is_lost = |row: &Row, place: &Option<Place>| row.done && place.is_none();
-    if unit.from.caps().ids_survive_moves
-        && work.iter().any(|(_, (row, place, ..))| is_lost(row, place))
-    {
+    let caps = unit.from.caps();
+    if caps.ids_survive_moves && work.iter().any(|(_, (row, place, ..))| is_lost(row, place)) {
+        if !caps.cheap_listing {
+            // `list_refs` answers from the last list of folders.
+            unit.shown_folders().await?;
+        }
         let shown = match hold.call(|| shown(unit, &route.source)).await {
             Err(error) if error.class == ErrorClass::Rejected => {
                 return unit.leave_out(folder, &error.code).await;

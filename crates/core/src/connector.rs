@@ -63,7 +63,8 @@ pub trait MailSource: Send + Sync {
         folder: &'a Folder,
         query: ListQuery,
     ) -> BoxStream<'a, Result<ListItem, MailError>>;
-    /// Only the references of mail, for the verify pass of a job without a date range. A source whose listing costs too much answers from ids alone.
+    /// Only the references of mail, for the verify pass of a job without a date range. A source without `cheap_listing` answers
+    /// from the ids that the last `list_folders` read.
     fn list_refs<'a>(&'a self, folder: &'a Folder) -> BoxStream<'a, Result<SourceRef, MailError>> {
         let items = self.list_messages(folder, ListQuery::default());
         Box::pin(items.filter_map(|item| {
