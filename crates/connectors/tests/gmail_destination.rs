@@ -358,7 +358,12 @@ async fn a_label_google_refuses_falls_back() {
         let sent = folder(&*to, &[from]).await;
         assert_eq!(sent.native, label);
         let tried = setup.sent("POST /upload").len();
-        for (n, id) in ["<a@x.example>", "<b@x.example>"].into_iter().enumerate() {
+        // The refusal is known after the second message: the first one could be bad itself.
+        for (id, sent_so_far) in [
+            ("<a@x.example>", 2),
+            ("<b@x.example>", 4),
+            ("<c@x.example>", 5),
+        ] {
             let journal = Journal::default();
             let done = write(&*to, &sent, &mail(Some(id), "one"), &journal).await;
             created(done.unwrap());
@@ -368,14 +373,14 @@ async fn a_label_google_refuses_falls_back() {
                 *journal.saved.lock().unwrap().last().unwrap(),
                 journal.note()
             );
-            // The refusal is known after the first one.
-            assert_eq!(setup.sent("POST /upload").len(), tried + n + 2);
+            let imports = setup.sent("POST /upload").len();
+            assert_eq!(imports, tried + sent_so_far, "{id}");
         }
         let labels = setup.google.labels();
         let (own, _) = labels.iter().find(|(_, known)| known == name).unwrap();
         let copies = setup.google.messages().into_iter();
         let copies: Vec<_> = copies.filter(|m| m.labels == [own.clone()]).collect();
-        assert_eq!(copies.len(), 2);
+        assert_eq!(copies.len(), 3);
         // They are the mail of this folder, or a second job would copy them again.
         let copies = copies.into_iter().map(|copy| copy.id).collect();
         assert_eq!(ids(&*to, &sent).await, copies);
@@ -424,6 +429,17 @@ async fn a_refused_message_is_no_refused_label() {
     assert_eq!(parts(&refused), expected);
     created(repeat(&*to, &sent, &mail, &journal, &[]).await.unwrap());
     assert_eq!(setup.google.imports(), [["SENT"]]);
+    // Not even when Google takes it with the other label.
+    setup.google.refuse(IMPORT, 400, "invalidArgument");
+    for (id, expected) in [
+        ("<a@x.example>", Some("gmail:label-replaced")),
+        ("<b@x.example>", None),
+    ] {
+        let (mail, journal) = (self::mail(Some(id), "one"), Journal::default());
+        created(write(&*to, &sent, &mail, &journal).await.unwrap());
+        assert_eq!(journal.note().as_deref(), expected, "{id}");
+    }
+    assert_eq!(setup.google.imports()[2], ["SENT"]);
 
     // Anywhere else there is no second try.
     let inbox = folder(&*to, &["Inbox"]).await;
@@ -432,6 +448,66 @@ async fn a_refused_message_is_no_refused_label() {
     let refused = write(&*to, &inbox, &mail, &journal).await.unwrap_err();
     assert_eq!(parts(&refused), expected);
     assert_eq!(setup.sent("POST /upload").len(), before + 1);
+}
+
+/// Google may take a draft only when it has no other label.
+#[tokio::test]
+async fn a_draft_with_labels_arrives_with_them_beside_the_drafts() {
+    let setup = Setup::new().await;
+    setup.google.refuse_drafts_with_labels();
+    let to = setup.open().await;
+    let drafts = folder(&*to, &["Drafts"]).await;
+    let labelled = with_labels(mail(Some(MID), "one"), &["blue"]);
+    let plain = mail(Some("<m2@example.com>"), "two");
+    let mut copies = BTreeSet::new();
+    for (mail, names, expected) in [
+        (
+            labelled,
+            &["Drafts (imported)", "blue"][..],
+            Some("gmail:label-replaced"),
+        ),
+        (plain, &["DRAFT"], None),
+    ] {
+        let journal = Journal::default();
+        copies.insert(created(
+            write(&*to, &drafts, &mail, &journal).await.unwrap(),
+        ));
+        assert_eq!(journal.note().as_deref(), expected);
+        let labels = setup.google.labels();
+        let name = |id: &String| {
+            let known = labels.iter().find(|(known, _)| known == id);
+            known.map_or(id.clone(), |(_, name)| name.clone())
+        };
+        let imported = setup.google.imports().pop().unwrap();
+        assert_eq!(imported.iter().map(name).collect::<Vec<_>>(), names);
+    }
+    assert_eq!(ids(&*to, &drafts).await, copies);
+}
+
+/// The answer names the labels that the message has got. Google leaves the list out when it is empty.
+#[tokio::test]
+async fn a_label_that_google_drops_is_noted() {
+    let setup = Setup::new().await;
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let mut unread = mail(Some(MID), "one");
+    unread.meta.flags.seen = false;
+    let noted = Some("gmail:label-replaced");
+    for (n, labels, expected) in [
+        (1, r#","labelIds":["UNREAD","INBOX","IMPORTANT"]"#, None),
+        (2, r#","labelIds":["UNREAD"]"#, noted),
+        (3, "", noted),
+    ] {
+        let answer = format!(r#"{{"id":"{n}"{labels}}}"#);
+        setup.google.answer(IMPORT, 200, &answer);
+        let journal = Journal::default();
+        created(write(&*to, &inbox, &unread, &journal).await.unwrap());
+        assert_eq!(journal.note().as_deref(), expected, "{labels}");
+    }
+    let (archive, journal) = (folder(&*to, &["Archive"]).await, Journal::default());
+    let plain = mail(Some(MID), "one");
+    created(write(&*to, &archive, &plain, &journal).await.unwrap());
+    assert_eq!(journal.note(), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -647,6 +723,20 @@ async fn after_a_refusal_no_later_mail_counts_as_the_copy() {
         assert_eq!(again.unwrap(), Written::AlreadyThere(copy), "{lost}");
         assert_eq!(setup.count(), 2);
     }
+}
+
+/// Google's page about the import does not name 409. It says nothing about the message.
+#[tokio::test]
+async fn a_conflict_at_an_import_passes() {
+    let setup = Setup::new().await;
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let (ours, journal) = (mail(Some(MID), "ours"), Journal::default());
+    setup.google.refuse(IMPORT, 409, "aborted");
+    let conflict = write(&*to, &inbox, &ours, &journal).await.unwrap_err();
+    let passes = ErrorClass::Transient { retry_after: None };
+    assert_eq!(parts(&conflict), ("gmail:409:aborted", passes));
+    created(repeat(&*to, &inbox, &ours, &journal, &[]).await.unwrap());
 }
 
 /// A place that Google does not take, for whatever reason, must not hold back the message in each run.

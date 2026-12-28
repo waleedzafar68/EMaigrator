@@ -170,7 +170,12 @@ impl Client {
             if (200..300).contains(&reply.status) {
                 return Ok(reply);
             }
-            let error = failure(&reply);
+            let mut error = failure(&reply);
+            // Of a label it says that the name is there. Of a message it says nothing.
+            if (call, reply.status) == (Call::Import, 409) {
+                let retry_after = reply.retry_after;
+                error.class = ErrorClass::Transient { retry_after };
+            }
             tracing::debug!(?call, status = reply.status, code = %error.code, "no use for this answer");
             // The other throttles are known by their status alone, and `Http` tells the pacer.
             if reply.status == 403

@@ -69,6 +69,8 @@ pub(crate) struct Session {
     copies: Mutex<HashSet<String>>,
     /// The labels that Google refuses: ids of its own, names of others.
     refused: Mutex<HashSet<String>>,
+    /// Those of Google that it has refused for one message. That message could be bad itself.
+    doubted: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -197,6 +199,15 @@ struct Change {
 #[derive(Deserialize)]
 struct Added {
     message: Named,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Imported {
+    id: String,
+    /// Google leaves an empty list out.
+    #[serde(default)]
+    label_ids: Vec<String>,
 }
 
 /// The label ids of a message. `lacks`: one of its labels is missing or another one stands in its place.
@@ -405,15 +416,19 @@ impl GmailDestination {
         message: &Bytes,
         message_id: Option<&str>,
         taken: &[DestId],
+        journal: &dyn WriteJournal,
     ) -> Result<Written, MailError> {
         let about = json!({ "labelIds": labels });
         let reply = self.mailbox.client.import(&about, message).await?;
-        let Named { id } = parse(&reply)?;
+        let Imported { id, label_ids } = parse(&reply)?;
         let is_new = lock(&self.session.copies).insert(id.clone());
         let id = DestId(id);
         if !is_new || taken.contains(&id) {
             // Google took it for a message that is there already, and only one of the two is left.
             return Err(mail_error(ErrorClass::Rejected, "engine:same-message-id"));
+        }
+        if !labels.iter().all(|label| label_ids.contains(label)) {
+            journal.note(ErrorCode::new(RELABELLED));
         }
         let message_id = message_id.map(str::to_owned);
         lock(&self.session.known).insert(id.0.clone(), message_id);
@@ -727,7 +742,8 @@ impl MailDestination for GmailDestination {
                 journal.note(ErrorCode::new(RELABELLED));
             }
             save(history).await?;
-            let done = self.import(&labels.ids, &raw, message_id, taken).await;
+            let done = self.import(&labels.ids, &raw, message_id, taken, journal);
+            let done = done.await;
             match done.as_ref().map_err(|error| error.class) {
                 // A large message can take longer than the search is late.
                 Err(ErrorClass::Transient { .. }) => save(history).await?,
@@ -760,8 +776,10 @@ impl MailDestination for GmailDestination {
             Err(error) if error.class == ErrorClass::Rejected => Err(refused),
             Err(error) => Err(error),
             Ok(written) => {
-                tracing::warn!(label = to.native, "Google refuses a label of its own");
-                lock(&self.session.refused).insert(to.native.clone());
+                if !lock(&self.session.doubted).insert(to.native.clone()) {
+                    tracing::warn!(label = to.native, "Google refuses a label of its own");
+                    lock(&self.session.refused).insert(to.native.clone());
+                }
                 Ok(written)
             }
         }
