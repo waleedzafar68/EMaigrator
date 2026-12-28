@@ -71,7 +71,8 @@ export function AppShell() {
             <ThemeToggle />
           </div>
         </header>
-        <main className="flex-1 overflow-auto p-4 md:p-6">
+        {/* On paper a box that scrolls can lose its end, such as the last rows of a long log. */}
+        <main className="flex-1 overflow-auto p-4 md:p-6 print:overflow-visible">
           {signOut.error ? (
             <div className="mb-6">
               <ErrorAlert
