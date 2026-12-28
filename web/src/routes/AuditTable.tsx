@@ -95,6 +95,9 @@ export interface MessageLogProps {
   asked?: number;
 }
 
+/** The name of the box that shows only the failed messages. */
+export const failedLabel = (hasToCompare?: boolean) => `Only failed messages${hasToCompare ? " and messages to compare" : ""}`;
+
 /** Every message of a job. It is read again from its start when a run begins or ends, because rows can appear behind a page that was read. */
 export function MessageLog({ job, sources, missing, hasToCompare = false, isProven = false, asked = 0 }: MessageLogProps) {
   const { id, finishedAt, storeSubjects } = job;
@@ -192,7 +195,7 @@ export function MessageLog({ job, sources, missing, hasToCompare = false, isProv
         </div>
         <label className="flex min-h-9 items-center gap-2 text-sm">
           <input type="checkbox" checked={failuresOnly} onChange={(event) => setFailuresOnly(event.target.checked)} className="size-4 accent-accent-hover" />
-          Only failed messages{hasToCompare ? " and messages to compare" : ""}
+          {failedLabel(hasToCompare)}
         </label>
       </div>
       {storeSubjects && noSubject ? (

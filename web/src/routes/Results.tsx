@@ -20,7 +20,7 @@ import { isLive, isOpen } from "../wizard/ResumeStep";
 import { hasLimits, scopeLines } from "../wizard/ScopeLines";
 import { bare, headingOf } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
-import { MessageLog } from "./AuditTable";
+import { failedLabel, MessageLog } from "./AuditTable";
 import { FailureList, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
@@ -203,7 +203,12 @@ function Page({ first }: { first: Migration }) {
         ) : !hasRun ? (
           <div className="space-y-4">
             <p>Nothing was copied. Keep the old {job.mailboxCount > 1 ? "mailboxes" : "mailbox"}.</p>
-            {job.dataDeletedAt ? <p>{deletedText(job.dataDeletedAt)}</p> : null}
+            {job.dataDeletedAt ? (
+              <>
+                <p>{deletedText(job.dataDeletedAt)}</p>
+                <p>Deleted: any folder names, any choice of folders, and any stored passwords and keys. No mail was deleted. Any backups of the database keep the old records until you delete those backups.</p>
+              </>
+            ) : null}
             <NewJobLink />
           </div>
         ) : (
@@ -238,9 +243,10 @@ function Page({ first }: { first: Migration }) {
         <div {...hidden} hidden={isLost} className="space-y-3 [&_button]:transition-colors">
           <h3 className="font-semibold print:hidden">Delete the stored records</h3>
           <DeleteData
-            job={job} hasLog={held !== null && !isEmpty(held)} isCompared={held !== null && held.results.matched !== null} keptUntil={held?.results.logDeletesAt ?? null}
+            job={job} hasLog={held !== null && !isEmpty(held)} keptUntil={held?.results.logDeletesAt ?? null}
             warning={held && !isSafe(held) && !staysEmpty(held) ? { isByHand: isByHand(held) } : null}
             needsPass={held !== null && canPassAgain(job) && !staysEmpty(held)}
+            failedBox={held && held.results.counts.failed > 0 ? failedLabel(held.results.failures.some(isToCompare)) : null}
             onAsk={look}
             onDeleted={(isNow) => { title.current?.focus(); gone(isNow); }}
           />
@@ -503,7 +509,7 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
         {staysEmpty(outcome) ? <NewJobLink /> : null}
         {isDeleted ? (
           <>
-            <p>Deleted: the message log, the folder names and numbers, and any stored passwords. No mail was deleted.</p>
+            <p>Deleted: the message log, the folder names and numbers, and any stored passwords and keys. No mail was deleted.</p>
             <p>The mailbox addresses, the numbers below and the other settings stay. This page can no longer tell whether the mailboxes match, and it can no longer name single messages.</p>
             <p>Any backups of the database keep the old records until you delete those backups.</p>
           </>
@@ -759,7 +765,7 @@ function Downloads({ onAsk, ...outcome }: Outcome & { onAsk: () => void }) {
         {isDone ? "" : " After the next run, download a new report."}
       </p>
       {/* The server can come to it some time after that day. */}
-      {due ? <p>Download it {due}. {due === "today" ? "The message log and the folder numbers are deleted here today." : "On that day the message log and the folder numbers are deleted here."}</p> : null}
+      {due ? <p>Download it {due}.{due === "today" ? " The message log and the folder numbers are deleted here today." : ""}</p> : null}
       <p className="flex flex-wrap gap-x-5 gap-y-1">
         {([["pdf", "Report to print (PDF)"], ["csv", "Report as a table (CSV)"]] as const).map(([format, text]) => (
           // `download`: a refusal does not take the place of the page. The server gives the name of the file.

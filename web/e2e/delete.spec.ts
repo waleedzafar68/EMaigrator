@@ -12,8 +12,30 @@ test("g85_delete_my_data_on_the_results_page", async ({ page }, { repeatEachInde
   await followed;
   await expect(heading(page, "Message log")).toBeVisible();
 
-  await page.getByRole("button", { name: "Delete the stored records…" }).click();
+  const opener = page.getByRole("button", { name: "Delete the stored records…" });
   const panel = page.getByRole("group", { name: "Delete the stored records" });
+  // Two slow clicks at one place, with the button near the lower edge: the panel must not bring its red button under the pointer.
+  const sent: string[] = [];
+  page.on("request", (request) => { if (request.method() === "DELETE") sent.push(request.url()); });
+  await expect(page.getByText("12 messages.", { exact: true })).toBeVisible(); // the page has its height now
+  await opener.evaluate((it) => window.scrollBy(0, it.getBoundingClientRect().bottom - window.innerHeight + 30));
+  const spot = (await opener.boundingBox())!;
+  expect(spot.y).toBeGreaterThan(page.viewportSize()!.height - 75);
+  const [x, y] = [spot.x + spot.width / 2, spot.y + spot.height / 2];
+  await page.mouse.click(x, y);
+  await expect(panel).toBeVisible();
+  await page.waitForTimeout(650); // slower than a double click
+  await page.mouse.click(x, y);
+  await page.waitForTimeout(500);
+  expect(sent).toEqual([]);
+  await panel.getByRole("button", { name: "Keep the records" }).click();
+
+  // The panel says to print the list. A frame that scrolls cuts the last rows of a long one.
+  await page.emulateMedia({ media: "print" });
+  await expect(page.locator("main")).toHaveCSS("overflow-y", "visible");
+  await page.emulateMedia({ media: null });
+
+  await opener.click();
   await expect(panel).toBeFocused();
   await expect(panel).toContainText("the folder names and the folder numbers");
   const final = "This cannot be undone. This migration cannot run again afterwards.";

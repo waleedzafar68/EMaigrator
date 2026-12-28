@@ -14,7 +14,7 @@ function open(change: Partial<Parameters<typeof DeleteData>[0]> = {}, answers: P
   const onDeleted = vi.fn();
   const onAsk = vi.fn();
   const view = render(
-    <DeleteData job={job} hasLog isCompared keptUntil="2099-03-27T12:00:00Z" warning={null} needsPass={false} onAsk={onAsk} onDeleted={onDeleted} {...change} />,
+    <DeleteData job={job} hasLog keptUntil="2099-03-27T12:00:00Z" warning={null} needsPass={false} failedBox={null} onAsk={onAsk} onDeleted={onDeleted} {...change} />,
   );
   return { calls, onDeleted, onAsk, ...view };
 }
@@ -40,8 +40,9 @@ const WARNS = "This page cannot confirm that all mail was copied. Keep the old m
 const NAMES = "After the deletion, this page can no longer show which messages and folders you still have to look at.";
 const COPY = " To copy what is missing, you would then have to start a new migration.";
 const FINAL = "This cannot be undone. This migration cannot run again afterwards.";
-const PASS = "If you still need a second pass, do it first. After the deletion, new mail needs a new migration.";
-const LOG = "the message log, with the Message-ID, folder, date and result of each message";
+const PASS = "If new mail has arrived in the old mailbox since this run, choose Run a second pass first.";
+const REPORT = "Save the report first. It cannot be made after the deletion, and it does not list single messages.";
+const LOG = "the whole message log";
 const PRINT = "To keep a list of messages, print this page. Empty the search first, and press Load more under Message log until you see all that you need.";
 
 describe("DeleteData", () => {
@@ -113,6 +114,27 @@ describe("DeleteData", () => {
     expect(onDeleted).not.toHaveBeenCalled();
   });
 
+  it("g57_delete_now_asks_once_then_deletes: the keyboard deletes too", async () => {
+    const { calls } = open();
+    await press(OPEN);
+    screen.getByRole("button", { name: RED }).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(calls).toEqual([[CALL, undefined]]);
+  });
+
+  it.each([
+    ["the server cannot be reached", () => { throw new TypeError("network"); }],
+    ["the server failed", () => refusal(500, "INTERNAL", "Something went wrong.")],
+  ])("g57_delete_now_asks_once_then_deletes: a failure is not a deletion, and reads the job: %s", async (_, answer) => {
+    const { onDeleted, onAsk } = open({}, { [CALL]: answer });
+    await press(OPEN);
+    onAsk.mockClear();
+    await press(RED);
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(onAsk).toHaveBeenCalledOnce(); // the answer can be lost after the deletion
+    expect(onDeleted).not.toHaveBeenCalled();
+  });
+
   it("g57_delete_now_asks_once_then_deletes: the records are gone already", async () => {
     const { onDeleted } = open({}, { [CALL]: () => refusal(409, "DATA_DELETED", "The records of this migration were deleted.") });
     await press(OPEN);
@@ -123,11 +145,10 @@ describe("DeleteData", () => {
   it("g85_panel_says_what_stays", async () => {
     expect(await shown()).toEqual([
       FINAL,
-      "The report cannot be made after the deletion. Download it first. It does not list single messages.",
+      REPORT,
       "This is deleted:", LOG, "the folder names and the folder numbers", "any stored passwords and keys of this migration",
       "This stays:", "the two mailbox addresses, the totals of each mailbox and the other settings",
       "the old records in any backups of the EMaigrator database, until you delete those backups",
-      "No mail is deleted, in the old or the new mailbox.",
     ]);
     open();
     await press(OPEN);
@@ -141,29 +162,23 @@ describe("DeleteData", () => {
 
   it("g85_panel_says_what_stays: it names only what the migration has", async () => {
     const full = await shown({ job: { ...job, storeSubjects: true, excludeFolders: [["Junk"]] } });
-    expect(full).toContain(`${LOG}, and the subjects that are still stored`);
+    expect(full).toContain(`${LOG}, with the subjects that are still stored`);
     expect(full).toContain("your choice of folders");
     expect(await shown({ job: { ...job, includeFolders: [["INBOX"]] } })).toContain("your choice of folders");
     const batch = await shown({ job: { ...job, isBatch: true } });
     expect(batch).toContain("the mailbox addresses, the totals of each mailbox and the other settings");
-    expect(batch).toContain("No mail is deleted, in the old or the new mailboxes.");
     const never = await shown({ job: { ...job, status: "Cancelled", startedAt: null }, hasLog: false });
     expect(never[0]).toBe("This cannot be undone. This migration cannot run afterwards.");
     expect(never).toContain("any folder names");
+    expect(never).toContain("the two mailbox addresses and the other settings");
     expect(never.join(" ")).not.toMatch(/message log|folder numbers|report/);
   });
 
   it("g85_panel_says_what_stays: it warns when something is open, and says what to save", async () => {
     const texts = await shown({ warning: { isByHand: false } });
-    expect(texts.slice(0, 7)).toEqual([
-      WARNS, NAMES + COPY, FINAL,
-      "Save what you need first. Afterwards it cannot be made again.",
-      "The report has the numbers of each folder on both sides. It does not list single messages.",
-      PRINT, "This is deleted:",
-    ]);
-    const byHand = await shown({ warning: { isByHand: true }, isCompared: false, job: { ...job, isBatch: true } });
+    expect(texts.slice(0, 6)).toEqual([WARNS, NAMES + COPY, FINAL, REPORT, PRINT, "This is deleted:"]);
+    const byHand = await shown({ warning: { isByHand: true }, job: { ...job, isBatch: true } });
     expect(byHand.slice(0, 2)).toEqual([WARNS.replace("mailbox", "mailboxes"), NAMES]); // a new migration copies nothing of it
-    expect(byHand).toContain("The report has the numbers of each folder that was compared. It does not list single messages.");
     expect(await shown()).not.toContain(WARNS);
   });
 
@@ -180,8 +195,15 @@ describe("DeleteData", () => {
 
   it("g85_panel_says_what_stays: it speaks of a second pass only when one would copy something", async () => {
     expect(await shown({ needsPass: true })).toContain(PASS);
+    expect(await shown({ needsPass: true, job: { ...job, isBatch: true } })).toContain(PASS.replace("mailbox", "mailboxes"));
     expect(await shown()).not.toContain(PASS);
     expect(await shown({ needsPass: true, job: { ...job, before: "2020-01-01T00:00:00Z" } })).not.toContain(PASS);
+  });
+
+  it("g85_panel_says_what_stays: it says how to keep the list of failed messages, with the name of the box", async () => {
+    const list = await shown({ warning: { isByHand: true }, failedBox: "Only failed messages and messages to compare" });
+    expect(list).toContain("To keep the list of failed messages, tick Only failed messages and messages to compare under Message log and empty the search. Press Load more until the button is gone, then print this page.");
+    expect(list).not.toContain(PRINT);
   });
 
   it("g85_panel_says_what_stays: without a log it offers no report", async () => {
@@ -203,10 +225,10 @@ describe("DeleteData", () => {
   });
 
   it("says above the button what is kept, and until when", async () => {
-    const KEPT = "The message log and the folder numbers are kept in your own database, readable for anyone who can open it, until 27 March 2099. "
-      + "Here you can delete them earlier, with any stored passwords. No mail is deleted.";
-    const NO_DAY = "Here you can delete the message log, the folder numbers and any stored passwords of this migration. No mail is deleted.";
-    const NO_LOG = "Here you can delete any folder names and passwords that are stored for this migration. No mail is deleted.";
+    const KEPT = "The message log and the folder numbers are kept until 27 March 2099. They are in your own database, readable for anyone who can open it. "
+      + "Here you can delete them earlier, with any stored passwords and keys. No mail is deleted.";
+    const NO_DAY = "Here you can delete the message log, the folder numbers and any stored passwords and keys of this migration. No mail is deleted.";
+    const NO_LOG = "Here you can delete any folder names, passwords and keys that are stored for this migration. No mail is deleted.";
     for (const [change, text] of [[{}, KEPT], [{ keptUntil: null }, NO_DAY], [{ keptUntil: "2020-01-01T00:00:00Z" }, NO_DAY], [{ hasLog: false }, NO_LOG]] as const) {
       const view = open(change);
       expect(screen.getByText(text)).toBeInTheDocument();

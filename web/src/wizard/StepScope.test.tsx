@@ -99,7 +99,8 @@ describe("StepScope", () => {
 
   it("says that the folder choice was deleted with the records", async () => {
     await openStep("scope", { ...ready, status: "Completed", dataDeletedAt: "2027-04-04T10:00:00Z" });
-    expect(screen.getByLabelText("Include folders")).toHaveAccessibleDescription("The folder choice was deleted with the records of this migration, so these two fields say nothing.");
+    expect(screen.getByLabelText("Include folders")).toHaveAccessibleDescription("Any folder choice was deleted with the records of this migration, so these two fields say nothing.");
+    expect(screen.getByLabelText("Exclude folders")).toHaveAccessibleDescription("");
   });
 
   it("sends saved folder names as they are, and splits only a new line", async () => {
