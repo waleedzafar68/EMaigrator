@@ -1602,6 +1602,23 @@ async fn a_renamed_file_is_not_added_again() {
     assert_eq!(contents(&fake, 1), whole);
 }
 
+/// Three files with one name. The tool kept the small one, under another name. Once the two large ones are added,
+/// nobody knows which of them is which, but the copy is whole.
+#[tokio::test]
+async fn a_copy_that_was_made_whole_stays_so_when_two_files_look_alike() {
+    let (one, small, two) = (picture(1, 60_000), picture(2, 40), picture(3, 60_000));
+    let source = pictures(&[&one, &small, &two]);
+    let there = msg(1).with("renamed.png", PNG_TYPE, &small);
+    let (db, fake, job) = pair(&[(INBOX, vec![source])], &[(INBOX, vec![there])]).await;
+    for _ in 0..3 {
+        assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+        assert_eq!(changes(&fake), ["add_attachments 1"]);
+    }
+    let whole = [("renamed.png", small), (IMAGE, one), (IMAGE, two)];
+    let whole = whole.map(|(name, bytes)| (name.to_owned(), bytes));
+    assert_eq!(contents(&fake, 1), whole);
+}
+
 #[tokio::test]
 async fn parts_that_a_mail_server_takes_in_are_not_missing() {
     let mixed = |parts: &str| {
@@ -2822,6 +2839,42 @@ async fn limit_the_copy_of_an_unreadable_twin_counts_as_that_of_a_message() {
     }
 }
 
+/// Nobody can read message 1 in the first run. The tool lost its file, so its copy looks like that of message 2.
+#[tokio::test]
+async fn limit_a_message_can_hold_the_copy_that_looks_like_its_own() {
+    for is_first in [false, true] {
+        for deletes in [false, true] {
+            let [one, two] = at_once(direct_and_list());
+            let mut there = vec![entry(12, two.clone()), entry(11, twin(1, 1))];
+            if is_first {
+                there.reverse();
+            }
+            let (db, fake, job) = pair(&[(INBOX, vec![one, two])], &[(INBOX, there)]).await;
+            fake.fail("list_messages Inbox 1", 1, unreadable());
+            assert_eq!(reconcile(&db, &fake, job).await, PARTIAL);
+            // Both copies are there, and the first one counts.
+            assert_eq!(row(&db, job, 2).await, "Migrated");
+            let held = id_of(&fake, if is_first { 11 } else { 12 });
+            assert!(ids_of_rows(&db, job).await.contains(&held));
+            if deletes {
+                fake.remove(NEW, INBOX, 12);
+            }
+            for _ in 0..2 {
+                let status = reconcile(&db, &fake, job).await;
+                if deletes && is_first {
+                    // The limit: message 2 is not there, and nobody is told.
+                    assert_eq!(status, COMPLETED);
+                    assert_eq!(changes(&fake), ["write 1"]);
+                } else {
+                    assert_eq!(status, PARTIAL);
+                    assert_eq!(row(&db, job, 1).await, SAME_ID);
+                    assert_eq!(changes(&fake), [""; 0]);
+                }
+            }
+        }
+    }
+}
+
 /// The other message goes to another folder, and its copy lies here. It cannot be read, or both came in one second.
 #[tokio::test]
 async fn limit_a_file_goes_into_the_copy_of_a_message_of_another_folder() {
@@ -3550,8 +3603,25 @@ impl Random<'_> {
             assert_eq!(status, "Migrated", "{what}: {n}");
             assert!(used.insert(id), "{what}: {id} answers for two");
             let copy = &after[id].1;
-            let is_own = content(&self.known[&copy.n]) == content(msg);
-            assert!(is_own, "{what}: {n} has {}", copy.n);
+            let is_own = |copy: &Copy| content(&self.known[&copy.n]) == content(msg);
+            // Beside a message that nobody can read, two copies can look alike. Then its own one is there, and free.
+            let is_like = |(at, other): &(String, Copy)| {
+                *at == after[id].0
+                    && other.message_id == copy.message_id
+                    && other.files == copy.files
+                    && self.known[&other.n].received == self.known[&copy.n].received
+                    && rows.values().all(|(_, _, held)| *held != other.id)
+            };
+            let has_free = || {
+                after
+                    .values()
+                    .any(|there| is_own(&there.1) && is_like(there))
+            };
+            assert!(
+                is_own(copy) || self.faults && has_free(),
+                "{what}: {n} has {}",
+                copy.n
+            );
             if !self.cut.contains(id) {
                 assert_eq!(copy.bytes.len(), files_of(msg).len(), "{what}: {n}");
             }

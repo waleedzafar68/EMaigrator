@@ -54,6 +54,7 @@
 //! Nothing is missing, or the person did it by hand, and the row stays open:
 //! - `SAME_MESSAGE_ID` after a copy by hand, when the messages have different files or came in one second.
 //! - The server shows a file under another name, and several messages have the Message-ID.
+//! - Several files of the message have one name and nearly one size, and the server shows one of them under another name.
 //! - The tool lost the dates, and the person sorted one of the copies.
 //! - A group is larger than `MOST_PAIRS`: those without a copy fail.
 //! - Of two folders that become one only the files of the messages in the folder at work are known. So the warning can
@@ -1253,9 +1254,18 @@ fn compare(
             (open[file], free[at]) = (false, false);
         }
     }
+    // The files of one name and nearly one size: nobody knows which is which, but none is missing.
+    let is_any = |file: usize, at: usize| {
+        let named = name(&source[file]);
+        named.is_some() && named == name(&there[at]) && has_size(&source[file], &there[at])
+    };
+    let are_all = |files: &[usize], others: &[usize]| {
+        let is_one = |&file: &usize| others.iter().all(|&at| is_any(file, at));
+        files.len() <= others.len() && files.iter().all(is_one)
+    };
     match (left(&open), left(&free)) {
         _ if is_empty => Missing::Unclear,
-        (files, _) if files.is_empty() => Missing::Nothing,
+        (files, others) if are_all(&files, &others) => Missing::Nothing,
         (files, others) if others.is_empty() && !is_other => Missing::These(files),
         _ => Missing::Unclear,
     }
@@ -1398,6 +1408,38 @@ mod tests {
             (
                 &[("x.png", PNG, 0), ("x.png", PNG, 0)],
                 &[("x.png", PNG, 0)],
+                Unclear,
+            ),
+            // Two of one size: only when both are there none is missing. A third one is not added beside them.
+            (
+                &[
+                    ("x.png", PNG, 60 * KB),
+                    ("x.png", PNG, 9),
+                    ("x.png", PNG, 61 * KB),
+                ],
+                &[
+                    ("y.png", PNG, 9),
+                    ("x.png", PNG, 63 * KB),
+                    ("x.png", PNG, 63 * KB),
+                ],
+                Nothing,
+            ),
+            (
+                &[
+                    ("x.png", PNG, 60 * KB),
+                    ("x.png", PNG, 9),
+                    ("x.png", PNG, 61 * KB),
+                ],
+                &[("y.png", PNG, 9), ("x.png", PNG, 63 * KB)],
+                Unclear,
+            ),
+            (
+                &[
+                    ("x.png", PNG, 60 * KB),
+                    ("x.png", PNG, 9),
+                    ("x.png", PNG, 61 * KB),
+                ],
+                &[("x.png", PNG, 63 * KB), ("x.png", PNG, 63 * KB)],
                 Unclear,
             ),
             // The two of 50 kB have the same bytes, see below.
