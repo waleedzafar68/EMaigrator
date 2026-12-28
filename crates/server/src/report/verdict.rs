@@ -550,14 +550,27 @@ impl RunResult {
         let failing = self.where_are(["failed ", ""], failed, |row| not_copied(row) > 0);
         let comparing = ["", " to compare by hand"];
         let comparing = self.where_are(comparing, compare, |row| row.to_compare > 0);
-        for (count, text) in [(failed, failing), (compare, comparing)] {
+        // Else the advice to keep the mailbox says it.
+        let needs_end = !self.is_by_hand();
+        let copied: fn(&str) -> String = |it| {
+            format!(
+                "When you have copied {it} by hand or left {it} out, this point is done. The results page cannot see this, so its warning stays."
+            )
+        };
+        let compared: fn(&str) -> String =
+            |it| format!("When you have compared {it} and nothing is missing, this point is done.");
+        let has_end = needs_end && self.failed_are_all(is_for_hand);
+        for (count, text, end) in [
+            (failed, failing, has_end.then_some(copied)),
+            (compare, comparing, needs_end.then_some(compared)),
+        ] {
             if count == 0 {
                 continue;
             }
+            let it = if count == 1 { "it" } else { "them" };
             let mut text = text.unwrap_or_default();
             if let Some(at) = self.records_go_at {
                 let day = at.to_offset(UtcOffset::UTC).date();
-                let it = if count == 1 { "it" } else { "them" };
                 _ = write!(
                     text,
                     " The message log in the program lists {it} until the next run, at most until {} {} {}.",
@@ -567,18 +580,7 @@ impl RunResult {
                 );
             }
             said.push(text.trim_start().to_owned());
-        }
-        // Else the advice to keep the mailbox says it.
-        let is_by_hand = self.is_by_hand();
-        if failed > 0 && !is_by_hand && self.failed_are_all(is_for_hand) {
-            let them = if failed == 1 { "it" } else { "them" };
-            said.push(format!("When you have copied {them} by hand or left {them} out, this point is done. The results page cannot see this, so its warning stays."));
-        }
-        if compare > 0 && !is_by_hand {
-            let it = if compare == 1 { "it" } else { "them" };
-            said.push(format!(
-                "When you have compared {it} and nothing is missing, this point is done."
-            ));
+            said.extend(end.map(|say| say(it)));
         }
         let missing = self.missing();
         said.extend(self.where_are(["missing ", ""], missing, |row| row.dest_missing > Some(0)));
@@ -1045,6 +1047,16 @@ mod tests {
         large.results.failures = vec![(ErrorCode::new("graph:413"), 3)];
         large.results.folders[1].dest_missing = Some(1);
         assert!(said(&large).contains(&done.to_owned()));
+        // Each end stands behind its own messages.
+        let mut both = job.clone();
+        both.results.folders[0].to_compare = 1;
+        both.results.failures = vec![
+            (ErrorCode::new("graph:400:ErrorVirusDetected"), 2),
+            (ErrorCode::new("engine:same-message-id"), 1),
+        ];
+        let row = "The message to compare by hand is in row 1.";
+        let compared = "When you have compared it and nothing is missing, this point is done.";
+        assert_eq!(said(&both)[3..7], [rows, done, row, compared]);
         // Another run can copy one of them.
         job.results.failures[1].0 = ErrorCode::new("graph:400:Unknown");
         assert_eq!(said(&job), [answer, KEEP, NEXT, rows, &checked]);
