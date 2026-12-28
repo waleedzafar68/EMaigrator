@@ -21,7 +21,7 @@ export const handledText = (messages: number) => {
   return `When you have copied ${them} by hand or left ${them} out, this point is done. ${STAYS}`;
 };
 
-/** Its copy is at the destination, and only a person can tell whether something of it is missing. The codes that the server counts in `toCompare`. */
+/** Its copy is at the destination or may be there, and only a person can tell what is missing. The codes that the server counts in `toCompare`. */
 export const isToCompare = ({ error }: { error: Explained | null }) => ["SAME_MESSAGE_ID", "ATTACHMENTS_DIFFER", "ATTACHMENT_UNREADABLE"].includes(error?.code ?? "");
 
 const HOW = "The message log names the folder and the date of each message. The date is the day on which the message arrived in the old mailbox. "

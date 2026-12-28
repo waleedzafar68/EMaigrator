@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionTestResult } from "../api/types";
@@ -117,6 +117,10 @@ describe("StepConnect", () => {
     page.unmount();
     await openStep("connect/from", { ...ready, keepSecretsUntil: "2027-02-01T00:00:00Z" });
     expect(screen.getByText(/never stores/).textContent!.trim()).toBe("This tool copies your mail and never stores its contents.");
+    cleanup();
+    // A day that has passed keeps nothing.
+    await openStep("connect/from", { ...ready, keepSecretsUntil: "2020-01-01T00:00:00Z" });
+    expect(screen.getByText(/never stores/)).toHaveTextContent(/The password is deleted when the run ends/);
   });
 
   it("asks again for a password that the server has deleted or cannot open", async () => {

@@ -49,7 +49,7 @@ describe("StepScope", () => {
     for (const [saved, day, sent, range, says] of ways) {
       const page = await openStep("scope", { ...ready, keepSecretsUntil: saved }, { "PUT /scope": (save) => save({}) });
       expect(until()).not.toBeRequired();
-      expect(until()).toHaveAccessibleDescription("Leave empty to delete them when the run ends. A second pass copies the mail that arrives while you switch to the new mailbox.");
+      expect(until()).toHaveAccessibleDescription("Leave empty to delete them when the run ends. A second pass copies the mail that arrives while you switch to the new mailbox. Days are counted in UTC.");
       expect([until().getAttribute("min"), until().getAttribute("max")], String(saved)).toEqual(range);
       if ((until() as HTMLInputElement).value !== day) fireEvent.change(until(), { target: { value: day } });
       await many();
@@ -203,6 +203,12 @@ describe("StepScope", () => {
     expect(screen.getByLabelText("Exclude folders")).toBeEnabled();
     expect(screen.getByRole("alert")).toHaveTextContent(/^No\.$/); // at its field, not a second time above
     expect(screen.getByLabelText("Only mail before")).toHaveFocus();
+  });
+
+  it("speaks of no second pass before a check and repair", async () => {
+    await openStep("scope", { ...ready, mode: "reconcile" });
+    expect(screen.getByLabelText("Keep the passwords for another run until")).toHaveAccessibleDescription("Leave empty to delete them when the run ends. Days are counted in UTC.");
+    expect(document.querySelector("main")).not.toHaveTextContent("second pass");
   });
 
   it("sends the dates and the choice about subjects, and shows them again", async () => {

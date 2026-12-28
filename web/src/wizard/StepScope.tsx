@@ -366,10 +366,10 @@ export function StepScope() {
         <div className="sm:max-w-sm">
           {/* The server keeps them for 14 days at most, and the whole last day has to fit. A saved day stays allowed. */}
           <Field
-            label="Keep the passwords for a second pass until" name="keepSecretsUntil" type="date" required={false} value={until}
+            label={`Keep the passwords for ${isRepair ? "another run" : "a second pass"} until`} name="keepSecretsUntil" type="date" required={false} value={until}
             min={[inDays(1), keptDay].filter(Boolean).sort()[0]} max={[inDays(13), keptDay].sort()[1]}
             onChange={(event) => setUntil(event.target.value)}
-            hint="Leave empty to delete them when the run ends. A second pass copies the mail that arrives while you switch to the new mailbox."
+            hint={`Leave empty to delete them when the run ends. ${isRepair ? "" : "A second pass copies the mail that arrives while you switch to the new mailbox. "}Days are counted in UTC.`}
           />
         </div>
 

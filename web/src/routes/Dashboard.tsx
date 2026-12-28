@@ -47,7 +47,7 @@ function actionFor(m: Migration): { to: string; label: string; variant: "default
   }
 }
 
-/** "Copying: 2, Complete: 5." It changes with the status of a job, and with nothing else. */
+/** "Copying: 2, Finished: 5." It changes with the status of a job, and with nothing else. */
 function summary(items: Migration[]): string {
   const counts = new Map<string, number>();
   for (const m of items) counts.set(statusText(m), (counts.get(statusText(m)) ?? 0) + 1);

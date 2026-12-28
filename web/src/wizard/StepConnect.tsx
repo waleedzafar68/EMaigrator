@@ -162,7 +162,7 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
             <ShieldCheck size={14} aria-hidden className="mt-0.5 shrink-0 text-success" />
             <span>
               This tool copies your mail and never stores its contents.
-              {migration.keepSecretsUntil ? null : ` The ${SECRET[provider].word} is deleted when the run ends, or on a later day that you choose in step 5.`}
+              {migration.keepSecretsUntil && Date.parse(migration.keepSecretsUntil) > Date.now() ? null : ` The ${SECRET[provider].word} is deleted when the run ends, or on a later day that you choose in step 5.`}
             </span>
           </p>
         </Form>

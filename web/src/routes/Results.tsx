@@ -136,12 +136,12 @@ function Page({ first }: { first: Migration }) {
   const heading = isNone ? "Nothing was copied" : isUnknown ? `${what} ended` : shown.status === "Completed" ? `${what} complete` : headingOf(shown);
   useTitle(`${isNone || isUnknown || shown.status === "Completed" ? heading : statusText(shown)}: ${nameOf(job)}`);
   useEffect(() => { title.current?.focus(); }, []);
-  // While the result is in doubt its details are hidden and not gone, or a half-written password would be lost at each snapshot. They keep their height, so a reader stays at the same place.
-  const details = useRef<HTMLDivElement>(null);
+  // While the result is in doubt it is hidden and not gone, or a half-written password would be lost at each snapshot. It keeps its height, so a reader stays at the same place.
+  const hidden = { inert: isDoubted, style: isDoubted ? { visibility: "hidden" as const } : undefined };
   const place = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const now = document.activeElement as HTMLElement | null;
-    if (isDoubted && details.current?.contains(now)) {
+    if (isDoubted && now?.closest("[inert]")) {
       place.current = now;
       title.current?.focus({ preventScroll: true });
     } else if (!isDoubted) {
@@ -162,7 +162,7 @@ function Page({ first }: { first: Migration }) {
   const { from, to } = job.connections;
   const sources = useMemo(() => (mailboxes.length > 1 ? new Map(mailboxes.map(({ id, source }) => [id, source])) : null), [mailboxes]);
   const isDeleted = Boolean(job.dataDeletedAt);
-  const duration = outcome?.results.durationSeconds;
+  const duration = held?.results.durationSeconds;
   const [asked, setAsked] = useState(0);
   const showFailed = () => {
     setAsked(asked + 1);
@@ -183,7 +183,7 @@ function Page({ first }: { first: Migration }) {
               {job.isBatch || !from || !to ? count(job.mailboxCount, "mailbox") : `${from.settings.accountEmail} to ${to.settings.accountEmail}`}
               {sources && hasRun && !isRunning ? <>{" "}<EachMailbox id={job.id} /></> : null}
             </p>
-            {outcome && job.finishedAt ? <p>Ended on {timeOf(job.finishedAt)}{duration == null ? "" : `, took ${formatElapsed(duration)}`}</p> : null}
+            {held && job.finishedAt ? <p {...hidden}>Ended on {timeOf(job.finishedAt)}{duration == null ? "" : `, took ${formatElapsed(duration)}`}</p> : null}
           </div>
         </div>
         <ReconnectingIndicator state={link} />
@@ -197,23 +197,28 @@ function Page({ first }: { first: Migration }) {
             <p>Nothing was copied. Keep the old {job.mailboxCount > 1 ? "mailboxes" : "mailbox"}.</p>
             <NewJobLink />
           </div>
-        ) : outcome ? <Verdict {...outcome} sources={sources} onShowFailed={showFailed} />
-          : isDoubted && unread ? <Unread error={unread} retry={look} />
+        ) : isDoubted && unread ? <Unread error={unread} retry={look} />
+          : held ? (
+            <div className="relative">
+              {isDoubted ? <div className="absolute inset-x-0 top-0"><Skeleton label="Loading the results" /></div> : null}
+              <div {...hidden}><Verdict {...held} sources={sources} onShowFailed={showFailed} /></div>
+            </div>
+          )
           : error ? <Unread error={error} retry={retry} />
           : <Skeleton label="Loading the results" />}
       </div>
 
       {held ? (
         <div
-          ref={details} inert={isDoubted} style={isDoubted ? { visibility: "hidden" } : undefined}
+          {...hidden}
           hidden={isLost} // or a reader far down has an empty screen, and the reason stands above it
           className="space-y-8 [&_button]:transition-colors" // with `visibility` in its transition a button cannot take the focus back
         >
           <Details {...held} sources={sources} onRefused={look} onStarted={openRun} onShowFailed={showFailed} />
+          {isDeleted || isEmpty(held) ? null : <Downloads {...held} onAsk={look} />}
         </div>
       ) : null}
-      {outcome && !isDeleted && !isEmpty(outcome) ? <Downloads {...outcome} onAsk={look} /> : null}
-      {hasRun && !isDeleted && !(outcome && isEmpty(outcome)) ? (
+      {hasRun && !isDeleted && !(held && isEmpty(held)) ? (
         <MessageLog job={job} sources={sources} missing={outcome ? missingOf(outcome.results) : 0} hasToCompare={outcome?.results.failures.some(isToCompare)} isProven={outcome !== null && isProven(outcome)} asked={asked} />
       ) : null}
     </div>
@@ -252,7 +257,7 @@ function withAdvice(outcome: Outcome): Outcome {
   const failures = results.failures.map((row) => (isTooLarge(row) ? row : bare(row)));
   return { job, mailboxes: mailboxes.map(bare), results: { ...results, folders: results.folders.map(bare), failures } };
 }
-/** Failed messages that are there: a person has to compare them with their copies. */
+/** Failed messages whose copy is there or may be there: a person has to compare. */
 const compareOf = ({ folders }: Pick<ResultsData, "folders">) => folders.reduce((sum, { toCompare }) => sum + toCompare, 0);
 /** The other failed ones. */
 const uncopiedOf = (results: ResultsData) => results.counts.failed - compareOf(results);
@@ -700,7 +705,7 @@ function Downloads({ onAsk, ...outcome }: Outcome & { onAsk: () => void }) {
       <p className="flex flex-wrap gap-x-5 gap-y-1">
         {([["pdf", "Report to print (PDF)"], ["csv", "Report as a table (CSV)"]] as const).map(([format, text]) => (
           // `download`: a refusal does not take the place of the page. The server gives the name of the file.
-          <a key={format} href={reportUrl(job.id, format)} download onClick={onAsk} className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
+          <a key={format} href={reportUrl(job.id, format)} download onClick={onAsk} onAuxClick={({ button }) => { if (button === 1) onAsk(); }} className="inline-flex min-h-6 items-center gap-1.5 text-accent-hover underline">
             <Download size={14} aria-hidden /> {text}
           </a>
         ))}

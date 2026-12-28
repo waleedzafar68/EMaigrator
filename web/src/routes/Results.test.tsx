@@ -1,4 +1,4 @@
-import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuditEntry, FolderResult, JobStatus, MailboxProgress, Migration, Results } from "../api/types";
@@ -48,7 +48,7 @@ async function openResults(
 const says = (text: string) => screen.queryAllByText((_, element) => element?.textContent === text && !element.matches("[role=status]")).length > 0;
 const page = () => document.querySelector("main")!.textContent;
 /** The icon, as a person sees it. */
-const tick = () => document.querySelector("svg[data-verdict]")?.parentElement?.querySelector("svg.lucide-check") ?? null;
+const tick = () => document.querySelector("svg[data-verdict]:not([inert] *)")?.parentElement?.querySelector("svg.lucide-check") ?? null;
 /** The state of the job, which stands beside the heading. */
 const chip = (text: string) => within(screen.getByRole("heading", { level: 2 }).parentElement!).queryByText(text);
 const numbers = () => Object.fromEntries(screen.getAllByRole("term").map((term) => [term.textContent, term.nextElementSibling!.textContent]));
@@ -771,6 +771,53 @@ describe("Results", () => {
     await waitFor(() => expect(field).not.toBeInTheDocument());
   });
 
+  it("moves nothing while the result is in doubt: the box and the reports keep their place, and the reader the focus", async () => {
+    let answer: (() => void) | null = null;
+    let isSlow = false;
+    const { snapshot } = await openResults({}, {
+      "GET ": () => (isSlow ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(ended))); }) : json(200, aMigration(ended))),
+    });
+    const verdict = await screen.findByText(TRUE);
+    const report = screen.getByRole("link", { name: "Report to print (PDF)" });
+    const how = screen.getByRole("link", { name: "How to switch to the new mailbox" });
+    isSlow = true;
+    for (const link of [report, how]) {
+      act(() => link.focus());
+      answer = null;
+      snapshot("Completed");
+      await waitFor(() => expect(answer).not.toBeNull());
+      for (const part of [verdict, report, screen.getByText(/^Ended on/)]) {
+        expect(part).toBeInTheDocument();
+        expect(part).not.toBeVisible();
+        expect(part.closest("[inert]")).not.toBeNull();
+        expect(part.closest("[hidden]")).toBeNull();
+      }
+      expect(screen.getByRole("status", { name: "Loading the results" })).toBeVisible();
+      expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+      act(() => answer!());
+      await waitFor(() => expect(verdict).toBeVisible());
+      expect(screen.queryByRole("status", { name: "Loading the results" })).not.toBeInTheDocument();
+      expect(link).toHaveFocus();
+    }
+  });
+
+  it("shows no message log of a job without a folder, also not in doubt", async () => {
+    let answer: (() => void) | null = null;
+    let isSlow = false;
+    const { snapshot, asked } = await openResults({ results: { matched: null, folders: [], checkedAt: null } }, {
+      "GET ": () => (isSlow ? new Promise((resolve) => { answer = () => resolve(json(200, aMigration(ended))); }) : json(200, aMigration(ended))),
+    });
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied"));
+    const before = asked("GET /audit");
+    isSlow = true;
+    snapshot("Completed");
+    await waitFor(() => expect(answer).not.toBeNull());
+    expect(screen.queryByRole("heading", { name: "Message log" })).not.toBeInTheDocument();
+    act(() => answer!());
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Nothing was copied"));
+    expect(asked("GET /audit")).toBe(before);
+  });
+
   it("leaves the focus where the person took it while the result was hidden", async () => {
     let answer: (() => void) | null = null;
     let isSlow = false;
@@ -813,7 +860,7 @@ describe("Results", () => {
     else await waitFor(() => expect(step()).toBe("run"));
   });
 
-  it("leads to sign-in when the session has ended and the person asks for a report", async () => {
+  it.each(["a click", "the middle button, which opens a new tab"])("leads to sign-in when the session has ended and the person asks for a report: %s", async (way) => {
     let isOut = false;
     const { asked } = await openResults({}, {
       "GET ": () => (isOut ? refusal(401, "UNAUTHENTICATED", "Sign in first.") : json(200, aMigration(ended))),
@@ -822,7 +869,11 @@ describe("Results", () => {
     const before = asked("GET ");
     isOut = true;
     // The browser keeps the refusal of a download to itself.
-    await userEvent.click(screen.getByRole("link", { name: "Report to print (PDF)" }));
+    const report = screen.getByRole("link", { name: "Report to print (PDF)" });
+    fireEvent(report, new MouseEvent("auxclick", { bubbles: true, button: 2 })); // for the menu
+    expect(asked("GET ")).toBe(before);
+    if (way === "a click") await userEvent.click(report);
+    else fireEvent(report, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
     expect(router.state.location.state).toEqual({ from: `/migrations/${id}/results` }); // and back to this page
     expect(asked("GET ")).toBe(before + 1);
@@ -846,6 +897,17 @@ describe("Results", () => {
     snapshot("Completed");
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(log).toHaveFocus();
+    // Also to a place that is hidden in the meantime.
+    const report = screen.getByRole("link", { name: "Report to print (PDF)" });
+    act(() => report.focus());
+    isBroken = true;
+    snapshot("Completed");
+    await screen.findByRole("alert");
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    isBroken = false;
+    snapshot("Completed");
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(report).toHaveFocus();
     // Nobody takes a field away from a person who writes.
     act(() => screen.getByRole("searchbox").focus());
     isBroken = true;
@@ -1536,6 +1598,12 @@ describe("Results", () => {
       expect(points()[1]).toMatch(/^The message to compare by hand is from a@old\.com\./);
     });
 
+    it("wait while other messages are missing: the way leads to Check and repair first", async () => {
+      await openResults({ job: partial, results: some(3, 0, 0, { folders: [aFolder({ failed: 3, toCompare: 3, destFound: 6, destMissing: 1 })] }) });
+      await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
+      expect(screen.getByRole("heading", { name: "Run it again" })).toHaveFocus();
+    });
+
     it("have a word of their own in the log", async () => {
       const entry: AuditEntry = { id: "1", mailboxId: "b1", subject: null, messageId: "x@old.com", date: null, sourceFolder: ["INBOX"], destFolder: ["INBOX"], status: "Failed", sizeBytes: 1, error: same };
       await openResults({ job: partial, results: some(1) }, { "GET /audit": () => json(200, { items: [entry], nextAfter: null }) });
@@ -1549,6 +1617,10 @@ describe("Results", () => {
     it("are not told apart after the deletion", async () => {
       await openResults({ job: { ...partial, dataDeletedAt: "2027-03-27T12:00:00Z" }, results: { matched: null, folders: [], failures: [], counts: { total: 10, migrated: 7, skipped: 0, failed: 3 } } });
       expect(numbers()).toMatchObject({ "Failed or to compare": "3" });
+      cleanup();
+      // A copy has nothing to compare.
+      await openResults({ job: { status: "Partial", dataDeletedAt: "2027-03-27T12:00:00Z" }, results: { matched: null, folders: [], failures: [], counts: { total: 10, migrated: 7, skipped: 0, failed: 3 } } });
+      expect(numbers()).toMatchObject({ Failed: "3" });
     });
   });
 
