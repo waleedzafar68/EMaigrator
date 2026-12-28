@@ -1746,7 +1746,7 @@ fn trouble(world: &World, dice: &mut Dice) {
         }
     }
     if dice.one_in(4) {
-        let command = ["UID SEARCH", "UID FETCH", "EXAMINE"][dice.roll(3)];
+        let command = ["UID SEARCH", "UID FETCH", "EXAMINE", "STATUS"][dice.roll(4)];
         world.new.fault(command, 1, Fault::DropConnection);
     }
 }
