@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JobStatus, MailboxProgress, Migration, Progress, StreamEvents } from "../api/types";
 import { json, refusal } from "../test/app";
 import { FakeEventSource, fakeEventSource } from "../test/fakeEventSource";
-import { aMailbox, aMigration, aProgress } from "../test/fixtures";
+import { aMailbox, aMigration, anExplained, aProgress } from "../test/fixtures";
 import { authFailed, openStep, ready } from "../test/wizard";
 
 const { id } = aMigration();
@@ -418,14 +418,14 @@ describe("StepRun", () => {
     ["Cancelled", {}, "The mail that was copied stays. The rest was not copied, so keep the old mailbox. "],
   ])("does not offer another run when the data was deleted: %s, %o", async (status, job, first) => {
     const page = await openRun({ ...running, ...job, status, dataDeletedAt: "2027-04-04T10:00:00Z" });
-    const text = `${first}The data of this migration was deleted, so it cannot run again. Create a new migration to copy the rest.`;
+    const text = `${first}The records of this migration were deleted, so it cannot run again. Create a new migration to copy the rest.`;
     expect(screen.getByText(text)).toBeInTheDocument();
     expect(page.container).not.toHaveTextContent(/run it again/);
   });
 
   it("does not send anybody to numbers that were deleted", async () => {
     await openRun({ ...running, status: "Completed", dataDeletedAt: "2027-04-04T10:00:00Z" });
-    expect(screen.getByText("The data of this migration was deleted, so the results no longer show the numbers of each folder.")).toBeInTheDocument();
+    expect(screen.getByText("The records of this migration were deleted, so the results no longer show the numbers of each folder.")).toBeInTheDocument();
   });
 
   it("does not say that mail was not copied when the cancel came too late", async () => {
@@ -448,11 +448,28 @@ describe("StepRun", () => {
     expect(says(late)).toBe(false);
   });
 
+  it.each(["Completed", "Partial"] as const)("gives no advice of a new run after the records were deleted: %s", async (status) => {
+    // The words of crates/core/src/catalog.rs
+    const error = anExplained({ code: "SOURCE_CHANGED", detail: "engine:source-changed", diagnosis: "The old mailbox changed after this run had read its list of messages.", suggestion: "Run it again to copy the new mail." });
+    await openRun({ ...running, status, dataDeletedAt: "2027-03-27T12:00:00Z" }, {}, [{ ...a, status, error }]);
+    expect(screen.getByRole("region", { name: "Mailboxes" })).toHaveTextContent(error.diagnosis);
+    expect(document.querySelector("main")).not.toHaveTextContent("Run it again");
+  });
+
+  it("gives none either above the table of failed mailboxes", async () => {
+    const error = anExplained({ code: "IMAP_AUTH_FAILED", diagnosis: "The sign-in was refused.", suggestion: "Run it again with the right password.", helpUrl: "https://example.com/guide" });
+    const boxes = [a, b].map((box) => ({ ...box, status: "Failed" as const, error }));
+    await openRun({ ...running, status: "Partial", isBatch: true, mailboxCount: 2, dataDeletedAt: "2027-03-27T12:00:00Z" }, {}, boxes);
+    expect(screen.getByRole("link", { name: /^Read the guide for the failed mailboxes/ })).toBeInTheDocument();
+    expect(document.querySelector("main")).not.toHaveTextContent(/Run it again|All failed mailboxes/);
+  });
+
   it("says that nothing was copied by a run that never began", async () => {
     await openRun({ ...running, status: "Cancelled", startedAt: null, progress: aProgress({ total: 0, migrated: 0 }) });
     expect(screen.getByText("Nothing was copied. To copy this mail, start a new migration.")).toBeInTheDocument();
     expect(screen.queryByText(/that was copied stays/)).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "See the results" })).not.toBeInTheDocument(); // the server never runs it
+    // There the records can be deleted, also of a job that never ran.
+    expect(screen.getByRole("link", { name: "See the results" })).toHaveAttribute("href", `/migrations/${id}/results`);
   });
 
   it.each<[string, Partial<Migration>, isThere: boolean]>([

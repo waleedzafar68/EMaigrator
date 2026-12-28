@@ -388,7 +388,7 @@ export function StepScope() {
             </div>
             <AreaField
               label="Include folders" name="includeFolders" defaultValue={lines(migration.includeFolders)}
-              hint={`Optional. Empty means all folders. One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it. A folder with / in its own name cannot be entered here.${unchecked}`}
+              hint={migration.dataDeletedAt ? "The folder choice was deleted with the records of this migration, so these two fields say nothing." : `Optional. Empty means all folders. One folder on each line, with / between the levels, for example Projects/2019. A folder also stands for all folders below it. A folder with / in its own name cannot be entered here.${unchecked}`}
             />
             <AreaField
               label="Exclude folders" name="excludeFolders" defaultValue={lines(migration.excludeFolders)}

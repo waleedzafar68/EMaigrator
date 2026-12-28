@@ -90,7 +90,7 @@ export function MailboxTable({ job, mailboxes }: { job: Migration; mailboxes: Ma
       ) : null}
       {guide && job.status !== "Failed" ? ( // then the box above has the reason and the guide
         <div className="text-sm">
-          <p>All failed mailboxes: {guide.suggestion}</p>
+          {guide.suggestion ? <p>All failed mailboxes: {guide.suggestion}</p> : null}
           <HelpLink href={guide.helpUrl!}>Read the guide for the failed mailboxes</HelpLink>
         </div>
       ) : null}

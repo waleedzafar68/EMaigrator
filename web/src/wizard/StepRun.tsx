@@ -1,8 +1,8 @@
-import { Component, lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { Component, lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate } from "react-router-dom";
 import { AlertTriangle, Pause, Play, RotateCcw, X } from "lucide-react";
 import { cancel, pause, resume } from "../api/migrations";
-import type { MailboxProgress, Migration } from "../api/types";
+import type { Explained, MailboxProgress, Migration } from "../api/types";
 import { Announcer } from "../components/Announcer";
 import { ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
 import { ProgressBar } from "../components/ProgressBar";
@@ -24,14 +24,17 @@ const ThroughputChart = lazy(() => import("./ThroughputChart"));
 const CANCELLING = "Messages being copied now are finished first. Then the run stops.";
 
 /** The server refuses another run then. */
-export const NO_DATA = "The data of this migration was deleted, so it cannot run again. Create a new migration to copy the rest.";
+export const NO_DATA = "The records of this migration were deleted, so it cannot run again. Create a new migration to copy the rest.";
+
+/** Without the advice, which is mostly to run it again: a job with deleted records never does. */
+export const bare = <T extends { error: Explained | null }>(row: T): T => (row.error ? { ...row, error: { ...row.error, suggestion: "" } } : row);
 
 /** How a run ended, and what to do next. */
 function endOf({ status, startedAt, progress, dataDeletedAt }: Migration): [heading: string, next: string] | null {
   const next = (text: string) => (dataDeletedAt ? NO_DATA : text);
   switch (status) {
     case "Completed": return ["finished", dataDeletedAt
-      ? "The data of this migration was deleted, so the results no longer show the numbers of each folder."
+      ? "The records of this migration were deleted, so the results no longer show the numbers of each folder."
       : "Open the results and compare the number of messages in each folder before you stop using the old mailbox."];
     case "Partial": return ["ended: some mail may be missing", `Keep the old mailbox for now. ${next("The results show what is missing and why. There you can run it again.")}`];
     // "In this run": the page does not know whether an earlier one has copied something.
@@ -66,7 +69,8 @@ function noteOf({ status, mode, cancelling }: Migration, isPausing: boolean, isL
 
 export function StepRun() {
   const { migration, setMigration } = useWizard();
-  const { job, mailboxes, link, act, busy, error, forget } = useRun(migration);
+  const { job, mailboxes: read, link, act, busy, error, forget } = useRun(migration);
+  const mailboxes = useMemo(() => (job.dataDeletedAt ? read.map(bare) : read), [read, job.dataDeletedAt]);
   const { status, mode, isBatch, progress, cancelling, connections: { from, to } } = job;
   const [isAsking, setIsAsking] = useState(false);
   // Not read from the status: an event can change it before the answer is there.
@@ -149,7 +153,7 @@ export function StepRun() {
         <div className="space-y-3">
           {status === "Failed" ? <Reason failed={failed} /> : null}
           <p className="text-sm">{wasLate ? `Every mailbox had ended when the cancel arrived.${job.dataDeletedAt ? "" : " The results show whether everything is there."}` : end[1]}</p>
-          {stepFor(job) === "results" ? <Link to={`/migrations/${job.id}/results`} className={buttonVariants()}>See the results</Link> : null}
+          {stepFor(job) === "results" || status === "Cancelled" ? <Link to={`/migrations/${job.id}/results`} className={buttonVariants()}>See the results</Link> : null}
         </div>
       ) : null}
 
