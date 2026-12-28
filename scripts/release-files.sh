@@ -29,7 +29,7 @@ for target in $targets; do
   chmod 755 "$work/$name/$(program "$target")"
   case $target in
     *windows*) archive=$name.zip; (cd "$work" && zip -qr - "$name") > "$folder/$archive" ;;
-    *) archive=$name.tar.gz; tar -czf "$folder/$archive" -C "$work" "$name" ;;
+    *) archive=$name.tar.gz; tar --owner=0 --group=0 --numeric-owner -czf "$folder/$archive" -C "$work" "$name" ;;
   esac
   sums="$sums $archive"
 done

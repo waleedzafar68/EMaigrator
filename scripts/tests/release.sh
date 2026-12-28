@@ -30,6 +30,10 @@ g07_version_and_changelog_must_match_the_tag() {
   says 'tag v0.2.3 does not match version 0.2.2 in Cargo.toml'
   exits 1 meta v0.2.2
   says 'CHANGELOG.md has no text for 0.2.2'
+  # Headings, blanks and a comment are no text, also with the line ends of Windows.
+  printf '## [0.2.2]\r\n\r\n### Fixed\r\n\r\n<!-- to do -->\r\n' > CHANGELOG.md
+  exits 1 meta v0.2.2
+  says 'CHANGELOG.md has no text for 0.2.2'
   [ ! -e release-notes.md ]
   printf '# Changelog\n\n## [0.2.3]\n\nNewer.\n\n## [0.2.2] - 2027-02-01\n\nThis one.\n\n### Fixed\n\n- A fault.\n\n## [0.2.1]\n\nOlder.\n' > CHANGELOG.md
   exits 0 meta v0.2.2
@@ -68,6 +72,10 @@ ops_new_16_latest_moves_only_for_the_newest_stable_release() {
   gives 0.3.1 false '0.3.1 0.3 latest'
   git tag v0.2.10
   gives 0.2.2 false 0.2.2
+  # 0.20 is another line than 0.2, and 1.0.0 is newer than both.
+  git tag v0.20.0
+  gives 0.2.11 false '0.2.11 0.2'
+  gives 1.0.0 false '1.0.0 1.0 latest'
 }
 
 ops_new_12_every_platform_has_an_archive() {
@@ -78,9 +86,12 @@ ops_new_12_every_platform_has_an_archive() {
   cd "$work/files"
   # Not executable: that is how a file comes back from the storage of GitHub Actions.
   for target in $linux $apple; do mkdir "$target"; echo "for $target" > "$target/emaigrator"; done
+  : > aarch64-apple-darwin/emaigrator
   exits 1 sh "$top/scripts/release-files.sh" 0.2.0 "$PWD"
   says "$windows"
+  says aarch64-apple-darwin
   [ -z "$(find . -maxdepth 1 -type f)" ] || { echo "it has made archives"; return 1; }
+  echo 'for aarch64-apple-darwin' > aarch64-apple-darwin/emaigrator
   mkdir "$windows"
   echo "for $windows" > "$windows/emaigrator.exe"
   exits 0 sh "$top/scripts/release-files.sh" 0.2.0 "$PWD"
@@ -91,7 +102,13 @@ ops_new_12_every_platform_has_an_archive() {
     program=emaigrator
     case $target in
       *windows*) program=emaigrator.exe; unzip -q "$name.zip" -d out ;;
-      *) tar -xzf "$name.tar.gz" -C out ;;
+      *)
+        tar -xzf "$name.tar.gz" -C out
+        # Else it belongs to a stranger where root unpacks it. GNU tar writes "0/0", the one of macOS "0 0".
+        tar --numeric-owner -tvzf "$name.tar.gz" > list
+        if grep -vE '^[^ ]+ +(0 +)?0[/ ] *0 ' list; then echo "$name: not of root"; return 1; fi
+        rm list
+        ;;
     esac
     [ "$(cat "out/$name/$program")" = "for $target" ]
     [ "$target" = "$windows" ] || [ -x "out/$name/$program" ] || { echo "$name: not executable"; return 1; }

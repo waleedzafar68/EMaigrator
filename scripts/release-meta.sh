@@ -21,7 +21,9 @@ there=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
 # A pre-release has the text of the version that it leads to.
 notes=$(awk -v head="## [$stable]" '/^## / { on = index($0, head) == 1; next } on' CHANGELOG.md)
-[ -n "$notes" ] || fail "CHANGELOG.md has no text for $stable"
+# Headings and a comment are no text.
+printf '%s\n' "$notes" | tr -d '\r' | grep -vE '^[[:space:]]*(#+([[:space:]].*)?|<!--.*-->)?[[:space:]]*$' > /dev/null ||
+  fail "CHANGELOG.md has no text for $stable"
 
 # A clone without the old tags would make every release the newest.
 [ "$(git rev-parse --is-shallow-repository)" = false ] || fail 'The tags are missing: the checkout needs fetch-depth: 0'
