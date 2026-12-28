@@ -311,7 +311,6 @@ async fn fails_again(
     let code = error.code.as_str();
     let failed = sqlx::query_file!("src/sql/not_gone.sql", row, hold.run_no(), code);
     hold.db(failed.execute(&mut *tx)).await?;
-    hold.count(&mut tx).await?;
     hold.db(tx.commit()).await?;
     crate::metrics::parked();
     Ok(true)
