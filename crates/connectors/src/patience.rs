@@ -8,6 +8,9 @@
 //!   prevents that, but only in the same session, so for one claim of the runner.
 //! - More bad messages than [`OTHERS`] at every place where the source asks: the listing ends, each time.
 //! - After [`PROVEN`] bad ones each one still costs about 18 seconds. 10,000 of them need two days for each listing.
+//! - After [`PROVEN`] bad ones a break of more than about three minutes ends the listing, and the next claim begins it anew.
+//! - A server that takes each request and never answers holds the claim about two hours longer: up to 21 requests of two
+//!   minutes each, three times.
 
 use std::{collections::HashSet, pin::pin, time::Duration};
 
@@ -41,12 +44,9 @@ impl Default for Waits {
 }
 
 impl Waits {
-    /// When no other message can be asked, only time shows whether a refusal passes. With proof each bad message would
-    /// cost this wait.
-    pub(crate) async fn alone(&self, has_proof: bool) {
-        if !has_proof {
-            sleep(self.again[1]).await;
-        }
+    /// When no other message can be asked, only time shows whether a refusal passes.
+    pub(crate) async fn alone(&self) {
+        sleep(self.again[1]).await;
     }
 }
 

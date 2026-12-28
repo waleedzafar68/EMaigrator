@@ -930,8 +930,7 @@ impl<'a> Listing<'a> {
                 Ok(())
             }
             Others::Left if !has_changed => {
-                let has_proof = source.known().has_proof();
-                source.waits.alone(has_proof).await;
+                source.waits.alone().await;
                 // Any answer to the smallest question is one, but not a refusal: that is no fault of a message.
                 match source.patient(|| source.profile()).await {
                     Err(error) => match error.class {
