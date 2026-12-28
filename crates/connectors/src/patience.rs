@@ -1,12 +1,20 @@
 //! Whose fault it is when a message cannot be read: its own, or that of the server, which gives none
 //! at the moment. A good message that is named as unreadable stays behind, and a bad one that is
 //! taken for an outage holds back all the others.
+//!
+//! Known limits:
+//! - A mailbox in which fewer than [`OTHERS`] other messages can be asked: when one kind of request is away for longer than
+//!   the waits, good messages are named as unreadable. One that was read before prevents that, but only in the same
+//!   session, so for one claim of the runner.
+//! - More bad messages than [`OTHERS`] at every place where the source asks: the listing ends, each time.
+//! - After [`PROVEN`] bad ones each one still costs about 18 seconds. 10,000 of them need two days for each listing.
 
 use std::{collections::HashSet, pin::pin, time::Duration};
 
 use emaigrator_core::{ErrorClass, MailError};
 use futures_core::Stream;
 use futures_util::StreamExt as _;
+use tokio::time::sleep;
 
 /// How long a listing waits before it asks again after a fault that passes. The runner begins the
 /// whole folder anew after an error, so the source repeats first (CONTRACTS, section 6).
@@ -35,7 +43,7 @@ impl Default for Waits {
 /// So many messages wait for an answer about the server.
 pub(crate) const HELD: usize = 5;
 /// So many bad ones are proof enough that a mailbox has bad ones: the next ones cost one short wait.
-pub(crate) const PROVEN: usize = 5;
+const PROVEN: usize = 5;
 /// So many other messages are asked, and of them so many of the same folder first.
 pub(crate) const OTHERS: usize = 10;
 pub(crate) const HERE: usize = 5;
@@ -60,6 +68,12 @@ pub(crate) struct Known<K> {
     pub given: Option<Given<K>>,
     /// Those that are bad themselves.
     pub bad: HashSet<String>,
+}
+
+impl<K> Known<K> {
+    pub(crate) fn has_proof(&self) -> bool {
+        self.bad.len() >= PROVEN
+    }
 }
 
 impl<K> Default for Known<K> {
@@ -88,6 +102,27 @@ pub(crate) fn failed<T, K: Copy + PartialEq>(held: &[Held<T, K>]) -> Vec<K> {
         }
     }
     asks
+}
+
+/// Asks whether the server is there. With proof the held messages waited for seconds only, so it is asked again after the
+/// longer waits. Else a break of half a minute would end the listing.
+pub(crate) async fn is_there<F>(
+    waits: &Waits,
+    has_proof: bool,
+    ask: impl Fn() -> F,
+) -> Result<(), MailError>
+where
+    F: Future<Output = Result<(), MailError>>,
+{
+    let mut waits = waits.again.iter().skip(if has_proof { 1 } else { 3 });
+    loop {
+        let Err(error) = ask().await else {
+            return Ok(());
+        };
+        let wait = waits.next();
+        let wait = wait.filter(|_| error.class == ErrorClass::Unavailable);
+        sleep(*wait.ok_or(error)?).await;
+    }
 }
 
 pub(crate) enum Others {

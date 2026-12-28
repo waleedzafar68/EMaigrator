@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -35,7 +35,7 @@ use crate::{
     http::{Http, NoAnswer, Reply},
     imap::path_from,
     patience::{
-        Given, HELD, HERE, Held, Known, OTHERS, Others, PROVEN, ask_others, failed, is_doubt,
+        Given, HELD, HERE, Held, Known, OTHERS, Others, ask_others, failed, is_doubt, is_there,
     },
 };
 
@@ -751,7 +751,7 @@ impl<'a> Listing<'a> {
             return Ok(());
         }
         let waits = &source.waits.again;
-        let has_proof = source.known().bad.len() >= PROVEN;
+        let has_proof = source.known().has_proof();
         let waits = if has_proof { &waits[..1] } else { waits };
         let mut asked = Vec::new();
         let read = source.message(id, self.query, waits, &mut asked);
@@ -842,7 +842,9 @@ impl<'a> Listing<'a> {
             ..last.error.clone()
         };
         let asks = failed(&self.held);
-        self.ask_for_another(&asks, away).await?;
+        let has_proof = self.source.known().has_proof();
+        let ask = || self.ask_for_another(&asks, away.clone());
+        is_there(&self.source.waits, has_proof, ask).await?;
         self.read_again(&asks).await
     }
 
@@ -896,13 +898,17 @@ impl<'a> Listing<'a> {
             };
             let free = (0..placement.ids.len()).filter(is_free);
             let (here, elsewhere): (Vec<_>, Vec<_>) = free.partition(|at| self.holds(*at));
-            let mut folders = HashSet::new();
-            let first = |at: &&usize| folders.insert(placement.ranks[**at]);
+            let mut folders = BTreeMap::<_, Vec<_>>::new();
+            for at in &elsewhere {
+                folders.entry(placement.ranks[*at]).or_default().push(at);
+            }
+            // The first ones of all folders can be bad.
+            let middle = folders.values().map(|all| all[all.len() / 2]);
             let last = known.given.iter().map(|given| given.id.clone());
             // Bad messages can lie side by side.
             let apart = |many: usize| here.len().div_ceil(many).max(1);
             let others = (here.iter().step_by(apart(HERE)))
-                .chain(elsewhere.iter().filter(first).take(OTHERS))
+                .chain(middle.take(OTHERS))
                 .chain(elsewhere.iter().take(OTHERS))
                 .chain(here.iter().rev().step_by(apart(OTHERS)))
                 .chain(here.iter().take(OTHERS));

@@ -301,6 +301,14 @@ impl FakeGraph {
         });
     }
 
+    /// As a person does it.
+    pub fn mark_read(&self, address: &str, message_id: &str) {
+        self.mailbox(address, |mailbox| {
+            let at = sure(mailbox.position(message_id, true).ok(), "no such message");
+            mailbox.messages[at].read = true;
+        });
+    }
+
     /// As a person does it. Makes the folder `to` when it is not there.
     pub fn move_message(&self, address: &str, message_id: &str, to: &[&str]) {
         self.mailbox(address, |mailbox| {
@@ -910,14 +918,15 @@ async fn list_messages(
     options(&query, &known)?;
     let select = Select::parse(&query, &MESSAGE_FIELDS)?;
     let filter = Filter::parse(query.get("$filter"))?;
-    let oldest_first = match query.get("$orderby").map(String::as_str) {
-        None => false,
-        Some("receivedDateTime" | "receivedDateTime asc") => true,
+    let (is_ordered, is_newest_first) = match query.get("$orderby").map(String::as_str) {
+        None => (false, false),
+        Some("receivedDateTime" | "receivedDateTime asc") => (true, false),
+        Some("receivedDateTime desc") => (true, true),
         Some(_) => return Err(bad("this $orderby is not known")),
     };
     // learn.microsoft.com/graph/api/user-list-messages: what `$orderby` names must come first in
     // `$filter`.
-    if oldest_first && !filter.begins_with_received() {
+    if is_ordered && !filter.begins_with_received() {
         let what = "The restriction or sort order is too complex for this operation.";
         return Err(oops(400, "InefficientFilter", what));
     }
@@ -927,9 +936,12 @@ async fn list_messages(
         let folder = mailbox.folder(&folder)?;
         let found = mailbox.messages_in(folder).filter(|m| filter.holds(m));
         let mut found: Vec<_> = found.collect();
-        if oldest_first {
+        if is_ordered {
             // The texts are all of one form, so their order is the order of the times.
             found.sort_by(|a, b| a.received.cmp(&b.received));
+        }
+        if is_newest_first {
+            found.reverse();
         }
         Ok(found
             .into_iter()

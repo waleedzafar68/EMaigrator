@@ -1945,6 +1945,93 @@ async fn bad_messages_at_the_beginning_stop_nothing() {
     }
 }
 
+/// The first message of every label is bad, and good ones stand behind it.
+#[tokio::test(start_paused = true)]
+async fn good_messages_behind_the_first_of_each_label_are_found() {
+    let _guard = skip_waits();
+    let google = FakeGmail::start(USER).await;
+    let mut bad = put(&google, "INBOX", 1);
+    for n in 0..20 {
+        let label = format!("Label_{n}");
+        google.add_label(&label, &format!("Work {n}"));
+        let ids = put(&google, &label, 5);
+        // Whatever Google calls the first.
+        bad.extend([ids[0].clone(), ids[4].clone()]);
+    }
+    always_fail(&google, &bad);
+    let source = open(&google).await;
+    assert_eq!(pattern(&*source, &stored("INBOX")).await, "u");
+}
+
+/// Only whole messages are away, and all the other messages of the mailbox are outside the dates.
+#[tokio::test(start_paused = true)]
+async fn a_message_outside_the_dates_can_be_asked_too() {
+    let _guard = skip_waits();
+    for is_newer in [true, false] {
+        let google = FakeGmail::start(USER).await;
+        for n in 0..36 {
+            let is_wanted = n < 6;
+            let day = if is_wanted == is_newer { 0 } else { 5 };
+            let at = MS + day * 86_400_000 + n;
+            google.add_message(&["INBOX"], at, &mail(&format!("m{n}")));
+        }
+        let between = datetime!(2026-01-04 0:00 UTC);
+        let (since, before) = if is_newer {
+            (None, Some(between))
+        } else {
+            (Some(between), None)
+        };
+        let query = ListQuery {
+            window: Window { since, before },
+            attachments: true,
+        };
+        let source = open(&google).await;
+        let inbox = source.list_folders().await.unwrap().remove(0);
+        google.fault("GET /messages/*?format=raw", 1_000_000, Fault::Status(500));
+        let found = list(&*source, &inbox, query).await;
+        let [Err(error)] = &found[..] else {
+            panic!("{is_newer}: {found:?}");
+        };
+        check(error, "gmail:500:backendError", ErrorClass::Unavailable);
+    }
+}
+
+/// The next messages wait for seconds only after five proven bad ones. A short break ends no
+/// listing for that, and a long one blames nobody.
+#[tokio::test(start_paused = true)]
+async fn a_break_of_a_minute_after_five_bad_messages_ends_nothing() {
+    tick(50);
+    let run = |seconds: u64, expected: String| async move {
+        let (google, ids, source, inbox) = inbox_of(40).await;
+        always_fail(&google, &ids[..5]);
+        let mut items = source.list_messages(&inbox, ListQuery::default());
+        for _ in 0..10 {
+            items.next().await.unwrap().unwrap();
+        }
+        google.fault(GET, 1_000_000, Fault::Status(500));
+        let healed = google.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(seconds)).await;
+            healed.heal();
+        });
+        let start = Instant::now();
+        let rest: Vec<_> = items.collect().await;
+        assert!(start.elapsed() < Duration::from_mins(6), "{seconds}");
+        let sign = |item: &Result<_, MailError>| match item {
+            Ok(ListItem::Message(_)) => 'r',
+            Ok(ListItem::Unreadable { .. }) => 'u',
+            Err(error) => {
+                check(error, "gmail:500:backendError", ErrorClass::Unavailable);
+                'e'
+            }
+        };
+        let rest: String = rest.iter().map(sign).collect();
+        assert_eq!(rest, expected, "{seconds}");
+    };
+    let short = [10, 30, 60, 120].map(|seconds| run(seconds, "r".repeat(30)));
+    join_all(short.into_iter().chain([run(3_600, "e".into())])).await;
+}
+
 /// Whole messages are away, and the headers are not. A message that needs only its headers is no
 /// proof that Google gives whole ones.
 #[tokio::test(start_paused = true)]
@@ -1964,6 +2051,24 @@ async fn only_the_request_that_failed_shows_that_google_is_there() {
     // Four for each of the three, and ten other messages.
     let whole = count(&google, "format=raw");
     assert_eq!(whole, 3 * 4 + 10);
+}
+
+/// Its headers come at the last look, and then nobody gives a whole message. So others are asked for
+/// theirs before it is named.
+#[tokio::test(start_paused = true)]
+async fn each_request_that_failed_is_asked_for_another_message() {
+    let _guard = skip_waits();
+    let google = FakeGmail::start(USER).await;
+    put(&google, "INBOX", 20);
+    let raw = message(None, "s", "text", &[]);
+    let sent = google.add_message(&["SENT"], MS, &raw);
+    let source = open(&google).await;
+    let headers = format!("{}?format=metadata", one(&sent));
+    google.fault(&headers, 4, Fault::Status(500));
+    google.fault("GET /messages/*?format=raw", 1_000_000, Fault::Status(500));
+    assert_eq!(pattern(&*source, &stored("SENT")).await, "e");
+    // Its headers four times and once more, and then the whole of it.
+    assert_eq!(count(&google, &sent), 4 + 1 + 3);
 }
 
 /// A server that fails now and then must not make a good message unreadable. And its files are not

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashSet, VecDeque},
+    future, iter,
     sync::{MutexGuard, PoisonError},
     time::Duration,
 };
@@ -34,7 +35,7 @@ use crate::{
     http::NoAnswer,
     imap::{not_too_heavy, part_equal_paths},
     patience::{
-        Given, HELD, HERE, Held, Known, OTHERS, Others, PROVEN, ask_others, failed, is_doubt,
+        Given, HELD, HERE, Held, Known, OTHERS, Others, ask_others, failed, is_doubt, is_there,
     },
 };
 
@@ -44,6 +45,8 @@ const FIELDS: &str = "$select=id,internetMessageId,subject,receivedDateTime,sent
 const SIZE: &str = "singleValueExtendedProperties($filter=id eq 'Integer 0x0E08')";
 /// A longer throttle is worth a line in the log.
 const LONG: Duration = Duration::from_mins(1);
+/// So many messages of each folder can be asked whether somebody is there. Some of them are the ones that failed.
+const NEWEST: usize = 2 * OTHERS;
 /// A folder that changes all the time is looked at so many times more.
 const LOOKS: usize = 5;
 /// A folder holds at most 1,000,000 messages, and a page can hold fewer than were asked for.
@@ -246,11 +249,7 @@ impl GraphMailbox {
         let reply = self.call(Method::GET, &path, Body::Empty).await;
         let reply = reply.map_err(gone)?;
         // An error text or a page of a proxy would be copied as the message, and so would a part.
-        let first = reply.body.iter().find(|byte| {
-            let is_mark = b"\xef\xbb\xbf".contains(byte);
-            !is_mark && !byte.is_ascii_whitespace()
-        });
-        if reply.status != 200 || matches!(first, None | Some(b'{' | b'<')) {
+        if reply.status != 200 || !is_mail(&reply.body) {
             return Err(no_answer(NoAnswer::Lost));
         }
         Ok(RawMessage(reply.body))
@@ -280,18 +279,24 @@ impl GraphMailbox {
         .await
     }
 
-    /// Some messages of other folders, the first one of each before the others.
+    /// Some of the newest messages of this folder and of others, one of each before the next ones. Each folder gives one
+    /// from another place, because bad messages can lie at the same one everywhere.
     async fn elsewhere(&self, here: &str) -> Vec<String> {
         let folders = self.listings().folders.clone();
+        let others = folders.iter().filter(|id| *id != here).take(OTHERS);
         let mut found = Vec::new();
-        for folder in folders.iter().filter(|id| *id != here).take(OTHERS) {
-            let path = format!("{}?$select=id&$top={OTHERS}", messages_of(folder));
+        for (n, folder) in iter::once(here).chain(others.map(|id| &**id)).enumerate() {
+            let path = format!(
+                "{}?$select=id&$orderby=receivedDateTime%20desc&$top={NEWEST}",
+                messages_of(folder)
+            );
             // A folder that does not answer has no message to ask for.
             if let Ok(page) = patient(&[], || self.get::<Page<Named>>(&path)).await {
-                found.extend(page.value.into_iter().enumerate());
+                let ids = page.value.into_iter().enumerate();
+                found.extend(ids.map(|(place, named)| ((place + n) % NEWEST, named)));
             }
         }
-        found.sort_by_key(|(place, _)| *place);
+        found.sort_by_key(|(turn, _)| *turn);
         let listings = self.listings();
         let ids = found.into_iter().map(|(_, named)| named.id);
         ids.filter(|id| !listings.known.bad.contains(id)).collect()
@@ -543,7 +548,7 @@ impl<'a> Listing<'a> {
     async fn take(&mut self, found: Found) -> Result<(), MailError> {
         let mailbox = self.mailbox;
         let waits = &mailbox.waits.again;
-        let has_proof = mailbox.listings().known.bad.len() >= PROVEN;
+        let has_proof = mailbox.listings().known.has_proof();
         let waits = if has_proof { &waits[..1] } else { waits };
         let mut asked = Vec::new();
         let error = match mailbox.meta(&found, self.query, waits, &mut asked).await {
@@ -624,7 +629,9 @@ impl<'a> Listing<'a> {
             ..last.error.clone()
         };
         let asks = failed(&self.held);
-        self.ask_for_another(&asks, away).await?;
+        let has_proof = self.mailbox.listings().known.has_proof();
+        let ask = || self.ask_for_another(&asks, away.clone());
+        is_there(&self.mailbox.waits, has_proof, ask).await?;
         self.read_again(&asks).await
     }
 
@@ -655,7 +662,7 @@ impl<'a> Listing<'a> {
     }
 
     /// `Ok` when Microsoft 365 answers these requests for a message that did not fail: the last one
-    /// that it gave, some of this folder, or some of other folders. The folder answers also while no
+    /// that it gave, or some of this folder and of other folders. The folder answers also while no
     /// message can be read, so it is asked only when no other message is left. Else `away`.
     async fn ask_for_another(&self, asks: &[Ask], away: MailError) -> Result<(), MailError> {
         let mailbox = self.mailbox;
@@ -676,8 +683,9 @@ impl<'a> Listing<'a> {
         let last = last.filter(|id| !is_held(id));
         let rest = here.split_off(here.len().min(HERE));
         let elsewhere = stream::once(mailbox.elsewhere(&self.folder.native));
+        let elsewhere = elsewhere.flat_map(stream::iter);
         let others = stream::iter(last.into_iter().chain(here))
-            .chain(elsewhere.flat_map(stream::iter))
+            .chain(elsewhere.filter(|id| future::ready(!is_held(id))))
             .chain(stream::iter(rest));
         let ask = |what, id: String| async move { mailbox.ask(what, &id).await };
         match ask_others(others, asks, given.as_ref(), ask).await? {
@@ -700,6 +708,20 @@ impl<'a> Listing<'a> {
             _ => Err(away),
         }
     }
+}
+
+/// A mail begins with a header, or with the line that some programs put before it. A name that begins with one of the
+/// four signs below belongs to data or to a page.
+///
+/// shortcut: `error: too many requests` has the form of a header; a proxy that answers so needs a rule of its own
+fn is_mail(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let bytes = bytes.trim_ascii_start();
+    let end = |byte: &u8| *byte == b':' || !byte.is_ascii_graphic();
+    let name = bytes.iter().position(end);
+    let has_name = name.is_some_and(|end| end > 0 && bytes[end] == b':');
+    let is_data = matches!(bytes, [b'{' | b'[' | b'<' | b'"', ..]);
+    bytes.starts_with(b"From ") || has_name && !is_data
 }
 
 fn first_page(mailbox: &GraphMailbox, folder: &Folder, window: Window) -> Pages {
