@@ -1159,6 +1159,17 @@ mod tests {
             let on_page = listed.contains(&format!("\"{}\"", rule.public_code));
             let is_listed = is_one && !is_too_large(rule.public_code);
             assert_eq!(on_page, is_listed, "{}", rule.public_code);
+            // "This point is done" stands behind it. Who only asked somebody still has the message in the old mailbox alone.
+            let end = rule
+                .suggestion
+                .rsplit("ask ")
+                .next()
+                .unwrap()
+                .to_lowercase();
+            let is_end = ["copy ", "save ", "leave "]
+                .iter()
+                .any(|act| end.contains(act));
+            assert!(!is_one || is_end, "{}", rule.suggestion);
         }
     }
 

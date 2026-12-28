@@ -1292,6 +1292,8 @@ describe("Results", () => {
     const NEW = "A second pass copies what is new from before 27 December 2026";
     const partial = { status: "Partial" as const };
     const large: Partial<Results> = { matched: false, counts: { total: 10, migrated: 9, skipped: 0, failed: 1 }, failures: [tooLarge(1)] };
+    const virus = anExplained({ code: "GRAPH_VIRUS_FOUND", detail: "graph:500:ErrorVirusDetected" });
+    const hand: Partial<Results> = { matched: false, counts: { total: 10, migrated: 8, skipped: 0, failed: 2 }, failures: [tooLarge(1), { error: virus, count: 1 }] };
     const BOTH = "A second pass copies new mail and tries failed messages once more.";
     const REST_OF_IT = "A second pass copies the mail that was not copied yet and tries failed messages once more.";
     const ways: [string, Parameters<typeof openResults>[0]][] = [
@@ -1300,7 +1302,12 @@ describe("Results", () => {
       // The steps say what copies the newer mail, and it is not this button.
       ["Recommended now. A second pass copies the mail from before 1 July 2026 that was not copied yet and tries failed messages once more.", { job: { ...partial, ...day }, results: { matched: null } }],
       ["A second pass copies new mail.", { job: partial, results: large }],
-      ["A second pass copies what is new from before 1 July 2026.", { job: { ...partial, ...day }, results: large }],
+      // Another run can copy the other one after all.
+      [BOTH, { job: partial, results: hand }],
+      ["A second pass tries failed messages once more.", { job: { ...partial, ...day }, results: large }],
+      ["A second pass tries failed messages once more.", { job: { ...partial, ...day }, results: hand }],
+      ["There is nothing more to copy now.", { job: { ...batch, ...day }, boxes: [{ ...done, dest: "c@new.com" }, { ...other, dest: "c@new.com" }] }],
+      [`${NEW} and tries failed messages once more.`, { job: { ...partial, ...later }, results: hand }],
       [`${NEW}.`, { job: { ...partial, ...later }, results: large }],
       [`${NEW} and tries failed messages once more.`, { job: later }],
       ["There is nothing more to copy now.", { job: day }],
@@ -1342,6 +1349,8 @@ describe("Results", () => {
       ["Use Run again and enter the right client secret.", [check("GRAPH_SIGN_IN_REFUSED")]],
       ["Use Run again and enter the right service account key.", [check("GMAIL_ADDRESS_OR_KEY_REFUSED")], { from, to: key }],
       ["Use Run again and enter the right password and client secret.", [check("IMAP_AUTH_FAILED"), { ...check("GRAPH_SIGN_IN_REFUSED"), id: "b2" }]],
+      // Two reasons, and one kind of secret.
+      ["Use Run again and enter the right password.", [check("IMAP_AUTH_FAILED"), { ...check("IMAP_AUTH_FAILED"), id: "b2", error: { ...check("IMAP_AUTH_FAILED").error, detail: "imap:another" } }]],
       // Beside a refusal that is over by itself.
       ["Use Run again and enter the right password.", [check("IMAP_AUTH_FAILED"), { ...check("IMAP_UNAVAILABLE", "If this goes on, check the host name."), id: "b2" }]],
       [WRONG, [check("IMAP_AUTH_FAILED"), { ...check("GRAPH_MAILBOX_FULL"), id: "b2" }]],
@@ -1590,6 +1599,8 @@ describe("Results", () => {
       expect(page(), before).not.toContain("on is outside this migration."); // the note in the card says it
       cleanup();
     }
+    await openResults({ job: { ...batch, before: ended.finishedAt }, boxes: [done, other], results: { checkedAt } });
+    expect(steps()).toContain("If the old mailboxes have mail from 27 December 2026 on, start a new migration for it. This one copies only mail from before that day.");
   });
 
   describe("messages to compare by hand", () => {

@@ -618,9 +618,9 @@ function purposeOf(outcome: Outcome, now: number): string {
   const last = outside ? `from before ${day(job.before!)}` : "";
   const news = last ? `what is new ${last}` : "new mail";
   if (matched === null) return say(`${it} copies the mail ${last ? `${last} ` : ""}that was not copied yet and tries failed messages once more.`);
-  if (isByHand(outcome)) return say(`${it} copies ${news}.`); // the limit for large messages can have been raised
   if (isClosed(job) && matched) return say("There is nothing more to copy now.");
   if (isClosed(job) && !mailboxes.some(({ error }) => isSource(error))) return say(`${it} tries failed messages once more.`);
+  if (isByHand(outcome) && uncopiedAre(isTooLarge, outcome.results)) return say(`${it} copies ${news}.`); // their entry says when another run helps
   return say(`${it} copies ${news} and tries failed messages once more.`);
 }
 
