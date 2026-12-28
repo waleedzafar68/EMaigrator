@@ -29,7 +29,16 @@ pub async fn columns_holding(pool: &PgPool, marker: &str) -> (Vec<String>, usize
     let mut found = Vec::new();
     for (name, table, holds, kind) in &columns {
         assert!(
-            ["text", "character varying", "character", "json", "jsonb", "ARRAY", "bytea"].contains(&kind.as_str()),
+            [
+                "text",
+                "character varying",
+                "character",
+                "json",
+                "jsonb",
+                "ARRAY",
+                "bytea"
+            ]
+            .contains(&kind.as_str()),
             "{name} has the type {kind}, which the scan does not know"
         );
         let query = format!("select exists (select from public.{table} where {holds})");
