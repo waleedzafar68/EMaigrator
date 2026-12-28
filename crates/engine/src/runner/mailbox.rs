@@ -165,7 +165,7 @@ pub(super) struct Progress {
     pub(super) counts: Counts,
     rate: Rate,
     pub(super) folder: Option<FolderPath>,
-    /// The folder of the source that the destination refused to make.
+    /// The folder that the destination refused to make, with its name there.
     refused: Option<FolderPath>,
     throttled_until: Option<OffsetDateTime>,
 }
@@ -668,11 +668,8 @@ impl Unit<'_> {
     async fn make_folder(&self, row: &FolderRow) -> R<Folder> {
         let make = || async {
             let made = self.to.ensure_folder(&row.dest).await;
-            let refused = made
-                .as_ref()
-                .is_err_and(|error| matches!(error.class, ErrorClass::Rejected | ErrorClass::Gone));
-            if refused {
-                lock(&self.hold.progress).refused = Some(row.source.clone());
+            if matches!(&made, Err(error) if error.class == ErrorClass::Rejected) {
+                lock(&self.hold.progress).refused = Some(row.dest.clone());
             }
             made
         };

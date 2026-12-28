@@ -332,11 +332,11 @@ function reasonsOf({ job, mailboxes, results }: Outcome) {
     const reason = reasons.get(box.error.detail) ?? { error: box.error, sources: [], refused: [] };
     reason.sources.push(box.source);
     // After the end it is the one that the new mailbox did not take.
-    if (box.currentFolder) reason.refused.push(pathText(box.currentFolder));
+    if (box.currentFolder) reason.refused.push(pathText(box.currentFolder) + (mailboxes.length > 1 ? ` (${box.dest})` : ""));
     reasons.set(box.error.detail, reason);
   }
   return [...reasons.values()].map(({ error, sources, refused }) => ({
-    sources, error: refused.length ? { ...error, diagnosis: `${error.diagnosis} ${refused.length === 1 ? "Folder" : "Folders"}: ${some(refused)}.` } : error,
+    sources, error: refused.length ? { ...error, diagnosis: `${error.diagnosis} ${refused.length === 1 ? "Folder in the new mailbox" : "Folders in the new mailboxes"}: ${some(refused)}.` } : error,
   }));
 }
 

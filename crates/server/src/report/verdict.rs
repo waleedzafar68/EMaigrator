@@ -561,7 +561,7 @@ impl RunResult {
         if let [one] = self.mailboxes.as_slice() {
             if let Some(path) = refused_at(one) {
                 let folder = folder(path);
-                said.push(format!("The new mailbox did not take a folder, and the run ended there. Folder: {folder}."));
+                said.push(format!("The new mailbox did not take a folder, and the run ended there. Folder in the new mailbox: {folder}."));
             }
             if has_new_mail(one) {
                 said.push(explained(&ErrorCode::new(SOURCE_CHANGED)).diagnosis);
@@ -1195,7 +1195,7 @@ mod tests {
         one.mailboxes[0].status = MailboxStatus::Failed;
         one.mailboxes[0].current_folder = Some(path("Projects/2024"));
         let answer = "Not complete: the run stopped before its end.";
-        let text = "The new mailbox did not take a folder, and the run ended there. Folder: Projects/2024.";
+        let text = "The new mailbox did not take a folder, and the run ended there. Folder in the new mailbox: Projects/2024.";
         assert_eq!(said(&one), [answer, KEEP, NEXT, text, OPEN]);
         // While a mailbox is at work it is the folder of the moment.
         one.mailboxes[0].status = MailboxStatus::Running;

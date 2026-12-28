@@ -834,6 +834,38 @@ async fn a_folder_that_the_new_mailbox_refuses_is_named() {
     assert_eq!(first(&db, job).await.current_folder, None);
 }
 
+/// A person looks for the folder in the new mailbox, so it has the name that it was to get there.
+#[tokio::test]
+async fn a_refused_folder_has_its_name_in_the_new_mailbox() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, &["Invoices"], msgs([1]));
+    let job = ready(&db, &[A]).await;
+    let (id, action) = ("1".to_owned(), RemediationAction::RenameFolder);
+    let issue = Issue {
+        id: id.clone(),
+        issue_type: IssueType::FolderCollision,
+        severity: Severity::Warning,
+        path: FolderPath(vec!["Invoices".to_owned()]),
+        mailbox_id: first(&db, job).await.id,
+        count: Some(1),
+        description: String::new(),
+        recommended_action: action,
+        options: vec![action],
+    };
+    awaiting(&db, job, vec![issue]).await;
+    let bills = Resolution {
+        issue_id: id,
+        action,
+        new_name: Some("Bills".to_owned()),
+    };
+    db.store.approve(db.me, job, 1, vec![bills]).await.unwrap();
+    let taken = error(ErrorClass::Rejected, "graph:409:ErrorFolderExists");
+    fake.fail("ensure_folder Bills", 1, taken);
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Failed);
+    let bills = Some(FolderPath(vec!["Bills".to_owned()]));
+    assert_eq!(first(&db, job).await.current_folder, bills);
+}
+
 /// The user deletes a folder at the destination while the copy step reads it: nothing in it is ours any more.
 #[tokio::test]
 async fn a_destination_folder_that_vanishes_during_the_copy_is_empty() {

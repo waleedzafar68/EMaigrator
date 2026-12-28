@@ -136,6 +136,12 @@ describe("MailboxTable", () => {
     expect(screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[2].textContent)).toEqual(["–", "3", "0"]);
   });
 
+  it("says which mailbox a folder is in: at work the old one, after a refusal the new one", () => {
+    const folder = { currentFolder: ["Projects", "2024"] };
+    render(<MailboxTable job={job} mailboxes={[user(1, { status: "Failed", ...folder }), user(2, { status: "Running", ...folder })]} />);
+    expect(screen.getAllByText(/^Folder/).map((line) => line.textContent)).toEqual(["Folder in the new mailbox: Projects › 2024", "Folder: Projects › 2024"]);
+  });
+
   it("says that messages of a mailbox failed, and when to look at them", () => {
     const boxes = [user(1, { status: "Partial", failed: 2 }), user(2, { status: "Partial" }), user(3)];
     const cells = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[0].textContent);

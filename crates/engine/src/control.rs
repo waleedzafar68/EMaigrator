@@ -548,7 +548,7 @@ pub async fn finish_preflight(
 pub enum End<'a> {
     Done,
     Failed(&'a ErrorCode),
-    /// The new mailbox refused this folder of the old one.
+    /// The new mailbox refused this folder. It has the name that it was to get there.
     Refused {
         code: &'a ErrorCode,
         folder: &'a FolderPath,

@@ -307,11 +307,15 @@ describe("Results", () => {
     const taken = anExplained({ code: "GRAPH_FOLDER_NAME_TAKEN", detail: "graph:409:ErrorFolderExists", diagnosis: "The name is taken.", suggestion: "Look for this folder." });
     const stopped = { ...done, status: "Failed" as const, error: taken, currentFolder: ["Projects", "2024"] };
     await openResults({ job: { status: "Failed" }, boxes: [stopped], results: { matched: null, folders: [] } });
-    expect(points()).toEqual(["The name is taken. Folder: Projects › 2024."]);
-    expect(section("What went wrong")).toHaveTextContent("The name is taken. Folder: Projects › 2024.Look for this folder.");
+    expect(points()).toEqual(["The name is taken. Folder in the new mailbox: Projects › 2024."]);
+    expect(section("What went wrong")).toHaveTextContent("The name is taken. Folder in the new mailbox: Projects › 2024.Look for this folder.");
     cleanup();
-    await openResults({ job: { ...batch, status: "Failed" }, boxes: [stopped, { ...stopped, id: "b2", source: "b@old.com", dest: "b@new.com", currentFolder: ["Sent"] }], results: { matched: null, folders: [] } });
-    expect(points()).toEqual(["a@old.com, b@old.com: The name is taken. Folders: Projects › 2024, Sent."]);
+    await openResults({ job: { ...batch, status: "Failed" }, boxes: [stopped, { ...stopped, id: "b2", source: "b@old.com", dest: "b@new.com", currentFolder: ["Projects", "2024"] }], results: { matched: null, folders: [] } });
+    expect(points()).toEqual(["a@old.com, b@old.com: The name is taken. Folders in the new mailboxes: Projects › 2024 (a@new.com), Projects › 2024 (b@new.com)."]);
+    cleanup();
+    // The sentence begins with the only mailbox.
+    await openResults({ job: { ...batch, status: "Failed" }, boxes: [stopped, other], results: { matched: null, folders: [] } });
+    expect(points()).toEqual(["a@old.com: The name is taken. Folder in the new mailbox: Projects › 2024 (a@new.com)."]);
   });
 
   it("a_job_without_a_folder_says_so", async () => {

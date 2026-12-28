@@ -137,7 +137,7 @@ function Rows({ job, mailboxes, hasGuide }: { job: Migration; mailboxes: Mailbox
                   {status === "Partial" && isLive(job) ? (
                     <p className="mt-1">{failed ? "Some messages failed" : "Some mail may be missing"}. The results show why when this run has ended.</p>
                   ) : null}
-                  {currentFolder?.length ? <p className="mt-1 text-fg-muted [overflow-wrap:anywhere]">Folder: <bdi>{currentFolder.join(" › ")}</bdi></p> : null}
+                  {currentFolder?.length ? <p className="mt-1 text-fg-muted [overflow-wrap:anywhere]">{status === "Failed" ? "Folder in the new mailbox" : "Folder"}: <bdi>{currentFolder.join(" › ")}</bdi></p> : null}
                   {waitsUntil ? (
                     <Waiting key={waitsUntil} until={waitsUntil}>
                       {(time) => (!time ? null : isOpen && error ? (
