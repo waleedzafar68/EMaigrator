@@ -657,7 +657,7 @@ async fn mail_new_10_the_prefix_is_used_for_create_and_append() {
 #[tokio::test]
 async fn a_folder_name_goes_to_the_server_as_it_reads_names() {
     // Separator, path, and the name at the server.
-    let cases: [(char, &[&str], &str); 7] = [
+    let cases: [(char, &[&str], &str); 8] = [
         ('.', &["v1.0", "a.b"], "v1_0.a_b"),
         ('/', &["v1.0", "a.b"], "v1.0/a.b"),
         ('/', &["Entw\u{fc}rfe & mehr"], "Entw\u{fc}rfe & mehr"),
@@ -669,6 +669,8 @@ async fn a_folder_name_goes_to_the_server_as_it_reads_names() {
         ),
         ('/', &["say \"hi\" \\ bye"], "say \"hi\" \\ bye"),
         ('\0', &["Projects", "2026"], "Projects/2026"),
+        // Many servers refuse these signs, and one such name would end the whole mailbox.
+        ('/', &["100%", "*new*\r\n\u{85}"], "100_/_new____"),
     ];
     for (separator, asked, name) in cases {
         let setup = Setup::new(separator).await;
@@ -692,6 +694,13 @@ async fn a_folder_name_goes_to_the_server_as_it_reads_names() {
         );
         assert_eq!(setup.sent("CREATE").len(), made, "{name}");
     }
+    // Where the server takes them, the folder is there with just this name.
+    let setup = Setup::new('/').await;
+    setup.fake.add_folder(USER, "100%", "");
+    setup.fake.add_folder(USER, "100_", "");
+    let to = setup.open().await;
+    let folder = to.ensure_folder(&path(&["100%"])).await.unwrap();
+    assert_eq!(folder.native, "100%");
 }
 
 #[tokio::test]

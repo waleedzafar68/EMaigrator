@@ -119,11 +119,18 @@ impl Names {
     /// levels of it, so `_` takes its place. No name of ours holds a `/`: see the limits of IMAP.
     fn name(&self, parent: Option<&str>, segment: &str) -> String {
         let separator = self.separator.unwrap_or('/');
-        let segment = encoded(&segment.replace(separator, "_"));
-        match parent {
-            None => format!("{}{segment}", self.prefix),
-            Some(parent) => format!("{parent}{separator}{segment}"),
+        let native = |segment: &str| match (parent, encoded(segment)) {
+            (None, segment) => format!("{}{segment}", self.prefix),
+            (Some(parent), segment) => format!("{parent}{separator}{segment}"),
+        };
+        let segment = segment.replace(separator, "_");
+        let name = native(&segment);
+        if self.find(&name).is_some() {
+            return name;
         }
+        // Many servers refuse a new folder with one of these.
+        let is_odd = |c: char| c.is_control() || "*%".contains(c);
+        native(&segment.replace(is_odd, "_"))
     }
 
     /// The folder that a standard name stands for, in whatever language, and the segments below.
