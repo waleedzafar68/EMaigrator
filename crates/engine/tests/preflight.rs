@@ -1318,6 +1318,29 @@ async fn a_refused_password_is_sent_once_in_each_scan() {
     assert_eq!(errors(&db, job).await, named);
 }
 
+/// All pairs of an IMAP destination go into one account, and some servers lock it after a few wrong
+/// passwords.
+#[tokio::test]
+async fn a_refused_password_of_the_one_new_account_is_sent_once() {
+    let (db, fake) = (db().await, Fake::new());
+    let all = many(12);
+    let pairs: Vec<_> = all.iter().map(|(a, _)| (a.as_str(), A.1)).collect();
+    let sign_in = format!("destination {}", A.1);
+    let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+    fake.fail(&sign_in, 1000, wrong);
+    let job = ready_imap(&db, &pairs).await;
+    let refused = vec![Some("imap:auth-failed:new-mailbox".to_owned()); 12];
+    // The next scan asks again: the password may be good now.
+    for scans in 1..=2 {
+        db.store.start_preflight(db.me, job).await.unwrap();
+        let running = start(engine(&db, &fake));
+        ended(&db, job).await;
+        running.stop().await;
+        assert_eq!(called(&fake, &sign_in), scans);
+        assert_eq!(errors(&db, job).await, refused);
+    }
+}
+
 /// A mailbox that is left out says nothing about the server, neither good nor bad.
 #[tokio::test]
 async fn refused_mailboxes_between_dead_ones_do_not_keep_a_scan_going() {

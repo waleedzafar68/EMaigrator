@@ -154,8 +154,7 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
     find_live(unit, &mut incomplete, counted, moved).await?;
     // The user may have moved the rest. After every other read, so that a message moved during the
     // check is found too. Opened again, because a connector keeps the folders that it has read.
-    let connectors = &hold.engine.connectors;
-    let to = hold.call(|| connectors.destination(&unit.dest)).await?;
+    let to = hold.destination(&unit.dest).await?;
     let folders = hold.call(|| to.list_folders()).await?;
     let mut all_read = true;
     for folder in folders.iter().filter(|folder| may_hold_moved(folder)) {

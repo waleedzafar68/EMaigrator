@@ -324,6 +324,24 @@ impl Hold {
         }
     }
 
+    /// Opens the new mailbox. All pairs of an IMAP destination go into one account, and some servers
+    /// lock it after a few wrong passwords: what it has refused is not sent again in this run.
+    pub(super) async fn destination(&self, at: &Endpoint) -> R<Box<dyn MailDestination>> {
+        let engine = &self.engine;
+        let key = (self.lease.job, at.mailbox.as_str().to_ascii_lowercase());
+        let refused = lock(&engine.refused).get(&key).cloned();
+        if let Some((_, error)) = refused.filter(|(run_no, _)| *run_no == self.run_no()) {
+            return Err(error);
+        }
+        let opened = self.call(|| engine.connectors.destination(at)).await;
+        if let Err(error) = &opened
+            && matches!(error.class, ErrorClass::Fatal)
+        {
+            lock(&engine.refused).insert(key, (self.run_no(), error.clone()));
+        }
+        opened
+    }
+
     /// Three times the size of the message: what the work on it can take.
     pub(super) async fn memory(&self, size: Option<u64>) -> R<SemaphorePermit<'_>> {
         let kib = size
@@ -571,10 +589,9 @@ async fn work(hold: &Hold) -> R<()> {
     };
     let source = open(Side::From, &settings.source).await?;
     let dest = open(Side::To, &settings.dest).await?;
-    let connectors = &hold.engine.connectors;
     let unit = Unit {
-        from: hold.call(|| connectors.source(&source)).await?,
-        to: hold.call(|| connectors.destination(&dest)).await?,
+        from: hold.call(|| hold.engine.connectors.source(&source)).await?,
+        to: hold.destination(&dest).await?,
         dest,
         hold,
         settings,
@@ -1092,9 +1109,9 @@ impl Unit<'_> {
         }
         // A message that the user moves during the first look, into a folder that is read already or is new,
         // is in none of them. Opened again, because a connector keeps the folders that it has read.
-        let (hold, connectors) = (self.hold, &self.hold.engine.connectors);
+        let hold = self.hold;
         for _ in 0..2 {
-            let to = hold.call(|| connectors.destination(&self.dest)).await?;
+            let to = hold.destination(&self.dest).await?;
             self.add_entries(&*to, true, &mut all).await?;
         }
         Ok(all)

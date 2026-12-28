@@ -7,7 +7,13 @@ mod preflight;
 mod reconcile;
 mod verify;
 
-use std::{collections::VecDeque, future::pending, io::ErrorKind, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::pending,
+    io::ErrorKind,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use emaigrator_connectors::{ConnectorFactory, Credential, Endpoint};
 use emaigrator_core::{
@@ -61,6 +67,8 @@ pub struct Engine {
     /// `memory_budget_mb` in KiB, for every mailbox together.
     memory: Semaphore,
     memory_kib: u32,
+    /// By job and new account: the run whose sign-in was refused for good, and the refusal.
+    refused: Mutex<HashMap<(Uuid, String), (i32, MailError)>>,
 }
 
 impl Engine {
@@ -102,6 +110,7 @@ impl Engine {
             owner: format!("{host}:{}", std::process::id()),
             memory: Semaphore::new(memory_kib as usize),
             memory_kib,
+            refused: Mutex::default(),
         })
     }
 

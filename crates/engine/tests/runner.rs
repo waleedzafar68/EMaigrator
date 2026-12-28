@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 
 use common::{
     Db, FAST, Fake, Log, Msg, approved, awaiting, db, engine, engine_on, engine_with, finished,
-    msg, ready, run_to_end, scope,
+    msg, ready, ready_imap, run_to_end, scope,
 };
 use emaigrator_core::{
     EngineSettings, ErrorClass, ErrorCode, Flags, FolderPath, Issue, IssueType, ItemKind,
@@ -308,6 +308,37 @@ async fn g34_refused_sign_in_ends_the_job() {
     let ended = db.store.job(db.me, job).await.unwrap().finished_at;
     assert!(ended.is_some());
     assert_eq!(item(&db, job).await, "done");
+}
+
+/// All pairs of an IMAP destination go into one account, and some servers lock it after a few wrong
+/// passwords.
+#[tokio::test]
+async fn a_refused_password_of_the_one_new_account_is_sent_once_in_each_run() {
+    let (db, fake) = (db().await, Fake::new());
+    let sources: Vec<_> = (0..5).map(|n| format!("u{n}@old.example.com")).collect();
+    // One account in any letter case.
+    let dests = [NEW, "X@new.example.com"].into_iter().cycle();
+    let pairs: Vec<_> = sources.iter().map(String::as_str).zip(dests).collect();
+    let refused = error(ErrorClass::Fatal, "imap:auth-failed");
+    for dest in [NEW, "X@new.example.com"] {
+        fake.fail(&format!("destination {dest}"), FOREVER, refused.clone());
+    }
+    let job = ready_imap(&db, &pairs).await;
+    awaiting(&db, job, vec![]).await;
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+    let running = start(engine(&db, &fake));
+    // A new run asks again: the password may be a new one.
+    for runs in 1..=2 {
+        assert_eq!(finished(&db, job).await, JobStatus::Failed);
+        assert_eq!(calls(&fake, "destination ").len(), runs);
+        let mailboxes = mailboxes(&db, job).await;
+        let is_refused = |mailbox| code(mailbox) == Some("imap:auth-failed");
+        assert!(mailboxes.iter().all(is_refused));
+        if runs == 1 {
+            db.store.rerun(db.me, job).await.unwrap();
+        }
+    }
+    running.stop().await;
 }
 
 #[tokio::test]
