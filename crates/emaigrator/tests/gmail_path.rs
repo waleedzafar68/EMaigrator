@@ -544,6 +544,42 @@ async fn an_import_that_google_merges_with_a_copy_of_an_earlier_run_is_told() {
     assert_eq!(world.results(job).await.2, unclear);
 }
 
+/// The first one is refused in both runs. The second one never arrives in the first run, and loses its answer in the next one. Nothing of
+/// the first one can be there, so the copy is that of the second one. When an answer for the first one was lost before, nobody can say
+/// that, and the second one is told until a run looks into its folder again.
+#[tokio::test]
+async fn gmail_a_refused_message_holds_no_copy_back() {
+    for was_lost in [false, true] {
+        let world = world().await;
+        world.put("INBOX", MID, "one");
+        world.put("Work", MID, "three");
+        let job = world.job().await;
+        if was_lost {
+            world.new.fault(IMPORT, 1, Fault::DropConnection);
+        }
+        world.new.refuse(IMPORT, 400, "invalidArgument");
+        world.new.fault(IMPORT, 4, Fault::DropConnection);
+        assert_eq!(world.end(job).await, JobStatus::Partial);
+        assert_eq!(world.subjects(), [""; 0], "{was_lost}");
+
+        world.new.refuse(IMPORT, 400, "invalidArgument");
+        world.new.fault(IMPORT, 1, Fault::ApplyThenDrop);
+        assert_eq!(world.rerun(job).await, JobStatus::Partial);
+        assert_eq!(world.subjects(), ["three"], "{was_lost}");
+        let (status, code) = world.rows().await.remove(1);
+        let of_three = if was_lost {
+            ("Failed", Some("engine:same-message-id"))
+        } else {
+            ("Migrated", None)
+        };
+        assert_eq!((&*status, code.as_deref()), of_three, "{was_lost}");
+
+        assert_eq!(world.rerun(job).await, JobStatus::Completed, "{was_lost}");
+        assert_eq!(world.subjects(), ["one", "three"], "{was_lost}");
+        assert_eq!(world.ids().await, (2, 2), "{was_lost}");
+    }
+}
+
 /// It came after our first try, but nothing of ours is there after a refusal.
 #[tokio::test]
 async fn mail_of_somebody_else_does_not_answer_for_a_refused_message() {
@@ -1324,4 +1360,29 @@ async fn gmail_the_copy_of_a_twin_that_left_the_old_mailbox_answers_for_no_other
         assert_eq!(status, JobStatus::Partial);
         assert_eq!(told.2, said("engine:same-message-id", 1));
     }
+}
+
+/// Known limit: the answers for `one` are lost and `three` never arrives. Then `one` moves in the old mailbox, which keeps its id, and is
+/// written again in its new folder. The second run after that counts the first copy of `one` for `three`.
+#[tokio::test]
+async fn gmail_a_lost_answer_can_leave_a_copy_to_the_twin() {
+    let world = world().await;
+    world.old.add_label("Label_7", "Work");
+    let put = |name| (world.old).add_message(&["Label_7"], DATE_MS, &mail(MID, name));
+    let one = put("one");
+    put("three");
+    let job = world.job_from(ProviderId::Gmail).await;
+    world.new.fault("GET /messages", 1, Fault::Delay(ms(0)));
+    world.new.fault(IMPORT, 1, Fault::ApplyThenDrop);
+    world.new.fault("GET /messages", 3, Fault::DropConnection);
+    world.new.fault(IMPORT, 4, Fault::DropConnection);
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    assert_eq!(world.subjects(), ["one"]);
+    world.old.set_labels(&one, &["INBOX"]);
+    assert_eq!(world.rerun(job).await, JobStatus::Partial);
+    let told = said("engine:same-message-id", 2);
+    assert_eq!(world.results(job).await.2, told);
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    let expected = labelled(&[("one", &["INBOX"]), ("one", &["Work"])]);
+    assert_eq!(world.there(), expected);
 }

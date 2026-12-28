@@ -166,7 +166,7 @@ Each case needs two different messages with one Message-ID. The table says when 
 | Case | IMAP | Gmail |
 |---|---|---|
 | Check and repair finds mail that is no copy. You put it there, or it came from another old mailbox or another migration. | With any received time | Yes |
-| You moved the copy of the other message to the folder where this one still has to arrive, or another tool put one there. So move mail only after the last run. | With the same received time | Only in a new migration, or when another tool put it there |
+| You moved the copy of the other message to the folder where this one still has to arrive, or another tool put one there. So move mail only after the last run. | With the same received time | Only in a new migration, after a break of the connection, or when another tool put it there |
 | Another migration, or another old mailbox into the same account, brought the other message. That one can have left the old mailbox since then. | With the same received time | Yes |
 | You deleted the copy, and then the server numbered the folder anew. One other message there has the Message-ID. | With any received time | No |
 | The connection broke and the message did not arrive. Before the next try other mail with its Message-ID came into the new mailbox. | In the same folder, with the same received time | In any folder. It is enough that Google stores the other message late, and a limit of Google then stops this one for a moment |
@@ -178,10 +178,12 @@ At an IMAP server there are two more cases, both with the same received time:
 - The connection breaks while a message is written, and then you move this message in the old mailbox. The copy in the folder where it was can count
   for the other message.
 
+This last case can also happen at Gmail, with any received time.
+
 When you delete one of two copies that look alike, a later run can name the wrong one of the two messages as missing.
 
 An attachment can be missing too. A run compares no attachments, so a copy that another tool made without one counts as whole. Check and repair
-reports it.
+reports it. At Gmail it cannot compare attachments, so it reports each message with attachments that this migration did not copy itself.
 
 ### A message can be there twice
 
@@ -189,8 +191,8 @@ A new migration:
 
 - It copies again mail without a Message-ID, and mail that you moved to another folder in the old or the new mailbox. A folder that you renamed counts
   as another one.
-- It can also copy all sent mail again when the new mailbox has got another folder for sent mail since the first migration, for example `Sent Items`
-  from a mail program.
+- At an IMAP server it can also copy all sent mail again when the new mailbox has got another folder for sent mail since the first migration, for
+  example `Sent Items` from a mail program.
 - An IMAP server can store another received time than the one that the program gives it. Then a new migration copies the whole mailbox again.
 - When Google shows new mail in a folder late, a new migration that starts in that time copies this mail again. The same happens to a message that
   Google cannot give at that moment.
@@ -211,7 +213,8 @@ A break of the connection, or a refused message:
 
 - When the connection breaks during a write, the program looks for the copy before it writes again. It cannot find it when the message has no
   Message-ID, or when the server stored another received time. Nor can it when the server numbered the folder anew during the run and cannot search
-  for a Message-ID. In rare cases it also fails when another message with the same Message-ID was copied into the folder just before.
+  for a Message-ID. In rare cases it also fails when another message with the same Message-ID was copied into the folder just before, or when
+  Google stores the copy only after the program has looked.
 - Google refused a message, and you copied it by hand under another label. A later run that can write it does not see your copy.
 
 ### Messages to compare by hand
@@ -224,9 +227,11 @@ When the program cannot tell which of two such messages is there, it does not co
 2. If the message is still in the list, find the messages with this Message-ID in both mailboxes.
 3. Copy by hand what is missing.
 
-After a break of the connection a message can be in this list although its copy is there. It can also stay in the list after you have copied it. At
-Gmail two messages that are both there can wait for each other for ever when you moved or archived one of the copies. Then Run again and Check and
-repair do not help, only the comparison by hand.
+After a break of the connection a message can be in this list although its copy is there. This also happens when you deleted or moved one of the two
+messages in the old mailbox after a run in which it failed. When you find the copy in the new mailbox, there is nothing more to do.
+
+A message can also stay in the list after you have copied it. At Gmail two messages that are both there can wait for each other for ever when you
+moved or archived one of the copies. Then Run again and Check and repair do not help, only the comparison by hand.
 
 ## Gmail destinations: Google limits what one account takes in a day
 
