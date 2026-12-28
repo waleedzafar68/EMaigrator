@@ -8,14 +8,15 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
 | What you see | Points |
 |---|---|
 | A message is there twice | 9, 11, 12, 17 |
-| A message is missing | 4, 5, 16, 17, 22, 23 |
+| A message or a folder is missing | 4, 5, 16, 17, 22, 23 |
+| Mail of other people was copied too | 5 |
 | A message that you deleted is back | 14 |
 | The count at the end does not fit | 13, 15 |
 | Copied messages look like drafts, or have a wrong date | 7, 8 |
 | An incomplete message is in Drafts | 10 |
 | The Answered mark is missing | 3 |
 | Your own mail server is refused | 2 |
-| The copy takes very long | 18 |
+| The copy, or the check before it, takes very long | 18 |
 | An old migration cannot run again | 27 |
 | An account is locked for sign-in | 24 |
 | The mail about the end of a run came twice or not at all | 25 |
@@ -28,6 +29,7 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
 - [Large migrations](#large-migrations)
 - [Signing in to EMaigrator, mail and log](#signing-in-to-emaigrator-mail-and-log)
 - [Where each point comes from](#where-each-point-comes-from)
+- [Not in version 0.2.0: IMAP and Gmail as new mailboxes](#not-in-version-020-imap-and-gmail-as-new-mailboxes)
 
 ## What is not copied
 
@@ -45,7 +47,12 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
    about 3 MB are not copied either: they would have to be sent in parts, and that breaks the signature. The same limit of
    about 3 MB holds for the text of a message without its attachments, and for a message whose structure is damaged. The
    results name each message that was not copied, so you can save it as a file.
-5. **Hidden folders** are not copied. The check before the copy names those that hold mail.
+5. **Folders that other people share with you**, or that belong to a group. They are not copied, and neither is the
+   folder that holds them, for example `user`. When some of them have mail, the check before the copy says so and names
+   the first three. If you need this mail, copy it in the old mailbox into a folder of your own, and start the check
+   again. When a server says only after a first run that a folder is shared, later runs leave it out, and the results
+   name it. Some servers cannot say which folders are shared. Then these are copied too. To leave them out, write their
+   names into the field "Exclude folders".
 
 ## What nobody has measured yet
 
@@ -77,16 +84,21 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
 15. **Two old mailboxes into one new mailbox:** a message that both hold in the same folder arrives once. The results of the
     second one count it as already there.
 16. **Two different messages with the same Message-ID** are rare, for example a mail that came directly and through a mailing
-    list. In a second migration for the same mailbox, a new message with the Message-ID of an old one can be missing. Run
-    the first migration again to copy it. That works for 90 days (point 27).
+    list. The second one can be missing in two cases:
+    - You make a second migration for the same mailbox, and the second message came after the first migration. Run the
+      first migration again to copy it. That works for 90 days (point 27).
+    - The first message has left its folder in the old mailbox, and the second one, with the same size too, has come into
+      this folder. The next run takes it for the first one that has come back. Copy it by hand.
 17. **"Check and repair" of copies that another program made** goes by Message-ID, date and files. When two messages look too
     much alike, it changes nothing and asks you to compare them. In rare cases it takes one for the other, and then a
     message is missing or there twice.
 
 ## Large migrations
 
-18. **Speed.** Microsoft 365 takes about 150 MB in 5 minutes for one mailbox. That is about 1.3 GB of mail an hour, so 50 GB
-    take more than a day. Up to 8 mailboxes run at the same time.
+18. **Speed and waits.** Microsoft 365 takes about 150 MB in 5 minutes for one mailbox. That is about 1.3 GB of mail an hour, so 50 GB
+    take more than a day. Up to 8 mailboxes run at the same time. When a server asks the program to slow down and names no
+    time, the mailbox waits 10 seconds, then twice as long each time, up to one hour. The page shows until when. It does
+    not show this during the check before the copy: there only the log names a wait of more than a minute.
 19. **10,000 mailboxes** fit into one migration. Make several for more.
 20. **Many passwords on the command line.** Linux starts no program with a variable over 131,072 bytes. The list of passwords
     in `EMAIGRATOR_SECRET_FROM` reaches that at about 2,500 mailboxes. Make several migrations, or use the web page.
@@ -119,7 +131,7 @@ For people who work on the code. When you lift a limit, take its point out here.
 | 1, 2 | `providers_offer_only_the_lead_path`, `g84_only_the_operator_can_open_more` |
 | 3 | `graph_new_4_flag_and_categories_arrive` |
 | 4 | `destination_limits` in `crates/core/src/limits.rs`, `LARGEST_IMPORT` in `crates/connectors/src/graph/write.rs`, `bytes_and_shapes` |
-| 5 | `hidden_folders_are_named_in_the_plan_and_stay_where_they_are` |
+| 5 | `folders_of_others_are_named_in_the_plan_and_stay_where_they_are`, `a_copied_folder_that_is_shared_now_is_left_out_by_name` |
 | 6, 7, 8 | The open rows of `docs/live-facts.md`: 00.3, M1 and M2 |
 | 9 | `possible_duplicate` in `crates/engine/src/metrics.rs` |
 | 10 | `lost_draft` in `crates/connectors/src/graph/write.rs`, `a_users_own_draft_is_never_deleted` |
@@ -127,13 +139,13 @@ For people who work on the code. When you lift a limit, take its point out here.
 | 12 | `without_ids_that_stay_a_moved_message_is_copied_again`, the head of `crates/engine/src/runner/reconcile.rs` |
 | 13 | `crates/engine/src/runner/verify.rs` |
 | 14, 15 | `a_second_job_for_the_same_mailbox_copies_nothing_twice`, `two_mailboxes_may_go_into_one` |
-| 16 | `Numbers` in `crates/engine/src/ledger.rs` |
+| 16 | `Numbers` in `crates/engine/src/ledger.rs`, `a_new_message_can_count_for_one_that_left` |
 | 17 | The tests `limit_…` in `crates/engine/tests/reconcile.rs`, and the head of `crates/engine/src/runner/reconcile.rs` |
-| 18 | `[limits]` and `[engine]` in `deploy/emaigrator.example.toml`, `GRAPH_BYTES_PER_SECOND` in `crates/core/src/preflight.rs` |
+| 18 | `[limits]` and `[engine]` in `deploy/emaigrator.example.toml`, `GRAPH_BYTES_PER_SECOND` in `crates/core/src/preflight.rs`, `retry_wait` in `crates/engine/src/runner/mod.rs` |
 | 19 | `MOST_PAIRS` in `crates/server/src/pairs_csv.rs` |
 | 20 | `source_secrets` in `crates/emaigrator/src/prompt.rs` |
 | 21 | `BODY_LIMIT` in `crates/server/src/router.rs` |
-| 22 | `line` in `crates/connectors/src/imap/mod.rs` |
+| 22 | `Limits::line` in `crates/connectors/src/imap/mod.rs` |
 | 23 | `in_scope` in `crates/core/src/folder.rs` |
 | 24 | `fifty_failures_lock_the_account_for_every_address` |
 | 25 | The head of `crates/engine/src/runner/email.rs` |
@@ -142,21 +154,12 @@ For people who work on the code. When you lift a limit, take its point out here.
 
 </details>
 
-## Run again: a new message can count as one that has left
+## Not in version 0.2.0: IMAP and Gmail as new mailboxes
 
-Almost each mail has a Message-ID, a code that the first mail program gives to it. Two different messages can have the same one, for example a mail
-that came to you directly and once more through a mailing list. When a message leaves a folder of the old mailbox, and another one with the same
-Message-ID and the same size comes into this folder, the next run takes it for the first one that has come back. It does not copy it. This is rare,
-but it can happen at each kind of destination, Microsoft 365 too.
+With 0.2.0 you do not need this part. The code that copies into an IMAP or a Gmail mailbox is in this repository, and it is
+switched off: no page and no command offers it. These are its limits, for a later version. Point 16 holds there too.
 
-## IMAP source: folders that other people share with you
-
-They are not copied. When there is mail in them, the check before the run says so and names the first three. The folder that holds the shared folders,
-for example `user`, is not copied either. If it has mail of yours, the check names it in the same way.
-
-Some mail servers cannot say which folders are shared. Then these are copied too. To leave them out, write their names into the field "Exclude folders".
-
-## IMAP and Gmail destinations: the server cannot store which copy is ours
+### IMAP and Gmail destinations: the server cannot store which copy is ours
 
 In rare cases a message is missing although the program says that it was copied, and mail can be in the new mailbox twice. So keep the old mailbox
 until you have checked the new one. To copy new mail later, use Run again on the same migration: a new one does not know what was copied, and can
@@ -179,7 +182,7 @@ then be one that came days before or after.
 An IMAP server gives each message of a folder a number. It can number a whole folder anew, for example after a repair of the server. You do not see
 this in your mail program.
 
-### A message can be missing although it counts as copied
+#### A message can be missing although it counts as copied
 
 Each case needs two different messages with one Message-ID. The table says when the case can happen.
 
@@ -205,7 +208,7 @@ When you delete one of two copies that look alike, a later run can name the wron
 An attachment can be missing too. A run compares no attachments, so a copy that another tool made without one counts as whole. Check and repair
 reports it. At Gmail it cannot compare attachments, so it reports each message with attachments that this migration did not copy itself.
 
-### A message can be there twice
+#### A message can be there twice
 
 A new migration:
 
@@ -237,7 +240,7 @@ A break of the connection, or a refused message:
   Google stores the copy only after the program has looked.
 - Google refused a message, and you copied it by hand under another label. A later run that can write it does not see your copy.
 
-### Messages to compare by hand
+#### Messages to compare by hand
 
 When the program cannot tell which of two such messages is there, it does not copy the message. It lists it under "Messages to compare by hand"
 (`engine:same-message-id`).
@@ -253,7 +256,7 @@ messages in the old mailbox after a run in which it failed. When you find the co
 A message can also stay in the list after you have copied it. At Gmail two messages that are both there can wait for each other for ever when you
 moved or archived one of the copies. Then Run again and Check and repair do not help, only the comparison by hand.
 
-## Gmail destinations: Google limits what one account takes in a day
+### Gmail destinations: Google limits what one account takes in a day
 
 Google limits the upload into one mailbox. A mailbox of 5 GB can need about 10 days. You do not have to do anything. When the limit is reached, the
 run waits and goes on by itself. When Google names no time, the program asks again after 10 seconds, and then waits twice as long each time, up to
@@ -263,7 +266,7 @@ The number comes from two pages of Google. The [page on errors of the Gmail API]
 says that the upload limit is the same as for IMAP. The [page on bandwidth](https://knowledge.workspace.google.com/admin/gmail/gmail-bandwidth-limits)
 gives 500 MB a day for IMAP. We have not tested yet how strict Google is.
 
-## Gmail destinations: labels and dates that change
+### Gmail destinations: labels and dates that change
 
 - Gmail has no folder for archived mail. You find it in All Mail. Archived mail that had labels in the old mailbox also gets the label `Archive`.
 - When Google refuses a message in Sent or Drafts, the program tries it again with the label `Sent Mail (imported)` or `Drafts (imported)`. Keep such
@@ -273,14 +276,14 @@ gives 500 MB a day for IMAP. We have not tested yet how strict Google is.
   repeat them, and a later run that finds the copy after the connection broke may not know of the change. So a message without a note can also have
   another date or label.
 
-## IMAP destinations: names of folders
+### IMAP destinations: names of folders
 
 - The check before the run says that `Foo` and `foo` become one folder. Many IMAP servers keep both, and then you get both.
 - A name cannot hold the character with which the server separates the levels. An underscore takes its place: where that character is a dot,
   `Dr. Smith` becomes `Dr_ Smith`. The same happens to `*`, `%` and control characters when the folder is not there yet, because some servers refuse
   them.
 
-## IMAP destinations: messages with NUL bytes
+### IMAP destinations: messages with NUL bytes
 
 A few old messages hold bytes with the value zero. The IMAP standard does not allow them in a normal upload, and the program sends them as they are.
 A server can refuse such a message, and then it is reported, or change these bytes.
