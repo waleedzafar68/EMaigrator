@@ -984,6 +984,7 @@ dependencies = [
  "emaigrator-testkit",
  "futures-core",
  "futures-util",
+ "http-body",
  "httpdate",
  "io-imap",
  "jsonwebtoken",

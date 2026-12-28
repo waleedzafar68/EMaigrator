@@ -246,6 +246,10 @@ async fn a_request_pays_for_its_body() {
         assert_eq!(http.send(&pacer, post).await.unwrap().status, 200);
     }
     assert!(start.elapsed() >= Duration::from_millis(950));
+    let post = request(Method::POST, &format!("{base}/"));
+    let parts = vec![Bytes::from(vec![b'x'; 500]); 2];
+    http.upload(&pacer, 1, post, parts).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(1950));
 }
 
 #[tokio::test]
@@ -398,6 +402,86 @@ async fn a_refusal_with_a_cut_body_keeps_its_status() {
     let refused = refused.unwrap();
     assert_eq!((refused.status, refused.body), (418, Bytes::new()));
     assert_eq!(granted.err(), Some(NoAnswer::Timeout));
+}
+
+/// Reads a request in pieces of 256 KB, one each 50 ms, and notes how much came. Stops after `most` bytes. Answers
+/// when it has the whole body, unless it is to be silent.
+async fn slow_reader(most: usize, is_silent: bool) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let read = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&read);
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut piece = vec![0; 256 * 1024];
+        while count.load(SeqCst) < most {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            count.fetch_add(socket.read(&mut piece).await.unwrap(), SeqCst);
+        }
+        if !is_silent {
+            let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+            socket.write_all(ok).await.unwrap();
+        }
+        tokio::time::sleep(SHORT).await;
+    });
+    (base, read)
+}
+
+/// Nothing comes back during an upload. It may take longer than the limit as long as the server reads, and ends
+/// when the server stops or never answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_on_a_slow_line_ends_only_when_it_stands_still() {
+    const LIMIT: Duration = Duration::from_millis(700);
+    let body = 8 * 1024 * 1024;
+    for (most, is_silent, expected) in [
+        (body, false, Ok(200)),
+        (body, true, Err(NoAnswer::Timeout)),
+        (1024 * 1024, true, Err(NoAnswer::Timeout)),
+    ] {
+        let (base, read) = slow_reader(most, is_silent).await;
+        let http = client(&base, LIMIT);
+        let mut post = request(Method::POST, &format!("{base}/"));
+        // For a small request. It does not count here.
+        *post.timeout_mut() = Some(LIMIT);
+        let parts = vec![Bytes::from(vec![b'x'; body - 2]), Bytes::from_static(b"yz")];
+        let start = Instant::now();
+        let reply = http.upload(&graph_pacer(), 1, post, parts).await;
+        assert_eq!(reply.map(|reply| reply.status), expected, "{most}");
+        // Longer than the limit, and not much longer than the reading.
+        let took = start.elapsed();
+        assert!(took > LIMIT && took < Duration::from_secs(6), "{took:?}");
+        assert!(read.load(SeqCst) >= most);
+    }
+}
+
+#[tokio::test]
+async fn an_upload_sends_its_parts_as_one_body_and_only_to_a_known_host() {
+    let (base, seen) = server().await;
+    let http = client(&base, SHORT);
+    let parts = || {
+        vec![
+            Bytes::from_static(b"one "),
+            Bytes::new(),
+            Bytes::from(vec![b'2'; 200_000]),
+        ]
+    };
+    let post = request(Method::POST, &format!("{base}/status/429?7"));
+    let pacer = graph_pacer();
+    let reply = http.upload(&pacer, 1, post, parts()).await.unwrap();
+    assert_eq!(
+        (reply.status, reply.retry_after),
+        (429, Some(Duration::from_secs(7)))
+    );
+    assert!(pacer.blocked_until().is_some());
+    {
+        let requests = seen.requests.lock().unwrap();
+        let (_, headers, body, _) = &requests[0];
+        assert_eq!(headers["content-length"], "200004");
+        assert_eq!(*body, parts().concat());
+    }
+    let elsewhere = request(Method::POST, "https://upload.example.com/");
+    let refused = http.upload(&graph_pacer(), 1, elsewhere, parts()).await;
+    assert_eq!(refused.err(), Some(NoAnswer::HostRefused));
 }
 
 #[tokio::test]
