@@ -15,6 +15,10 @@ IMAP_LIMIT_REACHED: imap:limit
 IMAP_MAILBOX_FULL: imap:over-quota
 IMAP_MESSAGE_TOO_LARGE: imap:too-big
 IMAP_FOLDER_NOT_FOUND: imap:folder-not-found
+IMAP_FOLDER_NOT_CREATED: imap:folder-not-created
+IMAP_TEST_FOLDER_LEFT: imap:test-folder-left
+IMAP_CANNOT_ADD_ATTACHMENT: imap:cannot-add-attachment
+IMAP_MESSAGE_NOT_GIVEN: imap:message-gone
 IMAP_FOLDER_LIST_UNREADABLE: imap:folder-list-unreadable
 IMAP_FOLDER_LIST_TOO_BIG: imap:folder-list-too-big
 IMAP_FOLDER_RENUMBERED: imap:uidvalidity-changed
@@ -57,7 +61,7 @@ GMAIL_NOT_FOUND: gmail:404:notFound gmail:label-not-found
 GMAIL_MESSAGE_TOO_LARGE: gmail:413 gmail:too-large
 GMAIL_REQUEST_REFUSED: gmail:400:invalidArgument
 GMAIL_SETTINGS_INVALID: gmail:config
-SOURCE_MESSAGE_GONE: engine:source-gone imap:message-gone
+SOURCE_MESSAGE_GONE: engine:source-gone
 MISSING_AT_DESTINATION: engine:missing-at-destination
 SOURCE_CHANGED: engine:source-changed
 NOT_CHECKED: engine:not-checked
@@ -219,6 +223,27 @@ fn the_advice_is_true_wherever_the_code_comes_from() {
     // A scan waits a much shorter time than a run.
     let away = text("engine:unreachable");
     assert!(!away.contains("day"), "{away}");
+    // A row that ends with it is Failed: the folder still shows the message.
+    for code in [
+        "imap:message-gone",
+        "graph:404:ErrorItemNotFound",
+        "gmail:404:notFound",
+    ] {
+        let text = text(code);
+        let help = "If the same message fails again, copy it by hand.";
+        assert!(text.ends_with(help), "{text}");
+    }
+    // Whoever deletes this folder before the next test gets the same refusal again.
+    let left = text("imap:test-folder-left");
+    assert!(
+        left.contains("Test again") && left.contains("after the migration"),
+        "{left}"
+    );
+    // The same help wherever a folder is refused.
+    let help = "Create this folder by hand in the new mailbox, then run again.";
+    for code in ["imap:folder-not-created", "graph:400:ErrorFolderSave"] {
+        assert!(text(code).contains(help), "{code}");
+    }
     // A folder has no message that somebody could copy.
     let refused = text("imap:command-no");
     assert!(refused.contains("the mail of this folder"), "{refused}");

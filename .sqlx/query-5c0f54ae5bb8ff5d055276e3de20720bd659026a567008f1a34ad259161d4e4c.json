@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare save_folder(uuid, jsonb, text, text, jsonb)\ninsert into folders (mailbox_id, source_path, native, role, dest_path) values ($1, $2, $3, $4, $5)\non conflict (mailbox_id, source_path) do update set native = excluded.native, role = excluded.role\nreturning id, source_path, native, role, dest_path, enumerated_run, reconciled_run, verified_run, error_code\n",
+  "query": "-- prepare save_folder(uuid, jsonb, text, text, jsonb)\ninsert into folders (mailbox_id, source_path, native, role, dest_path) values ($1, $2, $3, $4, $5)\non conflict (mailbox_id, source_path) do update set native = excluded.native, role = excluded.role\nreturning id, source_path, native, role, dest_path, enumerated_run, reconciled_run, verified_run, error_code, dest_ref\n",
   "describe": {
     "columns": [
       {
@@ -101,6 +101,17 @@
             "name": "error_code"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "dest_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "dest_ref"
+          }
+        }
       }
     ],
     "parameters": {
@@ -121,8 +132,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "307fa96cb9393763cb176b073af46e478a7de4dde366bbbd77ef7ba1ab46bf43"
+  "hash": "5c0f54ae5bb8ff5d055276e3de20720bd659026a567008f1a34ad259161d4e4c"
 }

@@ -1,10 +1,13 @@
-//! An IMAP server on two local ports, one with TLS from the start and one with STARTTLS. It holds
-//! only what a reader needs. What it does not know, it refuses with `BAD`.
+//! An IMAP server on two local ports, one with TLS from the start and one with STARTTLS. What it
+//! does not know, it refuses with `BAD`. Where the standard leaves a server the choice, it takes the
+//! stricter one: no folder without its parent, no name outside of the prefix, no literal for a
+//! folder that is not there.
 
 mod wire;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
     io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -36,6 +39,9 @@ const DATE_TIME: &[BorrowedFormatItem<'_>] = format_description!(
 );
 const DATE: &[BorrowedFormatItem<'_>] =
     format_description!("[day padding:none]-[month repr:short]-[year]");
+const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 SPECIAL-USE NAMESPACE UIDPLUS";
+/// The largest message that `APPEND` takes.
+const LARGEST: usize = 64 * 1024 * 1024;
 /// The first UID of a folder. Not 1, so that a sequence number never passes for a UID.
 const FIRST_UID: u32 = 101;
 
@@ -57,6 +63,18 @@ struct Inner {
     log: Vec<String>,
     /// Pattern, how many are left, what happens.
     planned: Vec<(String, usize, Act)>,
+    /// Capabilities that this server does not have, in capitals.
+    without: HashSet<String>,
+    prefix: String,
+}
+
+/// A message as it lies in a folder.
+#[derive(Clone, Debug)]
+pub struct ImapMessage {
+    pub uid: u32,
+    pub flags: Vec<String>,
+    pub internal_date: String,
+    pub mime: Vec<u8>,
 }
 
 struct User {
@@ -68,16 +86,15 @@ struct Folder {
     name: String,
     attributes: String,
     uidvalidity: u32,
+    /// Never given twice, also after the last message is gone.
+    next_uid: u32,
     mails: Vec<Mail>,
 }
 
 struct Mail {
-    uid: u32,
-    flags: Vec<String>,
-    internal_date: String,
+    it: ImapMessage,
     /// The day in the offset of `internal_date`.
     day: Date,
-    mime: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -109,6 +126,7 @@ impl Folder {
             name: name.to_owned(),
             attributes: attributes.to_owned(),
             uidvalidity: 1_700_000_001,
+            next_uid: FIRST_UID,
             mails: Vec::new(),
         }
     }
@@ -117,8 +135,22 @@ impl Folder {
         self.name.eq_ignore_ascii_case("INBOX")
     }
 
-    fn next_uid(&self) -> u32 {
-        self.mails.last().map_or(FIRST_UID, |mail| mail.uid + 1)
+    /// `None` for a date that is no IMAP date. Else the new UID.
+    fn add(&mut self, flags: &str, internal_date: &str, mime: Vec<u8>) -> Option<u32> {
+        let date = internal_date.replacen(' ', "0", usize::from(internal_date.starts_with(' ')));
+        let day = OffsetDateTime::parse(&date, DATE_TIME).ok()?.date();
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        let flags = flags.split_whitespace().map(str::to_owned).collect();
+        let internal_date = internal_date.to_owned();
+        let it = ImapMessage {
+            uid,
+            flags,
+            internal_date,
+            mime,
+        };
+        self.mails.push(Mail { it, day });
+        Some(uid)
     }
 
     fn selectable(&self) -> bool {
@@ -272,18 +304,44 @@ impl FakeImap {
 
     /// `internal_date` as in IMAP: `09-Jan-2026 23:30:00 -0800`. `flags` with spaces between.
     pub fn append(&self, user: &str, folder: &str, flags: &str, internal_date: &str, mime: &[u8]) {
-        let date = internal_date.replacen(' ', "0", usize::from(internal_date.starts_with(' ')));
-        let date = OffsetDateTime::parse(&date, DATE_TIME).ok();
-        let day = sure(date, "internal_date is no IMAP date").date();
         self.folder(user, folder, |folder| {
-            folder.mails.push(Mail {
-                uid: folder.next_uid(),
-                flags: flags.split_whitespace().map(str::to_owned).collect(),
-                internal_date: internal_date.to_owned(),
-                day,
-                mime: mime.to_vec(),
-            });
+            let uid = folder.add(flags, internal_date, mime.to_vec());
+            sure(uid, "internal_date is no IMAP date");
         });
+    }
+
+    /// The messages of a folder, in the order of their UIDs.
+    pub fn messages(&self, user: &str, folder: &str) -> Vec<ImapMessage> {
+        self.folder(user, folder, |folder| {
+            folder.mails.iter().map(|mail| mail.it.clone()).collect()
+        })
+    }
+
+    /// As if the user deleted it.
+    pub fn remove(&self, user: &str, folder: &str, uid: u32) {
+        self.folder(user, folder, |folder| {
+            let at = folder.mails.iter().position(|mail| mail.it.uid == uid);
+            folder.mails.remove(sure(at, "no such message"));
+        });
+    }
+
+    /// The names of the folders, in the order in which they were made.
+    pub fn folders(&self, user: &str) -> Vec<String> {
+        self.user(user, |user| {
+            user.folders.iter().map(|one| one.name.clone()).collect()
+        })
+    }
+
+    /// Takes a capability away: `UIDPLUS`, `NAMESPACE` or `SPECIAL-USE`.
+    pub fn without(&self, capability: &str) {
+        let known = SIGNED_IN.split(' ').any(|word| word == capability);
+        sure(known.then_some(()), "it never had this capability");
+        self.shared.lock().without.insert(capability.to_owned());
+    }
+
+    /// Every folder except INBOX has this in front of its name, for example `INBOX.`.
+    pub fn set_prefix(&self, prefix: &str) {
+        prefix.clone_into(&mut self.shared.lock().prefix);
     }
 
     pub fn set_uidvalidity(&self, user: &str, folder: &str, value: u32) {
@@ -329,6 +387,11 @@ impl FakeImap {
     fn plan(&self, command: &str, times: usize, act: Act) {
         let mut state = self.shared.lock();
         state.planned.push((command.to_owned(), times, act));
+    }
+
+    /// Forgets the answers and faults that are left.
+    pub fn heal(&self) {
+        self.shared.lock().planned.clear();
     }
 
     /// Each command without its tag, in order. A sign-in is only its name.
@@ -380,6 +443,8 @@ struct Session<'a, S> {
     secure: bool,
     user: Option<String>,
     folder: Option<String>,
+    /// The message of an `APPEND`, byte for byte. `None`: the server did not ask for it.
+    message: Option<Vec<u8>>,
 }
 
 /// The untagged lines, and the tagged one without its tag.
@@ -401,15 +466,24 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
             secure,
             user: None,
             folder: None,
+            message: None,
         }
     }
 
-    fn capability(&self) -> &'static str {
-        if self.secure {
-            "CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN SPECIAL-USE"
-        } else {
-            "CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED"
+    fn capability(&self) -> String {
+        if !self.secure {
+            return "CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED".to_owned();
         }
+        let state = self.shared.lock();
+        // As many servers do, it tells what it can do for a user only after the sign-in.
+        let words = match self.user {
+            Some(_) => SIGNED_IN,
+            None => "CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN",
+        };
+        let words = words
+            .split(' ')
+            .filter(|word| !state.without.contains(*word));
+        words.collect::<Vec<_>>().join(" ")
     }
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -422,9 +496,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
         self.send(line.as_bytes()).await
     }
 
-    /// One command. A literal in it becomes a quoted string.
+    /// One command. A literal in it becomes a quoted string, except the message of an `APPEND`.
     async fn command(&mut self) -> io::Result<Option<String>> {
         let mut command = String::new();
+        self.message = None;
         loop {
             let mut line = Vec::new();
             if self.io.read_until(b'\n', &mut line).await? == 0 {
@@ -441,11 +516,33 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                 return Ok(Some(command));
             };
             command.push_str(before);
+            let words = words(&command);
+            let is_append = words
+                .get(1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("APPEND"));
+            let is_message = is_append && words.len() > 3;
+            if is_message {
+                write!(command, "{{{length}}}").ok();
+                // Then the client sends no literal, and the answer is a NO.
+                if length > LARGEST || !self.has_folder(&words[2]) {
+                    return Ok(Some(command));
+                }
+            }
             self.send(b"+ go on\r\n").await?;
             let mut bytes = vec![0; length];
             self.io.read_exact(&mut bytes).await?;
+            if is_message {
+                self.message = Some(bytes);
+                continue;
+            }
             command.push_str(&quoted(&String::from_utf8_lossy(&bytes)));
         }
+    }
+
+    fn has_folder(&self, name: &str) -> bool {
+        let state = self.shared.lock();
+        let user = self.user.as_ref().and_then(|user| state.users.get(user));
+        user.is_some_and(|user| named(user, name).is_ok())
     }
 
     async fn run(&mut self) -> io::Result<Next> {
@@ -548,13 +645,28 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
             _ => {
                 let shared = self.shared;
                 let mut state = shared.lock();
-                let user = self
-                    .user
-                    .as_ref()
-                    .and_then(|user| state.users.get_mut(user));
+                let Inner {
+                    users,
+                    without,
+                    prefix,
+                    ..
+                } = &mut *state;
+                let user = self.user.as_ref().and_then(|user| users.get_mut(user));
                 let Some(user) = user else { return bad() };
+                let has = |capability| !without.contains(capability);
+                let separator = shared.separator;
                 match (name, words.len()) {
-                    ("LIST", 3) => folders(user, shared.separator, argument(1), argument(2)),
+                    ("LIST", 3) if argument(1).is_empty() && argument(2) == "*" => {
+                        folders(user, separator, has("SPECIAL-USE"))
+                    }
+                    ("NAMESPACE", 1) if has("NAMESPACE") => namespace(prefix, separator),
+                    ("CREATE", 2) => create(user, argument(1), separator, prefix),
+                    ("DELETE", 2) => delete(user, argument(1)),
+                    ("APPEND", 3..=5) => {
+                        let message = self.message.take();
+                        let is_open = |folder: &Folder| self.folder.as_ref() == Some(&folder.name);
+                        append(user, &words[1..], message, has("UIDPLUS"), is_open)
+                    }
                     ("STATUS", 3) => status(user, argument(1), argument(2)),
                     ("EXAMINE", 2) => {
                         let (reply, folder) = examine(user, argument(1));
@@ -579,6 +691,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
 
 fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// `(text)` without its brackets.
+fn unwrapped(text: &str) -> Option<&str> {
+    text.strip_prefix('(')?.strip_suffix(')')
 }
 
 /// The words of a command. A quoted string loses its quotes, a list in `()` is one word.
@@ -610,22 +727,131 @@ fn words(line: &str) -> Vec<String> {
     words
 }
 
-fn folders(user: &User, separator: char, reference: &str, pattern: &str) -> Reply {
-    if !reference.is_empty() || pattern != "*" {
-        return bad();
+/// `NIL` for a server without levels, which is started with `\0`.
+fn delimiter(separator: char) -> String {
+    match separator {
+        '\0' => "NIL".to_owned(),
+        separator => quoted(&separator.to_string()),
     }
+}
+
+fn folders(user: &User, separator: char, special_use: bool) -> Reply {
     let mut out = Vec::new();
     for folder in &user.folders {
-        let start = format!(
-            "* LIST ({}) {} ",
-            folder.attributes,
-            quoted(&separator.to_string())
-        );
+        let attributes = folder.attributes.split_whitespace();
+        let plain = |word: &&str| {
+            let word = word.to_lowercase();
+            special_use || ["\\noselect", "\\nonexistent"].contains(&word.as_str())
+        };
+        let attributes = attributes.filter(plain).collect::<Vec<_>>().join(" ");
+        let start = format!("* LIST ({attributes}) {} ", delimiter(separator));
         out.extend_from_slice(start.as_bytes());
         out.extend(wire::string(wire::utf7(&folder.name).as_bytes()));
         out.extend_from_slice(b"\r\n");
     }
     (out, "OK done".to_owned())
+}
+
+/// As in the example of RFC 2342 with a second own one, and one of others and one for all.
+fn namespace(prefix: &str, separator: char) -> Reply {
+    let (prefix, by) = (quoted(&wire::utf7(prefix)), delimiter(separator));
+    let line = format!(
+        "* NAMESPACE (({prefix} {by})(\"#mh/\" \"/\" \"X-PARAM\" (\"FLAG1\" \"FLAG2\"))) \
+         ((\"user/\" \"/\")) ((\"#shared/\" \"/\")(\"#public/\" NIL))\r\n"
+    );
+    (line.into_bytes(), "OK done".to_owned())
+}
+
+fn create(user: &mut User, wire_name: &str, separator: char, prefix: &str) -> Reply {
+    let Some(name) = wire::from_utf7(wire_name) else {
+        return say("BAD this is no name (hunter2)");
+    };
+    // It only tells the server that folders will be made below this one.
+    let name = name.strip_suffix(separator).unwrap_or(&name).to_owned();
+    match user.folder(&name) {
+        Some(there) if there.selectable() => {
+            return say("NO [ALREADYEXISTS] it is there (hunter2)");
+        }
+        Some(only_a_name) => {
+            only_a_name.attributes.clear();
+            return say("OK done");
+        }
+        None => {}
+    }
+    let is_strange = |c: char| c.is_control() || "*%".contains(c);
+    if name.is_empty() || name.contains(is_strange) || !name.starts_with(prefix) {
+        return say("NO [CANNOT] no folder can have this name (hunter2)");
+    }
+    let parent = name.rsplit_once(separator).map(|(parent, _)| parent);
+    let below = parent.is_none_or(|parent| {
+        prefix.strip_suffix(separator) == Some(parent) || user.folder(parent).is_some()
+    });
+    if !below {
+        return say("NO its parent is not there (hunter2)");
+    }
+    user.folders.push(Folder::new(&name, ""));
+    say("OK done")
+}
+
+fn delete(user: &mut User, name: &str) -> Reply {
+    match named(user, name) {
+        Ok(folder) if folder.is_inbox() => say("NO [CANNOT] never the inbox"),
+        Ok(folder) => {
+            let name = folder.name.clone();
+            user.folders.retain(|folder| folder.name != name);
+            say("OK done")
+        }
+        Err(refused) => refused,
+    }
+}
+
+/// `words`: folder, flags or date or both, and the length.
+fn append(
+    user: &mut User,
+    words: &[String],
+    message: Option<Vec<u8>>,
+    uidplus: bool,
+    is_open: impl Fn(&Folder) -> bool,
+) -> Reply {
+    let name = match named(user, &words[0]) {
+        Ok(folder) => folder.name.clone(),
+        Err(_) => return say("NO [TRYCREATE] no such folder (hunter2)"),
+    };
+    let Some(message) = message else {
+        return say("NO [TOOBIG] too big (hunter2)");
+    };
+    let (mut flags, mut date) = ("", "01-Jan-2026 00:00:00 +0000");
+    for word in &words[1..words.len() - 1] {
+        match unwrapped(word) {
+            Some(list) => flags = list,
+            None => date = word,
+        }
+    }
+    // `\Recent` is only for the server to set.
+    let known = ["\\Seen", "\\Flagged", "\\Answered", "\\Draft", "\\Deleted"];
+    let mut each = flags.split_whitespace();
+    if !each.all(|flag| !flag.starts_with('\\') || known.contains(&flag)) {
+        return bad();
+    }
+    if message.contains(&0) {
+        return say("NO a message must not hold a NUL (hunter2)");
+    }
+    let Some(folder) = user.folder(&name) else {
+        return bad();
+    };
+    let Some(uid) = folder.add(flags, date, message) else {
+        return bad();
+    };
+    let mut out = Vec::new();
+    if is_open(folder) {
+        out = format!("* {} EXISTS\r\n", folder.mails.len()).into_bytes();
+    }
+    let done = if uidplus {
+        format!("OK [APPENDUID {} {uid}] done", folder.uidvalidity)
+    } else {
+        "OK done".to_owned()
+    };
+    (out, done)
 }
 
 /// The folder that has this name on the wire.
@@ -646,14 +872,18 @@ fn status(user: &User, name: &str, items: &str) -> Reply {
         Ok(folder) => folder,
         Err(reply) => return reply,
     };
-    if !items.eq_ignore_ascii_case("(MESSAGES)") {
-        return bad();
+    let mut values = Vec::new();
+    for item in unwrapped(items).unwrap_or_default().split(' ') {
+        let item = item.to_uppercase();
+        let value = match item.as_str() {
+            "MESSAGES" => folder.mails.len().to_string(),
+            "UIDNEXT" => folder.next_uid.to_string(),
+            "UIDVALIDITY" => folder.uidvalidity.to_string(),
+            _ => return bad(),
+        };
+        values.push(format!("{item} {value}"));
     }
-    let line = format!(
-        "* STATUS {} (MESSAGES {})\r\n",
-        quoted(name),
-        folder.mails.len()
-    );
+    let line = format!("* STATUS {} ({})\r\n", quoted(name), values.join(" "));
     (line.into_bytes(), "OK done".to_owned())
 }
 
@@ -669,7 +899,7 @@ fn examine(user: &User, name: &str) -> (Reply, Option<String>) {
          * OK [UIDVALIDITY {}] valid\r\n* OK [UIDNEXT {}] next\r\n",
         folder.mails.len(),
         folder.uidvalidity,
-        folder.next_uid()
+        folder.next_uid
     );
     let reply = (lines.into_bytes(), "OK [READ-ONLY] open".to_owned());
     (reply, Some(folder.name.clone()))
@@ -685,10 +915,27 @@ fn search(folder: &Folder, keys: &[String]) -> Reply {
         }
         if key == "UID" {
             let set = keys.next().map_or_default(String::as_str);
-            if in_set(set, 0, folder.next_uid() - 1).is_none() {
+            if in_set(set, 0, folder.next_uid - 1).is_none() {
                 return bad();
             }
-            found.retain(|mail| in_set(set, mail.uid, folder.next_uid() - 1) == Some(true));
+            found.retain(|mail| in_set(set, mail.it.uid, folder.next_uid - 1) == Some(true));
+            continue;
+        }
+        if key == "HEADER" {
+            let (Some(name), Some(part)) = (keys.next(), keys.next()) else {
+                return bad();
+            };
+            if !part.is_ascii() {
+                return say("BAD [BADCHARSET (US-ASCII)] only ASCII");
+            }
+            let part = part.to_lowercase();
+            // A part of the value is enough, as the standard says.
+            found.retain(|mail| {
+                let values = wire::values(&mail.it.mime, name);
+                values
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&part))
+            });
             continue;
         }
         let day = keys.next().and_then(|day| Date::parse(day, DATE).ok());
@@ -699,7 +946,10 @@ fn search(folder: &Folder, keys: &[String]) -> Reply {
             _ => return bad(),
         }
     }
-    let uids: Vec<String> = found.iter().map(|mail| format!(" {}", mail.uid)).collect();
+    let uids: Vec<String> = found
+        .iter()
+        .map(|mail| format!(" {}", mail.it.uid))
+        .collect();
     (
         format!("* SEARCH{}\r\n", uids.concat()).into_bytes(),
         "OK done".to_owned(),
@@ -724,37 +974,34 @@ fn in_set(set: &str, uid: u32, last: u32) -> Option<bool> {
 }
 
 fn fetch(folder: &mut Folder, set: &str, items: &str) -> Reply {
-    let last = folder.mails.last().map_or(0, |mail| mail.uid);
-    let items = items
-        .strip_prefix('(')
-        .and_then(|items| items.strip_suffix(')'))
-        .unwrap_or(items);
+    let last = folder.mails.last().map_or(0, |mail| mail.it.uid);
+    let items = unwrapped(items).unwrap_or(items);
     let mut out = Vec::new();
     for (at, mail) in folder.mails.iter_mut().enumerate() {
-        match in_set(set, mail.uid, last) {
+        match in_set(set, mail.it.uid, last) {
             None => return bad(),
             Some(false) => continue,
             Some(true) => {}
         }
-        let mut line = format!("* {} FETCH (UID {}", at + 1, mail.uid).into_bytes();
+        let mut line = format!("* {} FETCH (UID {}", at + 1, mail.it.uid).into_bytes();
         for item in items.split(' ') {
             let item = item.to_uppercase();
             let value = match item.as_str() {
                 "UID" => continue,
-                "FLAGS" => format!("({})", mail.flags.join(" ")).into_bytes(),
-                "INTERNALDATE" => wire::string(mail.internal_date.as_bytes()),
-                "RFC822.SIZE" => mail.mime.len().to_string().into_bytes(),
-                "ENVELOPE" => wire::envelope(&mail.mime),
-                "BODYSTRUCTURE" => wire::body_structure(&mail.mime),
-                "BODY[]" | "BODY.PEEK[]" => wire::literal(&mail.mime),
+                "FLAGS" => format!("({})", mail.it.flags.join(" ")).into_bytes(),
+                "INTERNALDATE" => wire::string(mail.it.internal_date.as_bytes()),
+                "RFC822.SIZE" => mail.it.mime.len().to_string().into_bytes(),
+                "ENVELOPE" => wire::envelope(&mail.it.mime),
+                "BODYSTRUCTURE" => wire::body_structure(&mail.it.mime),
+                "BODY[]" | "BODY.PEEK[]" => wire::literal(&mail.it.mime),
                 "BODY[HEADER]" | "BODY.PEEK[HEADER]" => {
-                    wire::literal(wire::header_block(&mail.mime))
+                    wire::literal(wire::header_block(&mail.it.mime))
                 }
                 _ => return bad(),
             };
             // Also after EXAMINE, where a real server would not: a reader must never ask for it.
-            if item.starts_with("BODY[") && !mail.flags.iter().any(|f| f == "\\Seen") {
-                mail.flags.push("\\Seen".to_owned());
+            if item.starts_with("BODY[") && !mail.it.flags.iter().any(|f| f == "\\Seen") {
+                mail.it.flags.push("\\Seen".to_owned());
             }
             line.extend_from_slice(format!(" {} ", item.replace(".PEEK", "")).as_bytes());
             line.extend(value);

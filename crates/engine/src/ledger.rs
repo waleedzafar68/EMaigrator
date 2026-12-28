@@ -34,6 +34,8 @@ pub struct FolderRow {
     pub reconciled_run: Option<i32>,
     pub verified_run: Option<i32>,
     pub error: Option<ErrorCode>,
+    /// The destination's own id of the folder, once it was found or made.
+    pub dest_ref: Option<String>,
 }
 
 /// One listed message, before it has a number.
@@ -196,6 +198,7 @@ struct FolderColumns {
     reconciled_run: Option<i32>,
     verified_run: Option<i32>,
     error_code: Option<String>,
+    dest_ref: Option<String>,
 }
 
 impl TryFrom<FolderColumns> for FolderRow {
@@ -212,6 +215,7 @@ impl TryFrom<FolderColumns> for FolderRow {
             reconciled_run: row.reconciled_run,
             verified_run: row.verified_run,
             error: row.error_code.map(|code| ErrorCode::new(&code)),
+            dest_ref: row.dest_ref,
         })
     }
 }
@@ -548,6 +552,20 @@ pub async fn begin_write(c: &mut PgConnection, row: i64) -> sqlx::Result<Option<
             draft: row.dest_id.map(DestId),
         },
     }))
+}
+
+/// Stores where the copies of the folder lie.
+pub async fn folder_dest(c: &mut PgConnection, folder: i64, native: &str) -> sqlx::Result<()> {
+    sqlx::query_file!("src/sql/folder_dest.sql", folder, native)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// The copies of the other messages with the identity of this row, in every folder.
+pub async fn taken_ids(c: &mut PgConnection, row: i64) -> sqlx::Result<Vec<DestId>> {
+    let ids = sqlx::query_file_scalar!("src/sql/taken_ids.sql", row);
+    Ok(ids.fetch_all(c).await?.into_iter().map(DestId).collect())
 }
 
 pub async fn note_draft(c: &mut PgConnection, row: i64, id: &DestId) -> sqlx::Result<()> {

@@ -40,6 +40,29 @@ pub fn utf7(name: &str) -> String {
     out
 }
 
+/// The name behind modified UTF-7. `None` for one that no client may send: with other signs than
+/// ASCII, or written in another way than [`utf7`] writes it.
+pub fn from_utf7(wire: &str) -> Option<String> {
+    let mut parts = wire.split('&');
+    let mut out = parts.next()?.to_owned();
+    for part in parts {
+        let (code, after) = part.split_once('-')?;
+        if code.is_empty() {
+            out.push('&');
+        } else {
+            let bytes = GeneralPurpose::new(&IMAP_MUTF7, NO_PAD).decode(code).ok()?;
+            let units = bytes
+                .as_chunks()
+                .0
+                .iter()
+                .map(|two| u16::from_be_bytes(*two));
+            out.push_str(&String::from_utf16(&units.collect::<Vec<_>>()).ok()?);
+        }
+        out.push_str(after);
+    }
+    (utf7(&out) == wire).then_some(out)
+}
+
 /// A quoted string, or a literal for bytes that a quoted string cannot hold.
 pub fn string(text: &[u8]) -> Vec<u8> {
     if text.iter().all(|b| (b' '..=b'~').contains(b)) {
@@ -81,6 +104,15 @@ pub fn header_block(mime: &[u8]) -> &[u8] {
 
 pub fn envelope(mime: &[u8]) -> Vec<u8> {
     envelope_of(parse(mime).headers())
+}
+
+/// Every value of a field, each on one line.
+pub fn values(mime: &[u8], name: &str) -> Vec<String> {
+    let lines = String::from_utf8_lossy(header_block(mime)).replace("\r\n ", " ");
+    let lines = lines.replace("\r\n\t", "\t");
+    let fields = lines.split("\r\n").filter_map(|line| line.split_once(':'));
+    let of_name = fields.filter(|(field, _)| field.trim().eq_ignore_ascii_case(name));
+    of_name.map(|(_, value)| value.to_owned()).collect()
 }
 
 /// The value of a field as it was written, on one line.

@@ -424,3 +424,147 @@ async fn what_a_reader_must_not_send_is_refused_and_seen() {
         assert_eq!(fake.commands().last().unwrap(), command);
     }
 }
+
+impl Client {
+    /// `APPEND` with its message in a literal. Returns the answer, after the server has asked for the message or refused it.
+    async fn append(&mut self, words: &str, mime: &str) -> Vec<String> {
+        self.send(&format!("t1 APPEND {words} {{{}}}\r\n", mime.len()))
+            .await;
+        let first = self.line().await;
+        if let Some(refused) = first.strip_prefix("t1 ") {
+            return vec![refused.to_owned()];
+        }
+        assert!(first.starts_with('+'), "{first}");
+        self.send(&format!("{mime}\r\n")).await;
+        let mut lines = vec![self.line().await];
+        while !lines.last().unwrap().starts_with("t1 ") {
+            lines.push(self.line().await);
+        }
+        let last = lines.pop().unwrap();
+        lines.push(last["t1 ".len()..].to_owned());
+        lines
+    }
+}
+
+/// RFC 3501 section 6.3.11 and RFC 4315 section 3.
+#[tokio::test]
+async fn append_keeps_the_bytes_the_flags_and_the_date() {
+    let fake = start().await;
+    let mut client = signed_in(&fake).await;
+    let mime = "Subject: {5}\r\n\r\nt1 NOOP\r\n.\r\n";
+    let words = "INBOX (\\Seen \\Flagged) \"24-Dec-2025 18:30:00 +0000\"";
+    let done = client.append(words, mime).await;
+    assert_eq!(done, ["OK [APPENDUID 1700000001 101] done"]);
+    let there = &fake.messages(USER, "INBOX")[0];
+    assert_eq!(there.mime, mime.as_bytes());
+    assert_eq!(there.flags, ["\\Seen", "\\Flagged"]);
+    assert_eq!(there.internal_date, "24-Dec-2025 18:30:00 +0000");
+    // Of an open folder the client hears that it grew.
+    client.ok("EXAMINE INBOX").await;
+    fake.without("UIDPLUS");
+    let done = client.append("INBOX", mime).await;
+    assert_eq!(done, ["* 2 EXISTS", "OK done"]);
+
+    // Only the server says `\Recent`, and a message holds no NUL.
+    let refused = client.append("INBOX (\\Recent)", mime).await;
+    assert!(refused[0].starts_with("BAD"), "{refused:?}");
+    let refused = client.append("INBOX", "a\0b").await;
+    assert!(refused[0].starts_with("NO"), "{refused:?}");
+    // Without a literal: the server has not asked for one.
+    let refused = client.append("Nowhere", mime).await;
+    assert!(refused[0].starts_with("NO [TRYCREATE]"), "{refused:?}");
+    client
+        .send(&format!("t1 APPEND INBOX {{{}}}\r\n", 1 << 30))
+        .await;
+    assert!(client.line().await.starts_with("t1 NO [TOOBIG]"));
+    assert_eq!(fake.messages(USER, "INBOX").len(), 2);
+    // A number is never given twice.
+    fake.remove(USER, "INBOX", 102);
+    client.append("INBOX", mime).await;
+    assert_eq!(fake.messages(USER, "INBOX")[1].uid, 103);
+}
+
+/// RFC 3501 sections 6.3.3 and 6.3.4, RFC 5530 section 3.
+#[tokio::test]
+async fn folders_are_made_below_their_parent_and_only_once() {
+    let fake = start().await;
+    let mut client = signed_in(&fake).await;
+    let mut ask = async |command: &str| client.ask(command).await.pop().unwrap();
+    assert!(ask("CREATE Work/2026").await.starts_with("NO"));
+    assert_eq!(ask("CREATE Work").await, "OK done");
+    assert_eq!(ask("CREATE Work/2026").await, "OK done");
+    assert_eq!(ask("CREATE \"Gr&APwA3w-e\"").await, "OK done");
+    assert!(ask("CREATE Work").await.starts_with("NO [ALREADYEXISTS]"));
+    // INBOX is one folder in any letter case, and no other name is.
+    assert!(ask("CREATE inbox").await.starts_with("NO [ALREADYEXISTS]"));
+    assert_eq!(ask("CREATE work").await, "OK done");
+    assert!(ask("CREATE \"a*b\"").await.starts_with("NO [CANNOT]"));
+    let all = ["INBOX", "Work", "Work/2026", "Grüße", "work"];
+    assert_eq!(fake.folders(USER), all);
+    assert_eq!(ask("DELETE work").await, "OK done");
+    assert!(ask("DELETE INBOX").await.starts_with("NO"));
+    assert!(ask("DELETE work").await.starts_with("NO [NONEXISTENT]"));
+    assert_eq!(fake.folders(USER), &all[..4]);
+}
+
+/// RFC 2342, and what a server without levels says of its separator.
+#[tokio::test]
+async fn a_prefix_and_no_separator_are_told() {
+    let fake = FakeImap::start('.').await;
+    fake.add_user(USER, PASSWORD);
+    fake.set_prefix("INBOX.");
+    let mut client = signed_in(&fake).await;
+    let told = client.ok("NAMESPACE").await;
+    assert!(
+        told[0].starts_with("* NAMESPACE ((\"INBOX.\" \".\")("),
+        "{told:?}"
+    );
+    assert!(client.ask("CREATE Work").await[0].starts_with("NO"));
+    client.ok("CREATE INBOX.Work").await;
+    fake.without("NAMESPACE");
+    assert!(client.ask("NAMESPACE").await[0].starts_with("BAD"));
+
+    let flat = FakeImap::start('\0').await;
+    flat.add_user(USER, PASSWORD);
+    let mut client = signed_in(&flat).await;
+    client.ok("CREATE a/b").await;
+    let all = client.ok("LIST \"\" \"*\"").await;
+    assert_eq!(all, ["* LIST () NIL \"INBOX\"", "* LIST () NIL \"a/b\""]);
+}
+
+/// RFC 3501 section 6.4.4: a part of the header is enough, in any letter case.
+#[tokio::test]
+async fn a_header_search_finds_parts_of_words() {
+    let fake = start().await;
+    for id in ["<a1@example.com>", "<xa1@example.com>", "<b1@example.com>"] {
+        let mime = message(Some(id), "s", "<a1@example.com>", &[]);
+        fake.append(USER, "INBOX", "", "09-Jan-2026 23:30:00 -0800", &mime);
+    }
+    let mut client = in_inbox(&fake).await;
+    let found = client.ok("UID SEARCH HEADER message-id \"A1@example.com\"");
+    assert_eq!(found.await, ["* SEARCH 101 102"]);
+    // The range with the last number in it, also when the first one is beyond it.
+    assert_eq!(
+        client.ok("UID SEARCH UID 200:*").await,
+        ["* SEARCH 103"],
+        "RFC 3501 section 9, seq-range"
+    );
+    let next = client.ok("STATUS INBOX (UIDNEXT UIDVALIDITY)").await;
+    let next = &next[0];
+    assert!(next.ends_with("(UIDNEXT 104 UIDVALIDITY 1700000001)"));
+}
+
+#[tokio::test]
+async fn a_server_tells_what_it_can_do_after_the_sign_in() {
+    let fake = start().await;
+    fake.without("SPECIAL-USE");
+    fake.add_folder(USER, "Gesendet", "\\Sent");
+    let mut client = connect(&fake).await;
+    let before = client.ok("CAPABILITY").await;
+    assert_eq!(before, ["* CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN"]);
+    client.ok(&format!("AUTHENTICATE PLAIN {PLAIN}")).await;
+    let after = client.ok("CAPABILITY").await;
+    assert_eq!(after, ["* CAPABILITY IMAP4rev1 NAMESPACE UIDPLUS"]);
+    let all = client.ok("LIST \"\" \"*\"").await;
+    assert_eq!(all[1], "* LIST () \"/\" \"Gesendet\"");
+}

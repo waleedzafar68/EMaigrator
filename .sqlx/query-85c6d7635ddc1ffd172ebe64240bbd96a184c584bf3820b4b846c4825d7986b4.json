@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare folder_dest(bigint, text)\n-- $1 folder, $2 the destination's own id of the folder in which its copies lie.\nupdate folders set dest_ref = $2 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "85c6d7635ddc1ffd172ebe64240bbd96a184c584bf3820b4b846c4825d7986b4"
+}

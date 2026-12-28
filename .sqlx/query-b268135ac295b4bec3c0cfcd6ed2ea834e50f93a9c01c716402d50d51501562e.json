@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- prepare folders_of(uuid)\nselect id, source_path, native, role, dest_path, enumerated_run, reconciled_run, verified_run, error_code from folders where mailbox_id = $1 order by id\n",
+  "query": "-- prepare folders_of(uuid)\nselect id, source_path, native, role, dest_path, enumerated_run, reconciled_run, verified_run, error_code, dest_ref from folders where mailbox_id = $1 order by id\n",
   "describe": {
     "columns": [
       {
@@ -101,6 +101,17 @@
             "name": "error_code"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "dest_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "dest_ref"
+          }
+        }
       }
     ],
     "parameters": {
@@ -117,8 +128,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "dbaffb709863e5f3fabae15f8cd52ae3507c73881c83ec95f444ae6c45df7a70"
+  "hash": "b268135ac295b4bec3c0cfcd6ed2ea834e50f93a9c01c716402d50d51501562e"
 }

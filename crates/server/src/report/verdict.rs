@@ -124,12 +124,13 @@ fn is_too_large(code: &str) -> bool {
 
 /// Only a person can bring such a message over or decide to leave it. The page has the same codes.
 fn is_for_hand(code: &str) -> bool {
-    const OTHERS: [&str; 5] = [
+    const OTHERS: [&str; 6] = [
         "GRAPH_MESSAGE_UNREADABLE",
         "GRAPH_VIRUS_FOUND",
         "GRAPH_RECIPIENT_INVALID",
         "GRAPH_DETAIL_REFUSED",
         "GRAPH_REQUEST_NOT_UNDERSTOOD",
+        "IMAP_CANNOT_ADD_ATTACHMENT",
     ];
     is_too_large(code) || OTHERS.contains(&code)
 }

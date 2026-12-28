@@ -16,6 +16,10 @@
 //! A message that moved at a source that keeps its id is one of the folder where it is now, with the key of its first
 //! folder (`ledger::moved_here`). Its copy is looked for in every folder, and stays where it is.
 //!
+//! A destination that stores no key (`MailDestination::stores_key`) shows only the Message-ID of a copy, so there the rules above are for all
+//! copies, our own too, and mode `Migrate` uses them as well, without the files. The rows look in turns (`TURNS`), and no row takes an
+//! entry that another one holds, may hold or waits for. An id never survives a move there, so a copy that the person moved is lost.
+//!
 //! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
 //!
 //! A message is missing, and counts as copied:
@@ -65,6 +69,14 @@
 //!
 //! A moved copy without its file, when the other message is possible: the row stays open until the person adds it.
 //!
+//! At a destination that stores no key, besides these:
+//! - Missing, and counts as copied: the person deleted its copy, or moved a copy of the other message to the folder where this one goes.
+//!   After that the server numbered the folder anew, or this one was not copied yet, and both came in one second. Or four answers of the
+//!   server in a row were lost for the other message, and then one for this one.
+//! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. The person moved its copy. It moved
+//!   at the source after a lost answer, or between two folders that become one there. An answer that came too late was applied after the search.
+//! - Mode `Migrate` compares no files, so the copy of another tool counts also when it lacks one.
+//!
 //! Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as one
 //! text, so each of their copies is right for each of them.
 //!
@@ -79,8 +91,8 @@ use std::{
 
 use emaigrator_core::{
     AttachmentMeta, Attachments, DestEntry, DestId, ErrorClass, ErrorCode, Folder, IdentityKey,
-    ListItem, ListQuery, MailError, MigrationKey, RawMessage, SourceRef, lower, mime,
-    standard_folder,
+    ListItem, ListQuery, MailDestination, MailError, MigrationKey, RawMessage, SourceRef, lower,
+    mime, standard_folder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 use sqlx::PgTransaction;
@@ -88,7 +100,7 @@ use time::OffsetDateTime;
 use tokio::sync::SemaphorePermit;
 
 use super::mailbox::{
-    CHUNK, Names, Route, Unit, caught, copy_row, failure, find_moved, lock, or_gone, wanted,
+    CHUNK, Names, Route, Seen, Unit, caught, copy_row, failure, find_moved, lock, or_gone, wanted,
 };
 use crate::ledger::{self, FolderRow, OpenRow, Outcome, open_row};
 
@@ -99,6 +111,10 @@ struct Row {
     message: OpenRow,
     /// Migrated by this run or an earlier one.
     done: bool,
+    /// We tried to write it, and nobody knows what became of that.
+    begun: bool,
+    /// We wrote it, or tried to.
+    written: bool,
     /// The id of its copy, as the last run knew it.
     copy: Option<DestId>,
 }
@@ -113,14 +129,49 @@ impl Row {
     fn lost(&self, keys: &HashSet<MigrationKey>) -> bool {
         self.copy.is_some() && !keys.contains(&self.message.key)
     }
+
+    /// `now`: an entry of the folder. The id of the copy is from before the server numbered this folder anew.
+    fn is_renumbered(&self, to: &dyn MailDestination, now: Option<&DestEntry>) -> bool {
+        let ids = self.copy.as_ref().zip(now);
+        ids.is_some_and(|(copy, now)| to.is_renumbered(copy, &now.id))
+    }
+
+    /// `None`: its copy was here or in another folder, and nothing that is here now can be it.
+    fn turn(&self, to: &dyn MailDestination, now: Option<&DestEntry>) -> Option<Turn> {
+        match (self.done, self.begun) {
+            (true, _) => self.is_renumbered(to, now).then_some(Turn::Renumbered),
+            (false, true) => Some(Turn::Begun),
+            (false, false) => Some(Turn::New),
+        }
+    }
 }
+
+/// The order in which the rows look for their copies at a destination that stores no key. An entry says there only which Message-ID it
+/// has. So the message that has a copy for certain goes first, and the one that may have none goes last: it is written then.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Turn {
+    /// It has a copy, and the server has numbered the folder anew.
+    Renumbered,
+    Begun,
+    New,
+}
+
+/// And back: when all copies are there, that is certain only after the later ones have theirs.
+const TURNS: [Option<Turn>; 5] = [
+    Some(Turn::Renumbered),
+    Some(Turn::Begun),
+    Some(Turn::New),
+    Some(Turn::Begun),
+    Some(Turn::Renumbered),
+];
 
 /// What the ledger says before the look at a destination folder.
 struct Rows {
     here: Vec<Row>,
     /// Messages with a Message-ID of these rows that go to the same destination folder and need no answer here,
-    /// with their copies. They come from other folders, failed in this run, or left the source.
-    others: Vec<(OpenRow, Option<DestId>)>,
+    /// with their copies. They come from other folders, failed in this run, or left the source. At a destination that stores no key also
+    /// those whose copy was written with one of these folders before the message moved.
+    others: Vec<Row>,
     /// Ids that are no copy of the rows here: other rows hold them, or they are drafts.
     foreign: HashSet<DestId>,
     /// Message-IDs of these rows that a message for another destination folder has too.
@@ -160,15 +211,19 @@ pub(super) struct Merged {
 }
 
 /// By folder all those that go to its destination folder. The names are compared as in `resolve_destinations`,
-/// because the ledger can have several spellings of one folder.
-pub(super) fn merged(folders: &[FolderRow]) -> HashMap<i64, Merged> {
+/// because the ledger can have several spellings of one folder. A destination that stores no key can keep `Foo` and `foo` apart, or
+/// have one folder for two paths, so there its own id counts.
+pub(super) fn merged(folders: &[FolderRow], stores_key: bool) -> HashMap<i64, Merged> {
     let is_refused = folders.iter().any(|folder| folder.error.is_some());
     let mut merged: HashMap<_, Merged> = HashMap::new();
     for folder in folders {
-        let (role, named) = standard_folder(&folder.dest);
-        let rest = folder.dest.segments()[named..].iter();
-        let rest: Vec<_> = rest.map(|name| lower(name)).collect();
-        let merged = merged.entry((role, rest)).or_default();
+        let there = folder.dest_ref.as_ref().filter(|_| !stores_key);
+        let place = there.ok_or_else(|| {
+            let (role, named) = standard_folder(&folder.dest);
+            let rest = folder.dest.segments()[named..].iter();
+            (role, rest.map(|name| lower(name)).collect::<Vec<_>>())
+        });
+        let merged = merged.entry(place).or_default();
         merged.folders.push(folder.id);
         merged.is_refused = is_refused;
     }
@@ -199,7 +254,7 @@ pub(super) async fn note_copies(
             continue;
         }
         let route = unit.route(folder, dests).await?;
-        let mut entries = match entries_of(unit, &route).await {
+        let mut entries = match entries_of(unit, &route.dest).await {
             // Its own turn says so, after the folders before it.
             Err(error) if matches!(error.class, ErrorClass::Rejected | ErrorClass::Fatal) => {
                 continue;
@@ -209,9 +264,9 @@ pub(super) async fn note_copies(
         // Not there after a restart. Then fewer copies are certain here, and the folder itself lists again.
         let names = lock(&unit.names).remove(&folder.id);
         let none = Names::new();
-        let mut found = Found::new(&rows, names.as_ref().unwrap_or(&none));
-        found.by_ledger(&entries);
-        found.by_match(unit, &route, &mut entries).await?;
+        let mut found = Found::new(&rows, Some(names.as_ref().unwrap_or(&none)));
+        found.by_ledger(&*unit.to, &entries);
+        found.by_match(unit, &route.dest, &mut entries).await?;
         let copies = rows.here.iter().zip(&found.places);
         let copies = copies.filter(|(row, _)| is_new(row));
         let copies = copies.filter_map(|(row, place)| {
@@ -260,12 +315,13 @@ pub(super) async fn reconcile_folder(
             // The source has the folder no more, so nothing of it can be repaired.
             for row in rows.here.extract_if(.., |row| row.done) {
                 rows.foreign.extend(row.copy.clone());
-                rows.others.push((row.message, row.copy));
+                rows.others.push(row);
             }
         }
         if !rows.here.is_empty() {
-            let route = unit.route(folder, dests).await?;
-            repair(unit, id, &route, &rows, &names.unwrap_or_default()).await?;
+            let mut route = unit.route(folder, dests).await?;
+            let names = names.unwrap_or_default();
+            repair(unit, id, &mut route, &rows, Some(&names)).await?;
         }
     }
     let mut tx = hold.fenced().await?;
@@ -276,8 +332,53 @@ pub(super) async fn reconcile_folder(
     hold.made_progress().await
 }
 
-async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows> {
+/// Steps 3 and 4 in mode `Migrate`, at a destination that stores no key: what is there counts by its Message-ID, with the rules of the
+/// module comment, but nobody compares files. What cannot be told apart fails, and the rest is copied.
+pub(super) async fn copy_by_message_id(
+    unit: &Unit<'_>,
+    folder: &FolderRow,
+    merged: &Merged,
+    dests: &mut HashMap<i64, Folder>,
+) -> R<()> {
     let hold = unit.hold;
+    let rows = rows_of(unit, folder, merged).await?;
+    let mut route = unit.route(folder, dests).await?;
+    repair(unit, folder.id, &mut route, &rows, None).await?;
+    let mut tx = hold.fenced().await?;
+    hold.count(&mut tx).await?;
+    hold.db(tx.commit()).await
+}
+
+/// For the check, at a destination that stores no key: stores the new number of each copy in a folder that the server has numbered anew.
+/// Returns the rows that have one.
+pub(super) async fn numbered_anew(
+    unit: &Unit<'_>,
+    folder: &FolderRow,
+    merged: &Merged,
+    dest: &Folder,
+) -> R<HashSet<i64>> {
+    let rows = rows_of(unit, folder, merged).await?;
+    let entries = entries_of(unit, dest).await?;
+    let mut found = Found::new(&rows, None);
+    found.by_ledger(&*unit.to, &entries);
+    let turn = Some(Turn::Renumbered);
+    let matched = found.matched(&entries, turn);
+    found.take(matched, &entries, turn);
+    let anew: Vec<_> = rows
+        .here
+        .iter()
+        .zip(&found.places)
+        .filter_map(|(row, place)| Some((row, &place.as_ref()?.id)))
+        .filter(|(row, id)| row.done && !row.knows(id))
+        .collect();
+    for chunk in anew.chunks(CHUNK) {
+        settle(unit, folder.id, chunk).await?;
+    }
+    Ok(anew.into_iter().map(|(row, _)| row.message.id).collect())
+}
+
+async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows> {
+    let (hold, stores_key) = (unit.hold, unit.to.stores_key());
     let read = async {
         let mut conn = hold.pool().acquire().await?;
         let (mut here, mut others) = (Vec::new(), Vec::new());
@@ -286,14 +387,22 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
         let query = sqlx::query_file!("src/sql/rows_elsewhere.sql", folder.id, &merged.folders);
         let mut stored = query.fetch(&mut *conn);
         while let Some(row) = stored.try_next().await? {
-            let is_draft = row.attempts > 0 && row.status != "Migrated";
+            let done = row.status == "Migrated";
+            let (begun, written) = (row.status == "Writing", row.attempts > 0);
+            let is_draft = written && !done;
             // One of our own says nothing: that of the tool can lie here all the same.
             let has_copy = row.dest_id.is_some() && row.attempts == 0;
             let copy = row.dest_id.filter(|_| row.status != "Skipped");
             let copy = copy.map(DestId);
             foreign.extend(copy.clone());
-            if row.is_merged {
-                others.push((open_row!(row), copy.filter(|_| !is_draft)));
+            if row.is_merged || !stores_key && row.lies_here {
+                others.push(Row {
+                    message: open_row!(row),
+                    done,
+                    begun,
+                    written,
+                    copy: copy.filter(|_| !is_draft),
+                });
             } else {
                 let identity = IdentityKey::stored(row.identity_key);
                 let date = second(row.message_date).filter(|_| !has_copy);
@@ -306,13 +415,20 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
         while let Some(row) = stored.try_next().await? {
             let done = row.status == "Migrated";
             let is_open = matches!(row.status.as_str(), "Pending" | "Writing");
-            let is_draft = row.attempts > 0 && !done;
+            let (begun, written) = (row.status == "Writing", row.attempts > 0);
+            let is_draft = written && !done;
             let mut copy = row.dest_id.map(DestId);
             if !done && !is_open {
                 // It failed in this run, or the source has it no more. Then another row can get its copy.
                 let copy = copy.filter(|_| row.status == "Failed");
                 foreign.extend(copy.clone());
-                others.push((open_row!(row), copy.filter(|_| !is_draft)));
+                others.push(Row {
+                    message: open_row!(row),
+                    done,
+                    begun,
+                    written,
+                    copy: copy.filter(|_| !is_draft),
+                });
                 continue;
             }
             if is_draft {
@@ -321,6 +437,8 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
             here.push(Row {
                 message: open_row!(row),
                 done,
+                begun,
+                written,
                 copy,
             });
         }
@@ -330,7 +448,7 @@ async fn rows_of(unit: &Unit<'_>, folder: &FolderRow, merged: &Merged) -> R<Rows
             }
         }
         // One that left the source counts: its copy stays.
-        let is_unreadable = |(row, _): &(OpenRow, _)| row.identity.as_str().starts_with("ref:");
+        let is_unreadable = |row: &Row| row.message.identity.as_str().starts_with("ref:");
         let is_partial = merged.is_refused || others.iter().any(is_unreadable);
         Ok::<_, sqlx::Error>(Rows {
             here,
@@ -378,10 +496,18 @@ async fn names_of(unit: &Unit<'_>, folder: &FolderRow) -> R<Option<Names>> {
     Ok(Some(lock(&unit.names).remove(&id).unwrap_or_default()))
 }
 
-/// Finds the copy of each row, then does what is left to do for it.
-async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names: &Names) -> R<()> {
+/// Finds the copy of each row, then does what is left to do for it. `names`: `None` in mode `Migrate`. Then nobody compares files, and
+/// a message that counts as done stays as it is, also when its copy is gone: the check says so.
+async fn repair(
+    unit: &Unit<'_>,
+    folder: i64,
+    route: &mut Route,
+    rows: &Rows,
+    names: Option<&Names>,
+) -> R<()> {
     let hold = unit.hold;
     let found = find(unit, route, rows, names).await?;
+    let route = &*route;
     let (mut complete, mut work, mut unclear) = (Vec::new(), Vec::new(), Vec::new());
     for (at, (row, place)) in rows.here.iter().zip(&found.places).enumerate() {
         let files = files_of(names, row);
@@ -395,7 +521,10 @@ async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names:
             Whose::Own
         };
         match place {
-            Some(place) if place.ours || has_none(files) => complete.push((row, &place.id)),
+            None if names.is_none() && row.done => {}
+            Some(place) if names.is_none() || place.ours || has_none(files) => {
+                complete.push((row, &place.id));
+            }
             None if found.unclear.contains(&at) => unclear.push((row, None)),
             place => work.push((row.message.identity.clone(), (row, place, files, whose))),
         }
@@ -436,8 +565,9 @@ async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names:
     fail(unit, &unclear, &ErrorCode::new("engine:same-message-id")).await
 }
 
-fn files_of<'a>(names: &'a Names, row: &Row) -> &'a Attachments {
-    names.get(&row.message.at).unwrap_or(&Attachments::Unknown)
+fn files_of<'a>(names: Option<&'a Names>, row: &Row) -> &'a Attachments {
+    let files = names.and_then(|names| names.get(&row.message.at));
+    files.unwrap_or(&Attachments::Unknown)
 }
 
 /// The message has nothing that a copy could lack.
@@ -445,27 +575,30 @@ fn has_none(files: &Attachments) -> bool {
     matches!(files, Attachments::Known(files) if files.iter().all(|file| is(file, &TAKEN_IN)))
 }
 
-async fn entries_of(unit: &Unit<'_>, route: &Route) -> R<Vec<DestEntry>> {
-    let list = || unit.to.list_entries(&route.dest, false).try_collect();
+async fn entries_of(unit: &Unit<'_>, dest: &Folder) -> R<Vec<DestEntry>> {
+    let list = || unit.to.list_entries(dest, false).try_collect();
     or_gone(unit.hold.call(list).await)
 }
 
 /// Where the copy of each row is.
 async fn find<'a>(
     unit: &Unit<'_>,
-    route: &Route,
+    route: &mut Route,
     rows: &'a Rows,
-    names: &'a Names,
+    names: Option<&'a Names>,
 ) -> R<Found<'a>> {
-    let mut entries = entries_of(unit, route).await?;
+    let to = &*unit.to;
+    let mut entries = entries_of(unit, &route.dest).await?;
     let known: HashSet<_> = {
         let mut found = Found::new(rows, names);
-        let keys = found.by_ledger(&entries);
+        let keys = found.by_ledger(&*unit.to, &entries);
         // When the user moved the copy of a row, an equal one here belongs to another row.
         let is_moved = |(row, place): (&Row, &Option<Place>)| place.is_none() && row.lost(&keys);
-        if !rows.here.iter().zip(&found.places).any(is_moved) {
-            found.by_match(unit, route, &mut entries).await?;
-            if found.places.iter().all(Option::is_some) {
+        if names.is_none() || !rows.here.iter().zip(&found.places).any(is_moved) {
+            found.by_match(unit, &route.dest, &mut entries).await?;
+            let is_over = names.is_none() || found.places.iter().all(Option::is_some);
+            if is_over {
+                route.seen = found.seen(to, &entries);
                 return Ok(found);
             }
         }
@@ -473,21 +606,30 @@ async fn find<'a>(
     };
 
     // The pages of a list shift when the user deletes a message meanwhile, and then one is left out.
-    let again = entries_of(unit, route).await?.into_iter();
+    let again = entries_of(unit, &route.dest).await?.into_iter();
     entries.extend(again.filter(|entry| !known.contains(&entry.id)));
     let mut found = Found::new(rows, names);
-    let keys = found.by_ledger(&entries);
-    found.moved(unit, |row| row.lost(&keys)).await?;
-    found.by_match(unit, route, &mut entries).await?;
+    let keys = found.by_ledger(&*unit.to, &entries);
+    let now = entries.first().cloned();
+    let is_moved = |row: &Row| row.lost(&keys) && !row.is_renumbered(to, now.as_ref());
+    found.moved(unit, is_moved).await?;
+    found.by_match(unit, &route.dest, &mut entries).await?;
     found.moved(unit, |_| true).await?;
+    route.seen = found.seen(to, &entries);
     Ok(found)
 }
 
 /// The copies found so far. No copy answers for two rows.
 struct Found<'a> {
     rows: &'a Rows,
-    names: &'a Names,
+    /// `None`: nobody compares files.
+    names: Option<&'a Names>,
     places: Vec<Option<Place>>,
+    /// Only at a destination that stores no key: the turn of each row, those of `Rows::others` after those of `Rows::here`. `None`: its
+    /// copy was here or in another folder, and nothing that is here now can be it.
+    turns: Vec<Option<Turn>>,
+    /// Those of `Rows::others`, counted in the same way, that have found their copy here.
+    held: HashSet<usize>,
     /// Rows without a place that may have a copy all the same.
     unclear: HashSet<usize>,
     /// For each row the entries and the other messages with its Message-ID.
@@ -497,11 +639,13 @@ struct Found<'a> {
 }
 
 impl<'a> Found<'a> {
-    fn new(rows: &'a Rows, names: &'a Names) -> Self {
+    fn new(rows: &'a Rows, names: Option<&'a Names>) -> Self {
         Self {
             rows,
             names,
             places: vec![None; rows.here.len()],
+            turns: Vec::new(),
+            held: HashSet::new(),
             unclear: HashSet::new(),
             crowd: Vec::new(),
             taken: rows.foreign.clone(),
@@ -510,7 +654,15 @@ impl<'a> Found<'a> {
 
     /// The entry with the key of a row is its copy, else the one that it had. One with the key of another row
     /// was never its own. Returns the keys that are here.
-    fn by_ledger(&mut self, entries: &[DestEntry]) -> HashSet<MigrationKey> {
+    fn by_ledger(
+        &mut self,
+        to: &dyn MailDestination,
+        entries: &[DestEntry],
+    ) -> HashSet<MigrationKey> {
+        let stores_key = to.stores_key();
+        let rows = self.rows.here.iter().chain(&self.rows.others);
+        let turn = |row: &Row| row.turn(to, entries.first());
+        self.turns = rows.map(turn).collect();
         let mut keys: HashMap<_, Vec<_>> = HashMap::new();
         for entry in entries {
             keys.entry(entry.key).or_default().push(entry);
@@ -533,85 +685,171 @@ impl<'a> Found<'a> {
                 folder: None,
                 id: entry.id.clone(),
                 has_date: has_date(row, entry),
-                ours: entry.key.is_some(),
+                // Such a destination takes a message whole or not at all.
+                ours: entry.key.is_some() || !stores_key && row.done && row.written,
                 is_sure: true,
             });
         }
         keys.into_keys().flatten().collect()
     }
 
+    /// What is there with the Message-ID of a row without a copy.
+    fn seen(&self, to: &dyn MailDestination, entries: &[DestEntry]) -> Seen {
+        let mut seen = Seen::default();
+        if to.stores_key() {
+            return seen;
+        }
+        for (row, place) in self.rows.here.iter().zip(&self.places) {
+            if place.is_none() {
+                let identity = row.message.identity.clone();
+                seen.entries.entry(identity).or_default();
+            }
+        }
+        for entry in entries {
+            let id = entry.message_id.as_deref();
+            let id = id.and_then(IdentityKey::from_message_id);
+            if let Some(there) = id.and_then(|id| seen.entries.get_mut(&id)) {
+                there.push(entry.id.clone());
+            }
+        }
+        for row in self.rows.here.iter().chain(&self.rows.others) {
+            if seen.entries.contains_key(&row.message.identity) {
+                seen.held.extend(row.copy.clone());
+            }
+        }
+        seen
+    }
+
+    /// The copies that only their Message-ID can tell.
     async fn by_match(
         &mut self,
         unit: &Unit<'_>,
-        route: &Route,
+        dest: &Folder,
         entries: &mut [DestEntry],
     ) -> R<()> {
-        let here = self.rows.here.iter().zip(&self.places);
-        let here = here.map(|(row, place)| Wanted {
-            message: &row.message,
-            files: match files_of(self.names, row) {
-                Attachments::Known(files) => Some(files),
-                Attachments::Unknown => None,
-            },
-            has_copy: place.as_ref().is_some_and(|place| place.folder.is_none()),
-            is_other: place.is_some(),
+        let one = [None];
+        let turns = if unit.to.stores_key() {
+            &one[..]
+        } else {
+            &TURNS
+        };
+        for &turn in turns {
+            let mut found = self.matched(entries, turn);
+            if !found.ask.is_empty() {
+                for &at in &found.ask {
+                    let entry = &mut entries[at];
+                    let files = || unit.to.attachments_of(dest, &entry.id);
+                    match unit.hold.call(files).await {
+                        // It vanished meanwhile, or the server cannot show it.
+                        Err(error)
+                            if matches!(error.class, ErrorClass::Rejected | ErrorClass::Gone) => {}
+                        files => entry.attachments = files?,
+                    }
+                }
+                found = self.matched(entries, turn);
+            }
+            self.take(found, entries, turn);
+        }
+        Ok(())
+    }
+
+    /// Pure. `turn`: only these rows get a copy. `None`: the destination stores our key, and there is only one turn.
+    fn matched(&mut self, entries: &[DestEntry], turn: Option<Turn>) -> Matched {
+        // A copy that we made, or began to make, is whole. So its files say nothing, and those of the messages in other folders are not known.
+        let is_ours = turn.is_some_and(|turn| turn < Turn::New);
+        let is_bare = is_ours || self.names.is_none();
+        let bare: Vec<_> = entries.iter().filter(|_| is_bare).cloned().collect();
+        let bare = bare.into_iter().map(|entry| DestEntry {
+            attachments: Attachments::Known(Vec::new()),
+            ..entry
+        });
+        let bare: Vec<_> = bare.collect();
+        let entries = if is_bare { &bare[..] } else { entries };
+
+        let rows = self.rows;
+        // What the row has here, and whether it looks for its copy now. One that has had its turn still waits for a copy. One whose
+        // turn comes later, or never, does not: nothing says yet that there is a copy of it.
+        let part = |at: usize, has_copy: bool, may_look: bool| match (turn, self.turns[at]) {
+            (None, _) => (has_copy, may_look),
+            (Some(turn), Some(own)) if own <= turn => {
+                (has_copy, may_look && own == turn && !has_copy)
+            }
+            _ => (true, false),
+        };
+        let here = rows.here.iter().zip(&self.places).enumerate();
+        let here = here.map(|(at, (row, place))| {
+            let is_here = |place: &Place| place.folder.is_none() || turn.is_some();
+            let is_here = place.as_ref().is_some_and(is_here);
+            let (has_copy, looks) = part(at, is_here, place.is_none());
+            Wanted {
+                message: &row.message,
+                files: match files_of(self.names, row) {
+                    _ if is_bare => Some(&[]),
+                    Attachments::Known(files) => Some(files),
+                    Attachments::Unknown => None,
+                },
+                has_copy,
+                is_other: !looks,
+            }
         });
         let there: HashSet<_> = entries.iter().map(|entry| &entry.id).collect();
-        let others = self.rows.others.iter().map(|(message, copy)| Wanted {
-            message,
-            files: None,
-            has_copy: copy.as_ref().is_some_and(|copy| there.contains(copy)),
-            is_other: true,
+        let others = rows.others.iter().zip(rows.here.len()..).map(|(row, at)| {
+            let is_there = row.copy.as_ref().is_some_and(|copy| there.contains(copy));
+            // So that no message of this folder takes their copy.
+            let (has_copy, looks) = part(at, is_there || self.held.contains(&at), is_ours);
+            Wanted {
+                message: &row.message,
+                files: is_bare.then_some(&[]),
+                has_copy,
+                is_other: !looks,
+            }
         });
         let wanted: Vec<_> = here.chain(others).collect();
-        for entry in entries.iter() {
+        for entry in entries {
             let id = entry.message_id.as_deref();
             let id = id.and_then(IdentityKey::from_message_id);
             let of = id.zip(second(entry.received_at));
-            if of.is_some_and(|of| self.rows.strangers.contains(&of)) {
+            if of.is_some_and(|of| rows.strangers.contains(&of)) {
                 self.taken.insert(entry.id.clone());
             }
         }
-        let mut found = match_rows(&wanted, entries, &self.taken);
-        if !found.ask.is_empty() {
-            for &at in &found.ask {
-                let entry = &mut entries[at];
-                let files = || unit.to.attachments_of(&route.dest, &entry.id);
-                match unit.hold.call(files).await {
-                    // It vanished meanwhile, or the server cannot show it.
-                    Err(error)
-                        if matches!(error.class, ErrorClass::Rejected | ErrorClass::Gone) => {}
-                    files => entry.attachments = files?,
-                }
-            }
-            found = match_rows(&wanted, entries, &self.taken);
-        }
-        let rows = self.rows.here.iter().zip(&mut self.places);
-        for (at, (row, place)) in rows.enumerate() {
-            match found.rows[at] {
+        match_rows(&wanted, entries, &self.taken)
+    }
+
+    /// Gives the rows what `matched` has found for them.
+    fn take(&mut self, found: Matched, entries: &[DestEntry], turn: Option<Turn>) {
+        let here = self.rows.here.len();
+        for (row, found) in found.rows.into_iter().enumerate() {
+            match found {
                 Match::Entry { at, is_sure } => {
                     let id = entries[at].id.clone();
                     self.taken.insert(id.clone());
+                    let Some(place) = self.places.get_mut(row) else {
+                        self.held.insert(row);
+                        continue;
+                    };
+                    let row = &self.rows.here[row];
                     *place = Some(Place {
                         folder: None,
                         id,
                         has_date: has_date(row, &entries[at]),
-                        ours: false,
+                        ours: turn.is_some() && row.done && row.written,
                         is_sure,
                     });
                 }
-                Match::Missing => {}
-                Match::Unclear => _ = self.unclear.insert(at),
+                Match::Unclear if row < here => _ = self.unclear.insert(row),
+                Match::Unclear | Match::Missing => {}
             }
         }
         self.crowd = found.crowd;
-        Ok(())
     }
 
     /// Looks in every folder for the rows without a copy that `which` names.
     async fn moved(&mut self, unit: &Unit<'_>, which: impl Fn(&Row) -> bool) -> R<()> {
+        let stores_key = unit.to.stores_key();
         for (row, place) in self.rows.here.iter().zip(&mut self.places) {
-            if place.is_none() && which(row) {
+            // Without a key only an id can tell.
+            if place.is_none() && which(row) && (stores_key || row.copy.is_some()) {
                 let held = row.copy.as_ref().filter(|&id| !self.taken.contains(id));
                 let ours = find_moved(unit, row.message.key, None).await?;
                 let (is_ours, there) = match ours {
@@ -1897,6 +2135,8 @@ mod tests {
             };
             let row = Row {
                 message,
+                begun: false,
+                written: false,
                 done: false,
                 copy: None,
             };
@@ -1923,17 +2163,19 @@ mod tests {
             reconciled_run: None,
             verified_run: None,
             error: (id == refused).then(|| ErrorCode::new("imap:command-no")),
+            dest_ref: None,
         };
         // None, the first and the last. One that is refused holds for all.
         for refused in [0, 1, 6] {
-            let merged = merged(&[
+            let all = [
                 folder(1, &["Inbox"], refused),
                 folder(2, &["Sent"], refused),
                 folder(3, &["Sent Items"], refused),
                 folder(4, &["Work"], refused),
                 folder(5, &["work"], refused),
                 folder(6, &["Inbox", "Work"], refused),
-            ]);
+            ];
+            let merged = merged(&all, true);
             for (id, folders) in [
                 (1, vec![1]),
                 (2, vec![2, 3]),
@@ -1977,6 +2219,178 @@ mod tests {
         let taken = HashSet::from([entries[0].id.clone()]);
         let found = match_rows(&wanted, &entries, &taken);
         assert_eq!(found.rows[1], Match::Unclear);
+    }
+
+    /// Message-ID, second, turn and the copy that the ledger knows.
+    type Known<'a> = (&'a str, i64, Option<Turn>, Option<&'a str>);
+
+    /// The copies of these rows, those that are unclear, and the entries that are left. No key is stored here.
+    fn in_turns(
+        here: &[Known<'_>],
+        others: usize,
+        entries: &[(&str, &str, i64)],
+    ) -> (Vec<Option<String>>, Vec<usize>, Vec<String>) {
+        let row = |(n, &(id, date, turn, copy)): (u32, &Known<'_>)| {
+            let identity = IdentityKey::from_message_id(id).unwrap();
+            Row {
+                message: OpenRow {
+                    identity,
+                    ..message(n, date, n.into())
+                },
+                done: matches!(turn, None | Some(Turn::Renumbered)),
+                begun: turn == Some(Turn::Begun),
+                written: true,
+                copy: copy.map(|copy| DestId(copy.into())),
+            }
+        };
+        let mut all: Vec<_> = (1..).zip(here).map(row).collect();
+        let others = all.split_off(all.len() - others);
+        let foreign = others.iter().filter_map(|row| row.copy.clone()).collect();
+        let rows = Rows {
+            here: all,
+            others,
+            foreign,
+            elsewhere: HashSet::new(),
+            strangers: HashSet::new(),
+            is_partial: false,
+        };
+        let entries = entries.iter().map(|&(id, message_id, date)| DestEntry {
+            id: DestId(id.into()),
+            message_id: Some(message_id.into()),
+            ..entry(0, date)
+        });
+        let entries: Vec<_> = entries.collect();
+        let mut found = Found::new(&rows, None);
+        found.turns = here.iter().map(|row| row.2).collect();
+        for entry in &entries {
+            let mut places = rows.here.iter().zip(&mut found.places);
+            if let Some((_, place)) = places.find(|(row, _)| row.copy.as_ref() == Some(&entry.id)) {
+                found.taken.insert(entry.id.clone());
+                *place = Some(Place {
+                    folder: None,
+                    id: entry.id.clone(),
+                    has_date: true,
+                    ours: true,
+                    is_sure: true,
+                });
+            }
+        }
+        for turn in TURNS {
+            let matched = found.matched(&entries, turn);
+            found.take(matched, &entries, turn);
+        }
+        let id = |place: &Option<Place>| place.as_ref().map(|place| place.id.0.clone());
+        let is_open = |row: &usize| found.places[*row].is_none();
+        let mut unclear: Vec<_> = found.unclear.iter().copied().filter(is_open).collect();
+        unclear.sort_unstable();
+        let free = entries
+            .iter()
+            .filter(|entry| !found.taken.contains(&entry.id));
+        let free = free.map(|entry| entry.id.0.clone()).collect();
+        (found.places.iter().map(id).collect(), unclear, free)
+    }
+
+    const A: &str = "<a@example.com>";
+    const B: &str = "<b@example.com>";
+
+    #[test]
+    fn free_entries_leaves_what_no_done_row_holds() {
+        let entries = [
+            ("7:1:X", A, 1),
+            ("7:2:X", A, 1),
+            ("7:3:X", B, 1),
+            ("7:4:X", B, 1),
+        ];
+        // The second one has an id from before the folder was numbered anew, so it takes one of the two.
+        let held = [
+            (A, 1, None, Some("7:2:X")),
+            (B, 1, Some(Turn::Renumbered), Some("6:9:X")),
+        ];
+        assert_eq!(in_turns(&held, 0, &entries).2, ["7:1:X", "7:4:X"]);
+        // The same for rows of another folder with this destination.
+        assert_eq!(in_turns(&held, 2, &entries).2, ["7:1:X", "7:4:X"]);
+        // The copy of the second one lies in another folder, or its user deleted it.
+        let held = [held[0], (B, 1, None, Some("6:9:Y"))];
+        for others in [0, 2] {
+            let free = in_turns(&held, others, &entries).2;
+            assert_eq!(free, ["7:1:X", "7:3:X", "7:4:X"]);
+        }
+        let ids = entries.map(|entry| entry.0);
+        assert_eq!(in_turns(&[], 0, &entries).2, ids);
+    }
+
+    #[test]
+    fn what_surely_has_a_copy_looks_for_it_first() {
+        use Turn::{Begun, New, Renumbered};
+        let old = Some("6:9:X");
+        let one = [("7:1:X", A, 1)];
+        let is_first = (vec![None, Some("7:1:X".to_owned())], vec![], vec![]);
+        // Of two messages of one second only the other one has a copy.
+        let new = (A, 1, Some(New), None);
+        for sure in [(A, 1, Some(Renumbered), old), (A, 1, Some(Begun), None)] {
+            assert_eq!(in_turns(&[new, sure], 0, &one), is_first);
+            // That one is of another source folder: nothing is left for this one.
+            let nothing = (vec![None], vec![], vec![]);
+            assert_eq!(in_turns(&[new, sure], 1, &one), nothing);
+        }
+        let begun = (A, 1, Some(Begun), None);
+        let renumbered = (A, 1, Some(Renumbered), old);
+        assert_eq!(in_turns(&[begun, renumbered], 0, &one), is_first);
+        // The user deleted the copy of the first one, so what is there is that of the second one.
+        let deleted = (A, 1, None, Some("7:0:X"));
+        assert_eq!(in_turns(&[deleted, new], 0, &one), is_first);
+        // Nobody can tell which of two that are in the same turn has the copy.
+        for twin in [new, begun, renumbered] {
+            let unclear = (vec![None, None], vec![0, 1], vec!["7:1:X".to_owned()]);
+            assert_eq!(in_turns(&[twin, twin], 0, &one), unclear);
+        }
+        // But the second does.
+        let later = (A, 2, Some(New), None);
+        assert_eq!(in_turns(&[later, new], 0, &one), is_first);
+        // It has the date of a message whose copy is gone. So it is that message, put back, and not the later one.
+        let missing = (vec![None, None], vec![], vec!["7:1:X".to_owned()]);
+        assert_eq!(in_turns(&[later, deleted], 0, &one), missing);
+        // All copies are there. That is certain only when the last one has looked.
+        let three = [("7:1:X", A, 1), ("7:2:X", A, 1), ("7:3:X", A, 1)];
+        let (places, unclear, free) = in_turns(&[renumbered, begun, new], 0, &three);
+        assert!(places.iter().all(Option::is_some));
+        assert_eq!((unclear, free), (vec![], vec![]));
+        // One too many: whose is it?
+        let (places, unclear, _) = in_turns(&[renumbered, begun], 0, &three);
+        assert_eq!((places, unclear), (vec![None, None], vec![0, 1]));
+    }
+
+    #[test]
+    fn a_folder_of_the_server_counts_and_not_its_name() {
+        let folder = |id: i64, dest: &[&str], native: Option<&str>| FolderRow {
+            id,
+            source: FolderPath(vec![id.to_string()]),
+            native: String::new(),
+            role: FolderRole::None,
+            dest: FolderPath(dest.iter().map(ToString::to_string).collect()),
+            enumerated_run: None,
+            reconciled_run: None,
+            verified_run: None,
+            error: None,
+            dest_ref: native.map(str::to_owned),
+        };
+        let all = [
+            folder(1, &["Foo"], Some("INBOX.Foo")),
+            folder(2, &["foo"], Some("INBOX.foo")),
+            // The prefix of the server is INBOX.
+            folder(3, &["INBOX", "Foo"], Some("INBOX.Foo")),
+            // From before anybody asked.
+            folder(4, &["Bar"], None),
+            folder(5, &["bar"], None),
+        ];
+        let of = |stores_key| {
+            let merged = merged(&all, stores_key);
+            [1, 2, 3, 4, 5].map(|id| merged[&id].folders.clone())
+        };
+        let by_id = [vec![1, 3], vec![2], vec![1, 3], vec![4, 5], vec![4, 5]];
+        assert_eq!(of(false), by_id);
+        let by_name = [vec![1, 2], vec![1, 2], vec![3], vec![4, 5], vec![4, 5]];
+        assert_eq!(of(true), by_name);
     }
 
     #[test]

@@ -1,5 +1,10 @@
 //! Step 5: counts what the source and the destination hold now. It reads both live mailboxes and
 //! changes neither. A customer deletes the old mailbox because these numbers match.
+//!
+//! A copy is found by its key or its id. At a destination that stores no key only the id is left, and after the server has numbered a folder
+//! anew no id of it is right any more: then the rules of `reconcile` say which copy belongs to which row, and the new ids are stored. Without
+//! that the whole folder would be called missing. Known limit: when the person had deleted one of two copies with one Message-ID and one
+//! second before that, nobody can know which one is left, and both rows are called missing.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,13 +16,17 @@ use futures_util::{StreamExt, TryStreamExt};
 use sqlx::types::JsonValue;
 use time::OffsetDateTime;
 
-use super::mailbox::{CHUNK, Entries, Unit, caught, entries, lock, may_hold_moved, wanted};
+use super::{
+    mailbox::{CHUNK, Entries, Unit, caught, entries, lock, may_hold_moved, wanted},
+    reconcile::{Merged, merged, numbered_anew},
+};
 use crate::ledger::{FolderRow, OpenRow, open_row};
 
 type R<T> = Result<T, MailError>;
 
 /// A Migrated row whose copy is not found yet. `is_live`: its message is still at the source.
 struct Lost {
+    row: i64,
     key: MigrationKey,
     id: Option<DestId>,
     at: SourceRef,
@@ -81,7 +90,9 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
     let mut tree = None;
     let (mut incomplete, mut counted) = (Vec::new(), Vec::new());
     let mut moved = HashSet::new();
-    for row in unit.folders().await? {
+    let folders = unit.folders().await?;
+    let merged = merged(&folders, unit.to.stores_key());
+    for row in folders {
         let now = source.remove(&row.source);
         // The source refused a folder with an error, so nobody can count it.
         if row.error.is_some() {
@@ -117,16 +128,15 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
                     tree = Some(hold.call(|| unit.to.list_folders()).await?);
                 }
                 let mut all = tree.iter().flatten();
-                dest = all.find(|folder| folder.selectable && is_at(folder, &row.dest));
+                let is_own = |folder: &Folder| match &row.dest_ref {
+                    // It can have another path there than the one that was asked for.
+                    Some(native) if !unit.to.stores_key() => folder.native == *native,
+                    _ => is_at(folder, &row.dest),
+                };
+                dest = all.find(|folder| folder.selectable && is_own(folder));
             }
             if let Some(dest) = dest {
-                match hold.call(|| entries(&*unit.to, dest, true)).await {
-                    // The look for moved mail reads it again.
-                    Err(error) if refuses(&error) => {
-                        checked.refused = Some((dest.native.clone(), error.code));
-                    }
-                    there => checked.find_in(&there?),
-                }
+                find_here(unit, &row, &merged[&row.id], dest, &mut checked).await?;
             }
         }
         if checked.lost.is_empty() {
@@ -175,6 +185,29 @@ async fn check(unit: &Unit<'_>, dests: &HashMap<i64, Folder>) -> R<()> {
         if checked.lost.is_empty() || (all_read && own.is_none()) {
             save(unit, checked).await?;
         }
+    }
+    Ok(())
+}
+
+/// Looks for the copies in their own destination folder.
+async fn find_here(
+    unit: &Unit<'_>,
+    row: &FolderRow,
+    merged: &Merged,
+    dest: &Folder,
+    checked: &mut Checked,
+) -> R<()> {
+    match unit.hold.call(|| entries(&*unit.to, dest, true)).await {
+        // The look for moved mail reads it again.
+        Err(error) if refuses(&error) => {
+            checked.refused = Some((dest.native.clone(), error.code));
+            return Ok(());
+        }
+        there => checked.find_in(&there?),
+    }
+    if !checked.lost.is_empty() && !unit.to.stores_key() {
+        let anew = numbered_anew(unit, row, merged, dest).await?;
+        checked.lost.retain(|lost| !anew.contains(&lost.row));
     }
     Ok(())
 }
@@ -373,6 +406,7 @@ async fn compare(
             let is_live = live.get(&at).map(|at| known.insert(at)).is_some();
             if is_migrated {
                 lost.push(Lost {
+                    row: id,
                     key,
                     id: dest_id,
                     at,

@@ -27,6 +27,7 @@ pub trait ConnectorFactory: Send + Sync {
     async fn destination(&self, at: &Endpoint) -> Result<Box<dyn MailDestination>, MailError>;
     /// Signs in and lists folders. Changes nothing. Graph as destination also proves the right to write:
     /// POST `/mailFolders` with an empty name is refused with 403 without the right and with 400 with it.
+    /// An IMAP destination makes the folder `EMaigrator test`, puts one message into it and deletes the folder.
     async fn probe(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError>;
 }
 

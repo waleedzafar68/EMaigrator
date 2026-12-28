@@ -95,13 +95,16 @@ pub enum Attempt {
 }
 
 /// `meta` is built from the ledger row and `Opened`. `meta.subject` is `None` when the job stores no subjects: read it from `raw`.
-/// The runner never has two writes with one identity key open in one mailbox, so what a `Repeat` finds can only be ours.
+/// The runner never has two writes with one identity key open in one mailbox, so what a `Repeat` finds can only be ours, or one of `taken`.
 #[derive(Debug)]
 pub struct WriteRequest<'a> {
     pub meta: &'a MessageMeta,
     pub raw: RawMessage,
     pub key: MigrationKey,
     pub attempt: Attempt,
+    /// Copies with this identity that are not of this row: other done rows hold them, or they were there before the first write.
+    /// Never answer `AlreadyThere` with one of them. Filled only for a `Repeat` at a destination that stores no key.
+    pub taken: &'a [DestId],
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -123,6 +126,15 @@ pub struct DestEntry {
 /// One open destination mailbox.
 #[async_trait]
 pub trait MailDestination: Send + Sync {
+    /// `false`: the server has no place for the migration key (IMAP, Gmail). The runner then matches by Message-ID, in the row's own folder only.
+    fn stores_key(&self) -> bool {
+        true
+    }
+    /// Only for a destination that stores no key. `now`: any id that a folder shows now. `true`: `id` is from before the server numbered this
+    /// folder anew, so its message can be there under another id. `false`: a copy with this id that the folder does not show is not there any more.
+    fn is_renumbered(&self, _id: &DestId, _now: &DestId) -> bool {
+        false
+    }
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError>;
     /// Finds or makes the folder and its parents. Asking twice gives the same id. One resolver for all calls (G-14).
     async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError>;

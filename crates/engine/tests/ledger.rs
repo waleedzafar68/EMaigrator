@@ -850,3 +850,104 @@ async fn an_unreadable_entry_is_a_failure_only_while_it_is_one() {
     }
     assert_eq!(m.rows().await, [row(1, "2:1", "Migrated")]);
 }
+
+/// Which copies other messages with this Message-ID have. Each question of the runner that looks for them is asked here.
+#[tokio::test]
+async fn ids_are_held_per_destination_folder() {
+    let db = db().await;
+    // The second mailbox has the same folders and ids, and changes no answer.
+    let mut boxes = [mailbox(&db).await, mailbox(&db).await];
+    let mut rows = Vec::new();
+    for this in &mut boxes {
+        let mut folders = Vec::new();
+        for (source, dest) in [("A", "D"), ("B", "D"), ("C", "E")] {
+            let folder = this.save(source, dest).await.id;
+            ledger::folder_dest(&mut this.c, folder, dest)
+                .await
+                .unwrap();
+            folders.push(folder);
+        }
+        for folder in ledger::folders(&mut this.c, this.mailbox).await.unwrap() {
+            let own = folders
+                .contains(&folder.id)
+                .then(|| folder.dest.to_string());
+            assert_eq!(folder.dest_ref, own);
+        }
+        // The first one is Failed.
+        let list: [(usize, &str, &str); 7] = [
+            (0, "<1@x>", ""),
+            (0, "<1@x>", "5:1:D"),
+            (0, "<2@x>", "5:2:D"),
+            (1, "<1@x>", "5:3:D"),
+            (2, "<1@x>", "5:1:E"),
+            (2, "<3@x>", "5:2:E"),
+            (2, "<4@x>", ""),
+        ];
+        for (at, folder) in folders.iter().copied().enumerate() {
+            this.folder = folder;
+            let own = list.iter().enumerate().filter(|(_, row)| row.0 == at);
+            let own: Vec<_> = own.map(|(n, row)| (n.to_string(), row)).collect();
+            let mails: Vec<_> = own.iter().map(|(at, row)| (row.1, &**at, 9)).collect();
+            this.list(1, 100, &mails).await;
+            let open = this.open().await;
+            for ((row, _), (_, (.., id))) in open.iter().zip(&own) {
+                this.write(*row).await.unwrap();
+                let id = DestId((*id).to_owned());
+                let too_big = ErrorCode::new("imap:too-big");
+                let end = match &*id.0 {
+                    "" => Outcome::Failed(&too_big),
+                    _ => Outcome::Migrated(&id),
+                };
+                assert!(this.finish(*row, 1, end).await);
+            }
+            rows.push(open.into_iter().map(|row| row.0).collect::<Vec<_>>());
+        }
+        this.folder = folders[0];
+    }
+    let [this, _] = &mut boxes;
+    let (a, c) = (rows[0].clone(), rows[2].clone());
+    let taken = async |this: &mut TestBox, row| {
+        let ids = ledger::taken_ids(&mut this.c, row).await.unwrap();
+        ids.into_iter().map(|id| id.0).collect::<Vec<_>>()
+    };
+    assert_eq!(taken(this, a[0]).await, ["5:1:D", "5:3:D", "5:1:E"]);
+    assert_eq!(taken(this, a[1]).await, ["5:3:D", "5:1:E"]);
+    assert_eq!(taken(this, c[0]).await, ["5:1:D", "5:3:D"]);
+    assert_eq!(taken(this, c[2]).await, Vec::<String>::new());
+
+    // The source shows the second message of A in C now. Its copy still lies in D, and its id says so.
+    let folder = |n: i64| this.folder + n;
+    let (from, to) = (folder(0), folder(2));
+    let moves = "update ledger set moved_to = $1 where id = $2";
+    let moves = sqlx::query(moves).bind(to).bind(a[1]);
+    moves.execute(&mut *this.c).await.unwrap();
+    assert_eq!(taken(this, a[0]).await, ["5:1:D", "5:3:D", "5:1:E"]);
+
+    // For A, which has one destination with B: what the other rows hold, whether their message is there, and whether their copy is.
+    let elsewhere = async |this: &mut TestBox| {
+        let rows = sqlx::query_as::<_, (String, bool, bool)>(ELSEWHERE);
+        let rows = rows.bind(from).bind(vec![from, from + 1]);
+        rows.fetch_all(&mut *this.c).await.unwrap()
+    };
+    let row = |id: &str, is_merged, lies_here| (id.to_owned(), is_merged, lies_here);
+    assert_eq!(
+        elsewhere(this).await,
+        [
+            row("5:1:D", false, true),
+            row("5:3:D", true, true),
+            row("5:1:E", false, false),
+        ]
+    );
+    // It is written again, for the folder where it is now.
+    let again = "update ledger set copied_to = moved_to, dest_id = '5:9:E' where id = $1";
+    let again = sqlx::query(again).bind(a[1]);
+    again.execute(&mut *this.c).await.unwrap();
+    assert_eq!(elsewhere(this).await[0], row("5:9:E", false, false));
+}
+
+/// `rows_elsewhere`, and of its columns those of the test.
+const ELSEWHERE: &str = concat!(
+    "with e as (",
+    include_str!("../src/sql/rows_elsewhere.sql"),
+    ") select dest_id, \"is_merged!\", \"lies_here!\" from e order by id"
+);

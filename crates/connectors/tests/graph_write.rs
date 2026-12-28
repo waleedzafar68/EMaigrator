@@ -165,6 +165,7 @@ async fn write(
         raw: RawMessage(mail.raw.clone()),
         key: mail.key,
         attempt,
+        taken: &[],
     };
     MailDestination::write(mailbox, to, request, notes).await
 }

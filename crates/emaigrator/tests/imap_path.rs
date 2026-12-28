@@ -1,0 +1,1110 @@
+//! Whole jobs into an IMAP server, which cannot store the key of a message: every message arrives once, whatever
+//! happens on the way.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+#[path = "../../engine/tests/common/mod.rs"]
+mod engine;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    sync::Arc,
+    time::Duration,
+};
+
+use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, ImapTls, Waits};
+use emaigrator_core::{
+    AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, JobStatus, LimitSettings,
+    ProviderId, RemediationAction, RetentionSettings, Side,
+};
+use emaigrator_engine::{Engine, NewConnection, Resolution, Scope};
+use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
+use engine::{Db, FAST, account, db, scope};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const OLD: &str = "a@old.example.com";
+const NEW: &str = "a@new.example.com";
+/// Every message of a test has this date, unless it says another one: twins are as alike as they can be.
+const DATE: &str = "05-Jan-2026 10:00:00 +0000";
+const MID: &str = "<m1@example.com>";
+const TOO_BIG: &str = "NO [TOOBIG] too big";
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+struct World {
+    db: Db,
+    old: FakeImap,
+    new: FakeImap,
+    graph: FakeGraph,
+    engine: Arc<Engine>,
+}
+
+fn settings_for(old: &FakeImap, new: &FakeImap) -> ImapSettings {
+    // One file for both servers.
+    let both = [old.ca_file(), new.ca_file()].map(|file| fs::read(file).unwrap());
+    fs::write(new.ca_file(), both.concat()).unwrap();
+    ImapSettings {
+        allowed_private_hosts: vec!["localhost".into()],
+        allowed_ports: vec![old.port(), new.port()],
+        extra_ca_file: Some(new.ca_file()),
+    }
+}
+
+/// `uidplus`: the new server tells the number of a message that it takes.
+async fn world(uidplus: bool) -> World {
+    let (db, old, new, graph) = (
+        db().await,
+        FakeImap::start('/').await,
+        FakeImap::start('/').await,
+        FakeGraph::start().await,
+    );
+    old.add_user(OLD, "old-pw");
+    new.add_user(NEW, "new-pw");
+    if !uidplus {
+        new.without("UIDPLUS");
+    }
+    let waits = Waits {
+        again: [ms(5), ms(10), ms(20)],
+        last: [ms(5), ms(10)],
+        away: ms(100),
+    };
+    let limits = LimitSettings {
+        graph_requests_per_10_min: 100_000_000,
+        ..LimitSettings::default()
+    };
+    let graph_settings = GraphSettings::default();
+    let imap = settings_for(&old, &new);
+    let urls: BaseUrls = graph.urls();
+    let engine = Engine::with_timing(
+        db.store.clone(),
+        Connectors::with_waits(imap, graph_settings, limits, urls, waits).unwrap(),
+        None,
+        EngineSettings::default(),
+        RetentionSettings::default(),
+        "http://localhost:8080".into(),
+        FAST,
+    );
+    World {
+        db,
+        old,
+        new,
+        graph,
+        engine,
+    }
+}
+
+/// A message whose subject says which one it is.
+fn mail(id: &str, name: &str) -> Vec<u8> {
+    message(Some(id), name, &format!("body of {name}"), &[])
+}
+
+fn subject(mime: &[u8]) -> String {
+    let text = String::from_utf8_lossy(mime);
+    let rest = text.split_once("Subject: ").unwrap().1;
+    rest.split_once("\r\n").unwrap().0.to_owned()
+}
+
+impl World {
+    fn put(&self, folder: &str, id: &str, name: &str) {
+        self.put_at(folder, id, name, DATE);
+    }
+
+    fn put_at(&self, folder: &str, id: &str, name: &str, date: &str) {
+        if !self.old.folders(OLD).iter().any(|known| known == folder) {
+            self.old.add_folder(OLD, folder, "");
+        }
+        self.old
+            .append(OLD, folder, "\\Seen", date, &mail(id, name));
+    }
+
+    /// `one` and `two` with one Message-ID in the Inbox.
+    fn put_twins(&self) {
+        self.put("INBOX", MID, "one");
+        self.put("INBOX", MID, "two");
+    }
+
+    /// The subjects of what lies in a folder of the new mailbox, sorted.
+    fn there(&self, folder: &str) -> Vec<String> {
+        let all = self.new.messages(NEW, folder).into_iter();
+        let mut all: Vec<_> = all.map(|message| subject(&message.mime)).collect();
+        all.sort();
+        all
+    }
+
+    /// The writes into this folder of the new mailbox.
+    fn writes(&self, folder: &str) -> usize {
+        let start = format!("APPEND {folder} ");
+        let quoted = format!("APPEND \"{folder}\" ");
+        let all = self.new.commands();
+        let is_one = |line: &&String| line.starts_with(&start) || line.starts_with(&quoted);
+        all.iter().filter(is_one).count()
+    }
+
+    fn imap(&self, side: Side) -> NewConnection {
+        let (server, address, secret) = match side {
+            Side::From => (&self.old, OLD, "old-pw"),
+            Side::To => (&self.new, NEW, "new-pw"),
+        };
+        NewConnection {
+            side,
+            auth: AuthMethod::ImapBasic,
+            spec: ConnectionSpec::Imap {
+                host: "localhost".into(),
+                port: server.port(),
+                tls: ImapTls::Implicit,
+                account: Some(account(address)),
+            },
+            secret: Some(secret.into()),
+        }
+    }
+
+    async fn job(&self) -> Uuid {
+        self.job_from(ProviderId::Imap).await
+    }
+
+    /// A job for the one mailbox, tested, and with a scan that has begun.
+    async fn scanning(&self, from: ProviderId) -> Uuid {
+        let (store, me) = (&self.db.store, self.db.me);
+        let job = store.create_job(self.db.tenant, None).await.unwrap().id;
+        let to = ProviderId::Imap;
+        store.set_providers(me, job, from, to).await.unwrap();
+        let source = match from {
+            ProviderId::Graph => NewConnection {
+                side: Side::From,
+                auth: AuthMethod::GraphAppOAuth,
+                spec: ConnectionSpec::Graph {
+                    tenant_id: FakeGraph::TENANT.into(),
+                    client_id: FakeGraph::CLIENT.into(),
+                    account: None,
+                },
+                secret: Some(FakeGraph::SECRET.into()),
+            },
+            _ => self.imap(Side::From),
+        };
+        let wanted = Scope {
+            typed_for: Some((source.spec.clone(), source.auth)),
+            ..scope(&[(OLD, NEW)])
+        };
+        for connection in [source, self.imap(Side::To)] {
+            store.set_connection(me, job, connection).await.unwrap();
+        }
+        store.set_scope(me, job, wanted).await.unwrap();
+        for side in [Side::From, Side::To] {
+            let tested = self.engine.test_connection(me, job, side).await;
+            tested.unwrap().unwrap();
+        }
+        store.start_preflight(me, job).await.unwrap();
+        job
+    }
+
+    /// A job for the one mailbox, tested, scanned and approved.
+    async fn job_from(&self, from: ProviderId) -> Uuid {
+        let (store, me) = (&self.db.store, self.db.me);
+        let job = self.scanning(from).await;
+        self.until_not(job, JobStatus::PreFlight).await;
+        let plan = store.job(me, job).await.unwrap().plan.unwrap();
+        let open = plan.issues.iter().filter(|i| !i.options.is_empty());
+        let answers = open.map(|issue| Resolution {
+            issue_id: issue.id.clone(),
+            action: RemediationAction::MergeFolder,
+            new_name: None,
+        });
+        let answers = answers.collect();
+        store.approve(me, job, 1, answers).await.unwrap();
+        job
+    }
+
+    fn start(&self) -> (CancellationToken, JoinHandle<()>) {
+        let stop = CancellationToken::new();
+        let run = Arc::clone(&self.engine).run(stop.clone());
+        (stop, tokio::spawn(async { run.await.unwrap() }))
+    }
+
+    async fn status(&self, job: Uuid) -> JobStatus {
+        self.db.store.job(self.db.me, job).await.unwrap().status
+    }
+
+    /// Runs the engine until the job has another status than this.
+    async fn until_not(&self, job: Uuid, status: JobStatus) -> JobStatus {
+        let (stop, run) = self.start();
+        let wait = async {
+            loop {
+                let now = self.status(job).await;
+                if now != status {
+                    return now;
+                }
+                sleep(ms(10)).await;
+            }
+        };
+        let ended = timeout(Duration::from_secs(40), wait).await;
+        stop.cancel();
+        run.await.unwrap();
+        ended.unwrap_or(status)
+    }
+
+    /// Runs the job to its end.
+    async fn end(&self, job: Uuid) -> JobStatus {
+        self.until_not(job, JobStatus::Running).await
+    }
+
+    async fn rerun(&self, job: Uuid) -> JobStatus {
+        self.db.store.rerun(self.db.me, job).await.unwrap();
+        self.end(job).await
+    }
+
+    async fn reconcile(&self, job: Uuid) -> JobStatus {
+        self.db.store.reconcile(self.db.me, job).await.unwrap();
+        self.end(job).await
+    }
+
+    /// Status and code of each row, in the order of the old mailbox.
+    async fn rows(&self) -> Vec<(String, Option<String>)> {
+        let rows = "select status, error_code from ledger order by id";
+        let rows = sqlx::query_as(rows).fetch_all(&self.db.pool).await;
+        rows.unwrap()
+    }
+
+    /// How many ids of copies there are, and how many different ones.
+    async fn ids(&self) -> (i64, i64) {
+        let ids = "select count(dest_id), count(distinct dest_id) from ledger";
+        let ids = sqlx::query_as(ids).fetch_one(&self.db.pool).await;
+        ids.unwrap()
+    }
+
+    /// `dest_missing` of a folder of the old mailbox.
+    async fn missing(&self, folder: &str) -> Option<i32> {
+        let missing = "select dest_missing from folders where source_path = to_jsonb(array[$1])";
+        let missing = sqlx::query_scalar(missing).bind(folder);
+        missing.fetch_one(&self.db.pool).await.unwrap()
+    }
+
+    async fn code(&self, job: Uuid) -> Option<String> {
+        let mailboxes = self.db.store.mailboxes(self.db.me, job).await.unwrap();
+        let code = mailboxes[0].error_code.as_ref().map(ErrorCode::as_str);
+        code.map(str::to_owned)
+    }
+}
+
+fn migrated(count: usize) -> Vec<(String, Option<String>)> {
+    vec![("Migrated".into(), None); count]
+}
+
+/// On a server that tells the number of a new message, and on one that does not.
+const BOTH: [bool; 2] = [true, false];
+
+#[tokio::test]
+async fn mail_new_9_repeat_after_a_lost_answer_writes_once() {
+    for uidplus in BOTH {
+        let world = world(uidplus).await;
+        world.put("INBOX", MID, "one");
+        let job = world.job().await;
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one"]);
+        assert_eq!(world.rows().await, migrated(1));
+        assert_eq!(world.writes("INBOX"), 1);
+    }
+}
+
+#[tokio::test]
+async fn mail_new_9_second_copy_of_one_message_id_is_still_written() {
+    for uidplus in BOTH {
+        let world = world(uidplus).await;
+        world.put_twins();
+        let job = world.job().await;
+        // The first one arrives, and the second one is lost on its way.
+        world.new.fault("APPEND", 1, Fault::Delay(ms(0)));
+        world.new.fault("APPEND", 1, Fault::DropConnection);
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one", "two"]);
+        assert_eq!(world.writes("INBOX"), 3);
+        assert_eq!(world.ids().await, (2, 2));
+    }
+}
+
+#[tokio::test]
+async fn mail_new_9_second_copy_is_still_written_after_the_worker_ended() {
+    for uidplus in BOTH {
+        let world = world(uidplus).await;
+        world.put_twins();
+        let job = world.job().await;
+        world.new.fault("APPEND", 1, Fault::Delay(ms(0)));
+        world.new.fault("APPEND", 1, Fault::Delay(ms(60_000)));
+        let (stop, run) = world.start();
+        while world.writes("INBOX") < 2 {
+            sleep(ms(5)).await;
+        }
+        stop.cancel();
+        run.await.unwrap();
+        let states = world.rows().await.into_iter().map(|row| row.0);
+        assert_eq!(states.collect::<Vec<_>>(), ["Migrated", "Writing"]);
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one", "two"]);
+        assert_eq!(world.ids().await, (2, 2));
+    }
+}
+
+#[tokio::test]
+async fn mail_new_9_a_refused_first_copy_is_written_in_the_next_run() {
+    for (uidplus, numbered_anew) in [(true, false), (false, false), (true, true), (false, true)] {
+        let world = world(uidplus).await;
+        world.put_twins();
+        let job = world.job().await;
+        world.new.answer("APPEND", 1, TOO_BIG);
+        assert_eq!(world.end(job).await, JobStatus::Partial);
+        assert_eq!(world.there("INBOX"), ["two"]);
+        let too_big = ("Failed".into(), Some("imap:too-big".into()));
+        assert_eq!(world.rows().await, [&[too_big], &migrated(1)[..]].concat());
+
+        if numbered_anew {
+            world.new.set_uidvalidity(NEW, "INBOX", 77);
+        }
+        let what = format!("{uidplus} {numbered_anew}");
+        assert_eq!(world.rerun(job).await, JobStatus::Completed, "{what}");
+        assert_eq!(world.there("INBOX"), ["one", "two"], "{what}");
+        assert_eq!(world.ids().await, (2, 2), "{what}");
+        assert_eq!(world.missing("INBOX").await, Some(0), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn mail_new_9_a_lost_answer_after_a_refused_twin_writes_once() {
+    for uidplus in BOTH {
+        let world = world(uidplus).await;
+        world.put_twins();
+        let job = world.job().await;
+        world.new.answer("APPEND", 1, TOO_BIG);
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        assert_eq!(world.end(job).await, JobStatus::Partial);
+        assert_eq!(world.there("INBOX"), ["two"]);
+        assert_eq!(world.rerun(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one", "two"]);
+        assert_eq!(world.ids().await, (2, 2));
+    }
+}
+
+#[tokio::test]
+async fn mail_new_9_a_cancelled_write_keeps_its_own_copy() {
+    for uidplus in BOTH {
+        let mut world = world(uidplus).await;
+        world.engine = slow(&world);
+        world.put_twins();
+        let job = world.job().await;
+        world.new.answer("APPEND", 1, TOO_BIG);
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        let (stop, run) = world.start();
+        while world.there("INBOX").is_empty() {
+            sleep(ms(5)).await;
+        }
+        // During the wait before the second try.
+        world.db.store.cancel(world.db.me, job).await.unwrap();
+        while world.status(job).await == JobStatus::Running {
+            sleep(ms(10)).await;
+        }
+        stop.cancel();
+        run.await.unwrap();
+        assert_eq!(world.status(job).await, JobStatus::Cancelled);
+        let states = world.rows().await.into_iter().map(|row| row.0);
+        assert_eq!(states.collect::<Vec<_>>(), ["Failed", "Writing"]);
+        assert_eq!(world.there("INBOX"), ["two"]);
+
+        assert_eq!(world.rerun(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one", "two"]);
+        assert_eq!(world.ids().await, (2, 2));
+    }
+}
+
+/// The engine of this world, with a second between two tries of one message.
+fn slow(world: &World) -> Arc<Engine> {
+    let mut timing = FAST;
+    timing.message_waits = [ms(1_000); 3];
+    let imap = settings_for(&world.old, &world.new);
+    let limits = LimitSettings::default();
+    let urls = world.graph.urls();
+    Engine::with_timing(
+        world.db.store.clone(),
+        Connectors::new(imap, GraphSettings::default(), limits, urls).unwrap(),
+        None,
+        EngineSettings::default(),
+        RetentionSettings::default(),
+        "http://localhost:8080".into(),
+        timing,
+    )
+}
+
+#[tokio::test]
+async fn imap_reconcile_after_a_new_uidvalidity_loses_nothing() {
+    // The second pair has the approved fix `MergeFolder`: both are the folder for sent mail.
+    for (first, second) in [("INBOX", "INBOX"), ("Sent", "Sent Items")] {
+        for uidplus in BOTH {
+            let world = world(uidplus).await;
+            world.put(first, MID, "one");
+            world.put(second, MID, "two");
+            let job = world.job().await;
+            world.new.answer("APPEND", 1, TOO_BIG);
+            assert_eq!(world.end(job).await, JobStatus::Partial);
+            assert_eq!(world.there(first), ["two"]);
+            world.new.set_uidvalidity(NEW, first, 77);
+            let what = format!("{first} {second} {uidplus}");
+            assert_eq!(world.reconcile(job).await, JobStatus::Completed, "{what}");
+            assert_eq!(world.there(first), ["one", "two"], "{what}");
+            assert_eq!(world.ids().await, (2, 2), "{what}");
+        }
+    }
+}
+
+/// The copy of `one` has a new number, and its row, of the folder whose turn comes later, still has the old one. It counts once.
+#[tokio::test]
+async fn a_lost_answer_beside_a_renumbered_copy_writes_once() {
+    for uidplus in BOTH {
+        let world = world(uidplus).await;
+        world.old.add_folder(OLD, "Sent", "");
+        world.put("Sent Items", MID, "one");
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        world.new.set_uidvalidity(NEW, "Sent", 77);
+        world.put_at("Sent", MID, "two", "05-Jan-2026 10:00:01 +0000");
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        assert_eq!(world.rerun(job).await, JobStatus::Completed);
+        assert_eq!(world.there("Sent"), ["one", "two"], "{uidplus}");
+        assert_eq!(world.ids().await, (2, 2));
+    }
+}
+
+/// Nobody can know which of the two is left, so nothing is written and both stay open. The job never says that it is complete.
+#[tokio::test]
+async fn a_deleted_twin_in_a_renumbered_folder_is_never_called_copied() {
+    let world = world(true).await;
+    // Of another size: else each copy would be right for each of them.
+    world.put("INBOX", MID, "one");
+    world.put("INBOX", MID, "three");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    let of_one = world.new.messages(NEW, "INBOX")[0].uid;
+    world.new.remove(NEW, "INBOX", of_one);
+    world.new.set_uidvalidity(NEW, "INBOX", 77);
+
+    assert_eq!(world.rerun(job).await, JobStatus::Partial);
+    assert_eq!(world.missing("INBOX").await, Some(2));
+    assert_eq!(world.reconcile(job).await, JobStatus::Partial);
+    assert_eq!(world.there("INBOX"), ["three"]);
+    let unclear = (
+        "Failed".to_owned(),
+        Some("engine:same-message-id".to_owned()),
+    );
+    assert_eq!(world.rows().await, vec![unclear; 2]);
+}
+
+/// A message that moved at the source keeps its copy, and that copy still counts for the folder in which it lies: `three` goes there after
+/// it, with the same Message-ID, and its lost answer must not find the copy of `one`.
+#[tokio::test]
+async fn a_copy_stays_that_of_its_message_after_a_move_at_the_source() {
+    for (uidplus, numbered_anew) in [(true, false), (false, false), (true, true), (false, true)] {
+        let world = world(uidplus).await;
+        world.graph.add_mailbox(OLD);
+        let put = |name| {
+            let (mime, date) = (mail(MID, name), "2026-01-05T10:00:00Z");
+            let size = i32::try_from(mime.len()).unwrap();
+            (world.graph).add_message(OLD, &["Inbox"], &mime, date, size)
+        };
+        let one = put("one");
+        let job = world.job_from(ProviderId::Graph).await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        world.graph.move_message(OLD, &one, &["Work"]);
+        put("three");
+        if numbered_anew {
+            world.new.set_uidvalidity(NEW, "INBOX", 77);
+        }
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        let what = format!("{uidplus} {numbered_anew}");
+        let status = world.rerun(job).await;
+        assert_eq!(world.there("INBOX"), ["one", "three"], "{what}");
+        assert_eq!(world.writes("INBOX"), 2, "{what}");
+        assert_eq!(world.ids().await, (2, 2), "{what}");
+        if !numbered_anew {
+            assert_eq!(status, JobStatus::Completed, "{what}");
+            continue;
+        }
+        // Known limit: nobody looks in the Inbox for the new number of a message that is in `Work` now.
+        assert_eq!(status, JobStatus::Partial, "{what}");
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed, "{what}");
+        assert_eq!(world.there("INBOX"), ["one", "three"], "{what}");
+        assert_eq!(world.there("Work"), ["one"], "{what}");
+    }
+}
+
+/// The check before the run calls them one folder, and the user agreed. This server keeps both.
+#[tokio::test]
+async fn folders_that_differ_in_letter_case_stay_apart() {
+    let world = world(true).await;
+    world.put("Work", MID, "one");
+    world.put("work", MID, "two");
+    let job = world.job().await;
+    world.new.answer("APPEND", 1, TOO_BIG);
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    assert_eq!(world.new.folders(NEW), ["INBOX", "Work", "work"]);
+    world.new.set_uidvalidity(NEW, "work", 77);
+    // Else `two` would be thought to have two places, and `one` could not be told from it.
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(
+        [world.there("Work"), world.there("work")],
+        [["one"], ["two"]]
+    );
+}
+
+#[tokio::test]
+async fn mail_new_9_second_job_copies_nothing_twice() {
+    for uidplus in BOTH {
+        let world = world(uidplus).await;
+        for n in 0..5 {
+            world.put("INBOX", &format!("<i{n}@example.com>"), &format!("i{n}"));
+        }
+        for n in 0..3 {
+            world.put("Projects", &format!("<p{n}@example.com>"), &format!("p{n}"));
+        }
+        let first = world.job().await;
+        assert_eq!(world.end(first).await, JobStatus::Completed);
+        let written = world.writes("INBOX") + world.writes("Projects");
+        assert_eq!(written, 8);
+
+        let second = world.job().await;
+        assert_eq!(world.end(second).await, JobStatus::Completed);
+        let written = world.writes("INBOX") + world.writes("Projects");
+        assert_eq!(written, 8, "the second job wrote");
+        assert_eq!(world.rows().await, migrated(16));
+        let there = [world.there("INBOX"), world.there("Projects")].concat();
+        assert_eq!(there, ["i0", "i1", "i2", "i3", "i4", "p0", "p1", "p2"]);
+    }
+}
+
+/// The first job copied only one of two messages with one Message-ID. The second job knows nothing of that: it sees one copy, and tells the
+/// two apart by their seconds. When these are equal it writes nothing and names both. The first job still knows which one is missing.
+#[tokio::test]
+async fn a_second_job_loses_no_twin_that_the_first_one_could_not_copy() {
+    for (second, is_told_apart) in [(DATE, false), ("05-Jan-2026 10:00:01 +0000", true)] {
+        let world = world(true).await;
+        world.put("INBOX", MID, "one");
+        world.put_at("INBOX", MID, "three", second);
+        let first = world.job().await;
+        world.new.answer("APPEND", 1, TOO_BIG);
+        assert_eq!(world.end(first).await, JobStatus::Partial);
+        assert_eq!(world.there("INBOX"), ["three"]);
+
+        let other = world.job().await;
+        let status = world.end(other).await;
+        if is_told_apart {
+            assert_eq!(status, JobStatus::Completed);
+            assert_eq!(world.there("INBOX"), ["one", "three"]);
+            continue;
+        }
+        assert_eq!(status, JobStatus::Partial);
+        assert_eq!(world.there("INBOX"), ["three"]);
+        let codes = world.rows().await.into_iter().skip(2).map(|row| row.1);
+        let unclear = Some("engine:same-message-id".to_owned());
+        assert_eq!(codes.collect::<Vec<_>>(), vec![unclear; 2]);
+        assert_eq!(world.rerun(first).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one", "three"]);
+    }
+}
+
+/// What nobody can recognise is written by each new job.
+#[tokio::test]
+async fn mail_without_a_message_id_is_copied_by_each_job() {
+    let world = world(true).await;
+    let mime = message(None, "none", "body", &[]);
+    world.old.append(OLD, "INBOX", "", DATE, &mime);
+    for count in 1..=2 {
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), vec!["none"; count]);
+        assert_eq!(world.rerun(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), vec!["none"; count]);
+    }
+}
+
+/// The person moved a copy: it is missed, and written again. Known limit: while a message with its Message-ID and its second still has to
+/// arrive in the folder where it is now, it is taken for that one.
+#[tokio::test]
+async fn mail_that_the_person_moves_is_missed_or_taken_for_another() {
+    for (second, is_taken) in [(DATE, true), ("05-Jan-2026 10:00:01 +0000", false)] {
+        let world = world(true).await;
+        world.put("INBOX", MID, "one");
+        world.put_at("Work", MID, "three", second);
+        let job = world.job().await;
+        // The rows of the Inbox come first.
+        world.new.fault("APPEND", 1, Fault::Delay(ms(0)));
+        world.new.answer("APPEND", 1, TOO_BIG);
+        assert_eq!(world.end(job).await, JobStatus::Partial);
+        let (uid, copy) = (world.new.messages(NEW, "INBOX")[0].uid, mail(MID, "one"));
+        world.new.remove(NEW, "INBOX", uid);
+        world.new.append(NEW, "Work", "", DATE, &copy);
+
+        let in_work = if is_taken {
+            &["one"][..]
+        } else {
+            &["one", "three"]
+        };
+        assert_eq!(world.rerun(job).await, JobStatus::Partial);
+        assert_eq!(world.missing("INBOX").await, Some(1));
+        assert_eq!(world.there("Work"), in_work);
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one"]);
+        assert_eq!(world.there("Work"), in_work);
+    }
+}
+
+#[tokio::test]
+async fn mail_in_another_folder_is_copied_again() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    world.new.add_folder(NEW, "Kept", "");
+    world.new.append(NEW, "Kept", "", DATE, &mail(MID, "kept"));
+    let other = mail("<m9@example.com>", "nine");
+    world.new.append(NEW, "INBOX", "", DATE, &other);
+    let job = world.job().await;
+    let before = world.new.commands().len();
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["nine", "one"]);
+    let commands = world.new.commands().split_off(before);
+    let reads = |line: &String| line.starts_with("EXAMINE") && line.contains("Kept");
+    assert!(!commands.iter().any(reads), "{commands:?}");
+}
+
+#[tokio::test]
+async fn imap_a_deleted_copy_is_missed_and_repaired() {
+    for uidplus in BOTH {
+        let world = world(uidplus).await;
+        world.put_twins();
+        world.put("Projects", "<p1@example.com>", "p1");
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        // The numbers are the same in both folders.
+        let first = |folder| world.new.messages(NEW, folder)[0].uid;
+        assert_eq!(first("INBOX"), first("Projects"));
+        world.new.remove(NEW, "INBOX", first("INBOX"));
+
+        assert_eq!(world.rerun(job).await, JobStatus::Partial);
+        assert_eq!(world.missing("INBOX").await, Some(1));
+        assert_eq!(world.missing("Projects").await, Some(0));
+        let missing = Some("engine:missing-at-destination".into());
+        assert_eq!(world.code(job).await, missing);
+        assert_eq!(world.there("INBOX"), ["two"]);
+
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        assert_eq!(world.there("INBOX"), ["one", "two"]);
+        assert_eq!(world.there("Projects"), ["p1"]);
+    }
+}
+
+/// The copy that the person deleted was that of `one`, and what is left is that of `two`, also when nobody knows yet
+/// that it is.
+#[tokio::test]
+async fn a_deleted_copy_does_not_take_that_of_its_twin() {
+    let mut world = world(true).await;
+    world.engine = slow(&world);
+    world.put_twins();
+    let job = world.job().await;
+    world.new.fault("APPEND", 1, Fault::Delay(ms(0)));
+    world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+    let (stop, run) = world.start();
+    while world.there("INBOX").len() < 2 {
+        sleep(ms(5)).await;
+    }
+    world.db.store.cancel(world.db.me, job).await.unwrap();
+    while world.status(job).await == JobStatus::Running {
+        sleep(ms(10)).await;
+    }
+    stop.cancel();
+    run.await.unwrap();
+    let states = world.rows().await.into_iter().map(|row| row.0);
+    assert_eq!(states.collect::<Vec<_>>(), ["Migrated", "Writing"]);
+    let of_one = world.new.messages(NEW, "INBOX")[0].uid;
+    world.new.remove(NEW, "INBOX", of_one);
+    assert_eq!(world.there("INBOX"), ["two"]);
+
+    assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one", "two"]);
+}
+
+// ---------- many short histories, against the truth ----------
+
+/// The same numbers for the same seed.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        usize::try_from((mixed ^ (mixed >> 27)) >> 33).unwrap() % sides
+    }
+
+    fn one_in(&mut self, sides: usize) -> bool {
+        self.roll(sides) == 0
+    }
+
+    fn pick<T: Copy>(&mut self, all: &[T]) -> Option<T> {
+        (!all.is_empty()).then(|| all[self.roll(all.len())])
+    }
+}
+
+/// The folders of the old mailbox. They become three: `Sent` and `Sent Items` are one.
+const FOLDERS: [&str; 4] = ["INBOX", "Sent", "Sent Items", "Work"];
+const TIMES: [&str; 2] = [DATE, "05-Jan-2026 10:00:01 +0000"];
+
+fn place(folder: &str) -> &str {
+    if folder == "Sent Items" {
+        "Sent"
+    } else {
+        folder
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Mail {
+    folder: &'static str,
+    uid: u32,
+    /// None: it has no Message-ID.
+    id: Option<String>,
+    date: &'static str,
+}
+
+impl Mail {
+    /// Others can have the same Message-ID.
+    fn is_twin(&self) -> bool {
+        self.id.as_ref().is_some_and(|id| id.contains("twin"))
+    }
+}
+
+/// What a person knows about both mailboxes.
+#[derive(Default)]
+struct Truth {
+    live: BTreeMap<usize, Mail>,
+    /// Every message that ever was in the old mailbox.
+    all: BTreeMap<usize, Mail>,
+    /// The person moved a copy of it, or it moved from one to the other of the two old folders that become one.
+    can_be_twice: BTreeSet<usize>,
+    /// Nobody can know any more which copy belongs to which of two equal messages.
+    is_unsure: bool,
+    /// The person deleted a copy of a twin, and it is not repaired yet.
+    twin_is_gone: bool,
+}
+
+impl Truth {
+    fn arrives(&mut self, world: &World, dice: &mut Dice) -> usize {
+        let n = self.all.len();
+        let id = match dice.roll(8) {
+            0 => None,
+            1 | 2 => Some(format!("<n{n}@x.example>")),
+            roll => Some(format!("<twin{}@x.example>", roll % 2)),
+        };
+        let folder = FOLDERS[dice.roll(4)];
+        let date = TIMES[usize::from(dice.one_in(3))];
+        let mail = Mail {
+            uid: 0,
+            folder,
+            id,
+            date,
+        };
+        self.lies(world, n, mail);
+        n
+    }
+
+    /// Each has another size: two with one Message-ID, one second and one size count as one text.
+    fn mime(&self, n: usize) -> Vec<u8> {
+        let id = self.all[&n].id.as_deref();
+        message(id, &format!("s{n}."), &"x".repeat(n), &[])
+    }
+
+    fn lies(&mut self, world: &World, n: usize, mut mail: Mail) {
+        self.all.insert(n, mail.clone());
+        let mime = self.mime(n);
+        world.old.append(OLD, mail.folder, "", mail.date, &mime);
+        mail.uid = world.old.messages(OLD, mail.folder).last().unwrap().uid;
+        self.live.insert(n, mail);
+    }
+
+    /// One thing that the person does in the old or the new mailbox between two runs.
+    fn act(&mut self, world: &World, dice: &mut Dice) {
+        let copies = world.copies();
+        let has_own_id = |n: &usize| !self.all[n].is_twin() && self.all[n].id.is_some();
+        match dice.roll(8) {
+            0 | 1 => {
+                self.arrives(world, dice);
+            }
+            // Deletes or moves a message in the old mailbox.
+            what @ (2 | 3) => {
+                let own: Vec<_> = self.live.keys().copied().filter(has_own_id).collect();
+                let Some(n) = dice.pick(&own) else { return };
+                let mut mail = self.live.remove(&n).unwrap();
+                world.old.remove(OLD, mail.folder, mail.uid);
+                if what == 3 {
+                    mail.folder = FOLDERS[dice.roll(4)];
+                    if place(mail.folder) == "Sent" {
+                        self.can_be_twice.insert(n);
+                    }
+                    self.lies(world, n, mail);
+                }
+            }
+            // Deletes a copy.
+            4 | 5 => {
+                let unsure = self.is_unsure;
+                let known = |copy: &&(String, usize, u32)| !unsure || !self.all[&copy.1].is_twin();
+                let known: Vec<_> = copies.iter().filter(known).collect();
+                let Some((folder, n, uid)) = dice.pick(&known) else {
+                    return;
+                };
+                world.new.remove(NEW, folder, *uid);
+                self.twin_is_gone |= self.all[n].is_twin();
+            }
+            // Moves a copy.
+            6 => {
+                let own: Vec<_> = copies.iter().filter(|copy| has_own_id(&copy.1)).collect();
+                let Some((folder, n, uid)) = dice.pick(&own) else {
+                    return;
+                };
+                world.new.remove(NEW, folder, *uid);
+                world.new.add_folder(NEW, "Kept", "");
+                let to = ["Kept", "INBOX"][dice.roll(2)];
+                let (mime, date) = (self.mime(*n), self.all[n].date);
+                world.new.append(NEW, to, "", date, &mime);
+                self.can_be_twice.insert(*n);
+            }
+            _ => self.numbers_anew(world, dice),
+        }
+    }
+
+    /// The server gives a folder new numbers.
+    fn numbers_anew(&mut self, world: &World, dice: &mut Dice) {
+        let folders = world.new.folders(NEW);
+        let folder = &folders[dice.roll(folders.len())];
+        if self.twin_is_gone {
+            return;
+        }
+        let new = u32::try_from(1_000 + dice.roll(1_000_000)).unwrap();
+        world.new.set_uidvalidity(NEW, folder, new);
+        self.is_unsure = true;
+        if dice.one_in(2) {
+            for (_, n, uid) in world.copies().iter().filter(|copy| copy.0 == *folder) {
+                world.new.remove(NEW, folder, *uid);
+                let (mime, date) = (self.mime(*n), self.all[n].date);
+                world.new.append(NEW, folder, "", date, &mime);
+            }
+        }
+    }
+}
+
+/// Status, code and source of a row.
+type Told = (String, Option<String>, String, String);
+
+impl World {
+    /// Folder, number and UID of each message of the new mailbox.
+    fn copies(&self) -> Vec<(String, usize, u32)> {
+        let mut all = Vec::new();
+        for folder in self.new.folders(NEW) {
+            for copy in self.new.messages(NEW, &folder) {
+                let subject = subject(&copy.mime);
+                let n = subject[1..].strip_suffix('.').unwrap().parse().unwrap();
+                all.push((folder.clone(), n, copy.uid));
+            }
+        }
+        all
+    }
+
+    async fn told(&self, job: Uuid) -> (Vec<Told>, BTreeMap<String, usize>) {
+        let rows = "select l.status, l.error_code, f.native, l.source_ref from ledger l
+            join folders f on f.id = l.folder_id join mailboxes m on m.id = l.mailbox_id where m.job_id = $1";
+        let rows = sqlx::query_as(rows).bind(job).fetch_all(&self.db.pool);
+        let missing = "select f.native, coalesce(f.dest_missing, 0) from folders f
+            join mailboxes m on m.id = f.mailbox_id where m.job_id = $1";
+        let missing = sqlx::query_as(missing).bind(job).fetch_all(&self.db.pool);
+        let missing: Vec<(String, i32)> = missing.await.unwrap();
+        let missing = missing.into_iter();
+        let missing = missing.map(|(at, n)| (at, usize::try_from(n).unwrap()));
+        (rows.await.unwrap(), missing.collect())
+    }
+
+    /// Runs the job to its end. After `stop_at` commands of the new server the engine ends, or the person cancels
+    /// the job, and it goes on.
+    async fn end_with(&self, job: Uuid, stop_at: Option<(usize, bool)>) -> JobStatus {
+        if let Some((commands, cancels)) = stop_at {
+            let until = self.new.commands().len() + commands;
+            let (stop, run) = self.start();
+            let wait = async {
+                while self.new.commands().len() < until
+                    && self.status(job).await == JobStatus::Running
+                {
+                    tokio::task::yield_now().await;
+                }
+            };
+            timeout(Duration::from_secs(40), wait).await.unwrap();
+            if cancels {
+                self.db.store.cancel(self.db.me, job).await.ok();
+                while self.status(job).await == JobStatus::Running {
+                    sleep(ms(5)).await;
+                }
+            }
+            stop.cancel();
+            run.await.unwrap();
+        }
+        self.end(job).await
+    }
+
+    /// A message without a copy is never called copied, and no message is there twice.
+    async fn is_true(&self, truth: &Truth, job: Uuid, status: JobStatus, what: &str) -> usize {
+        let copies = self.copies();
+        let (rows, missing) = self.told(job).await;
+        let has = |n: usize, mail: &Mail| {
+            let is_its = |copy: &&(String, usize, u32)| copy.1 == n && copy.0 == place(mail.folder);
+            copies.iter().filter(is_its).count()
+        };
+        let mut without = BTreeMap::<_, Vec<_>>::new();
+        for (n, mail) in &truth.live {
+            let count = has(*n, mail);
+            if count == 0 {
+                without.entry(place(mail.folder)).or_default().push(*n);
+            }
+            let can_be_twice = mail.id.is_none() || truth.can_be_twice.contains(n);
+            assert!(
+                count < 2 || can_be_twice,
+                "{what}: {n} is there {count} times\n{copies:?}\n{:?}\n{rows:?}",
+                truth.live
+            );
+        }
+        for (at, gone) in &without {
+            let told = rows
+                .iter()
+                .filter(|row| place(&row.2) == *at && row.0 != "Migrated");
+            let missing = missing.iter().filter(|(folder, _)| place(folder) == *at);
+            let told = told.count() + missing.map(|(_, n)| n).sum::<usize>();
+            assert!(
+                status == JobStatus::Cancelled
+                    || status != JobStatus::Completed && gone.len() <= told,
+                "{what}: {status:?}, {gone:?} are not in {at}, and {told} are told\n{copies:?}\n{:?}\n{rows:?}",
+                truth.live
+            );
+        }
+        without.values().map(Vec::len).sum()
+    }
+}
+
+/// What the new server does with the messages that it gets. At most three answers are lost, because the fifth try of a
+/// message is that of another run.
+fn trouble(world: &World, dice: &mut Dice) {
+    let mut lost = 0;
+    for _ in 0..dice.roll(8) {
+        match dice.roll(6) {
+            0 | 1 if lost < 3 => {
+                lost += 1;
+                world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+            }
+            2 if lost < 3 => {
+                lost += 1;
+                world.new.fault("APPEND", 1, Fault::DropConnection);
+            }
+            3 => world.new.answer("APPEND", 1, TOO_BIG),
+            4 => world.new.answer("APPEND", 1, "NO not now"),
+            _ => world.new.fault("APPEND", 1, Fault::Delay(ms(0))),
+        }
+    }
+    if dice.one_in(4) {
+        let command = ["UID SEARCH", "UID FETCH", "EXAMINE"][dice.roll(3)];
+        world.new.fault(command, 1, Fault::DropConnection);
+    }
+}
+
+async fn history(seed: u64) -> [usize; 3] {
+    let mut dice = Dice(seed);
+    let world = world(dice.one_in(2)).await;
+    for folder in &FOLDERS[1..] {
+        world.old.add_folder(OLD, folder, "");
+    }
+    let mut truth = Truth::default();
+    for _ in 0..3 + dice.roll(6) {
+        let n = truth.arrives(&world, &mut dice);
+        // Another tool copied it before.
+        if dice.one_in(6) {
+            let (mime, mail) = (truth.mime(n), &truth.live[&n]);
+            world.new.add_folder(NEW, place(mail.folder), "");
+            let to = place(mail.folder);
+            world.new.append(NEW, to, "", mail.date, &mime);
+            truth.is_unsure = true;
+        }
+    }
+    let mut job = world.job().await;
+    let mut told = 0;
+    let rounds = 2 + dice.roll(3);
+    for round in 0..rounds {
+        let mut kind = "first run";
+        if round > 0 {
+            for _ in 0..dice.roll(4) {
+                truth.act(&world, &mut dice);
+            }
+            match dice.roll(5) {
+                0 if !truth.twin_is_gone => {
+                    kind = "second job";
+                    truth.is_unsure = true;
+                    job = world.job().await;
+                }
+                1 | 2 => {
+                    kind = "rerun";
+                    world.db.store.rerun(world.db.me, job).await.unwrap();
+                }
+                _ => {
+                    kind = "reconcile";
+                    world.db.store.reconcile(world.db.me, job).await.unwrap();
+                }
+            }
+        }
+        trouble(&world, &mut dice);
+        let stop_at = dice.one_in(3).then(|| (1 + dice.roll(40), dice.one_in(2)));
+        let before: BTreeSet<_> = world.copies().into_iter().collect();
+        let mut status = world.end_with(job, stop_at).await;
+        world.new.heal();
+        let what = format!("seed {seed}, round {round}, {kind}, stop {stop_at:?}");
+        let after: BTreeSet<_> = world.copies().into_iter().collect();
+        assert!(before.is_subset(&after), "{what}: a message is gone");
+        told += world.is_true(&truth, job, status, &what).await;
+        if round + 1 == rounds {
+            // Nothing goes wrong any more.
+            for _ in 0..2 {
+                status = world.reconcile(job).await;
+            }
+            let without = world.is_true(&truth, job, status, &what).await;
+            let (rows, _) = world.told(job).await;
+            let is_unclear = |row: &&Told| row.1.as_deref() == Some("engine:same-message-id");
+            let unclear = rows.iter().filter(is_unclear).count();
+            assert!(
+                without <= unclear && (unclear > 0 || status == JobStatus::Completed),
+                "{what}: {status:?}, {without} without a copy, {unclear} unclear\n{:?}\n{:?}\n{rows:?}",
+                world.copies(),
+                truth.live
+            );
+            return [rounds, told, unclear];
+        }
+        if status == JobStatus::Completed {
+            truth.twin_is_gone = false;
+        }
+    }
+    unreachable!()
+}
+
+/// `HISTORIES=0..5000` for more of them.
+#[tokio::test]
+async fn mail_new_9_many_histories_lose_nothing_in_silence() {
+    let seeds = std::env::var("HISTORIES").unwrap_or("0..24".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    let mut sum = [0; 3];
+    for seed in from.parse().unwrap()..to.parse().unwrap() {
+        let one = history(seed).await;
+        sum = [0, 1, 2].map(|at| sum[at] + one[at]);
+    }
+    println!("runs, messages that were told to be missing, unclear at the end: {sum:?}");
+}

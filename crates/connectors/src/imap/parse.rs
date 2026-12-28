@@ -112,6 +112,27 @@ fn decoded(name: &str) -> String {
     out.replace('\0', "\u{fffd}")
 }
 
+/// The other way round, for one segment of a name (RFC 3501, 5.1.3).
+pub fn encoded(name: &str) -> String {
+    let is_plain = |c: char| (' '..='~').contains(&c);
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(first) = rest.chars().next() {
+        let same = |c: char| is_plain(c) == is_plain(first);
+        let end = rest.find(|c| !same(c)).unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        if is_plain(first) {
+            out.push_str(&run.replace('&', "&-"));
+        } else {
+            let bytes: Vec<u8> = run.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let code = GeneralPurpose::new(&IMAP_MUTF7, NO_PAD).encode(bytes);
+            out.extend(["&", &code, "-"]);
+        }
+        rest = after;
+    }
+    out
+}
+
 /// Begins the `native` of a folder whose name cannot be sent back: the server would call the
 /// folder missing, and that reads as "empty". The bytes follow, so that it is still one of a kind.
 const UNREADABLE: char = char::REPLACEMENT_CHARACTER;
@@ -243,7 +264,7 @@ const SEGMENT: usize = 8;
 /// Left for the ` (2)` of equal paths.
 const NUMBER: usize = 16;
 
-fn path_of(name: &[u8], separator: Option<char>) -> FolderPath {
+pub fn path_of(name: &[u8], separator: Option<char>) -> FolderPath {
     path_from(name, separator, decoded)
 }
 

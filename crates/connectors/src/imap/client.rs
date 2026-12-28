@@ -16,13 +16,12 @@ use io_imap::{
     client::{ImapClientAsync, ImapClientError},
     codec::{
         CommandCodec,
+        encode::{Encoder as _, Fragment},
         fragmentizer::{FragmentInfo, Fragmentizer},
     },
     coroutine::{ImapCoroutine, ImapCoroutineState as St, ImapYield},
     has_imap_capability,
     rfc3501::{
-        append::{ImapMessageAppendOptions, ImapMessageAppendOutput},
-        append_stream::{ImapMessageAppendStream, ImapMessageAppendStreamYield as Ay},
         fetch::ImapMessageFetchError,
         greeting::ImapGreetingGetError,
         login::{ImapLoginError, ImapLoginOptions},
@@ -31,7 +30,9 @@ use io_imap::{
     sasl::auth_plain::{ImapAuthPlainError, ImapAuthPlainOptions},
     send::{ImapSend, ImapSendBudget, ImapSendError, ImapSendOutput},
     types::{
-        auth::AuthMechanism, command::CommandBody, core::TagGenerator, mailbox::Mailbox,
+        auth::AuthMechanism,
+        command::{Command, CommandBody},
+        core::{Tag, TagGenerator},
         response::StatusKind,
     },
 };
@@ -55,8 +56,8 @@ use super::{Dialed, Dialer, Limits, Stream};
 use crate::{ImapTls, Pacer, Permit, hostguard};
 
 const CONNECT: Duration = Duration::from_secs(30);
-/// For a server that sends one byte a minute. The hour is enough for the largest body on a slow
-/// line.
+/// For a server that takes or sends one byte a minute. The hour is enough for the largest body on a
+/// slow line.
 const LONGEST_FETCH: Duration = Duration::from_hours(1);
 const LONGEST_CALL: Duration = Duration::from_mins(5);
 /// What an answer may hold besides one body.
@@ -100,6 +101,10 @@ pub enum Stage {
     Fetch,
     /// One message with its body.
     Body,
+    /// A new folder.
+    Create,
+    /// One message goes to the server.
+    Append,
 }
 
 /// The error, and whether the session can go on.
@@ -121,9 +126,14 @@ fn explain(stage: Stage, failed: &ImapClientError) -> (MailError, bool) {
             b"UNAVAILABLE" => (error(Unavailable, "imap:unavailable"), true),
             b"LIMIT" if signing_in => (error(Unavailable, "imap:limit"), true),
             b"LIMIT" => (error(Rejected, "imap:limit"), true),
-            b"NONEXISTENT" if stage == Stage::Examine => {
+            b"NONEXISTENT" | b"TRYCREATE" if [Stage::Examine, Stage::Append].contains(&stage) => {
                 (error(Gone, "imap:folder-not-found"), true)
             }
+            // The rest of the mail would not fit either.
+            b"OVERQUOTA" if [Stage::Create, Stage::Append].contains(&stage) => {
+                (error(Fatal, "imap:over-quota"), true)
+            }
+            b"TOOBIG" if stage == Stage::Append => (error(Rejected, "imap:too-big"), true),
             _ if signing_in => (error(Fatal, "imap:auth-failed"), true),
             _ => (error(Rejected, "imap:command-no"), true),
         };
@@ -351,6 +361,8 @@ async fn start_tls(tcp: TcpStream, idle: Duration) -> Result<TcpStream, MailErro
 struct Exchange {
     send: ImapSend<CommandCodec>,
     too_long: Option<ImapSendError>,
+    /// The server must ask for the bytes that come next, and has not answered the command yet.
+    waits_for_go: bool,
 }
 
 impl ImapCoroutine for Exchange {
@@ -375,9 +387,15 @@ impl ImapCoroutine for Exchange {
         };
         St::Complete(match (out.bye.take(), out.tagged.take()) {
             (Some(bye), _) => Err(ImapMessageFetchError::Bye(bye.text.to_string())),
+            (None, None) if self.waits_for_go => Ok(out),
             (None, None) => Err(ImapMessageFetchError::MissingTagged),
+            // An OK before the bytes makes no sense.
             (None, Some(tagged)) => match tagged.body.kind {
-                StatusKind::Ok => self.too_long.take().map_or(Ok(out), |e| Err(e.into())),
+                StatusKind::Ok if self.waits_for_go => Err(ImapMessageFetchError::MissingTagged),
+                StatusKind::Ok => {
+                    out.tagged = Some(tagged);
+                    self.too_long.take().map_or(Ok(out), |e| Err(e.into()))
+                }
                 StatusKind::No => Err(ImapMessageFetchError::No(tagged.body.into())),
                 StatusKind::Bad => Err(ImapMessageFetchError::Bad(tagged.body.into())),
             },
@@ -484,12 +502,26 @@ impl Session {
             self.imap
                 .begin(most.map_or(line, |most| most.min(line)), u32::MAX);
         }
-        let too_long = None;
-        let run = self.imap.run(Exchange { send, too_long });
+        let run = self.imap.run(Exchange {
+            send,
+            too_long: None,
+            waits_for_go: false,
+        });
         let result = call(&mut self.broken, &self.pacer, stage, run).await;
         // Gives the memory of the largest body back.
         self.imap.begin(line, u32::MAX);
         result
+    }
+
+    /// `command` is an `APPEND` with an empty message. `message` goes in its place, byte for byte.
+    pub async fn append(
+        &mut self,
+        command: CommandBody<'static>,
+        message: &[u8],
+    ) -> Result<ImapSendOutput, MailError> {
+        self.imap.begin(self.limits.line, WORDS);
+        let run = self.imap.append(command, message);
+        call(&mut self.broken, &self.pacer, Stage::Append, run).await
     }
 
     /// For an answer that makes no sense. The next command gets a new session.
@@ -508,8 +540,13 @@ async fn call<T>(
     // Stays so when this future is dropped.
     *broken = true;
     let longest = match stage {
-        Stage::Fetch | Stage::Body => LONGEST_FETCH,
-        Stage::SignIn | Stage::Examine | Stage::List | Stage::Count | Stage::Other => LONGEST_CALL,
+        Stage::Fetch | Stage::Body | Stage::Append => LONGEST_FETCH,
+        Stage::SignIn
+        | Stage::Examine
+        | Stage::List
+        | Stage::Count
+        | Stage::Create
+        | Stage::Other => LONGEST_CALL,
     };
     let result = timeout(longest, run).await;
     let failed = match result {
@@ -528,8 +565,9 @@ async fn call<T>(
     Err(error)
 }
 
-// The driver of the trial, as it was tested there: one struct and two pumps (command, streamed
-// APPEND). New are the limits for each command.
+// The driver of the trial, as it was tested there: one struct and one pump. New are the limits for
+// each command, and an APPEND of our own: the one of the library encodes the name of a folder that
+// has its code already, and refuses a NUL byte.
 
 pub struct Imap<S> {
     io: S,
@@ -605,38 +643,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Imap<S> {
         }
     }
 
-    #[expect(dead_code, reason = "the source only reads")]
-    /// APPEND from a reader of known length. Returns (EXISTS, (UIDVALIDITY, UID)).
-    pub async fn append_from(
+    /// Waits for the server before each literal, so that a refusal costs no message.
+    async fn append(
         &mut self,
-        mailbox: Mailbox<'static>,
-        len: u32,
-        opts: ImapMessageAppendOptions,
-        src: &mut (impl AsyncRead + Unpin + Send),
-    ) -> Result<ImapMessageAppendOutput, ImapClientError> {
-        let mut co = ImapMessageAppendStream::new(mailbox, len, opts);
-        let (mut got, mut tag, mut short) = (None::<usize>, None, false);
-        loop {
-            let arg: Option<&[u8]> = match (tag.as_ref(), got.take()) {
-                (_, Some(n)) => Some(&self.buf[..n]),
-                (Some(t), None) => Some(AsRef::<str>::as_ref(t).as_bytes()),
-                _ if short => Some(&[]),
-                _ => None,
-            };
-            let step = co.resume(&mut self.frag, arg);
-            tag = None;
-            match step {
-                St::Complete(r) => return Ok(r?),
-                St::Yielded(Ay::WantsTag) => tag = Some(self.tags.generate()),
-                St::Yielded(Ay::WantsRead) => got = Some(self.fill().await?),
-                St::Yielded(Ay::WantsWrite(b)) => self.io.write_all(&b).await?,
-                St::Yielded(Ay::WantsStream) => {
-                    short = tokio::io::copy(&mut (&mut *src).take(len.into()), &mut self.io)
-                        .await?
-                        < len.into();
+        body: CommandBody<'static>,
+        message: &[u8],
+    ) -> Result<ImapSendOutput, ImapClientError> {
+        const NO_BYTES: &[u8] = b"{0}\r\n";
+        let tag = self.tags.generate();
+        let command = Command {
+            tag: tag.clone(),
+            body,
+        };
+        let parts: Vec<Fragment> = CommandCodec::new().encode(&command).collect();
+        for part in parts {
+            match part {
+                Fragment::Line { mut data } => {
+                    if data.ends_with(NO_BYTES) {
+                        data.truncate(data.len() - NO_BYTES.len());
+                        data.extend(format!("{{{}}}\r\n", message.len()).into_bytes());
+                    }
+                    self.io.write_all(&data).await?;
+                    if data.ends_with(b"}\r\n") {
+                        self.answer(&tag, true).await?;
+                    }
                 }
+                // The name of a folder, for one that no quotes can hold.
+                Fragment::Literal { data, .. } if !data.is_empty() => {
+                    self.io.write_all(&data).await?;
+                }
+                Fragment::Literal { .. } => self.io.write_all(message).await?,
             }
         }
+        self.answer(&tag, false).await
+    }
+
+    async fn answer(
+        &mut self,
+        tag: &Tag<'static>,
+        waits_for_go: bool,
+    ) -> Result<ImapSendOutput, ImapClientError> {
+        let mut send = ImapSend::receive(tag.clone());
+        send.budget = LINES;
+        self.run(Exchange {
+            send,
+            too_long: None,
+            waits_for_go,
+        })
+        .await
     }
 }
 

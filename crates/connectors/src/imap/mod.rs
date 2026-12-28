@@ -1,22 +1,24 @@
-//! IMAP: a mailbox that is read and never changed.
+//! IMAP: a mailbox that is read and never changed, and one that takes mail.
 
 mod client;
+mod destination;
 mod parse;
 mod source;
 
 use std::{pin::Pin, sync::Arc, time::Duration};
 
-use emaigrator_core::{AuthMethod, ErrorClass, ImapSettings, MailError, MailSource};
+use emaigrator_core::{
+    AuthMethod, ErrorClass, ImapSettings, MailDestination, MailError, MailSource,
+};
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(crate) use client::{Server, trust};
+pub(crate) use destination::ImapDestination;
 pub(crate) use parse::{not_too_heavy, part_equal_paths, path_from};
+pub(crate) use source::ImapSource;
 
-use self::{
-    client::{dialer, error},
-    source::ImapSource,
-};
+use self::client::{dialer, error};
 use crate::{ConnectionSpec, Endpoint, ImapTls, Pacer};
 
 /// The server of an IMAP connection. `None` for another provider.
@@ -45,16 +47,17 @@ pub async fn open(
     settings: &ImapSettings,
     pacer: Arc<Pacer>,
 ) -> Result<Box<dyn MailSource>, MailError> {
-    open_with(at, settings, pacer, Limits::default()).await
+    let source = mailbox(at, settings, pacer, Limits::default()).await?;
+    Ok(Box::new(source))
 }
 
-/// [`open`] with other limits.
-pub(crate) async fn open_with(
+/// The mailbox itself, signed in, for either side.
+pub(crate) async fn mailbox(
     at: &Endpoint,
     settings: &ImapSettings,
     pacer: Arc<Pacer>,
     limits: Limits,
-) -> Result<Box<dyn MailSource>, MailError> {
+) -> Result<ImapSource, MailError> {
     let config = || error(ErrorClass::Fatal, "imap:config");
     if at.credential.auth != AuthMethod::ImapBasic {
         return Err(config());
@@ -66,7 +69,7 @@ pub(crate) async fn open_with(
     let secret = at.credential.secret.clone();
     let source = ImapSource::new(label, dial, account, secret, pacer, limits);
     source.sign_in().await?;
-    Ok(Box::new(source))
+    Ok(source)
 }
 
 #[doc(hidden)]
@@ -122,4 +125,19 @@ pub async fn open_over(
     let source = ImapSource::new(label, dial, account.to_owned(), secret, pacer, limits);
     source.sign_in().await?;
     Ok(Box::new(source))
+}
+
+/// The other side of [`open_over`].
+#[doc(hidden)]
+pub async fn write_over(
+    dial: Dialer,
+    account: &str,
+    secret: SecretString,
+    pacer: Arc<Pacer>,
+    limits: Limits,
+) -> Result<Box<dyn MailDestination>, MailError> {
+    let label = "scripted".to_owned();
+    let mailbox = ImapSource::new(label, dial, account.to_owned(), secret, pacer, limits);
+    mailbox.sign_in().await?;
+    Ok(Box::new(ImapDestination::new(Arc::new(mailbox))))
 }

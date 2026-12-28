@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use super::{
     Engine, LeaseGuard, Rate, Timing,
-    reconcile::{merged, note_copies, reconcile_folder},
+    reconcile::{Merged, copy_by_message_id, merged, note_copies, reconcile_folder},
     retry_wait, server_away, sql_state,
     verify::verify_mailbox,
 };
@@ -514,6 +514,16 @@ pub(super) struct JobSettings {
 pub(super) struct Route {
     pub(super) source: Folder,
     pub(super) dest: Folder,
+    pub(super) seen: Seen,
+}
+
+/// Only at a destination that stores no key: what was there, with the Message-ID of a message that is written now, before the first
+/// write of this claim. None of it is the copy of that message.
+#[derive(Default)]
+pub(super) struct Seen {
+    pub(super) entries: HashMap<IdentityKey, Vec<DestId>>,
+    /// The ids that the ledger had for them. After the server numbered the folder anew they are other ones, and count once all the same.
+    pub(super) held: HashSet<DestId>,
 }
 
 /// What a destination folder holds, by migration key. `others`: the ids of the entries without a key.
@@ -721,14 +731,22 @@ impl Unit<'_> {
 
     /// Finds or makes the destination folder. When it is refused, the mailbox ends and names the folder.
     async fn make_folder(&self, row: &FolderRow) -> R<Folder> {
+        let hold = self.hold;
         let make = || async {
             let made = self.to.ensure_folder(&row.dest).await;
             if matches!(&made, Err(error) if error.class == ErrorClass::Rejected) {
-                lock(&self.hold.progress).refused = Some(row.dest.clone());
+                lock(&hold.progress).refused = Some(row.dest.clone());
             }
             made
         };
-        self.hold.call(make).await
+        let dest = hold.call(make).await?;
+        if row.dest_ref.as_ref() != Some(&dest.native) {
+            let mut tx = hold.fenced().await?;
+            hold.db(ledger::folder_dest(&mut tx, row.id, &dest.native))
+                .await?;
+            hold.db(tx.commit()).await?;
+        }
+        Ok(dest)
     }
 
     /// The source refuses to list this folder. The others go on.
@@ -900,8 +918,8 @@ impl Unit<'_> {
         let hold = self.hold;
         lock(&hold.progress).rate = Rate::new(Instant::now());
         let folders = self.folders().await?;
+        let merged = merged(&folders, self.to.stores_key());
         if self.settings.mode == Mode::Reconcile {
-            let merged = merged(&folders);
             note_copies(self, &folders, &merged, dests).await?;
             for row in &folders {
                 reconcile_folder(self, row, &merged[&row.id], dests).await?;
@@ -909,7 +927,7 @@ impl Unit<'_> {
             return Ok(());
         }
         for row in folders {
-            self.copy_folder(row, dests).await?;
+            self.copy_folder(row, &merged, dests).await?;
         }
         Ok(())
     }
@@ -949,14 +967,23 @@ impl Unit<'_> {
                 count: None,
             },
             dest,
+            seen: Seen::default(),
         })
     }
 
-    async fn copy_folder(&self, folder: FolderRow, dests: &mut HashMap<i64, Folder>) -> R<()> {
+    async fn copy_folder(
+        &self,
+        folder: FolderRow,
+        merged: &HashMap<i64, Merged>,
+        dests: &mut HashMap<i64, Folder>,
+    ) -> R<()> {
         let (hold, id) = (self.hold, folder.id);
         let mut rows = self.open_rows(id, 0).await?;
         if rows.is_empty() {
             return Ok(());
+        }
+        if !self.to.stores_key() {
+            return copy_by_message_id(self, &folder, &merged[&id], dests).await;
         }
         let route = self.route(&folder, dests).await?;
         // Another job may have copied into it since the last claim.
@@ -1118,6 +1145,9 @@ pub(super) async fn find_moved(
 }
 
 /// Copies one message and stores what happened to it. `Err`: the whole claim ends, and the row stays open.
+///
+/// Known limit at a destination that stores no key: when the fourth try of a write was applied and its answer is lost, the row is Failed
+/// although the copy is there. Another message with the same Message-ID, whose own answer is lost too, can then take that copy.
 pub(super) async fn copy_row(unit: &Unit<'_>, route: &Route, row: &OpenRow) -> R<()> {
     let (hold, to) = (unit.hold, unit.settings.to);
     let limits = destination_limits(to);
@@ -1175,6 +1205,15 @@ async fn try_row(
     // Its own transaction, before every write: from here on a crash means "look first".
     let mut tx = hold.fenced().await?;
     let attempt = hold.db(ledger::begin_write(&mut tx, row.id)).await?;
+    let mut taken = HashSet::new();
+    if matches!(attempt, Some(Attempt::Repeat { .. })) && !unit.to.stores_key() {
+        // The copies that were there before, and those that this claim has written since.
+        let Seen { entries, held } = &route.seen;
+        taken.extend(entries.get(&row.identity).into_iter().flatten().cloned());
+        let ids = hold.db(ledger::taken_ids(&mut tx, row.id)).await?;
+        taken.extend(ids.into_iter().filter(|id| !held.contains(id)));
+    }
+    let taken: Vec<_> = taken.into_iter().collect();
     hold.db(tx.commit()).await?;
     let Some(attempt) = attempt else {
         return Ok(None);
@@ -1200,6 +1239,7 @@ async fn try_row(
             raw: message.raw.clone(),
             key: row.key,
             attempt,
+            taken: &taken,
         };
         let journal = Journal { hold, row: row.id };
         unit.to.write(&route.dest, request, &journal).await

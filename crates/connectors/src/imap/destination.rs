@@ -1,0 +1,611 @@
+//! The new mailbox at an IMAP server: its folders, the way in for a message, and what is there.
+//!
+//! Nothing here deletes, except the test of the connection, and that only the folder it has made.
+
+use std::{num::NonZeroU32, sync::Arc};
+
+use async_trait::async_trait;
+use emaigrator_core::{
+    Attachments, Attempt, DestEntry, DestId, ErrorClass, Flags, Folder, FolderPath, FolderRole,
+    IdentityKey, ListItem, ListQuery, MailDestination, MailError, Part, SourceRef, WriteJournal,
+    WriteRequest, Written, bracketed_message_id, lower, standard_folder,
+};
+use futures_core::stream::BoxStream;
+use futures_util::stream;
+use io_imap::types::{
+    command::CommandBody,
+    core::{AString, Literal},
+    datetime::DateTime,
+    extensions::binary::LiteralOrLiteral8,
+    fetch::MessageDataItemName,
+    flag::Flag,
+    mailbox::Mailbox,
+    response::{Code, Data},
+    search::SearchKey,
+    sequence::SequenceSet,
+    status::{StatusDataItem, StatusDataItemName},
+};
+use time::OffsetDateTime;
+use tokio::sync::{Mutex, MutexGuard};
+
+use super::{
+    client::{Session, Stage, error},
+    parse::{encoded, folders, is_unreadable, path_of},
+    source::{ImapSource, Slot, enter, examine, fetch, fetch_one, list, message, search},
+};
+use crate::content_key::head;
+
+/// The folder of the connection test. The texts of the errors name it.
+const TEST_FOLDER: &str = "EMaigrator test";
+/// Of a Message-ID, for the search. The answer is only a preselection.
+const SEARCHED: usize = 200;
+/// Messages per `FETCH`.
+const SET: usize = 200;
+
+pub struct ImapDestination {
+    mailbox: Arc<ImapSource>,
+    /// `None`: not read yet, or somebody changed the folders.
+    names: Mutex<Option<Names>>,
+}
+
+/// The folders of the server, and how it writes their names. Nothing else knows the separator and
+/// the prefix.
+struct Names {
+    folders: Vec<Folder>,
+    /// In front of every folder except INBOX, as the server writes it.
+    prefix: String,
+    /// `None`: the server has no levels.
+    separator: Option<char>,
+}
+
+/// Where a path begins.
+enum Start<'a> {
+    There(Folder),
+    /// A new folder below nothing.
+    New(FolderRole, &'a str),
+}
+
+impl Names {
+    /// The server's name of a folder. A sign of the name that is the separator would make two
+    /// levels of it, so `_` takes its place. No name of ours holds a `/`: see the limits of IMAP.
+    fn name(&self, parent: Option<&str>, segment: &str) -> String {
+        let separator = self.separator.unwrap_or('/');
+        let segment = encoded(&segment.replace(separator, "_"));
+        match parent {
+            None => format!("{}{segment}", self.prefix),
+            Some(parent) => format!("{parent}{separator}{segment}"),
+        }
+    }
+
+    /// The folder that a standard name stands for, in whatever language, and the segments below.
+    fn start<'a>(&self, path: &'a FolderPath) -> Option<(Start<'a>, &'a [String])> {
+        let (role, length) = standard_folder(path);
+        let (named, below) = path.segments().split_at_checked(length.max(1))?;
+        let of_role = |folder: &&Folder| folder.role == role && folder.selectable;
+        // Without a mark of the server two names can have one role. The choice must be the same in
+        // each run, whatever the order of the list.
+        let there = self.folders.iter().filter(of_role);
+        let there = there.min_by_key(|folder| &folder.native);
+        let start = match (role, there) {
+            (FolderRole::None, _) | (_, None) => Start::New(role, named.last()?),
+            (_, Some(there)) => Start::There(there.clone()),
+        };
+        Some((start, below))
+    }
+
+    fn find(&self, native: &str) -> Option<&Folder> {
+        self.folders.iter().find(|folder| folder.native == native)
+    }
+
+    /// For a server that does not tell `Foo` from `foo`: it refuses the second one.
+    fn find_alike(&self, native: &str) -> Option<&Folder> {
+        let native = lower(native);
+        let mut folders = self.folders.iter();
+        folders.find(|folder| folder.selectable && lower(&folder.native) == native)
+    }
+
+    fn add(&mut self, native: String, role: FolderRole) -> Folder {
+        self.folders.retain(|folder| folder.native != native);
+        let folder = Folder {
+            path: self.path(&native),
+            native,
+            role,
+            selectable: true,
+            hidden: false,
+            count: None,
+        };
+        self.folders.push(folder.clone());
+        folder
+    }
+
+    /// Without the prefix, so that a folder is found by the path that made it.
+    fn path(&self, native: &str) -> FolderPath {
+        let name = native.strip_prefix(self.prefix.as_str());
+        let name = name.filter(|name| !name.is_empty()).unwrap_or(native);
+        path_of(name.as_bytes(), self.separator)
+    }
+}
+
+/// `mailbox`, for a command that names one.
+fn mailbox(native: &str) -> Result<Mailbox<'static>, MailError> {
+    Mailbox::try_from(native.to_owned()).map_err(|_| error(ErrorClass::Rejected, "imap:command-no"))
+}
+
+async fn read_names(session: &mut Session) -> Result<Names, MailError> {
+    let out = list(session).await?;
+    let separators = out.data.iter().filter_map(|data| match data {
+        Data::List { delimiter, .. } => Some(delimiter.map(|separator| separator.inner())),
+        _ => None,
+    });
+    // Some servers give none for INBOX.
+    let of_list = separators.max().flatten();
+    let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
+    let folders = folders(out).ok_or_else(unreadable)?;
+    let (prefix, separator) = match namespace(session).await? {
+        Some(told) => told,
+        None => (guessed_prefix(&folders, of_list), of_list),
+    };
+    let mut names = Names {
+        folders: Vec::new(),
+        prefix,
+        separator,
+    };
+    // It is always there, also when the list leaves it out.
+    if !folders
+        .iter()
+        .any(|folder| folder.role == FolderRole::Inbox)
+    {
+        names.add("INBOX".to_owned(), FolderRole::Inbox);
+    }
+    for mut folder in folders {
+        if folder.role != FolderRole::Inbox && !is_unreadable(&folder.native) {
+            folder.path = names.path(&folder.native);
+        }
+        names.folders.push(folder);
+    }
+    Ok(names)
+}
+
+/// The first own namespace. `None` when the server cannot tell.
+async fn namespace(session: &mut Session) -> Result<Option<(String, Option<char>)>, MailError> {
+    let out = session
+        .exchange(Stage::Other, CommandBody::Capability)
+        .await?;
+    let is_known = out.data.iter().any(|data| match data {
+        // The library reads this word as one that it does not know.
+        Data::Capability(words) => {
+            let mut words = words.as_ref().iter().map(ToString::to_string);
+            words.any(|word| word.eq_ignore_ascii_case("NAMESPACE"))
+        }
+        _ => false,
+    });
+    if !is_known {
+        return Ok(None);
+    }
+    let out = match session.exchange(Stage::Other, CommandBody::Namespace).await {
+        Err(refused) if refused.class == ErrorClass::Rejected => return Ok(None),
+        out => out?,
+    };
+    Ok(out.data.into_iter().find_map(|data| {
+        let Data::Namespace { personal, .. } = data else {
+            return None;
+        };
+        let own = personal.into_iter().next()?;
+        let prefix = String::from_utf8(own.prefix.as_ref().to_vec()).ok()?;
+        Some((prefix, own.delimiter.map(|separator| separator.inner())))
+    }))
+}
+
+/// `INBOX.` when every other folder is below INBOX.
+fn guessed_prefix(folders: &[Folder], separator: Option<char>) -> String {
+    let Some(separator) = separator else {
+        return String::new();
+    };
+    let prefix = format!("INBOX{separator}");
+    let mut others = folders
+        .iter()
+        .filter(|folder| folder.role != FolderRole::Inbox)
+        .peekable();
+    let is_below = |folder: &Folder| {
+        let start = folder.native.get(..prefix.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(&prefix))
+    };
+    let first = others
+        .peek()
+        .and_then(|first| first.native.get(..prefix.len()));
+    let first = first.map(str::to_owned);
+    first.filter(|_| others.all(is_below)).unwrap_or_default()
+}
+
+/// `7:101:INBOX`: UIDVALIDITY, UID and the server's name of the folder, because two folders can have
+/// the same two numbers. UID 0: the message is there, but the server did not tell its number.
+fn dest_id(uidvalidity: u32, uid: u32, native: &str) -> DestId {
+    DestId(format!("{uidvalidity}:{uid}:{native}"))
+}
+
+fn parts_of(id: &DestId) -> Option<(u32, u32, &str)> {
+    let mut parts = id.0.splitn(3, ':');
+    let numbers = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    Some((numbers.0, numbers.1, parts.next()?))
+}
+
+/// The id tells no message of this folder any more, though its message can be there: the server has given
+/// the folder a new UIDVALIDITY, or it never told the number.
+fn is_old(id: &DestId, uidvalidity: u32, native: &str) -> bool {
+    parts_of(id).is_some_and(|(validity, uid, name)| {
+        name == native && (validity != uidvalidity || uid == 0)
+    })
+}
+
+/// The messages of the open folder with this Message-ID, by number. For a message without one: those
+/// from `from` on that have none either.
+async fn alike(
+    session: &mut Session,
+    id: Option<&str>,
+    from: Option<NonZeroU32>,
+) -> Result<Vec<NonZeroU32>, MailError> {
+    let wanted = id.and_then(IdentityKey::from_message_id);
+    let key = match (id.and_then(bracketed_message_id), from) {
+        (Some(id), _) => {
+            // A server finds a part of a value too, and the brackets can be missing there. So the
+            // longest part is asked for that every server can read.
+            let plain = id
+                .trim_matches(['<', '>'])
+                .split(|c: char| !c.is_ascii_graphic());
+            let part = plain.max_by_key(|part| part.len()).unwrap_or_default();
+            let part = part.get(..SEARCHED).unwrap_or(part);
+            let words = (
+                AString::try_from("Message-ID"),
+                AString::try_from(part.to_owned()),
+            );
+            let (Ok(name), Ok(part)) = words else {
+                return Err(session.nonsense());
+            };
+            SearchKey::Header(name, part)
+        }
+        (None, Some(from)) => SearchKey::Uid(SequenceSet::from(from..)),
+        (None, None) => return Ok(Vec::new()),
+    };
+    // `5:*` also means the last message when it has a smaller number.
+    let least = from.map_or(1, NonZeroU32::get);
+    let mut hits = search(session, vec![key]).await?.uids;
+    hits.retain(|uid| uid.get() >= least);
+    let mut same = Vec::new();
+    for hits in hits.chunks(SET) {
+        let items = vec![MessageDataItemName::Uid, MessageDataItemName::Envelope];
+        for (uid, record) in fetch(session, Stage::Fetch, hits, items).await?.found {
+            let id = record.header.and_then(|header| head(&header).message_id);
+            if id.as_deref().and_then(IdentityKey::from_message_id) == wanted {
+                same.push(uid);
+            }
+        }
+    }
+    Ok(same)
+}
+
+/// The number that the next message of the folder gets.
+async fn next_uid(session: &mut Session, native: &str) -> Result<Option<NonZeroU32>, MailError> {
+    let command = CommandBody::Status {
+        mailbox: mailbox(native)?,
+        item_names: vec![StatusDataItemName::UidNext].into(),
+    };
+    let out = session.exchange(Stage::Count, command).await?;
+    Ok(out.data.iter().find_map(|data| match data {
+        Data::Status { items, .. } => items.iter().find_map(|item| match item {
+            StatusDataItem::UidNext(uid) => Some(*uid),
+            _ => None,
+        }),
+        _ => None,
+    }))
+}
+
+impl ImapDestination {
+    pub fn new(mailbox: Arc<ImapSource>) -> Self {
+        Self {
+            mailbox,
+            names: Mutex::default(),
+        }
+    }
+
+    /// Locked until the end, so that two calls never make one folder twice.
+    async fn names(&self) -> (MutexGuard<'_, Option<Names>>, Slot<'_>) {
+        let names = self.names.lock().await;
+        (names, self.mailbox.slot().await)
+    }
+
+    async fn loaded<'a>(
+        kept: &'a mut Option<Names>,
+        session: &mut Session,
+    ) -> Result<&'a mut Names, MailError> {
+        let names = match kept.take() {
+            Some(names) => names,
+            None => read_names(session).await?,
+        };
+        Ok(kept.insert(names))
+    }
+
+    /// The folder, and whether this call has made it.
+    async fn ensure(&self, path: &FolderPath) -> Result<(Folder, bool), MailError> {
+        let (mut kept, mut slot) = self.names().await;
+        let session = slot.session().await?;
+        let names = Self::loaded(&mut kept, session).await?;
+        let refused = || error(ErrorClass::Rejected, "imap:folder-not-created");
+        let (start, below) = names.start(path).ok_or_else(refused)?;
+        let (mut at, mut made) = match start {
+            Start::There(folder) => (folder, false),
+            Start::New(role, segment) => {
+                let name = names.name(None, segment);
+                Self::make(names, session, name, role, below.is_empty()).await?
+            }
+        };
+        for (depth, segment) in below.iter().enumerate() {
+            let name = names.name(Some(&at.native), segment);
+            let is_last = depth + 1 == below.len();
+            (at, made) = Self::make(names, session, name, FolderRole::None, is_last).await?;
+        }
+        Ok((at, made))
+    }
+
+    /// One folder, unless it is there. A parent that the server refuses is no error yet: it may be
+    /// only a name, or not needed.
+    async fn make(
+        names: &mut Names,
+        session: &mut Session,
+        native: String,
+        role: FolderRole,
+        is_last: bool,
+    ) -> Result<(Folder, bool), MailError> {
+        let there = names.find(&native);
+        if let Some(there) = there.filter(|there| there.selectable || !is_last) {
+            return Ok((there.clone(), false));
+        }
+        let command = CommandBody::Create {
+            mailbox: mailbox(&native)?,
+        };
+        let refused = match session.exchange(Stage::Create, command).await {
+            Ok(_) => {
+                // Empty, so nobody has to list it. Asked again, the answer is another one.
+                let count = Some(0);
+                let made = names.add(native, role);
+                return Ok((Folder { count, ..made }, true));
+            }
+            Err(refused) if refused.class == ErrorClass::Rejected => refused,
+            Err(failed) => return Err(failed),
+        };
+        // Somebody else has made it, or the server does not tell small letters from capitals.
+        *names = read_names(session).await?;
+        if let Some(there) = names.find_alike(&native) {
+            return Ok((there.clone(), false));
+        }
+        if is_last {
+            tracing::warn!(code = %refused.code, "the server refuses to make a folder");
+            return Err(error(ErrorClass::Rejected, "imap:folder-not-created"));
+        }
+        let path = names.path(&native);
+        let parent = Folder {
+            path,
+            native,
+            role,
+            selectable: false,
+            hidden: false,
+            count: None,
+        };
+        Ok((parent, false))
+    }
+
+    /// Adds the message and gives its id.
+    async fn append(
+        &self,
+        native: &str,
+        message: &[u8],
+        message_id: Option<&str>,
+        flags: Flags,
+        received_at: Option<OffsetDateTime>,
+    ) -> Result<DestId, MailError> {
+        let mut slot = self.mailbox.slot().await;
+        let session = slot.session().await?;
+        // Without a Message-ID only its number can tell which one it was, on a server that gives none.
+        let has_id = message_id.and_then(bracketed_message_id).is_some();
+        let from = if has_id {
+            None
+        } else {
+            next_uid(session, native).await?
+        };
+        let set = [
+            (flags.seen, Flag::Seen),
+            (flags.flagged, Flag::Flagged),
+            (flags.answered, Flag::Answered),
+            (flags.draft, Flag::Draft),
+        ];
+        let date = received_at.and_then(|date| {
+            let date = chrono::DateTime::from_timestamp(date.unix_timestamp(), 0)?;
+            DateTime::try_from(date.fixed_offset()).ok()
+        });
+        let nothing = Literal::try_from(Vec::new()).map_err(|_| session.nonsense())?;
+        let command = CommandBody::Append {
+            mailbox: mailbox(native)?,
+            flags: set
+                .into_iter()
+                .filter_map(|(is, flag)| is.then_some(flag))
+                .collect(),
+            date,
+            message: LiteralOrLiteral8::Literal(nothing),
+        };
+        let out = session.append(command, message).await?;
+        if let Some(Code::AppendUid { uid_validity, uid }) = out.tagged.and_then(|t| t.body.code) {
+            return Ok(dest_id(uid_validity.get(), uid.get(), native));
+        }
+        // The message is there. No error from here on may let the runner write it again.
+        let found = async {
+            let uidvalidity = examine(session, native).await?.uidvalidity;
+            let uid = alike(session, message_id, from)
+                .await
+                .unwrap_or_default()
+                .pop();
+            Ok::<_, MailError>(dest_id(uidvalidity, uid.map_or(0, NonZeroU32::get), native))
+        };
+        Ok(found.await.unwrap_or_else(|_| dest_id(0, 0, native)))
+    }
+
+    /// The copy that an earlier try has left, when its answer was lost.
+    async fn look_first(
+        &self,
+        native: &str,
+        request: &WriteRequest<'_>,
+    ) -> Result<Option<DestId>, MailError> {
+        let mut slot = self.mailbox.slot().await;
+        let session = slot.session().await?;
+        // Opened anew: a folder that is open may not show yet what another session has written.
+        let uidvalidity = match examine(session, native).await {
+            Ok(folder) => folder.uidvalidity,
+            Err(error) if error.class == ErrorClass::Gone => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let hits = alike(session, request.meta.message_id.as_deref(), None).await?;
+        let hits = hits
+            .iter()
+            .map(|uid| dest_id(uidvalidity, uid.get(), native));
+        // The copy of an old id has another number now, and it is older than ours.
+        let old = |id: &&DestId| is_old(id, uidvalidity, native);
+        let old = request.taken.iter().filter(old).count();
+        Ok(hits.filter(|id| !request.taken.contains(id)).nth(old))
+    }
+
+    /// Makes a folder, puts a message into it and takes the folder away again. Never looks into or
+    /// writes to a folder of the user.
+    pub async fn may_write(&self) -> Result<(), MailError> {
+        let path = FolderPath(vec![TEST_FOLDER.to_owned()]);
+        let (folder, made) = self.ensure(&path).await?;
+        // Nobody shall count it as new mail.
+        let flags = Flags {
+            seen: true,
+            ..Flags::default()
+        };
+        let message = format!(
+            "From: EMaigrator <emaigrator@localhost>\r\nSubject: {TEST_FOLDER}\r\n\r\n\
+             A test of the connection. You can delete this message and its folder.\r\n"
+        );
+        let written = self
+            .append(&folder.native, message.as_bytes(), None, flags, None)
+            .await;
+        if made {
+            let mut slot = self.mailbox.slot().await;
+            let command = CommandBody::Delete {
+                mailbox: mailbox(&folder.native)?,
+            };
+            let deleted = slot.session().await?.exchange(Stage::Other, command).await;
+            if let Err(refused) = deleted {
+                tracing::warn!(code = %refused.code, "the folder of the connection test is left");
+                written?;
+                return Err(error(ErrorClass::Fatal, "imap:test-folder-left"));
+            }
+        }
+        written.map(drop)
+    }
+}
+
+#[async_trait]
+impl MailDestination for ImapDestination {
+    fn stores_key(&self) -> bool {
+        false
+    }
+
+    fn is_renumbered(&self, id: &DestId, now: &DestId) -> bool {
+        parts_of(now).is_some_and(|(uidvalidity, _, native)| is_old(id, uidvalidity, native))
+    }
+
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
+        let (mut kept, mut slot) = self.names().await;
+        let names = Self::loaded(&mut kept, slot.session().await?).await?;
+        Ok(names.folders.clone())
+    }
+
+    async fn ensure_folder(&self, path: &FolderPath) -> Result<Folder, MailError> {
+        self.ensure(path).await.map(|(folder, _)| folder)
+    }
+
+    async fn write(
+        &self,
+        to: &Folder,
+        request: WriteRequest<'_>,
+        _journal: &dyn WriteJournal,
+    ) -> Result<Written, MailError> {
+        if let Attempt::Repeat { .. } = request.attempt
+            && let Some(there) = self.look_first(&to.native, &request).await?
+        {
+            return Ok(Written::AlreadyThere(there));
+        }
+        let meta = request.meta;
+        let id = meta.message_id.as_deref();
+        let done = self
+            .append(&to.native, &request.raw.0, id, meta.flags, meta.received_at)
+            .await;
+        done.map(Written::Created).map_err(|error| {
+            if error.class != ErrorClass::Gone {
+                return error;
+            }
+            // Somebody deleted the folder. The next claim makes it again.
+            super::client::error(ErrorClass::Unavailable, "imap:folder-not-found")
+        })
+    }
+
+    fn list_entries<'a>(
+        &'a self,
+        folder: &'a Folder,
+        _attachments: bool,
+    ) -> BoxStream<'a, Result<DestEntry, MailError>> {
+        let listing = self.mailbox.listing(folder, ListQuery::default(), false);
+        Box::pin(stream::unfold(listing, move |mut listing| async move {
+            let entry = listing.next().await?.map(|item| {
+                // One that cannot be read is there all the same.
+                let (at, message_id, received_at) = match item {
+                    ListItem::Message(meta) => (meta.at, meta.message_id, meta.received_at),
+                    ListItem::Unreadable { at, .. } => (at, None, None),
+                };
+                DestEntry {
+                    id: DestId(format!("{}:{}", at.0, folder.native)),
+                    message_id,
+                    key: None,
+                    received_at,
+                    attachments: Attachments::Unknown,
+                }
+            });
+            Some((entry, listing))
+        }))
+    }
+
+    async fn add_attachments(
+        &self,
+        _folder: &Folder,
+        _at: &DestId,
+        _parts: Vec<Part>,
+    ) -> Result<(), MailError> {
+        // No message at an IMAP server can be changed.
+        Err(error(ErrorClass::Rejected, "imap:cannot-add-attachment"))
+    }
+
+    async fn attachments_of(
+        &self,
+        _folder: &Folder,
+        at: &DestId,
+    ) -> Result<Attachments, MailError> {
+        let gone = || error(ErrorClass::Gone, "imap:message-gone");
+        let (uidvalidity, uid, native) = parts_of(at).ok_or_else(gone)?;
+        let uid = NonZeroU32::new(uid).ok_or_else(gone)?;
+        let mut slot = self.mailbox.slot().await;
+        let session = slot.session().await?;
+        enter(session, native, uidvalidity).await?;
+        let items = {
+            use MessageDataItemName::{BodyStructure, Envelope, Uid};
+            vec![Uid, Envelope, BodyStructure]
+        };
+        let record = fetch_one(session, Stage::Fetch, uid, items).await?;
+        let query = ListQuery {
+            attachments: true,
+            ..ListQuery::default()
+        };
+        let at = SourceRef(at.0.clone());
+        let found = message(session, uid, record, (query, false), at).await?;
+        Ok(found.map_or(Attachments::Unknown, |meta| meta.attachments))
+    }
+}

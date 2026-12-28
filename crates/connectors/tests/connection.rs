@@ -889,9 +889,9 @@ async fn a_side_the_provider_cannot_serve_is_refused() {
         BaseUrls::default(),
     );
     let graph = graph_at(NEW, FakeGraph::SECRET);
+    // With a way to sign in that IMAP does not have, so nothing is asked.
     let mut imap = graph.clone();
     imap.spec = custom("mail.example.org", 993, ImapTls::Implicit);
-    imap.credential.auth = AuthMethod::ImapBasic;
     let mut gmail = graph.clone();
     gmail.spec = ConnectionSpec::Gmail { account: None };
     gmail.credential.auth = AuthMethod::GmailServiceAccountDwd;
@@ -940,6 +940,7 @@ async fn write_ten(connectors: &Connectors, mailbox: &str, first: u8) {
                 raw: RawMessage(Bytes::from(message(Some(&id), "s", "hello", &[]))),
                 key: MigrationKey([number; 32]),
                 attempt: Attempt::First,
+                taken: &[],
             };
             destination.write(to, request, &Journal).await.unwrap();
         }

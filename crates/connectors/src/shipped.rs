@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -19,7 +19,7 @@ use crate::{
     gmail::GmailSource,
     graph::{GraphMailbox, Tokens},
     http::Http,
-    imap,
+    imap::{self, ImapDestination, ImapSource},
     spec::unbracketed,
 };
 
@@ -45,6 +45,8 @@ pub struct Connectors {
     tokens: Arc<Tokens>,
     // shortcut: a pacer stays until the program ends; remove idle ones when a server sees very many mailboxes.
     pacers: Mutex<HashMap<Key, Arc<Pacer>>>,
+    /// The IMAP mailboxes that are open for writing.
+    written: Mutex<HashMap<Key, Weak<ImapSource>>>,
 }
 
 impl Connectors {
@@ -84,6 +86,7 @@ impl Connectors {
             http,
             tokens,
             pacers: Mutex::default(),
+            written: Mutex::default(),
         }))
     }
 
@@ -92,36 +95,51 @@ impl Connectors {
         Arc::clone(pacers.entry(key(at)).or_insert_with(|| Pacer::new(rates)))
     }
 
-    async fn open(
-        &self,
-        at: &Endpoint,
-        limits: imap::Limits,
-    ) -> Result<Box<dyn MailSource>, MailError> {
+    async fn open(&self, at: &Endpoint, limits: imap::Limits) -> Result<ImapSource, MailError> {
         let pacer = self.pacer(at, Rates::imap(&self.limits));
-        imap::open_with(at, &self.imap, pacer, limits).await
+        imap::mailbox(at, &self.imap, pacer, limits).await
+    }
+
+    /// Two destinations of one mailbox share one session: a check opens its mailbox a second time, and
+    /// with one connection allowed that would wait for ever.
+    async fn open_to_write(&self, at: &Endpoint) -> Result<ImapDestination, MailError> {
+        let written = || self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_open = |mailbox: &Arc<ImapSource>| mailbox.has_password(&at.credential.secret);
+        let there = written().get(&key(at)).and_then(Weak::upgrade);
+        if let Some(there) = there.filter(is_open) {
+            return Ok(ImapDestination::new(there));
+        }
+        let mailbox = Arc::new(self.open(at, imap::Limits::default()).await?);
+        let mut written = written();
+        written.retain(|_, mailbox| mailbox.strong_count() > 0);
+        written.insert(key(at), Arc::downgrade(&mailbox));
+        Ok(ImapDestination::new(mailbox))
     }
 
     async fn test(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {
         // `all`: no folder can be missing from the list.
-        let (folders, all) = match side {
+        let (folders, all) = match (side, at.spec.provider()) {
             // It counts without a look at the messages.
-            Side::From if at.spec.provider() == ProviderId::Gmail => {
-                return self.gmail(at).await?.probe().await;
-            }
-            Side::From if at.spec.provider() == ProviderId::Graph => {
+            (Side::From, ProviderId::Gmail) => return self.gmail(at).await?.probe().await,
+            (Side::From, ProviderId::Graph) => {
                 let mailbox = self.graph(at)?;
                 let (mut folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
                 folders.retain(|folder| !folder.hidden);
                 (folders, all)
             }
-            Side::From => {
+            (side, ProviderId::Imap) => {
                 let limits = imap::Limits {
                     counting: Some(COUNTING),
                     ..imap::Limits::default()
                 };
-                (self.open(at, limits).await?.list_folders().await?, true)
+                let mailbox = Arc::new(self.open(at, limits).await?);
+                let folders = mailbox.list_folders().await?;
+                if side == Side::To {
+                    ImapDestination::new(mailbox).may_write().await?;
+                }
+                (folders, true)
             }
-            Side::To => {
+            (Side::To, _) => {
                 let mailbox = self.graph(at)?;
                 let (folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
                 mailbox.may_write(all.then_some(folders.as_slice())).await?;
@@ -199,12 +217,15 @@ impl ConnectorFactory for Connectors {
         match at.spec.provider() {
             ProviderId::Gmail => Ok(Box::new(self.gmail(at).await?)),
             ProviderId::Graph => Ok(Box::new(self.graph(at)?)),
-            ProviderId::Imap => self.open(at, imap::Limits::default()).await,
+            ProviderId::Imap => Ok(Box::new(self.open(at, imap::Limits::default()).await?)),
         }
     }
 
     async fn destination(&self, at: &Endpoint) -> Result<Box<dyn MailDestination>, MailError> {
-        Ok(Box::new(self.graph(at)?))
+        match at.spec.provider() {
+            ProviderId::Imap => Ok(Box::new(self.open_to_write(at).await?)),
+            ProviderId::Graph | ProviderId::Gmail => Ok(Box::new(self.graph(at)?)),
+        }
     }
 
     async fn probe(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {

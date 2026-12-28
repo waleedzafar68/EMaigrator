@@ -15,18 +15,21 @@ use emaigrator_core::{
 };
 use futures_core::stream::BoxStream;
 use futures_util::stream;
-use io_imap::types::{
-    command::CommandBody,
-    core::{IString, Vec1},
-    datetime::NaiveDate,
-    fetch::{MessageDataItemName, Section},
-    mailbox::{ListMailbox, Mailbox},
-    response::{Code, Data},
-    search::SearchKey,
-    sequence::{Sequence, SequenceSet},
-    status::{StatusDataItem, StatusDataItemName},
+use io_imap::{
+    send::ImapSendOutput,
+    types::{
+        command::CommandBody,
+        core::{IString, Vec1},
+        datetime::NaiveDate,
+        fetch::{MessageDataItemName, Section},
+        mailbox::{ListMailbox, Mailbox},
+        response::{Code, Data},
+        search::SearchKey,
+        sequence::{Sequence, SequenceSet},
+        status::{StatusDataItem, StatusDataItemName},
+    },
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use time::{Date, OffsetDateTime, UtcOffset};
 use tokio::{
     sync::{Mutex, MutexGuard},
@@ -60,7 +63,7 @@ pub struct ImapSource {
 }
 
 /// The one session, for one caller at a time.
-struct Slot<'a> {
+pub(super) struct Slot<'a> {
     source: &'a ImapSource,
     session: MutexGuard<'a, Option<Session>>,
 }
@@ -80,7 +83,7 @@ impl Slot<'_> {
         }
     }
 
-    async fn session(&mut self) -> Result<&mut Session, MailError> {
+    pub(super) async fn session(&mut self) -> Result<&mut Session, MailError> {
         self.clear();
         let source = self.source;
         match &mut *self.session {
@@ -102,7 +105,7 @@ impl Slot<'_> {
     }
 }
 
-fn reference(uidvalidity: u32, uid: NonZeroU32) -> SourceRef {
+pub(super) fn reference(uidvalidity: u32, uid: NonZeroU32) -> SourceRef {
     SourceRef(format!("{uidvalidity}:{uid}"))
 }
 
@@ -111,12 +114,12 @@ fn gone() -> MailError {
 }
 
 /// The message came without a part that every message has. The session is fine.
-fn incomplete() -> MailError {
+pub(super) fn incomplete() -> MailError {
     error(TRANSIENT, "imap:protocol-error")
 }
 
 /// `EXAMINE`, never `SELECT`: the server itself refuses every change.
-async fn examine(session: &mut Session, native: &str) -> Result<Selected, MailError> {
+pub(super) async fn examine(session: &mut Session, native: &str) -> Result<Selected, MailError> {
     let refused = || error(ErrorClass::Rejected, "imap:command-no");
     if is_unreadable(native) {
         return Err(refused());
@@ -149,7 +152,11 @@ async fn examine(session: &mut Session, native: &str) -> Result<Selected, MailEr
 }
 
 /// Opens the folder unless it is open, and checks that its UIDs still mean the same messages.
-async fn enter(session: &mut Session, native: &str, uidvalidity: u32) -> Result<(), MailError> {
+pub(super) async fn enter(
+    session: &mut Session,
+    native: &str,
+    uidvalidity: u32,
+) -> Result<(), MailError> {
     let now = match &session.selected {
         Some(selected) if selected.native == native => selected.uidvalidity,
         _ => examine(session, native).await?.uidvalidity,
@@ -173,7 +180,7 @@ fn set_of(uids: &[NonZeroU32]) -> Option<SequenceSet> {
     SequenceSet::try_from(parts).ok()
 }
 
-async fn fetch(
+pub(super) async fn fetch(
     session: &mut Session,
     stage: Stage,
     uids: &[NonZeroU32],
@@ -191,7 +198,7 @@ async fn fetch(
 }
 
 /// One message. `Gone` only when the server had nothing to say about it.
-async fn fetch_one(
+pub(super) async fn fetch_one(
     session: &mut Session,
     stage: Stage,
     uid: NonZeroU32,
@@ -221,16 +228,16 @@ async fn read(session: &mut Session, uid: NonZeroU32) -> Result<(Flags, Bytes), 
     Ok((flags, bytes))
 }
 
-struct Searched {
+pub(super) struct Searched {
     /// Sorted, each once.
-    uids: Vec<NonZeroU32>,
+    pub uids: Vec<NonZeroU32>,
     /// `false`: the server said OK and nothing else.
     answered: bool,
     /// Messages that the server took out of the folder meanwhile.
     removed: usize,
 }
 
-async fn search(
+pub(super) async fn search(
     session: &mut Session,
     keys: Vec<SearchKey<'static>>,
 ) -> Result<Searched, MailError> {
@@ -305,7 +312,7 @@ fn keys(window: Window) -> Vec<SearchKey<'static>> {
 }
 
 /// A new session may help.
-fn is_passing(error: &MailError) -> bool {
+pub(super) fn is_passing(error: &MailError) -> bool {
     error.class == ErrorClass::Unavailable
         || [
             "imap:connection-lost",
@@ -352,10 +359,12 @@ impl Left {
     }
 }
 
-struct Listing<'a> {
+pub(super) struct Listing<'a> {
     source: &'a ImapSource,
     folder: &'a Folder,
     query: ListQuery,
+    /// `false`: a message without a Message-ID gets a key of its number, and no body is read.
+    bodies: bool,
     /// `None` before the search.
     left: Option<Left>,
     ready: VecDeque<Result<ListItem, MailError>>,
@@ -366,7 +375,7 @@ struct Listing<'a> {
 }
 
 impl Listing<'_> {
-    async fn next(&mut self) -> Option<Result<ListItem, MailError>> {
+    pub(super) async fn next(&mut self) -> Option<Result<ListItem, MailError>> {
         loop {
             if let Some(item) = self.ready.pop_front() {
                 return Some(item);
@@ -458,7 +467,8 @@ impl Listing<'_> {
             }
             let at = reference(left.uidvalidity, uid);
             let record = found.remove(&uid).unwrap_or_default();
-            let mut item = message(session, uid, record, self.query, at.clone()).await;
+            let how = (self.query, self.bodies);
+            let mut item = message(session, uid, record, how, at.clone()).await;
             if item.as_ref().is_err_and(|e| e.class == ErrorClass::Gone) {
                 // The search had named it. So it was deleted a moment ago, or something is wrong.
                 item = if vanished(session, &[uid]).await?.is_empty() {
@@ -511,11 +521,11 @@ async fn find(session: &mut Session, native: &str, window: Window) -> Result<Lef
 }
 
 /// One message of the listing. `None`: outside the window.
-async fn message(
+pub(super) async fn message(
     session: &mut Session,
     uid: NonZeroU32,
     mut record: Record,
-    query: ListQuery,
+    (query, bodies): (ListQuery, bool),
     at: SourceRef,
 ) -> Result<Option<MessageMeta>, MailError> {
     if is_outside(query.window, record.received_at) {
@@ -536,6 +546,9 @@ async fn message(
         .message_id
         .as_deref()
         .and_then(IdentityKey::from_message_id);
+    if identity.is_none() && !bodies {
+        identity = Some(IdentityKey::unreadable(&at));
+    }
     if identity.is_none() {
         let bytes = RawMessage(read(session, uid).await?.1);
         head = self::head(&bytes.0);
@@ -579,6 +592,18 @@ async fn message(
     }))
 }
 
+/// Every folder, as the server names them.
+pub(super) async fn list(session: &mut Session) -> Result<ImapSendOutput, MailError> {
+    let (Ok(reference), Ok(all)) = (Mailbox::try_from(""), IString::try_from("*")) else {
+        return Err(session.nonsense());
+    };
+    let command = CommandBody::List {
+        reference,
+        mailbox_wildcard: ListMailbox::String(all),
+    };
+    session.exchange(Stage::List, command).await
+}
+
 async fn count(session: &mut Session, native: &str) -> Result<Option<u64>, MailError> {
     let Ok(mailbox) = Mailbox::try_from(native.to_owned()) else {
         return Ok(None);
@@ -617,11 +642,35 @@ impl ImapSource {
         }
     }
 
+    /// For the same mailbox with a new password.
+    pub fn has_password(&self, password: &SecretString) -> bool {
+        self.password.expose_secret() == password.expose_secret()
+    }
+
     pub async fn sign_in(&self) -> Result<(), MailError> {
         self.slot().await.session().await.map(drop)
     }
 
-    async fn slot(&self) -> Slot<'_> {
+    pub(super) fn listing<'a>(
+        &'a self,
+        folder: &'a Folder,
+        query: ListQuery,
+        bodies: bool,
+    ) -> Listing<'a> {
+        Listing {
+            source: self,
+            folder,
+            query,
+            bodies,
+            left: None,
+            ready: VecDeque::new(),
+            gone: 0,
+            reopened: 0,
+            done: false,
+        }
+    }
+
+    pub(super) async fn slot(&self) -> Slot<'_> {
         Slot {
             source: self,
             session: self.session.lock().await,
@@ -645,15 +694,7 @@ impl MailSource for ImapSource {
 
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
         let mut slot = self.slot().await;
-        let session = slot.session().await?;
-        let (Ok(reference), Ok(all)) = (Mailbox::try_from(""), IString::try_from("*")) else {
-            return Err(session.nonsense());
-        };
-        let command = CommandBody::List {
-            reference,
-            mailbox_wildcard: ListMailbox::String(all),
-        };
-        let out = session.exchange(Stage::List, command).await?;
+        let out = list(slot.session().await?).await?;
         let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
         let mut folders = folders(out).ok_or_else(unreadable)?;
         let odd = folders.iter().filter(|f| is_unreadable(&f.native)).count();
@@ -697,16 +738,7 @@ impl MailSource for ImapSource {
         folder: &'a Folder,
         query: ListQuery,
     ) -> BoxStream<'a, Result<ListItem, MailError>> {
-        let listing = Listing {
-            source: self,
-            folder,
-            query,
-            left: None,
-            ready: VecDeque::new(),
-            gone: 0,
-            reopened: 0,
-            done: false,
-        };
+        let listing = self.listing(folder, query, true);
         Box::pin(stream::unfold(listing, |mut listing| async move {
             let item = listing.next().await?;
             Some((item, listing))
