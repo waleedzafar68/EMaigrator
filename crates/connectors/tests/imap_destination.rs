@@ -341,6 +341,38 @@ async fn a_lost_answer_is_found_without_a_search_for_the_header() {
     }
 }
 
+/// A server also gives the last message for `102:*` when it has a smaller number.
+#[tokio::test]
+async fn a_message_from_before_the_first_try_is_not_ours() {
+    let setup = Setup::new('/').await;
+    let to = setup.open().await;
+    let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+    // Another program has put it there after our listing: no row knows it.
+    let there = message(Some(MID), "s", "of the person", &[]);
+    setup.fake.append(USER, "INBOX", "", SENT, &there);
+    let ours = mail(Some(MID), "ours");
+    setup.fake.fault("APPEND", 1, Fault::DropConnection);
+    write(&*to, &inbox, &ours, None).await.unwrap_err();
+    let again = write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
+    assert_eq!(again, Written::Created(id("1700000001:102:INBOX")));
+}
+
+/// A folder that is open may not show yet what another session has written.
+#[tokio::test]
+async fn each_look_after_a_lost_answer_opens_the_folder_anew() {
+    let setup = Setup::new('/').await;
+    let to = setup.open().await;
+    let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+    let ours = mail(Some(MID), "ours");
+    setup.fake.answer("APPEND", 2, "NO [UNAVAILABLE] later");
+    write(&*to, &inbox, &ours, None).await.unwrap_err();
+    for looks in 1..=2 {
+        let _ = write(&*to, &inbox, &ours, Some(&[])).await;
+        assert_eq!(setup.sent("EXAMINE").len(), looks);
+    }
+    assert_eq!(setup.count("INBOX"), 1);
+}
+
 /// Where the place of the first try is not known any more, the search has to do.
 #[tokio::test]
 async fn a_lost_answer_is_found_by_its_header_where_no_number_helps() {
@@ -889,6 +921,9 @@ async fn a_folder_that_somebody_else_made_is_used() {
     // One that does: both are there.
     let folder = to.ensure_folder(&path(&["projects"])).await.unwrap();
     assert_eq!(folder.native, "projects");
+    // Told as empty, nobody would look for the copies in it.
+    let again = to.ensure_folder(&path(&["Projects"])).await.unwrap();
+    assert_eq!((again.native.as_str(), again.count), ("Projects", None));
 }
 
 #[tokio::test]
@@ -905,6 +940,11 @@ async fn a_name_without_mail_becomes_a_folder() {
         .await
         .unwrap();
     assert_eq!(setup.count("Clients"), 1);
+    // Also when it is the one that the server names for sent mail.
+    setup.fake.add_folder(USER, "Gesendet", "\\Noselect \\Sent");
+    let to = setup.open().await;
+    let sent = to.ensure_folder(&path(&["Sent"])).await.unwrap();
+    assert_eq!((sent.native.as_str(), sent.selectable), ("Sent", true));
 }
 
 #[tokio::test]
@@ -914,14 +954,18 @@ async fn imap_round_trip_keeps_flags_and_date() {
         sent.meta.flags = Flags {
             seen: true,
             flagged: true,
+            answered: true,
+            draft: true,
             // Another folder of the old server may only have hidden it.
             deleted: true,
-            ..Flags::default()
         };
+        // It goes out in UTC.
+        sent.meta.received_at = Some(datetime!(2025-12-24 20:30:00 +2));
         let to = setup.open().await;
         let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
         write(&*to, &inbox, &sent, None).await.unwrap();
-        let expected = "APPEND INBOX (\\Seen \\Flagged) \"24-Dec-2025 18:30:00 +0000\"";
+        let flags = "\\Seen \\Flagged \\Answered \\Draft";
+        let expected = format!("APPEND INBOX ({flags}) \"{SENT}\"");
         assert_eq!(setup.sent("APPEND"), [expected]);
 
         let source = setup.connectors.source(&setup.at()).await.unwrap();
