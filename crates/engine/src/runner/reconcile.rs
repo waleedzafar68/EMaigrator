@@ -18,8 +18,9 @@
 //!
 //! A destination that stores no key (`MailDestination::stores_key`) shows only the Message-ID of a copy, so there the rules above are for all
 //! copies, our own too, and mode `Migrate` uses them as well, without the files. The rows look in turns (`TURNS`), and no row takes an
-//! entry that another one holds, may hold or waits for. No id survives a move at an IMAP server, so a copy that the person
-//! moved is lost there. At Gmail each one does.
+//! entry that another one holds, may hold or waits for. In mode `Migrate` a message that was never written takes only an entry with its
+//! second, so what is said below about lost dates is for mode `Reconcile` there. No id survives a move at an IMAP server, so a copy that
+//! the person moved is lost there. At Gmail each one does.
 //!
 //! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
 //!
@@ -71,12 +72,16 @@
 //! A moved copy without its file, when the other message is possible: the row stays open until the person adds it.
 //!
 //! At a destination that stores no key, besides these:
-//! - Missing, and counts as copied: the person deleted its copy, or moved a copy of the other message to the folder where this one goes.
-//!   After that the server numbered the folder anew, or this one was not copied yet, and both came in one second. Or four answers of the
-//!   server in a row were lost for the other message, and then one for this one.
-//! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. The person moved its copy (at
+//! - Missing, and counts as copied, when the other message came in the same second:
+//!   - The person moved the copy of the other message to the folder where this one goes, and this one was not copied yet.
+//!   - The person deleted its copy, and the server numbered the folder anew. Mostly both rows fail then. Not when the other message left
+//!     the source, when a check and repair stopped between two folders that become one, or when the two copies had changed places
+//!     before: two that look alike can do that each time the server numbers the folder anew.
+//!   - Four answers in a row were lost for the other message, and then one for this one, at a server that does not tell `UIDNEXT`.
+//! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. An answer was lost, the server had
+//!   numbered the folder anew at any time since our last write into it, and its search finds no Message-ID. The person moved its copy (at
 //!   Gmail: before a row had its id). It moved at the source after a lost answer, or between two folders that become one there. An answer
-//!   that came too late was applied after the search.
+//!   that came too late was applied after the search. Mode `Migrate`: the copy of the person or of a tool has another second.
 //! - Mode `Migrate` compares no files, so the copy of another tool counts also when it lacks one.
 //!
 //! Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as one
