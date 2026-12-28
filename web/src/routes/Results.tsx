@@ -156,6 +156,7 @@ function Page({ first }: { first: Migration }) {
     if (!isLost || now?.matches("input, textarea")) return;
     if (now !== title.current && now !== document.body) place.current = now;
     title.current?.focus();
+    title.current?.scrollIntoView({ block: "nearest" }); // it can have the focus already, and then the browser does not scroll
   }, [isLost]);
 
   const { from, to } = job.connections;

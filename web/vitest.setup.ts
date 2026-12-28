@@ -11,3 +11,6 @@ if (typeof HTMLCanvasElement !== "undefined") HTMLCanvasElement.prototype.getCon
 // Every browser has one, jsdom has none. An `afterEach` can take the one of `fakeEventSource` away before the page goes, and a stream that opens then
 // would throw and leave its listener on the document for the next test.
 globalThis.EventSource ??= FakeEventSource as unknown as typeof EventSource;
+
+// jsdom has no layout, so it has no way to scroll to an element.
+if (typeof HTMLElement !== "undefined") HTMLElement.prototype.scrollIntoView = () => {};

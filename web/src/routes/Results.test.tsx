@@ -850,6 +850,21 @@ describe("Results", () => {
     expect(screen.getByRole("searchbox")).toHaveFocus();
   });
 
+  it("brings a reader who only scrolls to the reason too: the title has the focus already", async () => {
+    let isBroken = false;
+    const { snapshot } = await openResults({}, {
+      "GET ": () => (isBroken ? refusal(500, "INTERNAL", "Something went wrong on the server.") : json(200, aMigration(ended))),
+    });
+    await waitFor(() => expect(tick()).not.toBeNull());
+    const title = screen.getByRole("heading", { level: 2 });
+    expect(title).toHaveFocus();
+    const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    isBroken = true;
+    snapshot("Completed");
+    await screen.findByRole("alert");
+    expect(scroll.mock.contexts).toEqual([title]);
+  });
+
   describe("two old mailboxes in one new one", () => {
     const OPEN = "More than one old mailbox went into c@new.com (from a@old.com, b@old.com). A message that was in more than one of them can be missing there, or be without its attachments, and this page cannot always see it.";
     const HOW = "In the old mailboxes, look for mail that was sent to more than one of these addresses, or from one of them to another. Find each message in the new mailbox and compare the attachments. Copy by hand what is missing.";
