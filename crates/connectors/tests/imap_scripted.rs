@@ -2261,12 +2261,12 @@ async fn a_server_that_leaves_during_an_append_is_asked_again() {
             &answers
         };
         let (first, _) = takes_mail("+ go\r\n", answers);
-        let (second, seen) = takes_mail("+ go\r\n", &["OK [APPENDUID 7 9] done"]);
+        let (second, seen) = takes_mail("+ go\r\n", &[NEXT, "OK [APPENDUID 7 9] done"]);
         let done = write(vec![first, second], "INBOX", 2).await;
         check(done[0].as_ref().unwrap_err(), code, TRANSIENT);
-        // In a new session.
+        // In a new session, and it asks where the next message goes: the lost one may be there.
         assert_eq!(created(&done[1]), "7:9:INBOX");
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 }
 

@@ -430,6 +430,29 @@ async fn mail_new_9_a_lost_answer_after_a_refused_twin_writes_once() {
     }
 }
 
+/// The row of the first one says that it failed, but its copy is there. The second one must not take it for its own.
+#[tokio::test]
+async fn mail_new_9_a_lost_answer_after_a_twin_that_failed_loses_none() {
+    for (uidplus, finds_headers) in SERVERS {
+        let world = world(uidplus).await;
+        if !finds_headers {
+            world.new.find_no_headers();
+        }
+        world.put_twins();
+        let job = world.job().await;
+        // The first one arrives, and no look for it gets an answer. The second one is lost on its way.
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        world.new.fault("UID SEARCH UID", 3, Fault::DropConnection);
+        world.new.fault("APPEND", 1, Fault::DropConnection);
+        let what = format!("{uidplus} {finds_headers}");
+        assert_eq!(world.end(job).await, JobStatus::Partial, "{what}");
+        assert_eq!(world.there("INBOX"), ["one", "two"], "{what}");
+        assert_eq!(world.rerun(job).await, JobStatus::Completed, "{what}");
+        assert_eq!(world.there("INBOX"), ["one", "two"], "{what}");
+        assert_eq!(world.ids().await, (2, 2), "{what}");
+    }
+}
+
 #[tokio::test]
 async fn mail_new_9_a_cancelled_write_keeps_its_own_copy() {
     for uidplus in BOTH {
@@ -549,6 +572,26 @@ async fn a_deleted_twin_in_a_renumbered_folder_is_never_called_copied() {
         Some("engine:same-message-id".to_owned()),
     );
     assert_eq!(world.rows().await, vec![unclear; 2]);
+}
+
+/// The same for two old folders that become one. The folder that is looked at first must not leave the copy to the message of the other one.
+#[tokio::test]
+async fn a_deleted_twin_of_two_folders_in_a_renumbered_one_is_never_called_copied() {
+    for deleted in [0, 1] {
+        let world = world(true).await;
+        world.put("Sent", MID, "one");
+        world.put("Sent Items", MID, "three");
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        let uid = world.new.messages(NEW, "Sent")[deleted].uid;
+        world.new.remove(NEW, "Sent", uid);
+        world.new.set_uidvalidity(NEW, "Sent", 77);
+        let left = world.there("Sent");
+        for _ in 0..2 {
+            assert_eq!(world.reconcile(job).await, JobStatus::Partial);
+            assert_eq!(world.there("Sent"), left);
+        }
+    }
 }
 
 /// The check stores the new numbers, so after it everybody knows again whose copy is gone.

@@ -606,7 +606,14 @@ impl ImapDestination {
             date,
             message: LiteralOrLiteral8::Literal(nothing),
         };
-        let out = session.append(command, message).await?;
+        let out = match session.append(command, message).await {
+            Err(error) if is_passing(&error) => {
+                // It can be there all the same. A twin that is written next must look only at what comes after it.
+                self.numbers.lock().await.next.remove(native);
+                return Err(error);
+            }
+            out => out?,
+        };
         if let Some(Code::AppendUid { uid_validity, uid }) = out.tagged.and_then(|t| t.body.code) {
             return Ok(self
                 .arrived(key, native, uid_validity.get(), Some(uid))

@@ -799,7 +799,13 @@ impl<'a> Found<'a> {
         let others = rows.others.iter().zip(rows.here.len()..).map(|(row, at)| {
             let is_there = row.copy.as_ref().is_some_and(|copy| there.contains(copy));
             // So that no message of this folder takes their copy.
-            let (has_copy, looks) = part(at, is_there || self.held.contains(&at), is_ours);
+            let has_copy = is_there || self.held.contains(&at);
+            let may_have_one = !row.done && !row.begun && (row.written || row.copy.is_some());
+            let (has_copy, looks) = match turn {
+                // It failed after we sent it. Its copy can be there, so it waits from the first turn on.
+                Some(_) if may_have_one => (has_copy, false),
+                _ => part(at, has_copy, is_ours),
+            };
             Wanted {
                 message: &row.message,
                 files: is_bare.then_some(&[]),
