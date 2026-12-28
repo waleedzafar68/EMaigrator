@@ -2232,6 +2232,33 @@ async fn a_server_that_cannot_tell_now_is_asked_again() {
     assert!(source.list_folders().await.unwrap()[0].hidden);
 }
 
+/// Then nobody knows whose the folders are, and all of them are copied.
+#[tokio::test(start_paused = true)]
+async fn an_ok_without_the_namespaces_is_in_the_log() {
+    let warning = "the server does not say which folders are those of others";
+    for (answer, warns) in [
+        ("{tag} OK done\r\n", true),
+        ("* NAMESPACE hunter2\r\n{tag} OK done\r\n", true),
+        ("* NAMESPACE NIL NIL NIL\r\n{tag} OK done\r\n", false),
+    ] {
+        let told = "{tag} OK [CAPABILITY IMAP4rev1 NAMESPACE] done\r\n";
+        let steps = vec![
+            cmd("AUTHENTICATE PLAIN ", told),
+            cmd("NAMESPACE", answer),
+            cmd(
+                "LIST",
+                "* LIST (\\Noselect) \"/\" user/ann\r\n{tag} OK done\r\n",
+            ),
+        ];
+        let source = Servers::new(vec![steps]).open().await.unwrap();
+        let (log, _guard) = Log::start();
+        assert!(!source.list_folders().await.unwrap()[0].hidden);
+        let log = log.text();
+        assert_eq!(log.contains(warning), warns, "{log}");
+        assert!(!log.contains("hunter2"));
+    }
+}
+
 /// Cyrus gives the shared folders an empty prefix. Then ours are those below a prefix of ours, when it tells one.
 #[tokio::test(start_paused = true)]
 async fn below_an_empty_prefix_of_others_only_ours_count() {

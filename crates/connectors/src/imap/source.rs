@@ -687,6 +687,7 @@ pub(super) async fn namespace(session: &mut Session) -> Result<Spaces, MailError
         _ => None,
     });
     let Some((personal, other, shared)) = told else {
+        tracing::warn!("the server does not say which folders are those of others");
         return Ok(Spaces::default());
     };
     let first = personal.first().and_then(|own| {
