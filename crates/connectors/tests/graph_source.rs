@@ -1640,13 +1640,19 @@ async fn an_answer_that_is_no_mail_is_never_a_message() {
         // Without any header.
         ("\r\n\r\n<html>only a text</html>", false),
         ("\r\n{ a note", false),
+        ("Fromage is served", false),
+        ("Access denied : x", false),
         ("\r\nFrom: a@b.example\r\n\r\nx", true),
+        // Old mail has blanks there (RFC 5322, 4.5).
+        ("Subject : x\r\n\r\nx", true),
+        ("Subject \t: x\r\n\r\nx", true),
         ("\u{feff}From: a@b.example\r\n\r\nx", true),
         ("From MAILER Mon Jan 1\r\nFrom: a@b.example\r\n\r\nx", true),
         // It has the form of a header.
         ("error: too many requests", true),
     ];
     let texts = texts.map(|(text, is_mail)| (200, text.to_owned(), is_mail));
+    let (lost, no_mail) = ("graph:connection-lost", "graph:not-a-message");
     for (status, body, is_mail) in [
         (200, MIME.to_owned(), true),
         // A part of the message.
@@ -1678,10 +1684,37 @@ async fn an_answer_that_is_no_mail_is_never_a_message() {
             Ok(opened) => assert!(is_mail && opened.raw.0 == bytes.as_bytes(), "{shown}"),
             Err(error) => {
                 assert!(!is_mail, "{shown}");
-                check(&error, "graph:connection-lost", TRANSIENT);
+                let code = if status == 200 { no_mail } else { lost };
+                check(&error, code, TRANSIENT);
             }
         }
     }
+}
+
+/// A proxy sends its page for every message. That is about the server, and no text about one message fits.
+#[tokio::test(start_paused = true)]
+async fn a_page_in_place_of_every_message_is_an_outage() {
+    tick(50);
+    let urls = scripted(|line| {
+        // Without an id each one needs its bytes.
+        let all: Vec<_> = (0..20).map(|n| json!({ "id": format!("m{n}") })).collect();
+        let page = json!({ "id": "F", "value": all }).to_string();
+        let is_message = line.contains("/$value");
+        (
+            200,
+            if is_message {
+                "Access denied".to_owned()
+            } else {
+                page
+            },
+        )
+    });
+    let source = open(urls.await).await;
+    let found = list(&*source, &stored("F"), ListQuery::default()).await;
+    let [Err(error)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    check(error, "graph:connection-lost", ErrorClass::Unavailable);
 }
 
 /// Microsoft 365 hides it, and puts mail there that a person has not seen yet.
@@ -1973,7 +2006,7 @@ async fn an_answer_that_does_not_fit_is_not_believed() {
     let source =
         open(scripted(|line| (200, if line.contains("$value") { "" } else { "{}" })).await);
     let error = source.await.open(&stored("F"), &at("A")).await.unwrap_err();
-    check(&error, lost, TRANSIENT);
+    check(&error, "graph:not-a-message", TRANSIENT);
 }
 
 #[tokio::test]

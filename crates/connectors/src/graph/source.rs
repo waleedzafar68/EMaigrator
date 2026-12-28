@@ -27,7 +27,7 @@ use tokio::time::{Instant, sleep};
 use super::{
     Body, GraphMailbox, encode,
     folders::Page,
-    no_answer, read,
+    mail_error, no_answer, read,
     write::{Property, filled, message, messages_of},
 };
 use crate::{
@@ -47,6 +47,8 @@ const SIZE: &str = "singleValueExtendedProperties($filter=id eq 'Integer 0x0E08'
 const LONG: Duration = Duration::from_mins(1);
 /// So many messages of each folder can be asked whether somebody is there. Some of them are the ones that failed.
 const FROM_EACH: usize = 2 * OTHERS;
+/// The answer for a message was a page or an error text, with status 200.
+const NOT_A_MESSAGE: &str = "graph:not-a-message";
 /// A folder that changes all the time is looked at so many times more.
 const LOOKS: usize = 5;
 /// A folder holds at most 1,000,000 messages, and a page can hold fewer than were asked for.
@@ -248,9 +250,13 @@ impl GraphMailbox {
         let path = format!("{}/$value", message(id));
         let reply = self.call(Method::GET, &path, Body::Empty).await;
         let reply = reply.map_err(gone)?;
-        // An error text or a page of a proxy would be copied as the message, and so would a part.
-        if reply.status != 200 || !is_mail(&reply.body) {
+        // A part would be copied as the message, and so would an error text or a page of a proxy.
+        if reply.status != 200 {
             return Err(no_answer(NoAnswer::Lost));
+        }
+        if !is_mail(&reply.body) {
+            let class = ErrorClass::Transient { retry_after: None };
+            return Err(mail_error(class, NOT_A_MESSAGE));
         }
         Ok(RawMessage(reply.body))
     }
@@ -625,10 +631,12 @@ impl<'a> Listing<'a> {
         };
         // The runner would list the folder three times more for a `Transient`.
         let class = ErrorClass::Unavailable;
-        let away = MailError {
-            class,
-            ..last.error.clone()
+        let away = match last.error.code.as_str() {
+            // It is about one message, and here nobody gives any.
+            NOT_A_MESSAGE => no_answer(NoAnswer::Lost).code,
+            _ => last.error.code.clone(),
         };
+        let away = MailError { class, code: away };
         let asks = failed(&self.held);
         let has_proof = self.mailbox.listings().known.has_proof();
         let ask = || self.ask_for_another(&asks, away.clone());
@@ -714,15 +722,16 @@ impl<'a> Listing<'a> {
 }
 
 /// A mail begins with a header, or with the line that some programs put before it. A name that begins with one of the
-/// four signs below belongs to data or to a page.
+/// four signs below belongs to data or to a page. Old mail has blanks before the colon (RFC 5322, 4.5).
 ///
 /// shortcut: `error: too many requests` has the form of a header; a proxy that answers so needs a rule of its own
 fn is_mail(bytes: &[u8]) -> bool {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let bytes = bytes.trim_ascii_start();
     let end = |byte: &u8| *byte == b':' || !byte.is_ascii_graphic();
-    let name = bytes.iter().position(end);
-    let has_name = name.is_some_and(|end| end > 0 && bytes[end] == b':');
+    let name = bytes.iter().position(end).unwrap_or(0);
+    let mut rest = bytes[name..].iter();
+    let has_name = name > 0 && rest.find(|byte| !b" \t".contains(byte)) == Some(&b':');
     let is_data = matches!(bytes, [b'{' | b'[' | b'<' | b'"', ..]);
     bytes.starts_with(b"From ") || has_name && !is_data
 }

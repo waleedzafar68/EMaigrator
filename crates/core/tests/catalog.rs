@@ -45,6 +45,7 @@ GRAPH_MAILBOX_MOVING: graph:503:ErrorMailboxMoveInProgress
 GRAPH_WRITE_CHECK_FAILED: graph:write-check-failed
 GRAPH_SETTINGS_INVALID: graph:config
 GRAPH_ADDRESS_REFUSED: graph:host-refused
+GRAPH_NOT_A_MESSAGE: graph:not-a-message
 GMAIL_DAILY_LIMIT: gmail:403:dailyLimitExceeded gmail:403:quotaExceeded
 GMAIL_THROTTLED: gmail:429:rateLimitExceeded gmail:429:userRateLimitExceeded gmail:403:rateLimitExceeded gmail:403:userRateLimitExceeded
 GMAIL_TEMPORARY_FAULT: gmail:token:unavailable gmail:500:backendError gmail:503 gmail:timeout gmail:connect-failed gmail:connection-lost
