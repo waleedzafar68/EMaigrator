@@ -1015,10 +1015,8 @@ fn match_group(
         Attachments::Unknown => None,
     };
     let left: usize = open.iter().map(|&at| files(at).len() + 1).sum();
-    let right = free
-        .iter()
-        .map(|&at| shown(at).unwrap_or_default().len() + 1);
-    if left * right.sum::<usize>() > MOST_PAIRS {
+    let size = |at: &usize| shown(*at).map_or(1, |files| files.len() + 1);
+    if left * free.iter().map(size).sum::<usize>() > MOST_PAIRS {
         return;
     }
     found
