@@ -764,15 +764,17 @@ async fn the_data_of_a_job_with_moved_mail_can_be_deleted() {
             let world = copied(&[("A", 1), ("B", 2), ("A", 3), ("B", 4)]).await;
             world.move_it(from, n, to);
             world.move_it(from, n + 2, to);
-            // The copy of one of them is written in the new folder.
+            // The copy of one of them is written in the new folder, and then the message goes back.
             world.fake.remove(NEW, &[from], n);
+            assert_eq!(world.again().await, COMPLETED);
+            world.move_it(to, n, from);
             assert_eq!(world.again().await, COMPLETED);
             let marks = "select count(moved_to) || ' ' || count(copied_to) from ledger";
             let marks: String = sqlx::query_scalar(marks)
                 .fetch_one(&world.db.pool)
                 .await
                 .unwrap();
-            assert_eq!(marks, "2 1");
+            assert_eq!(marks, "1 1");
             if by_the_user {
                 let (store, me) = (&world.db.store, world.db.me);
                 store.delete_data(me, world.job).await.unwrap();
