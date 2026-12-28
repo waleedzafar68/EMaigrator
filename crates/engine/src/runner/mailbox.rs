@@ -324,7 +324,7 @@ impl Hold {
         }
     }
 
-    /// Opens the new mailbox, unless its password was refused in this run (`SignIn`).
+    /// Opens the new mailbox, unless the one account of all pairs has refused its password (`SignIn`).
     pub(super) async fn destination(&self, at: &Endpoint) -> R<Box<dyn MailDestination>> {
         let engine = &self.engine;
         let key = (self.lease.job, at.mailbox.as_str().to_ascii_lowercase());
@@ -334,10 +334,17 @@ impl Hold {
             return Err(refused);
         }
         let opened = self.call(|| engine.connectors.destination(at)).await;
-        if known.is_none()
-            && let Some(said) = sign_in(&opened)
-        {
-            lock(&engine.sign_ins).insert(key, (self.run_no(), said));
+        if let Some(said) = sign_in(&opened) {
+            let mut sign_ins = lock(&engine.sign_ins);
+            // As it is now: another pair can have asked in the meantime.
+            let known = sign_ins.get(&key);
+            let is_good =
+                known.is_some_and(|(run_no, said)| *run_no == self.run_no() && said.is_ok());
+            if is_good && said.is_err() {
+                sign_ins.remove(&key);
+            } else {
+                sign_ins.insert(key, (self.run_no(), said));
+            }
         }
         opened
     }

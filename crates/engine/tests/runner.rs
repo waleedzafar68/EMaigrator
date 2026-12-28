@@ -363,6 +363,40 @@ async fn an_account_that_has_opened_is_asked_again_after_a_refusal() {
     assert_eq!(codes, [None, Some("imap:auth-failed:new-mailbox"), None]);
 }
 
+/// The password is changed in the middle of a run. One refusal after the account has opened ends one pair,
+/// the next one is remembered.
+#[tokio::test]
+async fn a_password_that_changes_in_a_run_is_not_sent_by_every_pair() {
+    for (at_once, most) in [(1, 2), (8, 9)] {
+        let (db, fake) = (db().await, Fake::new());
+        let sources: Vec<_> = (0..24).map(|n| format!("u{n}@old.example.com")).collect();
+        for source in &sources {
+            fake.put(source, INBOX, msgs([1]));
+        }
+        let pairs: Vec<_> = sources
+            .iter()
+            .map(|source| (source.as_str(), NEW))
+            .collect();
+        fake.after_writes(1, |fake| {
+            let refused = error(ErrorClass::Fatal, "imap:auth-failed");
+            fake.fail(&format!("destination {NEW}"), FOREVER, refused);
+        });
+        let job = ready_imap(&db, &pairs).await;
+        awaiting(&db, job, vec![]).await;
+        db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+        let settings = EngineSettings {
+            max_mailboxes: at_once,
+            ..EngineSettings::default()
+        };
+        let running = start(engine_with(&db, &fake, settings));
+        assert_eq!(running.end(&db, job).await, JobStatus::Partial);
+        let mailboxes = mailboxes(&db, job).await;
+        let opened = mailboxes.iter().filter(|one| code(one).is_none()).count();
+        let refused = calls(&fake, "destination ").len() - opened;
+        assert!(refused <= most, "{refused}");
+    }
+}
+
 /// Another job into the same account can have another password.
 #[tokio::test]
 async fn the_refusal_of_one_job_is_not_that_of_another() {

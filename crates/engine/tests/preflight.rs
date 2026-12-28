@@ -1379,6 +1379,31 @@ async fn a_scan_remembers_nothing_but_a_refused_password() {
     }
 }
 
+/// The account opens once, and then its password is changed: the second refusal is remembered.
+#[tokio::test]
+async fn a_password_that_changes_in_a_scan_is_not_sent_by_every_pair() {
+    for (at_once, most) in [(1, 2), (8, 9)] {
+        let (db, fake) = (db().await, Fake::new());
+        let (small, large) = ("x@new.example.com", "X@new.example.com");
+        let sources: Vec<_> = (0..24).map(|n| format!("u{n}@old.example.com")).collect();
+        let dests = std::iter::once(small).chain(std::iter::repeat(large));
+        let pairs: Vec<_> = sources.iter().map(String::as_str).zip(dests).collect();
+        let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+        fake.fail(&format!("destination {large}"), 1000, wrong);
+        let job = ready_imap(&db, &pairs).await;
+        db.store.start_preflight(db.me, job).await.unwrap();
+        let settings = EngineSettings {
+            max_mailboxes: at_once,
+            ..EngineSettings::default()
+        };
+        let running = start(engine_on(&db.store, &fake, settings, FAST));
+        ended(&db, job).await;
+        running.stop().await;
+        let sent = called(&fake, &format!("destination {large}"));
+        assert!(sent <= most, "{sent}");
+    }
+}
+
 /// A mailbox that is left out says nothing about the server, neither good nor bad.
 #[tokio::test]
 async fn refused_mailboxes_between_dead_ones_do_not_keep_a_scan_going() {

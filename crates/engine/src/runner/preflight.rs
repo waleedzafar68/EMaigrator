@@ -341,7 +341,12 @@ async fn scan_mailbox(
         Some(Err(refused)) => Err(refused),
         Some(Ok(())) => {
             drop(said);
-            open().await
+            let opened = open().await;
+            if let Some(Err(_)) = sign_in(&opened) {
+                // Only when no other pair has asked in the meantime.
+                known.lock().await.take_if(|said| said.is_ok());
+            }
+            opened
         }
         None => {
             let opened = open().await;

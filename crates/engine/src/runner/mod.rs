@@ -428,7 +428,8 @@ pub(super) fn retry_wait(
 }
 
 /// What a new account has said about its password. All pairs of an IMAP destination go into one account, and some servers lock it
-/// after a few wrong passwords: what it has refused is not sent again in this scan or run. Once it has opened, the password is good.
+/// after a few wrong passwords: what it has refused is not sent again in this scan or run. The first refusal after it has opened can
+/// be about something else, such as too many sessions. It ends one pair and is forgotten, the next one is remembered.
 type SignIn = Result<(), MailError>;
 
 /// `None`: a fault that passes says nothing.
