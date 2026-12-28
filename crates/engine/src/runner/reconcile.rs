@@ -119,8 +119,12 @@ use sqlx::PgTransaction;
 use time::OffsetDateTime;
 use tokio::sync::SemaphorePermit;
 
-use super::mailbox::{
-    CHUNK, Names, Route, Seen, Unit, caught, copy_row, failure, find_moved, lock, or_gone, wanted,
+use super::{
+    Failures,
+    mailbox::{
+        CHUNK, Names, Route, Seen, Unit, caught, copy_row, failure, find_moved, lock, or_gone,
+        wanted,
+    },
 };
 use crate::ledger::{self, FolderRow, OpenRow, Outcome, open_row};
 
@@ -1224,7 +1228,7 @@ async fn add_missing(
     whose: Whose,
 ) -> R<()> {
     let hold = unit.hold;
-    let (mut tries, mut failures) = (Tries::default(), 0);
+    let (mut tries, mut failures) = (Tries::default(), Failures::default());
     while let Err(error) = caught(
         row.message.id,
         try_add(unit, route, row, place, files, whose, &mut tries),

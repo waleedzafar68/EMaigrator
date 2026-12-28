@@ -49,6 +49,8 @@ const LAST_WORDS: Duration = Duration::from_secs(4);
 const LAST_LOOK: Duration = Duration::from_secs(1);
 /// A server that asks for more waits no longer than this.
 const LONGEST_WAIT: Duration = Duration::from_hours(24);
+/// And no longer than this where the server names no time.
+const LONGEST_GUESS: Duration = Duration::from_hours(1);
 /// So many leases without a round that worked end the engine: silent connections can keep every place in
 /// the pool, and only a new process gets them back.
 const LEASES_WITHOUT_QUEUE: u32 = 10;
@@ -405,22 +407,35 @@ pub(crate) async fn within<T>(limit: Duration, query: impl Future<Output = R<T>>
     timeout(limit, query).await.unwrap_or_else(late)
 }
 
-/// How long to wait before the same request is sent again. `failures`: how often it was `Transient`.
+/// What became of one request so far.
+#[derive(Default)]
+pub(super) struct Failures {
+    transient: usize,
+    /// How often it was `Throttled` and the server named no time.
+    unnamed: u32,
+}
+
+/// How long to wait before the same request is sent again. A limit can hold for a whole day, and each try sends the whole message.
+/// So the wait doubles as long as the server names no time.
 /// `Err`: not worth another try. The fourth `Transient` comes back as it is: a message fails with it.
 pub(super) fn retry_wait(
     timing: &Timing,
     error: MailError,
-    failures: &mut usize,
+    failures: &mut Failures,
 ) -> Result<Duration, MailError> {
     match error.class {
         ErrorClass::Throttled { retry_after } => {
             crate::metrics::throttled();
-            let named = retry_after.filter(|wait| !wait.is_zero());
-            Ok(named.unwrap_or(timing.throttle).min(LONGEST_WAIT))
+            if let Some(named) = retry_after.filter(|wait| !wait.is_zero()) {
+                return Ok(named.min(LONGEST_WAIT));
+            }
+            let times = 2_u32.saturating_pow(failures.unnamed);
+            failures.unnamed += 1;
+            Ok(timing.throttle.saturating_mul(times).min(LONGEST_GUESS))
         }
         ErrorClass::Transient { retry_after } => {
-            let wait = *timing.message_waits.get(*failures).ok_or(error)?;
-            *failures += 1;
+            let wait = *timing.message_waits.get(failures.transient).ok_or(error)?;
+            failures.transient += 1;
             Ok(retry_after.unwrap_or_default().clamp(wait, LONGEST_WAIT))
         }
         _ => Err(error),
@@ -498,5 +513,44 @@ impl Rate {
         let recent = self.done.iter().filter(|&&at| now - at < MINUTE).count();
         let millis = passed.min(MINUTE).as_millis();
         i32::try_from(recent as u128 * MINUTE.as_millis() / millis).unwrap_or(i32::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_throttle_that_names_no_time_waits_twice_as_long_each_time() {
+        let timing = Timing::default();
+        let mut failures = Failures::default();
+        let mut wait = |class| {
+            let code = ErrorCode::new("gmail:429");
+            let error = MailError { class, code };
+            let wait = retry_wait(&timing, error, &mut failures);
+            wait.unwrap().as_secs()
+        };
+        let throttled = |secs: Option<u64>| ErrorClass::Throttled {
+            retry_after: secs.map(Duration::from_secs),
+        };
+        // What the server says counts as it is.
+        for (named, expected) in [
+            (None, 10),
+            (None, 20),
+            (None, 40),
+            (Some(7), 7),
+            (None, 80),
+            (Some(7_200), 7_200),
+            (Some(0), 160),
+            (None, 320),
+            (None, 640),
+            (None, 1_280),
+            (None, 2_560),
+            (None, 3_600),
+            (None, 3_600),
+        ] {
+            assert_eq!(wait(throttled(named)), expected);
+        }
+        assert_eq!(wait(ErrorClass::Transient { retry_after: None }), 5);
     }
 }

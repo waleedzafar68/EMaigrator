@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Engine, LeaseGuard, R, SignIn, Timing,
+    Engine, Failures, LeaseGuard, R, SignIn, Timing,
     mailbox::{endpoint, failure, of, wanted},
     retry_wait, server_away, sign_in, sql_state,
 };
@@ -301,7 +301,7 @@ async fn again<T, F>(timing: &Timing, call: impl Fn() -> F) -> Result<T, MailErr
 where
     F: Future<Output = Result<T, MailError>>,
 {
-    let mut failures = 0;
+    let mut failures = Failures::default();
     loop {
         let error = match call().await {
             Ok(done) => return Ok(done),

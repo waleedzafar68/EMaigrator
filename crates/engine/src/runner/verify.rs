@@ -17,6 +17,7 @@ use sqlx::types::JsonValue;
 use time::OffsetDateTime;
 
 use super::{
+    Failures,
     mailbox::{CHUNK, Entries, Unit, caught, entries, lock, may_hold_moved, wanted},
     reconcile::{Merged, merged, numbered_anew},
 };
@@ -328,7 +329,7 @@ async fn fails_again(
     let hold = unit.hold;
     hold.check().await?;
     let _memory = hold.memory(size).await?;
-    let mut failures = 0;
+    let mut failures = Failures::default();
     let error = loop {
         let Err(error) = caught(row, unit.from.open(folder, at)).await else {
             return Ok(false);

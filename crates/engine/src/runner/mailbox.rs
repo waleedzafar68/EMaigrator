@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Engine, LeaseGuard, Rate, Timing,
+    Engine, Failures, LeaseGuard, Rate, Timing,
     reconcile::{Merged, copy_by_message_id, merged, note_copies, reconcile_folder},
     retry_wait, server_away, sign_in, sql_state,
     verify::verify_mailbox,
@@ -297,7 +297,7 @@ impl Hold {
     }
 
     /// Waits when the same request is worth another try. `Err`: it is not, or the work must stop.
-    pub(super) async fn again(&self, error: MailError, failures: &mut usize) -> R<()> {
+    pub(super) async fn again(&self, error: MailError, failures: &mut Failures) -> R<()> {
         let throttled = matches!(error.class, ErrorClass::Throttled { .. });
         let wait = retry_wait(self.timing(), error, failures)?;
         if throttled {
@@ -312,7 +312,7 @@ impl Hold {
     where
         F: Future<Output = R<T>>,
     {
-        let mut failures = 0;
+        let mut failures = Failures::default();
         loop {
             self.check().await?;
             let error = match self.unless_stopped(Box::pin(request())).await? {
@@ -1241,7 +1241,7 @@ pub(super) async fn copy_row(unit: &Unit<'_>, route: &Route, row: &OpenRow) -> R
         return hold.finish_row(row.id, Outcome::Failed(&code)).await;
     }
     let (mut memory, mut opened) = (None, None);
-    let (mut failures, mut is_new) = (0, None);
+    let (mut failures, mut is_new) = (Failures::default(), None);
     loop {
         if memory.is_none() {
             memory = Some(hold.memory(row.size).await?);
