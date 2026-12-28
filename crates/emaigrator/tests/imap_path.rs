@@ -620,6 +620,25 @@ async fn the_files_of_our_own_copies_are_not_compared() {
     }
 }
 
+/// No message of an IMAP server can be changed, so the person has to help. The copy of the other tool stays as it is.
+#[tokio::test]
+async fn a_copy_of_another_tool_without_its_file_is_told() {
+    let world = world(true).await;
+    let whole = message(Some(MID), "one", "b", &[("a.pdf", 5_000)]);
+    world.old.append(OLD, "INBOX", "", DATE, &whole);
+    let without = message(Some(MID), "one", "b", &[]);
+    world.new.append(NEW, "INBOX", "", DATE, &without);
+    let job = world.job().await;
+    // Run compares no files.
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.reconcile(job).await, JobStatus::Partial);
+    let code = Some("imap:cannot-add-attachment".to_owned());
+    assert_eq!(world.rows().await, [("Failed".to_owned(), code)]);
+    let there = world.new.messages(NEW, "INBOX");
+    assert_eq!(there.len(), 1);
+    assert_eq!(there[0].mime, without);
+}
+
 /// A message that moved at the source keeps its copy, and that copy still counts for the folder in which it lies: `three` goes there after
 /// it, with the same Message-ID, and its lost answer must not find the copy of `one`.
 #[tokio::test]
