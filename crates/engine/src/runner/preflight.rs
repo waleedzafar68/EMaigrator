@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::{
     Engine, LeaseGuard, R, Timing,
-    mailbox::{endpoint, failure, wanted},
+    mailbox::{endpoint, failure, of, wanted},
     retry_wait, server_away, sql_state,
 };
 use crate::{
@@ -335,17 +335,8 @@ async fn scan_mailbox(
     let from = at(Side::From, &mailbox.source).await?;
     let to = at(Side::To, &mailbox.dest).await?;
     let timing = &engine.timing;
-    // Two servers of one kind refuse with the same codes.
     let is_one_kind = job.from == job.to;
-    let of = |side| {
-        move |mut error: MailError| {
-            if is_one_kind && !error.code.as_str().starts_with("engine:") {
-                error.code = error.code.of(side);
-            }
-            error
-        }
-    };
-    let (of_old, of_new) = (of(Side::From), of(Side::To));
+    let (of_old, of_new) = (of(Side::From, is_one_kind), of(Side::To, is_one_kind));
     let source = again(timing, || engine.connectors.source(&from)).await;
     let source = source.map_err(of_old)?;
     let open = || again(timing, || engine.connectors.destination(&to));

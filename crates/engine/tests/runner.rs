@@ -332,13 +332,34 @@ async fn a_refused_password_of_the_one_new_account_is_sent_once_in_each_run() {
         assert_eq!(finished(&db, job).await, JobStatus::Failed);
         assert_eq!(calls(&fake, "destination ").len(), runs);
         let mailboxes = mailboxes(&db, job).await;
-        let is_refused = |mailbox| code(mailbox) == Some("imap:auth-failed");
+        let is_refused = |mailbox| code(mailbox) == Some("imap:auth-failed:new-mailbox");
         assert!(mailboxes.iter().all(is_refused));
         if runs == 1 {
             db.store.rerun(db.me, job).await.unwrap();
         }
     }
     running.stop().await;
+}
+
+/// Two servers of one kind refuse with the same codes. The page asks for the password of the mailbox that the code names.
+#[tokio::test]
+async fn a_refusal_of_two_servers_of_one_kind_names_the_mailbox_in_a_run_too() {
+    for (call, side) in [
+        (&*format!("source {OLD}"), "old"),
+        (&*format!("destination {NEW}"), "new"),
+        ("list_folders", "old"),
+        ("list_folders at the destination", "new"),
+    ] {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(OLD, INBOX, msgs([1]));
+        let job = ready_imap(&db, &[A]).await;
+        awaiting(&db, job, vec![]).await;
+        db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+        fake.fail(call, FOREVER, error(ErrorClass::Fatal, "imap:auth-failed"));
+        assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Failed);
+        let named = format!("imap:auth-failed:{side}-mailbox");
+        assert_eq!(code(&first(&db, job).await), Some(&*named), "{call}");
+    }
 }
 
 #[tokio::test]

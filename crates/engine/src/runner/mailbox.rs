@@ -520,6 +520,8 @@ pub(super) struct JobSettings {
     tenant: TenantId,
     mode: Mode,
     to: ProviderId,
+    /// Both sides have this provider.
+    is_one_kind: bool,
     pub(super) include: Vec<FolderPath>,
     pub(super) exclude: Vec<FolderPath>,
     pub(super) window: Window,
@@ -589,9 +591,12 @@ async fn work(hold: &Hold) -> R<()> {
     };
     let source = open(Side::From, &settings.source).await?;
     let dest = open(Side::To, &settings.dest).await?;
+    let is_one_kind = settings.is_one_kind;
+    let (of_old, of_new) = (of(Side::From, is_one_kind), of(Side::To, is_one_kind));
+    let from = hold.call(|| hold.engine.connectors.source(&source)).await;
     let unit = Unit {
-        from: hold.call(|| hold.engine.connectors.source(&source)).await?,
-        to: hold.destination(&dest).await?,
+        from: from.map_err(of_old)?,
+        to: hold.destination(&dest).await.map_err(of_new)?,
         dest,
         hold,
         settings,
@@ -602,14 +607,14 @@ async fn work(hold: &Hold) -> R<()> {
     };
     // To open a mailbox may ask nobody. Before any work: while one side is away the other one still answers, and
     // what it brings must not look like progress.
-    let folders = unit.shown_folders().await?;
+    let folders = unit.shown_folders().await.map_err(of_old)?;
     let (include, exclude) = (&unit.settings.include, &unit.settings.exclude);
     let is_inside = |folder: &Folder| in_scope(&folder.path, include, exclude);
     // Without a folder in scope there is nothing to make in the new mailbox, so an answer of it ends nothing.
     if folders.iter().any(is_inside) {
         // Also before the first folder is made, or a refusal of this reading would pass for a refusal of that folder.
-        let there = hold.call(|| unit.to.list_folders()).await?;
-        _ = unit.dest_folders.set(there);
+        let there = hold.call(|| unit.to.list_folders()).await;
+        _ = unit.dest_folders.set(there.map_err(of_new)?);
     }
     _ = unit.source_folders.set(folders.clone());
     _ = hold.answered.set(Instant::now());
@@ -629,6 +634,7 @@ async fn settings(hold: &Hold) -> R<JobSettings> {
         Ok(JobSettings {
             tenant: TenantId::new(row.tenant_id).ok_or_else(|| missing("tenant"))?,
             mode: word(row.mode)?,
+            is_one_kind: row.from_provider == row.to_provider,
             to: word(row.to_provider.ok_or_else(|| missing("provider"))?)?,
             include: decode(row.include_folders)?,
             exclude: decode(row.exclude_folders)?,
@@ -643,6 +649,16 @@ async fn settings(hold: &Hold) -> R<JobSettings> {
         })
     };
     read().map_err(|error: sqlx::Error| database(error))
+}
+
+/// Two servers of one kind refuse with the same codes, so the code names the mailbox. Our own words are of no mailbox.
+pub(super) fn of(side: Side, is_one_kind: bool) -> impl Fn(MailError) -> MailError + Copy {
+    move |mut error| {
+        if is_one_kind && !error.code.as_str().starts_with("engine:") {
+            error.code = error.code.of(side);
+        }
+        error
+    }
 }
 
 /// The stored connection of one side with the own address of a pair, `(mailboxes.id, address)`.

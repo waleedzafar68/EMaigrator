@@ -1094,7 +1094,7 @@ async fn a_new_server_that_is_away_is_waited_for_and_a_refused_password_is_not()
             .new
             .answer(sign_in, 999, "NO [UNAVAILABLE] later (hunter2)");
     }
-    let is_waiting = "select count(*) from work where kind = 'mailbox' and failing_since is not null and last_error = 'imap:unavailable'";
+    let is_waiting = "select count(*) from work where kind = 'mailbox' and failing_since is not null and last_error = 'imap:unavailable:new-mailbox'";
     let heal = async {
         while sqlx::query_scalar::<_, i64>(is_waiting)
             .fetch_one(&world.db.pool)
@@ -1119,7 +1119,7 @@ async fn a_new_server_that_is_away_is_waited_for_and_a_refused_password_is_not()
     }
     assert_eq!(world.rerun(job).await, JobStatus::Failed);
     let code = world.code(job).await;
-    assert_eq!(code.as_deref(), Some("imap:auth-failed"));
+    assert_eq!(code.as_deref(), Some("imap:auth-failed:new-mailbox"));
     // The message is not lost: its row is open.
     world.new.heal();
     assert_eq!(world.rerun(job).await, JobStatus::Completed);
