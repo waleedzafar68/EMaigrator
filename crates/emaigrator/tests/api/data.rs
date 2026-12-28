@@ -4,7 +4,7 @@
     reason = "test helpers, not reached by allow-unwrap-in-tests"
 )]
 
-use emaigrator_testkit::{columns_holding, message};
+use emaigrator_testkit::{Fault, columns_holding, message};
 use reqwest::Method;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
@@ -18,9 +18,10 @@ use crate::{
 
 /// Folder names, a folder filter, a new name for a folder, a subject and a message id. All in lower case, so that no
 /// column that lowers its text hides one.
-const RECORDS: [&str; 6] = [
+const RECORDS: [&str; 7] = [
     "zqfolder",
     "zqother",
+    "zqrefused",
     "zqfilter",
     "zqrenamed",
     "zqsubject",
@@ -41,12 +42,13 @@ async fn put(desk: &Desk<'_>, path: &str, body: &Value) -> Value {
     desk.ask(Method::PUT, path, body).await.is(200)
 }
 
-/// A batch of two mailboxes that has ended, each with a password and a folder of its own, all passwords kept until
-/// tomorrow.
+/// A batch that has ended, all passwords kept until tomorrow. Each mailbox has a password and a folder of its own, and the
+/// new mailbox of the third refused its folder.
 async fn copied(app: &TestApp) -> Desk<'_> {
     let users = [
         ("a", "zqpassword", "zqfolder: plans"),
         ("b", "zqpassword2", "zqother"),
+        ("c", "zqpassword3", "zqrefused"),
     ];
     for (user, password, folder) in users {
         app.imap.add_user(&old(user), password);
@@ -71,7 +73,7 @@ async fn copied(app: &TestApp) -> Desk<'_> {
     let mut scope = batch(&pairs);
     scope["sourceConnection"] = json!({ "auth": source["auth"], "settings": source["settings"] });
     scope["storeSubjects"] = json!(true);
-    scope["includeFolders"] = json!([["zqfolder: plans"], ["zqother"]]);
+    scope["includeFolders"] = json!([["zqfolder: plans"], ["zqother"], ["zqrefused"]]);
     scope["excludeFolders"] = json!([["zqfilter"]]);
     let tomorrow = OffsetDateTime::now_utc() + Duration::days(1);
     scope["keepSecretsUntil"] = json!(tomorrow.format(&Rfc3339).unwrap());
@@ -86,8 +88,10 @@ async fn copied(app: &TestApp) -> Desk<'_> {
         .iter()
         .find(|issue| issue["issueType"] == "IllegalFolderName");
     let answer = json!({ "issueId": colon.unwrap()["id"], "action": "RenameFolder", "newName": "zqrenamed" });
+    let refusal = format!("POST /{}/mailFolders", new("c"));
+    app.graph.fault(&refusal, usize::MAX, Fault::Status(400));
     desk.approve(&json!([answer])).await.is(200);
-    desk.until("Completed").await;
+    desk.until("Partial").await;
     desk
 }
 
@@ -97,6 +101,11 @@ async fn g85_no_table_holds_a_message_record_after_deletion() {
     let desk = copied(&app).await;
     let credentials = "select count(*) from credentials";
     assert_ne!(desk.value(credentials).await, "0");
+    let refused = columns_holding(&app.pool, "zqrefused").await.0;
+    assert!(
+        refused.contains(&"mailboxes.current_folder".to_owned()),
+        "{refused:?}"
+    );
     let mut columns = 0;
     // The scan is not blind.
     for marker in RECORDS {
