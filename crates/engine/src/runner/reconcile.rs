@@ -69,7 +69,7 @@
 //! - The tool lost the dates, and the person sorted one of the copies.
 //! - A group is larger than `MOST_PAIRS`: those without a copy fail.
 //! - An answer was lost for a message that an earlier claim had tried already, at a destination that stores no key, and the other message
-//!   was sent and is not done.
+//!   was sent and is not done, or left the old mailbox after that.
 //! - Of two folders that become one only the files of the messages in the folder at work are known. So the warning can
 //!   be at the wrong message of them.
 //!

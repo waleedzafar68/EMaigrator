@@ -169,6 +169,11 @@ execute taken_ids(:l1);
 select pg_temp.ok(:ROW_COUNT = 0, 'a message that failed holds no copy');
 create temp table twin_1 as execute has_open_twin(:l1);
 select pg_temp.ok((select "is_there!" from twin_1), 'a message that failed after it was sent can have a copy that nobody knows');
+update ledger set status = 'Skipped', error_code = 'engine:source-gone' where folder_id = :kid;
+create temp table twin_4 as execute has_open_twin(:l1);
+select pg_temp.ok((select "is_there!" from twin_4), 'so can one that left the old mailbox after it was sent');
+create temp table twin_5 as execute has_open_twin(:l3);
+select pg_temp.ok((select not "is_there!" from twin_5), 'a message with another identity says nothing');
 update ledger set attempts = 0 where folder_id = :kid;
 create temp table twin_2 as execute has_open_twin(:l1);
 select pg_temp.ok((select not "is_there!" from twin_2), 'a message that was never sent has none');
@@ -177,7 +182,10 @@ create temp table twin_3 as execute has_open_twin(:l1);
 select pg_temp.ok((select not "is_there!" from twin_3), 'the copy of a message that is done is known');
 update folders set mailbox_id = (select id from mailboxes where id <> :'d_mailbox_id') where id = :kid;
 execute taken_ids(:l1);
-select pg_temp.ok(:ROW_COUNT = 0, 'a copy in another mailbox is not taken'); rollback;
+select pg_temp.ok(:ROW_COUNT = 0, 'a copy in another mailbox is not taken');
+update ledger set status = 'Failed' where folder_id = :kid;
+create temp table twin_6 as execute has_open_twin(:l1);
+select pg_temp.ok((select not "is_there!" from twin_6), 'and a message that failed in another mailbox is no twin'); rollback;
 
 -- numbers of equal messages (CONTRACTS section 3): 9:4 and 9:5 are copied, 9:4 leaves the source, 9:6 is new
 insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["Twins"]', 'Twins', '["Twins"]');

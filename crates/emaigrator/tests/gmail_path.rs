@@ -1300,3 +1300,28 @@ async fn one_archived_copy_does_not_make_a_later_check_read_the_folder() {
     assert_eq!(world.results(job).await, (Some(true), vec![], vec![]));
     assert_eq!(reads() - before, 0);
 }
+
+/// The copy that is there is that of a message which the old mailbox does not have any more. Its row failed after it was sent.
+#[tokio::test]
+async fn gmail_the_copy_of_a_twin_that_left_the_old_mailbox_answers_for_no_other() {
+    let world = world().await;
+    world.put("INBOX", MID, "one");
+    world.put("Work", MID, "three");
+    let job = world.job().await;
+    world.new.fault(IMPORT, 8, Fault::DropConnection);
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    world.new.fault(IMPORT, 4, Fault::DropConnection);
+    world.new.fault(IMPORT, 1, Fault::ApplyThenDrop);
+    world.new.fault("GET /messages", 7, Fault::Delay(ms(0)));
+    world.new.fault("GET /messages", 3, Fault::DropConnection);
+    assert_eq!(world.rerun(job).await, JobStatus::Partial);
+    assert_eq!(world.subjects(), ["three"]);
+    let uid = world.imap.messages(OLD, "Work")[0].uid;
+    world.imap.remove(OLD, "Work", uid);
+    for _ in 0..2 {
+        let status = world.rerun(job).await;
+        let told = world.results(job).await;
+        assert_eq!(status, JobStatus::Partial);
+        assert_eq!(told.2, said("engine:same-message-id", 1));
+    }
+}
