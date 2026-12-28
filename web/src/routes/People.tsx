@@ -1,8 +1,8 @@
 import { type KeyboardEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useOutletContext } from "react-router-dom";
-import { invite, listPeople, removePerson, setAdmin } from "../api/auth";
+import { getMe, invite, listPeople, removePerson, setAdmin } from "../api/auth";
 import { ApiError } from "../api/client";
-import type { InviteResponse, Person } from "../api/types";
+import type { ErrorCode, InviteResponse, Person } from "../api/types";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { Field, Form } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
@@ -12,6 +12,7 @@ import { Button } from "../components/ui/button";
 import { useAction } from "../lib/useAction";
 import { useKeepFocus } from "../lib/useKeepFocus";
 import type { useMe } from "../lib/useMe";
+import { useReturn } from "../lib/useReturn";
 import { localDay } from "../wizard/format";
 
 export function People() {
@@ -26,30 +27,74 @@ export function People() {
   );
 }
 
+const service = "If you use a sign-in service in front of EMaigrator, such as Cloudflare Access, remove them there too.";
+
+/** What came of the last change. It stands in the row of the person. */
+interface Said {
+  person: Person;
+  text: string;
+  /** The person is gone, and this was their place in the list. */
+  at?: number;
+  /** A new question is open. Only the place of the text stays, or the buttons would move under the pointer. */
+  isOld?: boolean;
+}
+
 /** `own`: the id of the person who looks, when it is known. */
 function Everybody({ own }: { own?: string }) {
-  const [people, setPeople] = useState<Person[] | null>(null);
-  const [said, setSaid] = useState("");
+  const [{ people, said }, set] = useState<{ people: Person[] | null; said: Said | null }>({ people: null, said: null });
   const { run, error } = useAction();
   const frame = useRef<HTMLElement>(null);
   const keepFocus = useKeepFocus(frame);
-  const read = useCallback(() => void run(listPeople, (answer) => setPeople(answer.people)), [run]);
+  /** How many changes have ended. A list that was asked for before the last one is too old. */
+  const changes = useRef(0);
+  /** Whether this person was changed is not known. */
+  const doubt = useRef<string | null>(null);
+  const read = useCallback(() => void run(async () => {
+    for (;;) {
+      const asked = changes.current;
+      const answer = await listPeople();
+      if (asked === changes.current) return answer.people;
+    }
+  }, (next) => {
+    const id = doubt.current;
+    doubt.current = null;
+    set((last) => {
+      const at = last.people?.findIndex((one) => one.id === id) ?? -1;
+      if (at < 0 || next.some((one) => one.id === id)) return { people: next, said: last.said };
+      const person = last.people![at];
+      return { people: next, said: { person, at, text: `${person.email} was removed already. ${service}` } };
+    });
+  }), [run]);
   useEffect(read, [read]);
+  useReturn(read);
 
+  const shown = [...people ?? []];
+  if (said?.at !== undefined) shown.splice(said.at, 0, said.person);
   return (
     <section ref={frame} tabIndex={-1} aria-label="People" className="max-w-[760px] space-y-4 outline-none!" {...keepFocus}>
-      <div>
-        <p className="text-sm text-fg-muted">Everyone here can see and run all migrations. Admins can also invite and remove people.</p>
-        <p role="status" className="mt-2 text-sm [overflow-wrap:anywhere]">{said}</p>
-      </div>
+      <p className="text-sm text-fg-muted">
+        Everyone with an account is listed here, and can see and run all migrations. Admins can also invite and remove people.
+        Invite links that are not used yet are not listed.
+      </p>
       {people ? (
         <ul className="divide-y divide-border rounded-[var(--radius)] border border-border bg-surface-raised">
-          {people.map((person) => (
+          {shown.map((person, i) => (
             <Row
-              key={person.id} person={person} isOwn={person.id === own}
+              key={person.id} person={person} own={own} nextId={shown[i + 1]?.id}
+              said={said?.person.id === person.id ? said : null}
+              onAsk={() => set((last) => ({ ...last, said: last.said && { ...last.said, isOld: true } }))}
+              onStart={() => set((last) => ({ ...last, said: null }))}
               onChange={(next, text) => {
-                setPeople((last) => last!.flatMap((one) => (one.id === person.id ? (next ?? []) : one)));
-                setSaid(text);
+                changes.current++;
+                set((last) => ({
+                  people: last.people!.flatMap((one) => (one.id === person.id ? (next ?? []) : one)),
+                  said: { person, text, at: next ? undefined : last.people!.findIndex((one) => one.id === person.id) },
+                }));
+              }}
+              onDoubt={() => {
+                changes.current++;
+                doubt.current = person.id;
+                read();
               }}
             />
           ))}
@@ -67,12 +112,43 @@ function Everybody({ own }: { own?: string }) {
 /** A held Enter clicks again and again. */
 const once = (event: KeyboardEvent) => { if (event.repeat && event.key === "Enter") event.preventDefault(); };
 
-type Question = "admin" | "remove";
+const isCode = (failure: unknown, code: ErrorCode) => failure instanceof ApiError && failure.code === code;
 
-function Row({ person: { id, email, isAdmin, createdAt }, isOwn, onChange }: {
-  person: Person; isOwn: boolean;
+/** Whoever has lost the right sees it on the whole page. */
+function askWho(failure: unknown): never {
+  if (isCode(failure, "FORBIDDEN")) getMe().catch(() => {});
+  throw failure;
+}
+
+/** Fixed when it is asked: a list that is read meanwhile does not turn it around. */
+type Question = "make" | "end" | "remove";
+
+const words = (question: Question, email: string) => ({
+  make: {
+    name: `Make admin: ${email}`, yes: "Make admin", busy: "Please wait…", no: "Cancel",
+    text: `Make ${email} an admin? They can then invite and remove people, including you.`,
+  },
+  end: {
+    name: `End admin right: ${email}`, yes: "End admin right", busy: "Please wait…", no: "Cancel",
+    text: `End the admin right of ${email}? They can still see and run all migrations, but can no longer invite or remove people.`,
+  },
+  remove: {
+    name: `Remove ${email}`, yes: "Remove", busy: "Removing…", no: "Keep",
+    text: `Remove ${email}? This signs them out at once. Their password, every link made for their address and every unused invite link `
+      + "they made stop working. Their migrations stay and go on.",
+  },
+})[question];
+
+function Row({ person: { id, email, isAdmin, createdAt }, own, nextId, said, onAsk, onStart, onChange, onDoubt }: {
+  person: Person; own?: string; nextId?: string; said: Said | null;
+  /** A question opens. */
+  onAsk: () => void;
+  /** A change starts, or a question ends without one. */
+  onStart: () => void;
   /** `null`: the person is gone. */
   onChange: (next: Person | null, text: string) => void;
+  /** A change failed, or its answer was lost. */
+  onDoubt: () => void;
 }) {
   const [asks, setAsks] = useState<Question | null>(null);
   const { run, busy, error, forget } = useAction();
@@ -82,83 +158,98 @@ function Row({ person: { id, email, isAdmin, createdAt }, isOwn, onChange }: {
   useEffect(() => {
     // A scroll could put the button under the pointer, where a slow second click hits it.
     if (asks) panel.current?.focus({ preventScroll: true });
-    else if (asked.current) document.getElementById(`${asked.current}-${id}`)?.focus(); // it is back only now
+    else if (asked.current) document.getElementById(`${asked.current === "remove" ? "remove" : "right"}-${id}`)?.focus(); // it is back only now
     asked.current = asks;
   }, [asks, id]);
 
   const ask = (question: Question | null) => {
     if (busy) return; // the server is at work, and its answer has to be seen
     forget();
+    if (question) onAsk();
+    else onStart();
     setAsks(question);
   };
   const change = (question: Question) => void run(async () => {
+    onStart();
+    let next: Person | null = null;
+    let text = `${email} was removed already. ${service}`;
     try {
       if (question === "remove") {
         await removePerson(id);
-        onChange(null, `${email} was removed.`);
+        text = `${email} was removed and signed out. ${service}`;
       } else {
-        const next = await setAdmin(id, { isAdmin: !isAdmin });
-        onChange(next, next.isAdmin ? `${email} is an admin now.` : `${email} is no longer an admin.`);
+        next = await setAdmin(id, { isAdmin: question === "make" });
+        text = next.isAdmin ? `${email} is an admin now.` : `${email} is no longer an admin.`;
       }
     } catch (failure) {
-      if (!(failure instanceof ApiError && failure.code === "NOT_FOUND")) throw failure;
-      onChange(null, `${email} was removed already.`);
+      if (!isCode(failure, "NOT_FOUND")) {
+        onDoubt();
+        askWho(failure);
+      }
     }
-  }, () => setAsks(null));
+    asked.current = null; // the next Enter must not press the button that turns it back
+    setAsks(null);
+    onChange(next, text);
+  });
 
-  const adminLabel = isAdmin ? "Remove admin right" : "Make admin";
-  const removeLabel = `Remove ${email}`;
+  const isGone = said?.at !== undefined;
+  const asking = asks && !isGone ? words(asks, email) : null;
+  // Where the focus goes from the question after a change. Without a next row it goes to the frame.
+  const heir = `person-${asks === "remove" ? nextId : id}`;
+  const openers: ["right" | "remove", Question][] = [["right", isAdmin ? "end" : "make"], ["remove", "remove"]];
   return (
-    <li className="space-y-3 px-4 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <div className="min-w-0 [overflow-wrap:anywhere]">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="min-w-0 font-medium">{email}</p>
-            {isAdmin ? <Badge variant="secondary">Admin</Badge> : null}
-            {isOwn ? <Badge variant="outline">You</Badge> : null}
+    <li id={`person-${id}`} tabIndex={-1} className="space-y-3 px-4 py-3">
+      {isGone ? null : (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="min-w-0 [overflow-wrap:anywhere]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p className="min-w-0 font-medium">{email}</p>
+              {isAdmin ? <Badge variant="secondary">Admin</Badge> : null}
+              {id === own ? <Badge variant="outline">You</Badge> : null}
+            </div>
+            <p className="mt-0.5 text-xs text-fg-muted">Joined {localDay(createdAt)}</p>
+            {id === own ? <p className="mt-0.5 text-xs text-fg-muted">Only another admin can remove you or end your admin right.</p> : null}
           </div>
-          <p className="mt-0.5 text-xs text-fg-muted">Joined {localDay(createdAt)}</p>
+          {!own || id === own || asks ? null : (
+            <div className="flex flex-wrap gap-2">
+              {openers.map(([kind, question]) => (
+                <Button
+                  key={kind} id={`${kind}-${id}`} type="button" variant="outline" size="sm" aria-label={words(question, email).name}
+                  onKeyDown={once} onClick={() => ask(question)}
+                >
+                  {words(question, email).yes}
+                </Button>
+              ))}
+            </div>
+          )}
         </div>
-        {isOwn || asks ? null : (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              id={`admin-${id}`} type="button" variant="outline" size="sm" aria-label={`${adminLabel}: ${email}`} aria-disabled={busy}
-              onKeyDown={once}
-              onClick={(event) => { if (event.detail > 1) return; if (isAdmin) change("admin"); else ask("admin"); }}
-            >
-              {adminLabel}
-            </Button>
-            <Button id={`remove-${id}`} type="button" variant="outline" size="sm" aria-label={removeLabel} aria-disabled={busy} onKeyDown={once} onClick={() => ask("remove")}>
-              Remove
-            </Button>
-          </div>
-        )}
-      </div>
-      {asks ? (
+      )}
+      {asks && asking ? (
         <div
-          ref={panel} role="group" aria-label={asks === "remove" ? removeLabel : `${adminLabel}: ${email}`} tabIndex={-1}
+          ref={panel} role="group" aria-label={asking.name} tabIndex={-1} data-heir={heir}
           onKeyDown={(event) => { if (event.key === "Escape") ask(null); }}
           className="space-y-3"
         >
-          <p id={textId} className="max-w-prose [overflow-wrap:anywhere]">
-            {asks === "remove"
-              ? `Remove ${email}? They are signed out now and cannot sign in again. Their migrations stay and go on.`
-              : `Make ${email} an admin? They can then invite and remove people, also you.`}
-          </p>
-          {error ? <ErrorAlert {...errorAlertProps(error)} /> : null}
+          <p id={textId} className="max-w-prose [overflow-wrap:anywhere]">{asking.text}</p>
+          {error ? (
+            <ErrorAlert
+              {...errorAlertProps(error)}
+              {...(isCode(error, "FORBIDDEN") ? { message: "Nothing was changed. You may no longer be an admin. Reload the page, or ask another admin." } : {})}
+            />
+          ) : null}
           <div className="flex flex-wrap gap-2">
             <Button
-              type="button" variant={asks === "remove" ? "destructive" : "default"} aria-disabled={busy} aria-describedby={textId}
+              type="button" variant={asks === "remove" ? "destructive" : "default"} aria-disabled={busy} aria-describedby={textId} data-heir={heir}
               onKeyDown={once} onClick={(event) => { if (event.detail <= 1) change(asks); }}
             >
-              {asks === "remove" ? (busy ? "Removing…" : "Remove") : busy ? "Please wait…" : "Make admin"}
+              {busy ? asking.busy : asking.yes}
             </Button>
-            <Button type="button" variant="outline" aria-disabled={busy} onKeyDown={once} onClick={() => ask(null)}>
-              {asks === "remove" ? "Keep" : "Cancel"}
-            </Button>
+            <Button type="button" variant="outline" aria-disabled={busy} data-heir={heir} onKeyDown={once} onClick={() => ask(null)}>{asking.no}</Button>
           </div>
         </div>
-      ) : error ? <ErrorAlert {...errorAlertProps(error)} /> : null}
+      ) : null}
+      {/* It is always there, or a screen reader does not say its text. */}
+      <p role="status" className={said ? "text-sm [overflow-wrap:anywhere]" : "sr-only"} style={said?.isOld ? { visibility: "hidden" } : undefined}>{said?.text}</p>
     </li>
   );
 }
@@ -175,7 +266,7 @@ function Invite() {
         isBelow
         submit="Make invite link"
         texts={{ EMAIL_TAKEN: "This address has an account already. The person can sign in." }}
-        work={async ({ email }) => ({ ...(await invite({ email })), email })}
+        work={async ({ email }) => ({ ...(await invite({ email }).catch(askWho)), email })}
         done={setMade}
       >
         <Field label="Email" name="email" type="email" autoComplete="off" />
@@ -205,7 +296,7 @@ function InviteLink({ link, expiresAt, email }: InviteResponse & { email: string
   }
 
   return (
-    <div ref={box} className="space-y-3 rounded-[var(--radius)] border border-border bg-surface-raised p-4">
+    <div ref={box} className="space-y-3 rounded-[var(--radius)] border border-border bg-surface-raised p-4 [overflow-wrap:anywhere]">
       {opensOnlyThere ? (
         <ErrorAlert
           message={
