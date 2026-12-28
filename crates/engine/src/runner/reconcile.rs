@@ -68,6 +68,8 @@
 //! - Several files of the message have one name and nearly one size, and the server shows one of them under another name.
 //! - The tool lost the dates, and the person sorted one of the copies.
 //! - A group is larger than `MOST_PAIRS`: those without a copy fail.
+//! - An answer was lost for a message that an earlier claim had tried already, at a destination that stores no key, and the other message
+//!   was sent and is not done.
 //! - Of two folders that become one only the files of the messages in the folder at work are known. So the warning can
 //!   be at the wrong message of them.
 //!
@@ -81,7 +83,8 @@
 //!   - The person deleted its copy, and the server numbered the folder anew. Mostly both rows fail then. Not when the other message left
 //!     the source, when a check and repair stopped between two folders that become one, or when the two copies had changed places
 //!     before: two that look alike can do that each time the server numbers the folder anew.
-//!   - Four answers in a row were lost for the other message, and then one for this one, at a server that does not tell `UIDNEXT`.
+//!   - All answers were lost for the other message, and then one for this one, at a server that does not tell `UIDNEXT`. At Gmail, where the
+//!     second says nothing: when Google does not know its history any more.
 //!   - An answer was lost for the other message, and then that one moved at the source.
 //! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. An answer was lost, the server had
 //!   numbered the folder anew at any time since our last write into it, and its search finds no Message-ID. The person moved its copy (at

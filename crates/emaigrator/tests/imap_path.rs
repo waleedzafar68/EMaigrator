@@ -477,6 +477,29 @@ async fn a_break_right_before_the_first_write_loses_no_twin() {
     }
 }
 
+/// Both failed in the first run and did not arrive. In the second one the answers for the first of them are lost, so its row fails again
+/// although its copy is there. That copy came after the first try of the second one too.
+#[tokio::test]
+async fn two_messages_that_failed_do_not_share_a_copy() {
+    for (uidplus, finds_headers) in SERVERS {
+        let world = world(uidplus).await;
+        if !finds_headers {
+            world.new.find_no_headers();
+        }
+        world.put_twins();
+        let job = world.job().await;
+        let what = format!("{uidplus} {finds_headers}");
+        world.new.fault("APPEND", 8, Fault::DropConnection);
+        assert_eq!(world.end(job).await, JobStatus::Partial, "{what}");
+        world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+        world.new.fault("UID SEARCH UID", 3, Fault::DropConnection);
+        assert_eq!(world.rerun(job).await, JobStatus::Partial, "{what}");
+        assert_eq!(world.rerun(job).await, JobStatus::Completed, "{what}");
+        assert_eq!(world.there("INBOX"), ["one", "two"], "{what}");
+        assert_eq!(world.ids().await, (2, 2), "{what}");
+    }
+}
+
 #[tokio::test]
 async fn mail_new_9_a_cancelled_write_keeps_its_own_copy() {
     for uidplus in BOTH {

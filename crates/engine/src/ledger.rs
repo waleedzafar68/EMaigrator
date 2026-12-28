@@ -577,6 +577,12 @@ pub async fn write_refused(c: &mut PgConnection, row: i64) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Whether a copy that no row has can be that of another message with the identity of this row.
+pub async fn has_open_twin(c: &mut PgConnection, row: i64) -> sqlx::Result<bool> {
+    let is_there = sqlx::query_file_scalar!("src/sql/has_open_twin.sql", row);
+    is_there.fetch_one(c).await
+}
+
 /// `note`: what the message will be told of when it has arrived. The next run can find the copy without another write.
 pub async fn note_draft(
     c: &mut PgConnection,

@@ -504,6 +504,31 @@ async fn gmail_a_lost_answer_after_a_twin_that_failed_loses_none() {
     }
 }
 
+/// Both failed in the first run and did not arrive. In the second one the answers for one of them are lost, so its row fails again
+/// although its copy is there. That copy came after the first try of the other one too.
+#[tokio::test]
+async fn gmail_two_messages_that_failed_do_not_share_a_copy() {
+    for (folder, other_fails, looks) in [("INBOX", 0, 2), ("Work", 4, 7)] {
+        let world = world().await;
+        world.put("INBOX", MID, "one");
+        world.put(folder, MID, "two");
+        let job = world.job().await;
+        world.new.fault(IMPORT, 8, Fault::DropConnection);
+        assert_eq!(world.end(job).await, JobStatus::Partial, "{folder}");
+        world.new.fault(IMPORT, other_fails, Fault::DropConnection);
+        world.new.fault(IMPORT, 1, Fault::ApplyThenDrop);
+        world.new.fault("GET /messages", looks, Fault::Delay(ms(0)));
+        world.new.fault("GET /messages", 3, Fault::DropConnection);
+        assert_eq!(world.rerun(job).await, JobStatus::Partial, "{folder}");
+        assert_eq!(world.subjects().len(), 1, "{folder}");
+        world.rerun(job).await;
+        let status = world.rerun(job).await;
+        assert_eq!(world.subjects(), ["one", "two"], "{folder}");
+        assert_eq!(status, JobStatus::Completed, "{folder}");
+        assert_eq!(world.ids().await, (2, 2), "{folder}");
+    }
+}
+
 /// It came after our first try, but nothing of ours is there after a refusal.
 #[tokio::test]
 async fn mail_of_somebody_else_does_not_answer_for_a_refused_message() {

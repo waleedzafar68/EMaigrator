@@ -1229,8 +1229,9 @@ pub(super) async fn find_moved(
 
 /// Copies one message and stores what happened to it. `Err`: the whole claim ends, and the row stays open.
 ///
-/// Known limit at a destination that stores no key: when the fourth try of a write was applied and its answer is lost, the row is Failed
-/// although the copy is there. Another message with the same Message-ID, whose own answer is lost too, can then take that copy.
+/// At a destination that stores no key, a row is Failed although its copy is there when all answers after its write were lost. Another
+/// message with the same Message-ID does not take that copy: it takes only what came after its own first try, and when that was in an
+/// earlier claim, nothing as long as the first one is not done.
 pub(super) async fn copy_row(unit: &Unit<'_>, route: &Route, row: &OpenRow) -> R<()> {
     let (hold, to) = (unit.hold, unit.settings.to);
     let limits = destination_limits(to);
@@ -1240,12 +1241,12 @@ pub(super) async fn copy_row(unit: &Unit<'_>, route: &Route, row: &OpenRow) -> R
         return hold.finish_row(row.id, Outcome::Failed(&code)).await;
     }
     let (mut memory, mut opened) = (None, None);
-    let mut failures = 0;
+    let (mut failures, mut is_new) = (0, None);
     loop {
         if memory.is_none() {
             memory = Some(hold.memory(row.size).await?);
         }
-        let error = match try_row(unit, route, row, &mut opened).await {
+        let error = match try_row(unit, route, row, &mut opened, &mut is_new).await {
             Ok(Some((id, note))) => {
                 let outcome = Outcome::Migrated(&id, note.as_ref());
                 return hold.finish_row(row.id, outcome).await;
@@ -1274,12 +1275,13 @@ pub(super) async fn copy_row(unit: &Unit<'_>, route: &Route, row: &OpenRow) -> R
     }
 }
 
-/// One try. `None`: the row was done before. `opened` keeps the message for the next try.
+/// One try. `None`: the row was done before. `opened` keeps the message for the next try, and `is_new` that no earlier claim sent it.
 async fn try_row(
     unit: &Unit<'_>,
     route: &Route,
     row: &OpenRow,
     opened: &mut Option<Opened>,
+    is_new: &mut Option<bool>,
 ) -> R<Option<(DestId, Option<ErrorCode>)>> {
     let hold = unit.hold;
     let message = if let Some(message) = opened {
@@ -1304,6 +1306,7 @@ async fn try_row(
     let Some(attempt) = attempt else {
         return Ok(None);
     };
+    let is_new = *is_new.get_or_insert(matches!(attempt, Attempt::First));
     if matches!(attempt, Attempt::Repeat { draft: None }) && row.message_id.is_none() {
         crate::metrics::possible_duplicate();
     }
@@ -1342,7 +1345,15 @@ async fn try_row(
         }
         done
     };
-    match caught(row.id, write).await? {
+    let written = caught(row.id, write).await?;
+    if matches!(written, Written::AlreadyThere(_)) && !is_new && !unit.to.stores_key() {
+        // The first try was in an earlier claim. Since then the copy of the other message can have come too.
+        let mut conn = hold.db(hold.pool().acquire()).await?;
+        if hold.db(ledger::has_open_twin(&mut conn, row.id)).await? {
+            return Err(failure(ErrorClass::Rejected, "engine:same-message-id"));
+        }
+    }
+    match written {
         Written::Created(id) | Written::AlreadyThere(id) => Ok(Some((id, journal.noted()))),
     }
 }

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare has_open_twin(bigint)\n-- $1 ledger id. Whether another message of the mailbox with this identity was sent and is not done. Its copy can be there, and nobody knows the id.\nselect exists(select from ledger l join folders f on f.id = l.folder_id\njoin folders g on g.mailbox_id = f.mailbox_id\njoin ledger o on o.folder_id = g.id and o.identity_key = l.identity_key\nwhere l.id = $1 and o.id <> l.id and o.status not in ('Migrated','Skipped') and o.attempts > 0) as \"is_there!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_there!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1bff9a2f3adfc111a14cbbe531e1f86ebaef759343968fbb173375a252884f46"
+}
