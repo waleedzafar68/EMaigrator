@@ -104,6 +104,8 @@ execute close_gone(:fid, 2);
 execute counts(:'d_mailbox_id', 2) \gset n_
 select pg_temp.ok(:n_total = 2 and :n_migrated = 0 and :n_skipped = 1 and :n_failed = 0, 'run 2: old success is skipped, failed row is open again, vanished row is in no count');
 select pg_temp.ok((select status = 'Pending' from ledger where id = :l2), 'failed row is pending in run 2');
+create temp table rows_1 as execute rows_of(:fid, '{mid:1,mid:2}');
+select pg_temp.ok((select count(*) = 3 and array_agg(source_ref) filter (where gone) = '{9:3}' from rows_1), 'only the vanished message is gone, and not the one that arrived with a note');
 begin; execute not_gone(:l1, 2, 'graph:404'); execute not_gone(:l2, 2, 'graph:404'); execute not_gone(:l3, 2, 'graph:404'); execute counts(:'d_mailbox_id', 2) \gset n_
 select pg_temp.ok(:n_total = 3 and :n_failed = 1 and (select status = 'Failed' and error_code = 'graph:404' from ledger where id = :l3), 'a vanished message that the source still lists has failed, and only that one changes'); rollback;
 execute seed(:'d_mailbox_id', :fid, 3, '{mid:2}', '{1}', '{9:7}', '{<2>}', '{20}', '{now}', '{null}');
@@ -119,6 +121,7 @@ select pg_temp.ok((select status = 'Skipped' and error_code = 'engine:source-gon
 execute moved_refs(:'d_mailbox_id', '{9:1,9:2,9:8}') \gset v_
 select pg_temp.ok(:'v_source_ref' = '9:1', 'the check knows what this run listed in another folder');
 execute reopen_row(:l1, 4); execute begin_write(:l1);
+select pg_temp.ok((select status = 'Writing' and dest_id is null and error_code is null from ledger where id = :l1), 'the note goes with the copy that is gone');
 select pg_temp.ok((select copied_to = :nid from ledger where id = :l1), 'the new copy goes where the message is now');
 execute moved_here(:'d_mailbox_id', :fid, 5, '{9:1}', '{mid:1}') \gset v_
 select pg_temp.ok(not :'v_is_elsewhere' and (select moved_to is null and copied_to = :nid from ledger where id = :l1), 'a message that comes back has no mark');
