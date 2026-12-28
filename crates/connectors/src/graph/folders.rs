@@ -169,6 +169,7 @@ impl Tree {
         };
         // Without a folder of that role, as with `archive`, all names of the role still mean one folder.
         let shown = |at: &usize| !self.nodes[*at].folder.hidden;
+        // The folder that the server gives for the role is taken as it is, also a hidden one.
         find(&|folder| folder.role == role)
             .or_else(|| {
                 let child = self.child(0, &path.0[length - 1]).filter(shown);

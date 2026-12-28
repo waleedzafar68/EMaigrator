@@ -737,7 +737,8 @@ async fn missing_fields_of_a_folder_are_filled_in() {
     assert_eq!(count(&requests, &format!("GET {user}")), 1);
 }
 
-/// Outlook does not show such a folder, so nobody would find the mail in it.
+/// Outlook does not show such a folder, so nobody would find the mail in it. This is about folders that people made: the
+/// eight that the server gives for a fixed name, as `archive`, are taken as they are.
 #[tokio::test]
 async fn a_hidden_folder_never_takes_the_mail_of_one_that_people_see() {
     let (fake, client) = start().await;
