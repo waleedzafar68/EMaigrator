@@ -155,7 +155,8 @@ fn explain(stage: Stage, failed: &ImapClientError) -> (MailError, bool) {
         _ if stage == Stage::List && is_too_long(failed) => {
             return (error(Fatal, "imap:folder-list-too-big"), true);
         }
-        _ if !signing_in && is_too_long(failed) => {
+        // After an `APPEND` it says nothing about the message, which can be there.
+        _ if !signing_in && stage != Stage::Append && is_too_long(failed) => {
             return (error(Rejected, "imap:too-big"), true);
         }
         _ => "imap:protocol-error",

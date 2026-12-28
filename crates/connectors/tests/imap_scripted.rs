@@ -2314,6 +2314,21 @@ async fn a_refusal_before_the_message_keeps_it_here() {
     assert_eq!(seen.len(), 4);
 }
 
+/// Nor does anybody when the answer cannot be read. A refusal would say that nothing is there.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_is_too_long_does_not_refuse_a_message() {
+    let size = LIMITS.line + 1;
+    let long = "x".repeat(size as usize);
+    let long = format!("* 1 FETCH (UID 1 BODY[] {{{size}}}\r\n{long})");
+    let (server, _) = takes_mail("+ go\r\n", &[NEXT, &long]);
+    let done = write(vec![server], "INBOX", 1).await;
+    check(
+        done[0].as_ref().unwrap_err(),
+        "imap:protocol-error",
+        TRANSIENT,
+    );
+}
+
 /// Nobody knows whether the message arrived, so the runner has to look before it writes again.
 #[tokio::test(start_paused = true)]
 async fn a_server_that_leaves_during_an_append_is_asked_again() {
