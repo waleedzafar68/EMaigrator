@@ -5,6 +5,7 @@ Every test starts from a mailbox that arrived complete, breaks one thing and wan
 import base64
 import collections
 import contextlib
+import email
 import hashlib
 import http.server
 import io
@@ -16,6 +17,7 @@ import re
 import shutil
 import socketserver
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -558,7 +560,7 @@ class Compare(Case):
 
     def test_standard_folders_in_other_words(self):
         for name, target in (("Spam", "Junk Email"), ("Entwürfe", "Drafts"), ("Entwu\u0308rfe", "Drafts"),
-                             ("BIN", "Deleted Items")):
+                             ("BIN", "Deleted Items"), ("Junk Mail", "Junk Email")):
             self.imap.add([name], mails("w", 2))
             self.graph.at(target).mails += mails("w", 2)
             self.compare(0)
@@ -744,6 +746,9 @@ for name in [name for name in vars(Compare) if name.startswith("test_")]:
     setattr(Broken, name, None)
 
 
+REAL_SET = count.SETS["main"]
+
+
 class Make(Case):
     SET = [(("INBOX",), 6, 2, 1000, 5000), (("Grüße",), 3, 0, 0, 0), (("Grüße", "V 1.2"), 5, 1, 9000, 9000)]
 
@@ -775,6 +780,29 @@ class Make(Case):
         self.imap.add(["INBOX"], mails("old", 2))
         self.run_count("make", "--test-mailbox")
         self.assertEqual(self.imap.folders, first)
+
+    def test_look_writes_a_page_for_a_person(self):
+        self.assertIn("look: 14 messages", self.run_count("look"))
+        self.assertEqual(stat.S_IMODE((self.dir / "look.html").stat().st_mode), 0o600)
+        page = (self.dir / "look.html").read_text(encoding="utf-8")
+        self.assertIn("Grüße / V 1.2", page)
+        for special in ("made-up signature", "the message inside", "One dot", "data:image/png;base64,", "für Jürgen"):
+            self.assertIn(special, page)
+        files = [part for *_, mime in count.invented("main") for part in email.message_from_bytes(mime).walk()
+                 if str(part.get_filename()).endswith(".bin")]
+        self.assertEqual(len(files), 3)
+        for file in files:
+            data = file.get_payload(decode=True)
+            self.assertIn(f"{file.get_filename()}</b>, {len(data):,} bytes, {hashlib.sha256(data).hexdigest()}", page)
+        self.assertEqual(self.imap.log, [])
+
+    def test_look_takes_twenty_of_the_real_set(self):
+        with mock.patch.dict(count.SETS, main=REAL_SET):
+            self.assertIn("look: 20 messages", self.run_count("look"))
+        page = (self.dir / "look.html").read_text(encoding="utf-8")
+        for path, *_ in REAL_SET:
+            self.assertIn(f"<td>{' / '.join(path)}</td>", page)
+        self.assertIn("10,000,000 bytes", page)
 
     def once(self, held=None):
         """Every message of the set is there once."""
@@ -964,6 +992,66 @@ class Outside(Case):
         with mock.patch.object(count.ssl, "create_default_context") as made:
             count.tls(None)
             made.assert_called_once_with(cafile=None)
+
+    def other(self, **more):
+        """The variables of an old mailbox at another IMAP server, and none of WorkMail."""
+        return {**{n: None for n in self.env if n.startswith(("LIVE_WORKMAIL", "COUNT_TEST"))},
+                "LIVE_IMAP_HOST": "localhost", "LIVE_IMAP_PORT": str(self.imap.server_address[1]),
+                "LIVE_IMAP_ACCOUNT": OLD, "LIVE_IMAP_PASSWORD": PASSWORD, "LIVE_IMAP_CA_FILE": str(self.tls / "ca.pem"),
+                **more}
+
+    def test_any_imap_server(self):
+        self.imap.add(["INBOX"], mails("i", 3))
+        code, text = self.start("source", **self.other())
+        self.assertEqual((code, "source: folders 1, messages 3" in text), (0, True), text)
+        self.assertIn("old mailbox: at the server of LIVE_IMAP_HOST\n", text)
+        self.assertNotIn("WorkMail", text)
+        self.assertNotIn("TEST", text)
+        # Empty values, as in the example file, are none.
+        code, text = self.start("source", **self.other(LIVE_WORKMAIL_REGION="", LIVE_WORKMAIL_ACCOUNT=""))
+        self.assertEqual(code, 0, text)
+
+    def test_the_port_is_993_when_none_is_given(self):
+        env = {k: v for k, v in self.other(LIVE_IMAP_PORT="").items() if v is not None}
+        for name in [n for n in self.env if n.startswith("LIVE_WORKMAIL")]:
+            del os.environ[name]
+        with mock.patch.dict(os.environ, env), mock.patch.object(count.imaplib, "IMAP4_SSL", side_effect=OSError) as made:
+            del os.environ["COUNT_TEST_IMAP"]
+            self.run_count("source", code=3)
+        self.assertEqual(made.call_args[0], ("localhost", 993))
+
+    def test_a_port_that_is_none(self):
+        for port in ("imap", "0", "65536", "+993"):
+            code, text = self.start("source", **self.other(LIVE_IMAP_PORT=port))
+            self.assertEqual((code, "LIVE_IMAP_PORT is no number from 1 to 65535" in text), (2, True), text)
+
+    def test_exactly_one_old_mailbox(self):
+        workmail = {n: self.env[n] for n in self.env if n.startswith("LIVE_WORKMAIL")}
+        both = self.other(**workmail)
+        none = {n: None for n in both if n.startswith(("LIVE_WORKMAIL", "LIVE_IMAP"))}
+        for env in (both, {"LIVE_IMAP_HOST": "localhost"}, none):
+            for command in (["source"], ["make", "--test-mailbox"]):
+                code, text = self.start(*command, **env)
+                self.assertEqual(code, 2, text)
+                for name in ("LIVE_WORKMAIL_REGION", "LIVE_WORKMAIL_ACCOUNT", "LIVE_WORKMAIL_PASSWORD", "LIVE_IMAP_HOST",
+                             "LIVE_IMAP_ACCOUNT", "LIVE_IMAP_PASSWORD"):
+                    self.assertIn(name, text)
+        self.assertEqual(self.imap.log, [])
+
+    def test_a_missing_variable_of_the_other_server_is_named(self):
+        for name in ("LIVE_IMAP_HOST", "LIVE_IMAP_ACCOUNT", "LIVE_IMAP_PASSWORD"):
+            code, text = self.start("source", **self.other(**{name: None}))
+            self.assertEqual((code, text.count(f"missing variable: {name}\n")), (2, 1), text)
+
+    def test_tls_of_the_other_server_is_checked(self):
+        code, text = self.start("source", **self.other(LIVE_IMAP_CA_FILE=None))
+        self.assertEqual((code, "SSLCertVerificationError" in text), (3, True), text)
+        # The certificate is for `localhost`.
+        code, text = self.start("source", **self.other(LIVE_IMAP_HOST="127.0.0.1"))
+        self.assertEqual((code, "SSLCertVerificationError" in text), (3, True), text)
+        code, text = self.start("source", **self.other(LIVE_IMAP_CA_FILE="/no/such/file.pem"))
+        self.assertEqual((code, "LIVE_IMAP_CA_FILE cannot be read as a file of certificates" in text), (2, True), text)
+        self.assertEqual(self.imap.log, [])
 
     def test_only_known_regions(self):
         for region in ("eu-central-1", "x.example.com/"):

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Counts the mail on both sides of the recorded run, and shares no code with the program.
 
-  count.py make --test-mailbox [--set NAME]   put invented mail into the WorkMail test mailbox
+  count.py make --test-mailbox [--set NAME]   put invented mail into the old test mailbox
   count.py source                             count that mailbox, over IMAP, and change nothing
   count.py dest                               count the Microsoft 365 mailbox, over Graph
   count.py compare                            say what is missing and what is there too often
+  count.py look                               write 20 messages of `make` as a page, to compare by eye
 
 Exit code: 0 good, 1 `compare` found a difference, 2 wrong use or a missing variable, 3 no result.
 
 It needs Python 3.9 or later and nothing else. The variables are the `LIVE_*` ones of `env.example`.
+The old mailbox is at WorkMail (`LIVE_WORKMAIL_*`) or at another IMAP server (`LIVE_IMAP_*`), never both.
 `LIVE_DIR` is a folder of mode 0700 outside every repository. The files in it hold folder names, so
 they stay there. The terminal shows numbers and `folder-NN` only. `compare.json` has the names, and each
 message that is missing, extra or different, with the id that `report.csv` gives it. `stopped.json`
@@ -26,13 +28,16 @@ import collections
 import contextlib
 import datetime
 import email.parser
+import email.policy
 import email.utils
 import hashlib
+import html
 import http.client
 import imaplib
 import json
 import os
 import pathlib
+import random
 import re
 import ssl
 import stat
@@ -83,8 +88,8 @@ ROLES = {name: role for role, names in {
         "corbeille", "éléments supprimés", "papelera", "elementos eliminados", "cestino", "prullenbak",
         "verwijderde items", "lixeira", "itens excluídos"],
     "junkemail": [
-        "junk", "junk email", "junk e-mail", "junk-e-mail", "spam", "courrier indésirable", "posta indesiderata",
-        "ongewenste e-mail", "lixo eletrônico"],
+        "junk", "junk email", "junk e-mail", "junk-e-mail", "junk mail", "spam", "courrier indésirable",
+        "posta indesiderata", "ongewenste e-mail", "lixo eletrônico"],
 }.items() for name in names}
 CHUNK = 200  # messages in one FETCH
 WAITS = [1, 2, 5, 10, 30]  # seconds between the tries of one request
@@ -130,10 +135,14 @@ def live_dir():
 
 
 def save(folder, name, content):
+    write(folder, name, json.dumps(content, ensure_ascii=False, indent=1))
+
+
+def write(folder, name, text):
     new = folder / (name + ".new")
     new.unlink(missing_ok=True)
     with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
-        json.dump(content, file, ensure_ascii=False, indent=1)
+        file.write(text)
     os.replace(new, folder / name)
 
 
@@ -203,25 +212,51 @@ def test_server(variable):
     return value
 
 
-def tls(is_test):
+def tls(is_test, own_authority=None):
     # The authority of the tests is never trusted for a real server.
-    return ssl.create_default_context(cafile=os.environ.get("COUNT_TEST_CA") if is_test else None)
+    return ssl.create_default_context(cafile=os.environ.get("COUNT_TEST_CA") if is_test else own_authority)
 
 
 # ---- IMAP
 
 
+OLD_MAILBOX = {"LIVE_WORKMAIL": ("REGION", "ACCOUNT", "PASSWORD"), "LIVE_IMAP": ("HOST", "ACCOUNT", "PASSWORD")}
+
+
+def old_mailbox():
+    """Which of the two groups of variables is filled in: exactly one."""
+    names = {group: [f"{group}_{part}" for part in parts] for group, parts in OLD_MAILBOX.items()}
+    used = [group for group in names if any(os.environ.get(name) for name in names[group])]
+    if len(used) != 1:
+        raise Stop(f"{'both old mailboxes are' if used else 'no old mailbox is'} filled in. Fill in exactly one group: "
+                   + ", or ".join(", ".join(group) for group in names.values()), 2)
+    return used[0]
+
+
 def sign_in():
-    account, password = need("LIVE_WORKMAIL_ACCOUNT"), need("LIVE_WORKMAIL_PASSWORD")
-    region = need("LIVE_WORKMAIL_REGION")
-    if region not in REGIONS:
-        raise Stop("LIVE_WORKMAIL_REGION is none of " + ", ".join(REGIONS), 2)
-    test = test_server("COUNT_TEST_IMAP")
-    host, port = test.rsplit(":", 1) if test else (f"imap.mail.{region}.awsapps.com", 993)
+    group = old_mailbox()
+    account, password = need(f"{group}_ACCOUNT"), need(f"{group}_PASSWORD")
+    if group == "LIVE_WORKMAIL":
+        region = need("LIVE_WORKMAIL_REGION")
+        if region not in REGIONS:
+            raise Stop("LIVE_WORKMAIL_REGION is none of " + ", ".join(REGIONS), 2)
+        test = test_server("COUNT_TEST_IMAP")
+        host, port = test.rsplit(":", 1) if test else (f"imap.mail.{region}.awsapps.com", 993)
+        context = tls(test)
+        print("old mailbox: at WorkMail")
+    else:
+        host, port = need("LIVE_IMAP_HOST"), os.environ.get("LIVE_IMAP_PORT") or "993"
+        if not re.fullmatch("[0-9]{1,5}", port) or not 0 < int(port) < 65536:
+            raise Stop("LIVE_IMAP_PORT is no number from 1 to 65535", 2)
+        try:
+            context = tls(None, os.environ.get("LIVE_IMAP_CA_FILE") or None)
+        except OSError:
+            raise Stop("LIVE_IMAP_CA_FILE cannot be read as a file of certificates", 2) from None
+        print("old mailbox: at the server of LIVE_IMAP_HOST")
 
     def connect():
         try:
-            server = imaplib.IMAP4_SSL(host, int(port), ssl_context=tls(test), timeout=TIMEOUT)
+            server = imaplib.IMAP4_SSL(host, int(port), ssl_context=context, timeout=TIMEOUT)
         except (OSError, imaplib.IMAP4.error) as error:
             raise Stop(f"IMAP: no connection ({type(error).__name__})") from None
         ask(server, "sign-in", server.authenticate, "PLAIN", lambda _: f"\0{account}\0{password}".encode())
@@ -858,7 +893,61 @@ def make(names):
 # ----
 
 
+# ---- look
+
+
+def look():
+    """Writes 20 messages as `make` made them: one of each folder, the special ones, the largest, and some by chance."""
+    folder = live_dir()
+    mails = [(path, flags, received(date.strip('"')), email.message_from_bytes(mime, policy=email.policy.default),
+              len(mime)) for path, flags, date, mime in invented("main")]
+    kinds = [kind for kind, _ in specials()]
+    # The same choice at every start, so that a person can go on later.
+    order = random.Random("look").sample(range(len(mails)), len(mails))
+    of_folder = {}
+    for n in order:
+        of_folder.setdefault(mails[n][0], n)
+    chosen = [n for n in order if any(kind in mails[n][3]["Subject"] for kind in kinds)] + list(of_folder.values())
+    chosen.append(max(order, key=lambda n: mails[n][4]))
+    chosen += [n for n in order if "file of" in mails[n][3]["Subject"] and n not in chosen][:2] + order
+    chosen = sorted(list(dict.fromkeys(chosen))[:20])
+    write(folder, "look.html", LOOK.format("".join(look_row(at, *mails[n][:4]) for at, n in enumerate(chosen, 1))))
+    print(f"look: {len(chosen)} messages. Open look.html in LIVE_DIR")
+
+
+LOOK = """<!doctype html><meta charset="utf-8"><title>Old side</title>
+<style>body{{font:15px sans-serif;margin:2em}}table{{border-collapse:collapse}}
+td,th{{border:1px solid #999;padding:.5em;vertical-align:top;text-align:left}}</style>
+<h1>Old side: the messages as they were put in</h1>
+<table><tr><th>No.<th>Folder<th>Subject<th>Received<th>Mark<th>Text and files</tr>{}</table>
+"""
+
+
+def look_row(at, path, flags, date, mail):
+    texts, files = {}, []
+    for part in mail.walk():
+        if part.get_content_type() == "message/rfc822":
+            files.append(f"<b>message inside: {html.escape(part.get_content()['Subject'])}</b>")
+        elif part.get_filename():
+            data = part.get_payload(decode=True)
+            files.append(f"<b>{html.escape(part.get_filename())}</b>, {len(data):,} bytes, "
+                         f"{hashlib.sha256(data).hexdigest()}")
+            if part["Content-ID"]:
+                picture = f"data:{part.get_content_type()};base64,{base64.b64encode(data).decode()}"
+                name = "cid:" + part["Content-ID"].strip("<>")
+                texts = {kind: text.replace(name, picture) for kind, text in texts.items()}
+        elif not part.is_multipart():
+            texts.setdefault(part.get_content_type(), part.get_content())
+    text = texts.get("text/html") or f"<pre>{html.escape(texts['text/plain'])}</pre>"
+    when = datetime.datetime.fromtimestamp(date).astimezone().strftime("%Y-%m-%d %H:%M %z")
+    cells = [str(at), html.escape(" / ".join(path)), html.escape(mail["Subject"]), when,
+             ("read" if "\\Seen" in flags else "not read") + (", flag" if "\\Flagged" in flags else "")]
+    return "<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + f"<td>{text}{'<br>'.join(files)}</td></tr>\n"
+
+
 def main(args):
+    if args == ["look"]:
+        return look()
     if args == ["source"]:
         return source()
     if args == ["dest"]:
@@ -867,14 +956,14 @@ def main(args):
         return compare()
     if args[:1] == ["make"]:
         if "--test-mailbox" not in args:
-            raise Stop("make writes into LIVE_WORKMAIL_ACCOUNT. Never point it at a mailbox a person uses. "
+            raise Stop("make writes into the old mailbox. Never point it at a mailbox a person uses. "
                        "If it is a test mailbox: count.py make --test-mailbox", 2)
         rest = [arg for arg in args[1:] if arg != "--test-mailbox"]
         if not rest:
             return make(DEFAULT_SETS)
         if len(rest) == 2 and rest[0] == "--set" and rest[1] in SETS:
             return make(rest[1:])
-    raise Stop(f"usage: count.py make --test-mailbox [--set {'|'.join(SETS)}] | source | dest | compare", 2)
+    raise Stop(f"usage: count.py make --test-mailbox [--set {'|'.join(SETS)}] | source | dest | compare | look", 2)
 
 
 def guarded(args):

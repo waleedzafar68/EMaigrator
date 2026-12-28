@@ -87,20 +87,21 @@ The programs are in `scripts/live/`. Variable names are in `scripts/live/env.exa
 
 ## 04.10 Recorded run
 
-From WorkMail to Microsoft 365, counted by `scripts/live/count.py`, which shares no code with the program.
+From an IMAP server to Microsoft 365, counted by `scripts/live/count.py`, which shares no code with the program.
+R2 names the old mail server. When it is not Amazon WorkMail, this run says nothing about WorkMail.
 The run is `crates/emaigrator/tests/live.rs`. Its mail is invented.
 
 | Id | Question | Method | Result | Date |
 |---|---|---|---|---|
 | R1 | Which program ran, and when? | `emaigrator --version`, commit, date of the run | open | |
-| R2 | What is at the source? | `count.py source`: folders, messages, megabytes | open | |
+| R2 | Which mail server is the source, and what is in it? | Its name and version. `count.py source`: folders, messages, megabytes | open | |
 | R3 | What is at the destination? | `count.py dest`: folders, messages | open | |
 | R4 | Did everything arrive once? | `count.py compare`: missing and extra ids, folders without a partner. `status`: copied and failed messages | open | |
-| R5 | Do 20 messages look the same on both sides? | By eye in both web clients: how many were right, what differed | open | |
+| R5 | Do 20 messages look the same on both sides? | By eye, Outlook on the web beside the old web client or the page of `count.py look`: how many were right, what differed | open | |
 | R6 | Does a killed run end with the same numbers? | SIGKILL, then `resume`: messages done at the kill, messages after it, second copies | open | |
 | R7 | What do later runs copy? | `resume` with nothing new, then `resume` after 5 new messages: copied messages of each | open | |
 | R8 | Which import method was used, and what does a user see of the draft mark? | `standard` or beta. The list and an opened message in Outlook on the web | open | |
-| R9 | Does a message of about 37 MB arrive? | A job of its own for the folder `large`: arrived, refused by Microsoft 365 or never accepted by WorkMail, the code, and the size limit of the mailbox | open | |
+| R9 | Does a message of about 37 MB arrive? | A job of its own for the folder `large`: arrived, refused by Microsoft 365 or never accepted by the old server, the code, and the size limit of the mailbox | open | |
 | R10 | Is the source unchanged? | `count.py source` before and after: counts and flags | open | |
 | R11 | How fast was it? | Minutes, messages per minute, megabytes per minute, number of 429 answers | open | |
 | R12 | What is left over at the destination? | `count.py dest`: messages in Drafts and in Deleted Items | open | |

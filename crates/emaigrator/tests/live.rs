@@ -1,5 +1,5 @@
-//! The recorded run between two real mailboxes. Needs the variables of `scripts/live/env.example`, a PostgreSQL server in
-//! `TEST_DATABASE_URL`, and a count of both sides:
+//! The recorded run between two real mailboxes, the old one at `WorkMail` or at another IMAP server. Needs the variables
+//! of `scripts/live/env.example`, a PostgreSQL server in `TEST_DATABASE_URL`, and a count of both sides:
 //!
 //! `python3 scripts/live/count.py source`
 //! `python3 scripts/live/count.py dest`
@@ -34,7 +34,7 @@ type Done<T> = Result<T, String>;
 
 #[test]
 #[ignore = "needs two real mailboxes, see the head of the file"]
-fn g131_live_workmail_to_microsoft_365() -> Done<()> {
+fn g131_live_to_microsoft_365() -> Done<()> {
     let live = Live::prepare()?;
     let source = Source::read(&live.dir)?;
     println!(
@@ -151,6 +151,136 @@ fn only_listed_messages_make_the_destination_full() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn the_old_mailbox_is_at_one_server() {
+    let old = |filled: &[(&str, &str)]| {
+        let filled: BTreeMap<_, _> = filled.iter().copied().collect();
+        Old::read(|name| filled.get(name).map(ToString::to_string))
+    };
+    let workmail = [
+        ("LIVE_WORKMAIL_REGION", "eu-west-1"),
+        ("LIVE_WORKMAIL_ACCOUNT", "a@example.com"),
+        ("LIVE_WORKMAIL_PASSWORD", "x"),
+    ];
+    let imap = [
+        ("LIVE_IMAP_HOST", "localhost"),
+        ("LIVE_IMAP_ACCOUNT", "b@example.com"),
+        ("LIVE_IMAP_PASSWORD", "y"),
+    ];
+
+    let found = old(&workmail).unwrap();
+    let preset =
+        json!({ "preset": "workmail", "region": "eu-west-1", "accountEmail": "a@example.com" });
+    assert_eq!(
+        (found.server, found.settings, found.imap.as_str()),
+        ("WorkMail", preset, "")
+    );
+    // Empty values, as in the example file, are none.
+    let found = old(&[&imap[..], &[("LIVE_WORKMAIL_REGION", "")]].concat()).unwrap();
+    let custom = json!({ "preset": "custom", "host": "localhost", "port": "993", "accountEmail": "b@example.com" });
+    assert_eq!((found.settings, found.password.as_str()), (custom, "y"));
+    assert_eq!(
+        found.imap,
+        "[imap]\nallowed_private_hosts = [\"localhost\"]\nallowed_ports = [993]\n"
+    );
+    let more = [
+        ("LIVE_IMAP_PORT", "1993"),
+        ("LIVE_IMAP_CA_FILE", "/a b/ca.pem"),
+    ];
+    let found = old(&[&imap[..], &more].concat()).unwrap();
+    assert_eq!(found.settings["port"], "1993");
+    assert!(
+        found
+            .imap
+            .ends_with("allowed_ports = [1993]\nextra_ca_file = \"/a b/ca.pem\"\n")
+    );
+
+    for filled in [&[][..], &[&workmail[..], &imap].concat()] {
+        let error = old(filled).err().unwrap();
+        for (name, _) in workmail.iter().chain(&imap) {
+            assert!(error.contains(name), "{error}");
+        }
+    }
+    assert_eq!(
+        old(&imap[..1]).err().unwrap(),
+        "missing variables: LIVE_IMAP_ACCOUNT, LIVE_IMAP_PASSWORD"
+    );
+    for port in ["imap", "0", "65536"] {
+        let wrong = [&imap[..], &[("LIVE_IMAP_PORT", port)]].concat();
+        assert!(old(&wrong).err().unwrap().contains("LIVE_IMAP_PORT"));
+    }
+}
+
+/// The old mailbox, from exactly one of the two groups of variables.
+struct Old {
+    server: &'static str,
+    account: String,
+    password: String,
+    /// `from.settings` of the profile.
+    settings: Value,
+    /// The section `[imap]` of the settings file.
+    imap: String,
+}
+
+impl Old {
+    fn read(value: impl Fn(&str) -> Option<String>) -> Done<Self> {
+        const WORKMAIL: [&str; 3] = [
+            "LIVE_WORKMAIL_REGION",
+            "LIVE_WORKMAIL_ACCOUNT",
+            "LIVE_WORKMAIL_PASSWORD",
+        ];
+        const IMAP: [&str; 3] = ["LIVE_IMAP_HOST", "LIVE_IMAP_ACCOUNT", "LIVE_IMAP_PASSWORD"];
+        let value = |name: &str| value(name).filter(|value| !value.is_empty());
+        let used = |names: [&str; 3]| names.into_iter().any(|name| value(name).is_some());
+        let workmail = used(WORKMAIL);
+        if workmail == used(IMAP) {
+            return Err(format!(
+                "{} filled in. Fill in exactly one group: {}, or {}",
+                if workmail {
+                    "both old mailboxes are"
+                } else {
+                    "no old mailbox is"
+                },
+                WORKMAIL.join(", "),
+                IMAP.join(", ")
+            ));
+        }
+        let names = if workmail { WORKMAIL } else { IMAP };
+        let [Some(place), Some(account), Some(password)] = names.map(value) else {
+            let missing = names.into_iter().filter(|name| value(name).is_none());
+            let missing = missing.collect::<Vec<_>>().join(", ");
+            return Err(format!("missing variables: {missing}"));
+        };
+        let (server, settings, imap) = if workmail {
+            let settings =
+                json!({ "preset": "workmail", "region": place, "accountEmail": account });
+            ("WorkMail", settings, String::new())
+        } else {
+            let port = value("LIVE_IMAP_PORT").map_or(Some(993), |port| port.parse().ok());
+            let port = port.filter(|port: &u16| *port > 0);
+            let port = port.ok_or("LIVE_IMAP_PORT is no number from 1 to 65535")?;
+            let authority =
+                value("LIVE_IMAP_CA_FILE").map(|file| format!("extra_ca_file = {}\n", json!(file)));
+            // The person named this server, so it may be on this computer.
+            let imap = format!(
+                "[imap]\nallowed_private_hosts = [{}]\nallowed_ports = [{port}]\n{}",
+                json!(place),
+                authority.unwrap_or_default()
+            );
+            let settings = json!({
+                "preset": "custom", "host": place, "port": port.to_string(), "accountEmail": account });
+            ("the server of LIVE_IMAP_HOST", settings, imap)
+        };
+        Ok(Self {
+            server,
+            account,
+            password,
+            settings,
+            imap,
+        })
+    }
+}
+
 struct Live {
     dir: PathBuf,
     secrets: [(&'static str, String); 2],
@@ -161,6 +291,7 @@ struct Live {
 impl Live {
     /// Checks everything that a person can forget, then makes a new database, the settings and the profile.
     fn prepare() -> Done<Self> {
+        let old = Old::read(|name| std::env::var(name).ok())?;
         let mut missing = Vec::new();
         let mut need = |name| match std::env::var(name) {
             Ok(value) if !value.is_empty() => value,
@@ -170,11 +301,10 @@ impl Live {
             }
         };
         let dir = PathBuf::from(need("LIVE_DIR"));
-        let (region, old) = (need("LIVE_WORKMAIL_REGION"), need("LIVE_WORKMAIL_ACCOUNT"));
         let (tenant, client) = (need("LIVE_GRAPH_TENANT_ID"), need("LIVE_GRAPH_CLIENT_ID"));
         let new = need("LIVE_GRAPH_ACCOUNT");
         let secrets = [
-            ("EMAIGRATOR_SECRET_FROM", need("LIVE_WORKMAIL_PASSWORD")),
+            ("EMAIGRATOR_SECRET_FROM", old.password),
             ("EMAIGRATOR_SECRET_TO", need("LIVE_GRAPH_CLIENT_SECRET")),
         ];
         let server = need("TEST_DATABASE_URL");
@@ -208,20 +338,21 @@ impl Live {
             failed,
         };
         let settings = format!(
-            "[database]\nurl = {}\n[secrets]\nmaster_key = {}\n",
+            "[database]\nurl = {}\n[secrets]\nmaster_key = {}\n{}",
             json!(url),
-            json!(key)
+            json!(key),
+            old.imap
         );
         live.write("settings.toml", &settings)?;
         let profile = json!({
-            "from": { "provider": "imap", "auth": "ImapBasic", "settings": {
-                "preset": "workmail", "region": region, "accountEmail": old } },
+            "from": { "provider": "imap", "auth": "ImapBasic", "settings": old.settings },
             "to": { "provider": "graph", "auth": "GraphAppOAuth", "settings": {
                 "tenantId": tenant, "clientId": client, "accountEmail": new } },
             // `large` has a run of its own.
-            "scope": { "pairs": [ { "sourceMailbox": old, "destMailbox": new } ], "excludeFolders": ["large"] }
+            "scope": { "pairs": [ { "sourceMailbox": old.account, "destMailbox": new } ], "excludeFolders": ["large"] }
         });
         live.write("profile.json", &profile.to_string())?;
+        println!("old mailbox: at {}", old.server);
         Ok(live)
     }
 
