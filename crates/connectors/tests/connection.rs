@@ -867,7 +867,7 @@ async fn probe_reads_an_imap_mailbox() {
     assert_eq!(probe, Ok(expected));
     for line in fake.commands() {
         let word = line.split(' ').next().unwrap_or_default();
-        let reads = ["AUTHENTICATE", "NAMESPACE", "LIST", "STATUS"];
+        let reads = ["AUTHENTICATE", "CAPABILITY", "NAMESPACE", "LIST", "STATUS"];
         assert!(reads.contains(&word), "{line}");
     }
 

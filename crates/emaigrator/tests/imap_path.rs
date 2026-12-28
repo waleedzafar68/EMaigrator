@@ -1013,6 +1013,55 @@ async fn folders_of_others_are_named_in_the_plan_and_stay_where_they_are() {
     }
 }
 
+/// An unknown command is to be answered with BAD. Some servers end the session instead.
+#[tokio::test]
+async fn a_server_that_leaves_at_an_unknown_command_is_still_copied() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    for server in [&world.old, &world.new] {
+        server.without("NAMESPACE");
+        server.fault("NAMESPACE", 9999, Fault::DropConnection);
+    }
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one"]);
+    for server in [&world.old, &world.new] {
+        assert!(!server.commands().contains(&"NAMESPACE".to_owned()));
+    }
+}
+
+/// The plan says that the mail of others is not copied. One refusal on the way does not change that.
+#[tokio::test]
+async fn one_refusal_of_namespace_copies_no_mail_of_others() {
+    for (in_scan, new_has_others) in [(false, false), (false, true), (true, false), (true, true)] {
+        let world = world(true).await;
+        if !new_has_others {
+            world.new.without("NAMESPACE");
+        }
+        world.put("INBOX", MID, "one");
+        world.put("Work", MID, "three");
+        world.put("user/ann", "<ann@example.com>", "of ann");
+        let refuse = || world.old.answer("NAMESPACE", 1, "NO not now");
+        let job = world.scanning(ProviderId::Imap).await;
+        if in_scan {
+            refuse();
+        }
+        let job = world.approved(job).await;
+        let plan = world.db.store.job(world.db.me, job).await.unwrap().plan;
+        let issues = plan.unwrap().issues;
+        let named: Vec<_> = issues.iter().map(|issue| issue.issue_type).collect();
+        assert_eq!(named, [IssueType::HiddenFolders]);
+        if !in_scan {
+            refuse();
+        }
+        let status = world.end(job).await;
+        let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+        let result = (status, results.counts.total, results.matched);
+        assert_eq!(result, (JobStatus::Completed, 2, Some(true)));
+        assert_eq!(world.new.folders(NEW), ["INBOX", "Work"]);
+    }
+}
+
 /// Known limit, at every provider: a new message with the Message-ID and the size of one that left the folder counts as that one come back.
 #[tokio::test]
 async fn a_new_message_can_count_for_one_that_left() {

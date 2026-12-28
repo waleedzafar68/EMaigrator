@@ -642,17 +642,28 @@ impl Spaces {
     }
 }
 
-/// Asks at once when the server did not say with the sign-in what it can do: one that does not know
-/// the command refuses it.
+/// Asks what the server can do when it did not say so with the sign-in. Only one that has the word
+/// gets the command: another one may do anything with it (MAIL-I23).
 pub(super) async fn namespace(session: &mut Session) -> Result<Spaces, MailError> {
-    let told = &session.capabilities;
+    if session.capabilities.is_empty() {
+        let asked = session.exchange(Stage::Other, CommandBody::Capability);
+        let told = asked.await?.data.into_iter().filter_map(|data| match data {
+            Data::Capability(words) => Some(words),
+            _ => None,
+        });
+        session.capabilities = told.flatten().collect();
+    }
     // The library reads this word as one that it does not know.
-    let mut words = told.iter().map(ToString::to_string);
-    if !told.is_empty() && !words.any(|word| word.eq_ignore_ascii_case("NAMESPACE")) {
+    let mut words = session.capabilities.iter().map(ToString::to_string);
+    if !words.any(|word| word.eq_ignore_ascii_case("NAMESPACE")) {
         return Ok(Spaces::default());
     }
     let out = match session.exchange(Stage::Other, CommandBody::Namespace).await {
-        Err(refused) if refused.class == ErrorClass::Rejected => return Ok(Spaces::default()),
+        Err(refused) if refused.code.as_str() == "imap:command-bad" => {
+            return Ok(Spaces::default());
+        }
+        // It can tell, only not now. Without the answer the mail of others would be copied.
+        Err(refused) if refused.class == ErrorClass::Rejected => return Err(incomplete()),
         out => out?,
     };
     let told = out.data.iter().find_map(|data| match data {

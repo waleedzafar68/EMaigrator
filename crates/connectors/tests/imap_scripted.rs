@@ -2177,20 +2177,24 @@ fn created(done: &Result<Written, MailError>) -> &str {
     }
 }
 
-/// At most one request more for each mailbox, and none where the server has said that it cannot tell.
+/// At most two requests more for each mailbox, and none where the server has said that it cannot tell.
 #[tokio::test(start_paused = true)]
 async fn a_source_asks_once_which_folders_are_ours() {
+    let has = "* CAPABILITY IMAP4rev1 NAMESPACE\r\n{tag} OK done\r\n";
+    let has_not = "* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n";
     let ours = "* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n{tag} OK done\r\n";
-    for (told, answer) in [
-        ("[CAPABILITY IMAP4rev1 NAMESPACE] ", Some(ours)),
+    let bad = "{tag} BAD unknown command\r\n";
+    for (told, can, answer) in [
+        ("[CAPABILITY IMAP4rev1 NAMESPACE] ", None, Some(ours)),
+        ("[CAPABILITY IMAP4rev1 NAMESPACE] ", None, Some(bad)),
+        ("[CAPABILITY IMAP4rev1] ", None, None),
         // It did not say what it can do.
-        ("", Some(ours)),
-        ("", Some("{tag} BAD unknown command\r\n")),
-        ("", Some("{tag} NO not now\r\n")),
-        ("[CAPABILITY IMAP4rev1] ", None),
+        ("", Some(has), Some(ours)),
+        ("", Some(has_not), None),
     ] {
         let told = format!("{{tag}} OK {told}done\r\n");
         let mut steps = vec![cmd("AUTHENTICATE PLAIN ", &told)];
+        steps.extend(can.map(|can| cmd("CAPABILITY", can)));
         steps.extend(answer.map(|answer| cmd("NAMESPACE", answer)));
         for _ in 0..2 {
             steps.push(cmd("LIST", "* LIST () \"/\" INBOX\r\n{tag} OK done\r\n"));
@@ -2202,6 +2206,30 @@ async fn a_source_asks_once_which_folders_are_ours() {
             assert_eq!(folders.len(), 1, "{told} {answer:?}");
         }
     }
+}
+
+/// A list without the answer would hold the folders of others. The next one asks again.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_cannot_tell_now_is_asked_again() {
+    let steps = vec![
+        cmd(
+            "AUTHENTICATE PLAIN ",
+            "{tag} OK [CAPABILITY IMAP4rev1 NAMESPACE] done\r\n",
+        ),
+        cmd("NAMESPACE", "{tag} NO not now\r\n"),
+        cmd(
+            "NAMESPACE",
+            "* NAMESPACE NIL ((\"user/\" \"/\")) NIL\r\n{tag} OK done\r\n",
+        ),
+        cmd(
+            "LIST",
+            "* LIST (\\Noselect) \"/\" user/ann\r\n{tag} OK done\r\n",
+        ),
+    ];
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    let refused = source.list_folders().await.unwrap_err();
+    check(&refused, "imap:protocol-error", TRANSIENT);
+    assert!(source.list_folders().await.unwrap()[0].hidden);
 }
 
 /// Cyrus gives the shared folders an empty prefix. Then ours are those below a prefix of ours, when it tells one.
@@ -2229,7 +2257,10 @@ async fn below_an_empty_prefix_of_others_only_ours_count() {
         let list = "* LIST () \".\" INBOX\r\n* LIST () \".\" INBOX.Sent\r\n* LIST () \".\" team\r\n\
                     * LIST (\\Sent) \".\" user.ann.Sent\r\n{tag} OK done\r\n";
         let steps = vec![
-            cmd("AUTHENTICATE PLAIN ", "{tag} OK done\r\n"),
+            cmd(
+                "AUTHENTICATE PLAIN ",
+                "{tag} OK [CAPABILITY IMAP4rev1 NAMESPACE] done\r\n",
+            ),
             cmd(
                 "NAMESPACE",
                 &format!("* NAMESPACE {spaces}\r\n{{tag}} OK done\r\n"),
