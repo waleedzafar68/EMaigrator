@@ -1,7 +1,7 @@
 //! Writing mail to an IMAP server, against the fake one: in the right folder, once, unchanged.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use emaigrator_connectors::{
@@ -24,6 +24,7 @@ const DATE: &str = "05-Jan-2026 10:00:00 +0000";
 const SENT: &str = "24-Dec-2025 18:30:00 +0000";
 const MID: &str = "<m1@example.com>";
 const TEST_FOLDER: &str = "EMaigrator test";
+const MINUTE: Duration = Duration::from_secs(60);
 
 struct Setup {
     fake: FakeImap,
@@ -196,6 +197,46 @@ async fn mail_new_8_a_refused_delete_is_reported() {
     setup.probe().await.unwrap();
     assert_eq!(setup.sent("DELETE").len(), 1);
     assert_eq!(setup.fake.folders(USER), ["INBOX", TEST_FOLDER]);
+}
+
+/// Else nobody knows of it, and each later test puts one more message into it.
+#[tokio::test]
+async fn a_folder_that_the_connection_test_leaves_is_named() {
+    let left = ("imap:test-folder-left", ErrorClass::Fatal);
+    for (is_made, expected) in [
+        (true, left),
+        (
+            false,
+            (
+                "imap:connection-lost",
+                ErrorClass::Transient { retry_after: None },
+            ),
+        ),
+    ] {
+        let setup = Setup::new('/').await;
+        let lost = if is_made {
+            Fault::ApplyThenDrop
+        } else {
+            Fault::DropConnection
+        };
+        setup.fake.fault("CREATE", 1, lost);
+        let error = setup.probe().await.unwrap_err();
+        assert_eq!(parts(&error), expected);
+        assert_eq!(setup.fake.folders(USER).len() > 1, is_made);
+    }
+
+    // The time of the test ends before it can delete the folder.
+    let setup = Setup::new('/').await;
+    setup.fake.fault("APPEND", 1, Fault::Delay(3 * MINUTE));
+    let end = async {
+        while setup.sent("APPEND").is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(MINUTE).await;
+    };
+    let (tested, ()) = tokio::join!(setup.probe(), end);
+    assert_eq!(parts(&tested.unwrap_err()), left);
 }
 
 #[tokio::test]

@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -116,7 +119,8 @@ impl Connectors {
         Ok(ImapDestination::new(mailbox))
     }
 
-    async fn test(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {
+    /// `left`: the folder of the test would stay if it ended now.
+    async fn test(&self, side: Side, at: &Endpoint, left: &AtomicBool) -> Result<Probe, MailError> {
         // `all`: no folder can be missing from the list.
         let (folders, all) = match (side, at.spec.provider()) {
             // It counts without a look at the messages.
@@ -135,7 +139,7 @@ impl Connectors {
                 let mailbox = Arc::new(self.open(at, limits).await?);
                 let folders = mailbox.list_folders().await?;
                 if side == Side::To {
-                    ImapDestination::new(mailbox).may_write().await?;
+                    ImapDestination::new(mailbox).may_write(left).await?;
                 }
                 (folders, true)
             }
@@ -229,11 +233,16 @@ impl ConnectorFactory for Connectors {
     }
 
     async fn probe(&self, side: Side, at: &Endpoint) -> Result<Probe, MailError> {
+        let left = AtomicBool::new(false);
         let late = |_| {
             let class = ErrorClass::Transient { retry_after: None };
-            Err(error(at, class, "timeout"))
+            Err(if left.load(Ordering::Relaxed) {
+                error(at, ErrorClass::Fatal, "test-folder-left")
+            } else {
+                error(at, class, "timeout")
+            })
         };
-        timeout(TEST, self.test(side, at))
+        timeout(TEST, self.test(side, at, &left))
             .await
             .unwrap_or_else(late)
     }

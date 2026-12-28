@@ -5,7 +5,10 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -36,7 +39,8 @@ use super::{
     client::{Session, Stage, error},
     parse::{encoded, folders, is_unreadable, path_of, role_of_the_name},
     source::{
-        ImapSource, Slot, body, enter, examine, fetch, fetch_one, incomplete, list, message, search,
+        ImapSource, Slot, body, enter, examine, fetch, fetch_one, incomplete, is_passing, list,
+        message, search,
     },
 };
 use crate::content_key::head;
@@ -658,10 +662,21 @@ impl ImapDestination {
     }
 
     /// Makes a folder, puts a message into it and takes the folder away again. Never looks into or
-    /// writes to a folder of the user.
-    pub async fn may_write(&self) -> Result<(), MailError> {
+    /// writes to a folder of the user. `left`: it would leave its folder if it ended now.
+    pub async fn may_write(&self, left: &AtomicBool) -> Result<(), MailError> {
+        let is_left = || error(ErrorClass::Fatal, "imap:test-folder-left");
         let path = FolderPath(vec![TEST_FOLDER.to_owned()]);
-        let (folder, made) = self.ensure(&path).await?;
+        let (folder, made) = match self.ensure(&path).await {
+            // Was only the answer to `CREATE` lost? Then nobody can say who has made the folder.
+            Err(error) if is_passing(&error) => {
+                *self.names.lock().await = None;
+                let folders = self.list_folders().await.unwrap_or_default();
+                let is_there = folders.iter().any(|folder| folder.path == path);
+                return Err(if is_there { is_left() } else { error });
+            }
+            folder => folder?,
+        };
+        left.store(made, Ordering::Relaxed);
         // Nobody shall count it as new mail.
         let flags = Flags {
             seen: true,
@@ -683,7 +698,7 @@ impl ImapDestination {
             if let Err(refused) = deleted {
                 tracing::warn!(code = %refused.code, "the folder of the connection test is left");
                 written?;
-                return Err(error(ErrorClass::Fatal, "imap:test-folder-left"));
+                return Err(is_left());
             }
         }
         written.map(drop)
