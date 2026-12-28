@@ -297,6 +297,8 @@ impl FakeImap {
 
     /// `attributes`, for example `\\Noselect` or `\\Sent`. For a folder that is there, they are
     /// changed.
+    /// A folder below `user/`, `#shared/` or `#public/` is one of somebody else: `NAMESPACE` says so,
+    /// and `LIST` shows it all the same.
     pub fn add_folder(&self, user: &str, folder: &str, attributes: &str) {
         self.user(user, |user| match user.folder(folder) {
             Some(there) => attributes.clone_into(&mut there.attributes),

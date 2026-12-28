@@ -2167,6 +2167,50 @@ fn created(done: &Result<Written, MailError>) -> &str {
     }
 }
 
+/// Cyrus gives the shared folders an empty prefix. Then nothing tells them from ours.
+#[tokio::test(start_paused = true)]
+async fn an_empty_prefix_of_others_leaves_no_folder_out() {
+    for (spaces, expected) in [
+        (
+            "((\"INBOX.\" \".\")) ((\"user.\" \".\")) ((\"\" \".\"))",
+            &["INBOX", "INBOX.Sent", "team"][..],
+        ),
+        // It names none of ours, and still tells which ones are not.
+        (
+            "NIL ((\"user.\" \".\")) NIL",
+            &["INBOX", "INBOX.Sent", "team"],
+        ),
+        (
+            "((\"\" \".\")) NIL NIL",
+            &["INBOX", "INBOX.Sent", "team", "user.ann.Sent"],
+        ),
+    ] {
+        let list = "* LIST () \".\" INBOX\r\n* LIST () \".\" INBOX.Sent\r\n* LIST () \".\" team\r\n\
+                    * LIST (\\Sent) \".\" user.ann.Sent\r\n{tag} OK done\r\n";
+        let steps = signed_in([
+            cmd(
+                "CAPABILITY",
+                "* CAPABILITY IMAP4rev1 NAMESPACE\r\n{tag} OK done\r\n",
+            ),
+            cmd(
+                "NAMESPACE",
+                &format!("* NAMESPACE {spaces}\r\n{{tag}} OK done\r\n"),
+            ),
+            cmd("LIST", list),
+        ]);
+        let to = imap::write_over(
+            Servers::new(vec![steps]).dialer(),
+            "user@new.example.com",
+            SecretString::from("Sup3rSecretAppPassw0rd!"),
+            pacer(),
+            LIMITS,
+        );
+        let folders = to.await.unwrap().list_folders().await.unwrap();
+        let names: Vec<_> = folders.iter().map(|f| f.native.as_str()).collect();
+        assert_eq!(names, expected, "{spaces}");
+    }
+}
+
 /// The text after the plus, or its absence, and what a server says in between, mean nothing.
 #[tokio::test(start_paused = true)]
 async fn a_message_goes_out_after_the_server_has_asked() {

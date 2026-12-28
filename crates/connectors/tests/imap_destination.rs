@@ -714,6 +714,49 @@ async fn of_two_folders_for_one_standard_name_each_run_takes_the_same() {
     }
 }
 
+/// `LIST` also gives what others share with the user, and with their marks. Mail that went there
+/// would lie where others read it.
+#[tokio::test]
+async fn mail_never_goes_into_a_folder_of_somebody_else() {
+    // Our prefix, the folder of somebody else, and ours. The fake calls all below `user/`,
+    // `#shared/` and `#public/` folders of others.
+    for (prefix, theirs, ours) in [
+        ("", "user/ann/Sent", "Sent"),
+        ("", "#shared/Sent", "Sent"),
+        // Of two prefixes in one another the longer one says whose folder it is.
+        ("user/me/", "user/ann/Sent", "user/me/Sent"),
+        ("#shared/me/", "#shared/Sent", "#shared/me/Sent"),
+    ] {
+        for is_there in [true, false] {
+            let setup = Setup::new('/').await;
+            setup.fake.set_prefix(prefix);
+            setup.fake.add_folder(USER, theirs, "\\Sent");
+            if is_there {
+                setup.fake.add_folder(USER, ours, "");
+            }
+            let to = setup.open().await;
+            let sent = to.ensure_folder(&path(&["Sent"])).await.unwrap();
+            assert_eq!(sent.native, ours, "{theirs}");
+            write(&*to, &sent, &mail(Some(MID), "private"), None)
+                .await
+                .unwrap();
+            assert_eq!((setup.count(theirs), setup.count(ours)), (0, 1));
+            let folders = to.list_folders().await.unwrap();
+            assert!(folders.iter().all(|folder| folder.native != theirs));
+        }
+    }
+    // An old folder can have such a name too.
+    let setup = Setup::new('/').await;
+    setup.fake.add_folder(USER, "user/ann", "");
+    let to = setup.open().await;
+    let refused = to.ensure_folder(&path(&["user", "ann", "Old"])).await;
+    assert_eq!(
+        parts(&refused.unwrap_err()),
+        ("imap:folder-not-created", ErrorClass::Rejected)
+    );
+    assert_eq!(setup.sent("CREATE"), ["CREATE user"]);
+}
+
 /// The plan says that two names of one standard folder become one, so they must.
 #[tokio::test]
 async fn a_standard_folder_that_is_new_is_made_once() {
