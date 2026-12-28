@@ -485,5 +485,8 @@ fn a_code_can_name_the_mailbox_that_it_is_of() {
         assert_eq!(of.side(), (code.as_str(), Some(side)));
         assert_eq!(whose(&of), words);
         assert_eq!(explain(&of).unwrap().public_code, "IMAP_AUTH_FAILED");
+        // The longest one loses its last letters, not the word.
+        let long = ErrorCode::new(&"x".repeat(96)).of(side);
+        assert_eq!((long.as_str().len(), long.side().1), (96, Some(side)));
     }
 }

@@ -16,7 +16,7 @@ impl ErrorCode {
         // Characters, not bytes. The result is ASCII.
         Self(
             text.chars()
-                .take(96)
+                .take(MOST)
                 .map(|c| {
                     if c.is_ascii_alphanumeric() || ":_.-".contains(c) {
                         c
@@ -40,7 +40,7 @@ impl ErrorCode {
             Side::From => OF_OLD,
             Side::To => OF_NEW,
         };
-        Self::new(&format!("{self}{end}"))
+        Self::new(&format!("{:.*}{end}", MOST - end.len(), self.0))
     }
 
     /// The code without that word, and the side that it named.
@@ -53,6 +53,7 @@ impl ErrorCode {
     }
 }
 
+const MOST: usize = 96;
 const OF_OLD: &str = ":old-mailbox";
 const OF_NEW: &str = ":new-mailbox";
 
