@@ -481,6 +481,29 @@ async fn gmail_a_moved_copy_does_not_answer_for_the_refused_twin() {
     }
 }
 
+/// The row of the first one says that it failed, but its copy is there. The second one must not take it for its own.
+#[tokio::test]
+async fn gmail_a_lost_answer_after_a_twin_that_failed_loses_none() {
+    for is_late in [false, true] {
+        let world = world().await;
+        world.put_twins();
+        let job = world.job().await;
+        // The first one arrives, and no look for it gets an answer. The second one is lost on its way.
+        world.new.fault("GET /messages", 1, Fault::Delay(ms(0)));
+        world.new.fault(IMPORT, 1, Fault::ApplyThenDrop);
+        world.new.fault("GET /messages", 3, Fault::DropConnection);
+        world.new.fault(IMPORT, 1, Fault::DropConnection);
+        if is_late {
+            world.new.delay_search();
+        }
+        assert_eq!(world.end(job).await, JobStatus::Partial, "{is_late}");
+        assert_eq!(world.subjects(), ["one", "two"], "{is_late}");
+        assert_eq!(world.rerun(job).await, JobStatus::Completed, "{is_late}");
+        assert_eq!(world.subjects(), ["one", "two"], "{is_late}");
+        assert_eq!(world.ids().await, (2, 2), "{is_late}");
+    }
+}
+
 /// It came after our first try, but nothing of ours is there after a refusal.
 #[tokio::test]
 async fn mail_of_somebody_else_does_not_answer_for_a_refused_message() {
@@ -1021,18 +1044,9 @@ impl World {
     }
 }
 
-/// What Google does with the messages that it gets. `most`: how many answers are lost. A message has four tries in one run.
-fn trouble(world: &World, dice: &mut Dice, most: usize) {
-    let mut lost = 0;
-    let mut import = |fault: Fault| {
-        lost += 1;
-        let fault = if lost > most {
-            Fault::Delay(ms(0))
-        } else {
-            fault
-        };
-        world.new.fault(IMPORT, 1, fault);
-    };
+/// What Google does with the messages that it gets. A message has four tries in one run, so all its answers can be lost.
+fn trouble(world: &World, dice: &mut Dice) {
+    let import = |fault: Fault| world.new.fault(IMPORT, 1, fault);
     for _ in 0..dice.roll(8) {
         match dice.roll(7) {
             0 | 1 => import(Fault::ApplyThenDrop),
@@ -1046,7 +1060,7 @@ fn trouble(world: &World, dice: &mut Dice, most: usize) {
             _ => world.new.fault(IMPORT, 1, Fault::Delay(ms(0))),
         }
     }
-    if lost < most && dice.one_in(3) {
+    if dice.one_in(3) {
         let request = ["GET /messages", "GET /messages/*", "GET /history"][dice.roll(3)];
         world.new.fault(request, 1, Fault::DropConnection);
     }
@@ -1062,8 +1076,7 @@ async fn history(seed: u64) -> [usize; 3] {
     for folder in &FOLDERS[1..] {
         world.imap.add_folder(OLD, folder, "");
     }
-    // When all four tries of a message end in doubt, nobody can tell its copy from that of a twin (see `gmail::destination`).
-    let (has_twins, most) = [(true, 3), (true, 3), (false, 8)][dice.roll(3)];
+    let has_twins = dice.roll(3) < 2;
     let mut truth = Truth {
         has_twins,
         ..Truth::default()
@@ -1092,6 +1105,13 @@ async fn history(seed: u64) -> [usize; 3] {
                     kind = "second job";
                     truth.is_unsure = true;
                     truth.can_be_twice.extend(&truth.moved);
+                    // The first job goes on with a label that got another name, and the second one does not know it.
+                    let labels = world.new.labels();
+                    if labels.iter().any(|(_, name)| name.starts_with("Work ")) {
+                        let places = truth.places.iter();
+                        let work = places.filter(|(_, at)| at.contains("Work"));
+                        truth.can_be_twice.extend(work.map(|(n, _)| n));
+                    }
                     job = world.job().await;
                 }
                 1 | 2 => {
@@ -1114,7 +1134,7 @@ async fn history(seed: u64) -> [usize; 3] {
             2 => world.new.catch_up(),
             _ => {}
         }
-        trouble(&world, &mut dice, most);
+        trouble(&world, &mut dice);
         let stop_at = dice.one_in(3).then(|| (1 + dice.roll(60), dice.one_in(2)));
         let before: BTreeSet<_> = world.copies().into_iter().collect();
         let mut status = world.end_with(job, stop_at).await;

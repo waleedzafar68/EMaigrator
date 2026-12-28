@@ -9,8 +9,8 @@
 //! - It has no Message-ID, and an answer was lost (R-25).
 //! - Google carried an import out only after we had looked, or does not know its history any more while the search is late.
 //!
-//! A message is missing and counts as copied: four answers in a row were lost for another message with the same Message-ID, so that
-//! its row failed although its copy is there, and then one for this message, which never arrived.
+//! A message is missing and counts as copied: all answers were lost for another message with the same Message-ID, so that its row
+//! failed although its copy is there, then one for this message, which never arrived, and Google does not know its history any more.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -159,9 +159,6 @@ impl Start {
 
     fn read(draft: &DestId) -> Option<Self> {
         let (history, tried) = draft.0.strip_prefix("history:")?.split_once(':')?;
-        if history.is_empty() {
-            return None;
-        }
         Some(Self {
             history: history.to_owned(),
             tried: OffsetDateTime::from_unix_timestamp(tried.parse().ok()?).ok()?,
@@ -485,8 +482,9 @@ impl GmailDestination {
         Err(lost())
     }
 
-    /// Looks for the copy of an earlier try. A message in the folder with this Message-ID is ours, unless another row holds it.
-    /// One that came since our first try is ours wherever it lies: the person has moved it.
+    /// Looks for the copy of an earlier try. A message with this Message-ID that came since our first try is ours wherever it lies,
+    /// because the person can have moved it, unless another row holds it. An older one can be the copy of a message whose answers
+    /// were all lost. When nobody knows what came since then, one in the folder is ours.
     async fn look_first(
         &self,
         to: &Folder,
@@ -494,8 +492,12 @@ impl GmailDestination {
         start: Option<Start>,
         taken: &[DestId],
     ) -> Result<Left, MailError> {
+        // Google refused the last try.
+        if start.as_ref().is_some_and(|start| start.history.is_empty()) {
+            return Ok(Left::Nothing(None));
+        }
         let is_free = |id: &str| !taken.iter().any(|taken| taken.0 == id);
-        let mut elsewhere = HashMap::new();
+        let (mut found, mut here) = (HashMap::new(), None);
         // It would be two words, so only the history finds such a message.
         let can_search = !message_id.contains(char::is_whitespace);
         let hits = if can_search {
@@ -507,28 +509,32 @@ impl GmailDestination {
             if is_free(&id)
                 && let Some(labels) = self.labels_of(&id, wanted).await?
             {
-                if self.names().await?.holds(to, &labels) {
-                    return Ok(Left::Copy(id, labels));
+                if here.is_none() && self.names().await?.holds(to, &labels) {
+                    here = Some(Left::Copy(id.clone(), labels.clone()));
                 }
-                elsewhere.insert(id, labels);
+                found.insert(id, labels);
             }
         }
+        let here = here.unwrap_or(Left::Nothing(None));
         let Some(start) = start else {
-            return Ok(Left::Nothing(None));
+            return Ok(here);
         };
         let is_recent = start.is_recent() || !can_search;
-        if elsewhere.is_empty() && !is_recent {
+        if found.is_empty() && !is_recent {
             return Ok(Left::Nothing(Some(start.history)));
         }
         let Some(added) = self.added_since(&start.history).await? else {
-            return Ok(Left::Nothing(None));
+            return Ok(here);
         };
+        let added = added.into_iter().filter(|id| is_free(id));
+        let (hits, others): (Vec<_>, Vec<_>) = added.partition(|id| found.contains_key(id));
+        let others = others.into_iter().filter(|_| is_recent);
         let mut moved = None;
-        for id in added.into_iter().filter(|id| is_free(id)) {
-            let mut labels = elsewhere.remove(&id);
-            if labels.is_none() && is_recent {
-                labels = self.labels_of(&id, wanted).await?;
-            }
+        for id in hits.into_iter().chain(others) {
+            let labels = match found.remove(&id) {
+                None => self.labels_of(&id, wanted).await?,
+                labels => labels,
+            };
             let Some(labels) = labels else { continue };
             if self.names().await?.holds(to, &labels) {
                 return Ok(Left::Copy(id, labels));

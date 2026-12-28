@@ -1000,6 +1000,30 @@ async fn gmail_a_copy_that_another_row_holds_is_not_ours() {
     }
 }
 
+/// It can be the copy of another message for which all answers were lost.
+#[tokio::test]
+async fn a_copy_from_before_our_first_try_is_not_ours() {
+    for has_arrived in [false, true] {
+        let setup = Setup::new().await;
+        let one = message(Some(MID), "s", "one", &[]);
+        let one = id(&setup.google.add_message(&["INBOX"], 0, &one));
+        let to = setup.open().await;
+        let inbox = folder(&*to, &["Inbox"]).await;
+        let (two, journal) = (mail(Some(MID), "two"), Journal::default());
+        let fault = if has_arrived {
+            Fault::ApplyThenDrop
+        } else {
+            Fault::DropConnection
+        };
+        setup.google.fault(IMPORT, 1, fault);
+        write(&*to, &inbox, &two, &journal).await.unwrap_err();
+        let done = repeat(&*to, &inbox, &two, &journal, &[]).await.unwrap();
+        assert_ne!(done, Written::AlreadyThere(one));
+        assert_eq!(matches!(done, Written::AlreadyThere(_)), has_arrived);
+        assert_eq!(setup.count(), 2);
+    }
+}
+
 /// Another folder can have another message with the same Message-ID.
 #[tokio::test]
 async fn a_copy_in_another_folder_is_not_ours() {
