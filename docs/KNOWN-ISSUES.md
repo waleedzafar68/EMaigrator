@@ -170,7 +170,7 @@ At an IMAP server there are two more cases, both with the same received time:
 - The connection breaks while a message is written, and then you move this message in the old mailbox. The copy in the folder where it was can count
   for the other message.
 
-When you deleted one of two copies that look alike, and the server then numbered the folder anew, a later run can name the wrong message as missing.
+When you delete one of two copies that look alike, a later run can name the wrong one of the two messages as missing.
 
 An attachment can be missing too. A run compares no attachments, so a copy that another tool made without one counts as whole. Check and repair
 reports it.
@@ -203,7 +203,7 @@ A break of the connection, or a refused message:
 
 - When the connection breaks during a write, the program looks for the copy before it writes again. It cannot find it when the message has no
   Message-ID, or when the server stored another received time. Nor can it when the server numbered the folder anew during the run and cannot search
-  for a Message-ID.
+  for a Message-ID. In rare cases it also fails when another message with the same Message-ID was copied into the folder just before.
 - Google refused a message, and you copied it by hand under another label. A later run that can write it does not see your copy.
 
 ### Messages to compare by hand
