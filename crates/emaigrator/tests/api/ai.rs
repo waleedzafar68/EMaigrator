@@ -140,6 +140,23 @@ async fn f20_explains_a_code_without_its_own_rule() {
     assert_eq!(asked(&server).await, codes.len());
 }
 
+/// Which mailbox of the pair refused is our own word, no part of the answer of the mail server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_does_not_get_the_word_for_the_mailbox() {
+    let server = model(both(CAUSE, ADVICE)).await;
+    let app = with_model(&server).await;
+    let desk = failed(&app).await;
+    let code = "imap:command-no:new-mailbox";
+    desk.sql(&format!(
+        "update mailboxes set error_code = '{code}' where job_id = $job"
+    ))
+    .await;
+    assert_eq!(desk.explain(code).await.is(200)["ok"], true);
+    let requests = server.received_requests().await.unwrap();
+    let body: Value = requests[0].body_json().unwrap();
+    assert_eq!(body["messages"][1]["content"], "imap:command-no");
+}
+
 /// The page shows only the codes of the mailboxes then.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_the_deletion_only_the_code_of_a_mailbox_can_be_asked() {

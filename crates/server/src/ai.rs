@@ -106,7 +106,7 @@ async fn explain(client: &Client, ai: &AiSettings, code: &ErrorCode) -> Option<A
         "model": ai.model, "temperature": 0, "max_tokens": 400, "stream": false,
         // These models think at first by default, and that takes longer than a person waits.
         "reasoning_effort": "none",
-        "messages": [{ "role": "system", "content": PROMPT }, { "role": "user", "content": code.as_str() }],
+        "messages": [{ "role": "system", "content": PROMPT }, { "role": "user", "content": code.side().0 }],
         "response_format": { "type": "json_schema", "json_schema": { "name": "explanation", "strict": true, "schema": {
             "type": "object", "additionalProperties": false, "required": ["cause", "advice"],
             "properties": { "cause": { "type": "string" }, "advice": { "type": "string" } },
