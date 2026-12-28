@@ -640,13 +640,14 @@ async fn o09_reading_stays_inside_the_unit_budget() {
     let calls = [
         Call::Profile,
         Call::Labels,
+        Call::History,
         Call::CreateLabel,
         Call::List,
         Call::Metadata,
         Call::Raw,
         Call::Import,
     ];
-    assert_eq!(calls.map(cost), [1, 1, 5, 5, 20, 60, 25]);
+    assert_eq!(calls.map(cost), [1, 1, 2, 5, 5, 20, 60, 25]);
     let pacer = Pacer::new(Rates::gmail(&LimitSettings::default()));
     let start = Instant::now();
     for _ in 0..75 {

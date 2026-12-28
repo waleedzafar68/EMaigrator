@@ -50,13 +50,17 @@ impl Setup {
     }
 
     fn at(&self) -> Endpoint {
+        self.at_address(USER)
+    }
+
+    fn at_address(&self, address: &str) -> Endpoint {
         Endpoint {
             spec: ConnectionSpec::Gmail { account: None },
             credential: Credential {
                 auth: AuthMethod::GmailServiceAccountDwd,
                 secret: self.google.key_file().to_string().into(),
             },
-            mailbox: Account::parse(USER).unwrap(),
+            mailbox: Account::parse(address).unwrap(),
         }
     }
 
@@ -545,6 +549,28 @@ async fn an_import_sends_the_bytes_that_were_read_and_keeps_the_date() {
     assert!(scopes.contains("gmail.insert") && !scopes.contains("gmail.modify"));
 }
 
+/// A mail can quote the request of an earlier one, and must not end there.
+#[tokio::test]
+async fn no_import_uses_the_boundary_of_another_one() {
+    let setup = Setup::new().await;
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let first = mail(None, "one");
+    write(&*to, &inbox, &first, &Journal::default())
+        .await
+        .unwrap();
+    let boundary = setup.google.boundaries().remove(0);
+    let quotes = mail(None, &format!("one\r\n--{boundary}--\r\ntwo"));
+    let done = write(&*to, &inbox, &quotes, &Journal::default()).await;
+    let copy = created(done.unwrap());
+    let there = setup.google.messages().into_iter();
+    let there = there.filter(|message| message.id == copy);
+    assert_eq!(
+        there.map(|message| message.raw).collect::<Vec<_>>(),
+        [quotes.raw]
+    );
+}
+
 /// Gmail shows the time of the `Date` header.
 #[tokio::test]
 async fn mail_new_16_a_date_that_changes_is_noted() {
@@ -764,6 +790,26 @@ async fn a_history_that_google_refuses_is_not_known() {
     }
 }
 
+/// A hit that Google does not give for a moment can be the copy.
+#[tokio::test]
+async fn a_hit_that_cannot_be_read_ends_the_try() {
+    let setup = Setup::new().await;
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let (ours, journal) = (mail(Some(MID), "ours"), Journal::default());
+    setup.google.fault(IMPORT, 1, Fault::ApplyThenDrop);
+    write(&*to, &inbox, &ours, &journal).await.unwrap_err();
+    setup.google.fault("GET /messages/*", 2, Fault::Status(500));
+    for _ in 0..2 {
+        let lost = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+        assert_eq!(lost.unwrap_err().code.as_str(), "gmail:500:backendError");
+    }
+    let again = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+    let there = id(&setup.google.messages()[0].id);
+    assert_eq!(again.unwrap(), Written::AlreadyThere(there));
+    assert_eq!(setup.count(), 1);
+}
+
 /// The search is late for up to ten minutes. It never finds an id with a space, so there the history always counts.
 #[tokio::test]
 async fn the_history_is_read_for_as_long_as_the_search_can_miss_the_copy() {
@@ -781,6 +827,24 @@ async fn the_history_is_read_for_as_long_as_the_search_can_miss_the_copy() {
         assert_eq!(again.unwrap(), Written::AlreadyThere(there), "{message_id}");
         assert_eq!(setup.count(), 1);
     }
+}
+
+/// The search and the message itself say where the copy is, so a list that is late makes no second one.
+#[tokio::test]
+async fn a_copy_that_its_folder_does_not_show_yet_is_found() {
+    let setup = Setup::new().await;
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let (ours, journal) = (mail(Some(MID), "ours"), Journal::default());
+    setup.google.delay_lists();
+    let copy = created(write(&*to, &inbox, &ours, &journal).await.unwrap());
+    assert_eq!(ids(&*to, &inbox).await, set(&[]));
+    drop(to);
+    let to = setup.open().await;
+    let again = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+    assert_eq!(again.unwrap(), Written::AlreadyThere(id(&copy)));
+    setup.google.catch_up();
+    assert_eq!(ids(&*to, &inbox).await, set(&[&copy]));
 }
 
 /// The program goes on this many minutes after its last try.
@@ -1082,6 +1146,35 @@ async fn gmail_archive_holds_what_has_no_label() {
     let marks = ["UNREAD", "STARRED", "IMPORTANT", "CATEGORY_SOCIAL"];
     let marked = setup.google.add_message(&marks, 0, &one(5));
     assert_eq!(ids(&*to, &archive).await, set(&[&none, &marked]));
+    // The person makes a label meanwhile.
+    setup.google.add_label("Label_2", "green");
+    setup.google.add_message(&["Label_2"], 0, &one(6));
+    assert_eq!(ids(&*to, &archive).await, set(&[&none, &marked]));
+}
+
+/// The mail of a label that Google does not list would stand in `Archive`.
+#[tokio::test]
+async fn a_list_of_a_label_that_fails_is_no_empty_one() {
+    let setup = Setup::new().await;
+    setup.google.add_label("Label_1", "blue");
+    let one = message(Some(MID), "s", "x", &[]);
+    setup.google.add_message(&["Label_1"], 0, &one);
+    let to = setup.open().await;
+    for (status, class) in [
+        (400, ErrorClass::Rejected),
+        (500, ErrorClass::Transient { retry_after: None }),
+    ] {
+        for name in ["blue", "Archive"] {
+            let of = folder(&*to, &[name]).await;
+            let fault = Fault::Status(status);
+            setup
+                .google
+                .fault("GET /messages?labelIds=Label_1", 100, fault);
+            let listed = to.list_entries(&of).try_collect::<Vec<_>>().await;
+            assert_eq!(listed.unwrap_err().class, class, "{name}");
+            setup.google.heal();
+        }
+    }
 }
 
 /// A message of the archive with labels of its own gets the label `Archive` too, or nobody could tell that it
@@ -1172,6 +1265,26 @@ async fn a_listing_reads_only_what_this_session_does_not_know() {
     drop((to, second));
     assert_eq!(entries(&*setup.open().await, &inbox).await, found);
     assert_eq!(setup.sent("GET /messages/").len(), 27);
+}
+
+/// What is known of one mailbox says nothing about another one.
+#[tokio::test]
+async fn two_mailboxes_share_nothing_that_was_read() {
+    const OTHER: &str = "other@new.example.com";
+    let setup = Setup::new().await;
+    setup.google.add_address(OTHER);
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let mine = mail(Some(MID), "mine");
+    write(&*to, &inbox, &mine, &Journal::default())
+        .await
+        .unwrap();
+    for (address, reads) in [(USER, 0), (OTHER, 1)] {
+        let at = setup.at_address(address);
+        let to = setup.connectors.destination(&at).await.unwrap();
+        assert_eq!(entries(&*to, &inbox).await.len(), 1);
+        assert_eq!(setup.sent("GET /messages/").len(), reads, "{address}");
+    }
 }
 
 /// One message that Google cannot give must not hold back all the others, and a break must not look like one.
@@ -1268,14 +1381,28 @@ async fn a_message_that_is_too_large_is_not_sent() {
 #[tokio::test]
 async fn two_messages_that_become_one_are_not_two_copies() {
     let setup = Setup::new().await;
+    setup.google.merge_imports();
     let to = setup.open().await;
     let inbox = folder(&*to, &["Inbox"]).await;
-    let one = write(&*to, &inbox, &mail(Some(MID), "one"), &Journal::default()).await;
-    let same = format!(r#"{{"id":"{}"}}"#, created(one.unwrap()));
-    setup.google.answer(IMPORT, 200, &same);
-    let merged = write(&*to, &inbox, &mail(Some(MID), "two"), &Journal::default()).await;
+    let (one, two) = (mail(Some(MID), "one"), mail(Some(MID), "two"));
+    let (journal, other) = (Journal::default(), Journal::default());
     let expected = ("engine:same-message-id", ErrorClass::Rejected);
+    let there = id(&created(write(&*to, &inbox, &one, &journal).await.unwrap()));
+    let merged = write(&*to, &inbox, &two, &other).await;
     assert_eq!(parts(&merged.unwrap_err()), expected);
+    // After a stop only the ledger knows the copy, or the repeat that has found it.
+    drop(to);
+    let to = setup.open().await;
+    let taken = [there.clone()];
+    let merged = repeat(&*to, &inbox, &two, &other, &taken).await;
+    assert_eq!(parts(&merged.unwrap_err()), expected);
+    drop(to);
+    let to = setup.open().await;
+    let found = repeat(&*to, &inbox, &one, &journal, &[]).await;
+    assert_eq!(found.unwrap(), Written::AlreadyThere(there));
+    let merged = write(&*to, &inbox, &two, &Journal::default()).await;
+    assert_eq!(parts(&merged.unwrap_err()), expected);
+    assert_eq!(setup.count(), 1);
 }
 
 #[tokio::test]

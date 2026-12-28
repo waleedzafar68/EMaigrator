@@ -707,8 +707,7 @@ impl MailDestination for GmailDestination {
         if is_redated(meta.received_at, header.date) {
             journal.note(ErrorCode::new(REDATED));
         }
-        let message_id = header.message_id.or_else(|| meta.message_id.clone());
-        let message_id = message_id.as_deref();
+        let message_id = header.message_id.as_deref();
         // Without one nothing can be found again, so there is nothing to keep for a repeat.
         let wanted = identity(message_id);
         let mut history = None;

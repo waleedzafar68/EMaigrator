@@ -519,6 +519,21 @@ async fn a_copy_with_both_labels_of_a_folder_answers_for_one_message() {
     assert_eq!(world.ids().await, (2, 2));
 }
 
+/// The list of a folder can show a new message late. That is no missing message.
+#[tokio::test]
+async fn a_folder_that_shows_its_new_mail_late_gets_it_once() {
+    let world = world().await;
+    world.new.delay_lists();
+    world.put("INBOX", MID, "one");
+    world.put("Work", "<m2@example.com>", "two");
+    world.put("Archive", "<m3@example.com>", "three");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+    assert_eq!(world.results(job).await, (Some(true), vec![], vec![]));
+    assert_eq!(world.imports(), 3);
+}
+
 #[tokio::test]
 async fn gmail_second_job_copies_nothing_twice() {
     let world = world().await;
