@@ -321,7 +321,6 @@ async fn scan_mailbox(
     let dest = again(timing, || engine.connectors.destination(&to)).await?;
     let listed = again(timing, || source.list_folders()).await?;
     let (mut hidden, listed): (Vec<_>, Vec<_>) = listed.into_iter().partition(|it| it.hidden);
-    hidden.retain(|folder| in_scope(&folder.path, &job.include, &job.exclude));
     // Opening can cost no request: only a read shows that the mailbox is there and that this sign-in may see it.
     again(timing, || dest.list_folders()).await?;
     drop(dest);
@@ -331,12 +330,12 @@ async fn scan_mailbox(
         .iter()
         .chain(&job.exclude)
         .filter(|&entry| {
-            !listed
-                .iter()
-                .any(|folder| in_scope(&folder.path, from_ref(entry), &[]))
+            let mut all = listed.iter().chain(&hidden);
+            !all.any(|folder| in_scope(&folder.path, from_ref(entry), &[]))
         })
         .cloned()
         .collect();
+    hidden.retain(|folder| in_scope(&folder.path, &job.include, &job.exclude));
     let window = Window {
         since: job.since,
         before: job.before,

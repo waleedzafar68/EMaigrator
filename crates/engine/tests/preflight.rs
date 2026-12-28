@@ -1201,18 +1201,14 @@ async fn a_dead_server_does_not_rename_what_the_scan_found_before() {
     assert_eq!(errors(&db, job).await, named);
 }
 
-/// The folder lists decide about them too. For the program a hidden folder has no name that a list can hold.
+/// The folder lists decide about them too, and an entry that names one is no typing error.
 #[tokio::test]
 async fn hidden_folders_are_named_when_the_job_takes_them() {
     for (include, exclude, issues) in [
         (&[][..], &[][..], &[IssueType::HiddenFolders][..]),
         (&["Inbox"], &[], &[]),
-        (&[], &["Files"], &[IssueType::ScopeNotFound]),
-        (
-            &["Inbox", "Files"],
-            &[],
-            &[IssueType::HiddenFolders, IssueType::ScopeNotFound],
-        ),
+        (&[], &["Files"], &[]),
+        (&["Inbox", "Files"], &[], &[IssueType::HiddenFolders]),
     ] {
         let (db, fake) = (db().await, Fake::new());
         fake.put(A.0, &["Inbox"], vec![msg(1)]);
