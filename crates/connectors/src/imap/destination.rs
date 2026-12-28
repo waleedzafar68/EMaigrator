@@ -525,6 +525,18 @@ impl ImapDestination {
                 // Empty, so nobody has to list it. Asked again, the answer is another one.
                 let count = Some(0);
                 let made = names.add(native, role);
+                if made.path.segments() != [TEST_FOLDER] {
+                    let command = CommandBody::Subscribe {
+                        mailbox: mailbox(&made.native)?,
+                    };
+                    // Many mail programs hide a folder without it. The mail is there all the same.
+                    if let Err(refused) = session.exchange(Stage::Other, command).await {
+                        tracing::warn!(code = %refused.code, "a new folder is not subscribed");
+                        if session.broken {
+                            return Err(refused);
+                        }
+                    }
+                }
                 return Ok((Folder { count, ..made }, true));
             }
             Err(refused) if refused.class == ErrorClass::Rejected => refused,

@@ -686,6 +686,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                     ("NAMESPACE", 1) if has("NAMESPACE") => namespace(prefix, separator),
                     ("CREATE", 2) => create(user, argument(1), separator, prefix),
                     ("DELETE", 2) => delete(user, argument(1)),
+                    ("SUBSCRIBE", 2) => match named(user, argument(1)) {
+                        Ok(_) => say("OK done"),
+                        Err(refused) => refused,
+                    },
                     ("APPEND", 3..=5) => {
                         let message = self.message.take();
                         let is_open = |folder: &Folder| self.folder.as_ref() == Some(&folder.name);

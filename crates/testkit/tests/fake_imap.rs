@@ -504,6 +504,8 @@ async fn folders_are_made_below_their_parent_and_only_once() {
     assert_eq!(ask("DELETE work").await, "OK done");
     assert!(ask("DELETE INBOX").await.starts_with("NO"));
     assert!(ask("DELETE work").await.starts_with("NO [NONEXISTENT]"));
+    assert!(ask("SUBSCRIBE work").await.starts_with("NO [NONEXISTENT]"));
+    assert_eq!(ask("SUBSCRIBE Work").await, "OK done");
     assert_eq!(fake.folders(USER), &all[..4]);
 }
 

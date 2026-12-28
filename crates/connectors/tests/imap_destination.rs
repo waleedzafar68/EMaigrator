@@ -815,6 +815,26 @@ async fn a_standard_folder_below_a_prefix_is_found_by_its_name() {
     }
 }
 
+/// Many mail programs hide a folder that is not subscribed.
+#[tokio::test]
+async fn a_new_folder_is_subscribed() {
+    let setup = Setup::new('/').await;
+    setup.fake.add_folder(USER, "Clients", "");
+    let to = setup.open().await;
+    // A refusal is no reason to leave out the mail.
+    setup.fake.answer("SUBSCRIBE", 1, "NO not here (hunter2)");
+    let folder = to
+        .ensure_folder(&path(&["Clients", "Gr\u{fc}n", "A"]))
+        .await;
+    assert_eq!(folder.unwrap().native, "Clients/Gr&APw-n/A");
+    let expected = ["SUBSCRIBE Clients/Gr&APw-n", "SUBSCRIBE Clients/Gr&APw-n/A"];
+    assert_eq!(setup.sent("SUBSCRIBE"), expected);
+    // Neither a folder that is there nor the one of the connection test.
+    to.ensure_folder(&path(&["Clients"])).await.unwrap();
+    setup.probe().await.unwrap();
+    assert_eq!(setup.sent("SUBSCRIBE"), expected);
+}
+
 /// The plan says that two names of one standard folder become one, so they must.
 #[tokio::test]
 async fn a_standard_folder_that_is_new_is_made_once() {
