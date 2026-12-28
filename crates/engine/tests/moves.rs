@@ -577,6 +577,52 @@ async fn a_message_that_leaves_before_its_copy_is_still_known_in_its_first_folde
     );
 }
 
+/// Its copy is lost and cannot be written again. It counts as failed in its new folder, whatever its first folder shows, until
+/// its new folder shows it no more.
+#[tokio::test]
+async fn a_moved_message_that_failed_belongs_to_its_new_folder_alone() {
+    let world = copied(&[("A", 1), ("A", 2), ("B", 3)]).await;
+    world.move_it("A", 1, "B");
+    world.fake.remove(NEW, &["A"], 1);
+    world.fake.fail("open B 1", usize::MAX, refused());
+    assert_eq!(world.again().await, PARTIAL);
+    // Nobody can read the new folder.
+    world.fake.fail("list_messages B", usize::MAX, refused());
+    assert_eq!(world.again().await, PARTIAL);
+    let refused_folder = "B [-1, 0, 1, 1, -1, -1]";
+    assert_eq!(
+        world.folders().await,
+        ["A [1, 0, 1, 0, 1, 0]", refused_folder]
+    );
+    // It is deleted there, and nobody can read the first folder.
+    world.fake.heal();
+    world.fake.remove(OLD, &["B"], 1);
+    world.fake.fail("list_messages A", usize::MAX, refused());
+    assert_eq!(world.again().await, PARTIAL);
+    assert_eq!(
+        world.folders().await,
+        ["A [-1, 0, 1, 0, -1, -1]", "B [1, 0, 1, 0, 1, 0]"]
+    );
+}
+
+/// The run ended before the new copy was written, and then the new folder refuses its listing: its open mail fails with it.
+#[tokio::test]
+async fn a_refused_folder_fails_the_open_mail_that_moved_there() {
+    let world = copied(&[("A", 1), ("B", 2)]).await;
+    world.move_it("A", 1, "B");
+    world.fake.remove(NEW, &["A"], 1);
+    world.fake.fail("open B 1", usize::MAX, fatal());
+    assert_eq!(world.again().await, FAILED);
+    world.fake.heal();
+    world.fake.fail("list_messages B", usize::MAX, refused());
+    assert_eq!(world.again().await, PARTIAL);
+    assert_eq!(world.there(), ["B 2"]);
+    assert_eq!(world.folders().await, ["B [-1, 0, 1, 1, -1, -1]"]);
+    world.fake.heal();
+    assert_eq!(world.again().await, COMPLETED);
+    assert_eq!(world.there(), ["B 1", "B 2"]);
+}
+
 /// Its copy is lost and must be written again, and the folder in which it is now shows it and does not give it.
 #[tokio::test]
 async fn a_moved_message_that_the_source_does_not_give_fails_where_it_is() {
