@@ -134,6 +134,13 @@ struct Inner {
     forgotten: u64,
     /// `made` of the last message that a search finds. `None`: it finds them all.
     indexed: Option<u64>,
+    /// The same for the list of a label.
+    listed: Option<u64>,
+    merges: bool,
+    plain_drafts: bool,
+    boundaries: Vec<String>,
+    /// More addresses of the mailbox.
+    aliases: Vec<String>,
 }
 
 impl Inner {
@@ -228,7 +235,7 @@ fn keys() -> (String, DecodingKey) {
 }
 
 impl FakeGmail {
-    /// `address`: the only mailbox. Every other `sub` is refused.
+    /// `address`: the only mailbox. Every other `sub` is refused, unless `add_address` names it.
     pub async fn start(address: &str) -> Self {
         let (private_key, public_key) = KEYS.get_or_init(keys).clone();
         let bound = TcpListener::bind("127.0.0.1:0").await.ok();
@@ -275,6 +282,11 @@ impl FakeGmail {
             "auth_uri": "https://accounts.google.com/o/oauth2/auth",
             "token_uri": AUDIENCE,
         })
+    }
+
+    /// The program takes it for another mailbox, and finds the same mail in it.
+    pub fn add_address(&self, address: &str) {
+        self.shared.lock().aliases.push(address.to_owned());
     }
 
     pub fn add_label(&self, id: &str, name: &str) {
@@ -338,14 +350,36 @@ impl FakeGmail {
         self.shared.lock().refused.insert(id.to_owned());
     }
 
+    /// An import with `DRAFT` and one more label gets a 400 from now on.
+    pub fn refuse_drafts_with_labels(&self) {
+        self.shared.lock().plain_drafts = true;
+    }
+
+    /// From now on an import with a Message-ID that is there already makes no message, and its answer names the old one.
+    pub fn merge_imports(&self) {
+        self.shared.lock().merges = true;
+    }
+
+    /// The boundary of each import, also of those that were refused.
+    pub fn boundaries(&self) -> Vec<String> {
+        self.shared.lock().boundaries.clone()
+    }
+
     /// No search finds what comes from now on, until `catch_up`. The lists of a label and the history do.
     pub fn delay_search(&self) {
         let mut state = self.shared.lock();
         state.indexed = Some(state.made);
     }
 
+    /// No list of a label shows what comes from now on, until `catch_up`. The list of all mail does.
+    pub fn delay_lists(&self) {
+        let mut state = self.shared.lock();
+        state.listed = Some(state.made);
+    }
+
     pub fn catch_up(&self) {
-        self.shared.lock().indexed = None;
+        let mut state = self.shared.lock();
+        (state.indexed, state.listed) = (None, None);
     }
 
     /// Every history id that was given so far is out of date.
@@ -690,7 +724,10 @@ impl Shared {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         // Google allows one hour, and a clock that is a little wrong.
         let now = now.unwrap_or(Duration::ZERO).as_secs();
-        if until > from + 3600 || from > now + 60 || claims["sub"] != json!(self.address) {
+        let is_known = |sub: &str| {
+            sub == self.address || self.lock().aliases.iter().any(|address| address == sub)
+        };
+        if until > from + 3600 || from > now + 60 || !claims["sub"].as_str().is_some_and(is_known) {
             return Err(refused());
         }
         let scope = claims["scope"].as_str().filter(|scope| !scope.is_empty());
@@ -746,7 +783,10 @@ impl Shared {
             .iter()
             .filter(|m| after.is_none_or(|after| m.order() < after))
             .filter(|m| everywhere || !(m.has("SPAM") || m.has("TRASH")))
-            .filter(|m| label.is_none_or(|label| m.has(label)))
+            .filter(|m| {
+                let is_listed = state.listed.is_none_or(|last| m.number <= last);
+                label.is_none_or(|label| is_listed && m.has(label))
+            })
             .filter(|m| {
                 let is_indexed = state.indexed.is_none_or(|last| m.number <= last);
                 (wanted.is_empty() || is_indexed) && wanted.iter().all(|word| word.hits(&m.message))
@@ -861,7 +901,9 @@ impl Shared {
         }
         let kind = parts.headers.get(header::CONTENT_TYPE);
         let kind = kind.and_then(|kind| kind.to_str().ok()).ok_or_else(bad)?;
-        let (about, raw) = two_parts(kind, body).ok_or_else(bad)?;
+        let boundary = boundary_of(kind).ok_or_else(bad)?;
+        self.lock().boundaries.push(boundary.to_owned());
+        let (about, raw) = two_parts(boundary, body).ok_or_else(bad)?;
         if raw.len() > LARGEST {
             return Err(oops(413, "uploadTooLarge"));
         }
@@ -879,9 +921,8 @@ impl Shared {
         if !flag(&options, "neverMarkSpam")? {
             stored.push("SPAM".to_owned());
         }
-        let date = MessageParser::new()
-            .parse(raw)
-            .ok_or_else(bad)?
+        let parsed = MessageParser::new().parse(raw).ok_or_else(bad)?;
+        let date = parsed
             .date()
             .filter(mail_parser::DateTime::is_valid)
             .map(|date| date.to_timestamp() * 1000);
@@ -891,13 +932,25 @@ impl Shared {
         let is_known = |label: &String| {
             state.labels.iter().any(|(id, _)| id == label) && !state.refused.contains(label)
         };
-        if !labels.iter().all(is_known) {
+        let is_draft = labels.iter().any(|label| label == "DRAFT");
+        if !labels.iter().all(is_known) || (state.plain_drafts && is_draft && labels.len() > 1) {
             return Err(bad());
+        }
+        let message_id = parsed.message_id().filter(|_| state.merges);
+        let message_id = message_id.map(|id| Word::MessageId(id.to_owned()));
+        let mut all = state.messages.iter().map(|m| &m.message);
+        let twin = message_id.and_then(|id| all.find(|message| id.hits(message)));
+        if let Some(GmailMessage { id, labels, .. }) = twin {
+            return Ok(json!({"id": id, "threadId": id, "labelIds": labels}));
         }
         let date = date.filter(|_| from_header).unwrap_or(now);
         let id = state.add(stored.clone(), date, raw.to_vec());
         state.imports.push(labels);
-        Ok(json!({"id": id, "threadId": id, "labelIds": stored}))
+        let mut answer = json!({"id": id, "threadId": id});
+        if !stored.is_empty() {
+            answer["labelIds"] = stored.into();
+        }
+        Ok(answer)
     }
 
     fn get(&self, id: &str, parts: &Parts) -> Answer {
@@ -939,10 +992,14 @@ fn plain(name: &str) -> String {
     parts.join("/").to_lowercase()
 }
 
-/// The JSON and the message of a `multipart/related` body, which has exactly these two parts in this order.
-fn two_parts<'a>(kind: &str, body: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+fn boundary_of(kind: &str) -> Option<&str> {
     let boundary = kind.strip_prefix("multipart/related; boundary=")?;
-    let boundary = format!("--{}", boundary.trim_matches('"'));
+    Some(boundary.trim_matches('"'))
+}
+
+/// The JSON and the message of a `multipart/related` body, which has exactly these two parts in this order.
+fn two_parts<'a>(boundary: &str, body: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let boundary = format!("--{boundary}");
     let find = |text: &[u8], wanted: &[u8]| text.windows(wanted.len()).position(|at| at == wanted);
     let part = |text: &'a [u8], kind: &str| {
         let text = text.strip_prefix(boundary.as_bytes())?;
