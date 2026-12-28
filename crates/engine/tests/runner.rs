@@ -417,6 +417,19 @@ async fn the_refusal_of_one_job_is_not_that_of_another() {
     assert_eq!(ends, [JobStatus::Failed, JobStatus::Completed]);
 }
 
+/// Microsoft 365 signs in with the app, so what one pair hears is not about a password that all pairs send.
+#[tokio::test]
+async fn at_microsoft_365_each_pair_asks_for_its_mailbox() {
+    let (db, fake) = (db().await, Fake::new());
+    let refused = error(ErrorClass::Fatal, "graph:mailbox-not-found");
+    fake.fail(&format!("destination {NEW}"), 1, refused);
+    let job = ready(&db, &[A, ("b@old.example.com", NEW)]).await;
+    awaiting(&db, job, vec![]).await;
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Partial);
+    assert_eq!(calls(&fake, "destination ").len(), 2);
+}
+
 /// Two servers of one kind refuse with the same codes. The page asks for the password of the mailbox that the code names.
 #[tokio::test]
 async fn a_refusal_of_two_servers_of_one_kind_names_the_mailbox_in_a_run_too() {
