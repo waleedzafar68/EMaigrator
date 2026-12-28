@@ -255,9 +255,12 @@ pub(crate) async fn read_mailboxes(
                 msgs_per_min: row.msgs_per_min,
                 current_folder: row.current_folder.map(decode).transpose()?,
                 throttled_until: row.throttled_until.or(row.waits_until),
+                // The check writes the note about new mail while it runs. Before the end it explains nothing.
                 error_code: row
-                    .error_code
-                    .or(row.waits_for)
+                    .waits_for
+                    .or(row.error_code.filter(|code| {
+                        code != "engine:source-changed" || row.finished_at.is_some()
+                    }))
                     .map(|code| ErrorCode::new(&code)),
                 started_at: row.started_at,
                 finished_at: row.finished_at,

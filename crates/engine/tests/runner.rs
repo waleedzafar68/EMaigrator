@@ -756,6 +756,50 @@ async fn an_open_mailbox_says_why_it_waits_and_until_when() {
     }
 }
 
+/// The check has seen new mail in one folder, and then the server is away. The reason of the wait is not the new mail.
+#[tokio::test]
+async fn a_wait_during_the_check_shows_its_own_reason() {
+    let retry_after = Some(Duration::from_secs(3600));
+    // A mailbox that is only slowed down has no code: the time says it.
+    for (class, away, shown) in [
+        (
+            ErrorClass::Unavailable,
+            "imap:connect-failed",
+            Some("imap:connect-failed"),
+        ),
+        (ErrorClass::Throttled { retry_after }, "graph:429", None),
+    ] {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(OLD, &["A"], msgs(1..=3));
+        fake.put(OLD, &["B"], msgs(4..=5));
+        let job = approved(&db, &[A]).await;
+        fake.after_writes(5, move |fake| {
+            fake.put(OLD, &["A"], msgs([6]));
+            fake.fail("list_messages B", FOREVER, error(class, away));
+        });
+        let timing = Timing {
+            unit_waits: [Duration::from_secs(300); 4],
+            ..FAST
+        };
+        let run = start(engine_on(
+            &db.store,
+            &fake,
+            EngineSettings::default(),
+            timing,
+        ));
+        until("a long wait", async || {
+            let soon = OffsetDateTime::now_utc() + Duration::from_secs(30);
+            let until = first(&db, job).await.throttled_until;
+            until.is_some_and(|until| until > soon)
+        })
+        .await;
+        let note = "select error_code from mailboxes where job_id = $1";
+        assert_eq!(ask(&db, job, note).await, "engine:source-changed");
+        assert_eq!(code(&first(&db, job).await), shown);
+        run.stop().await;
+    }
+}
+
 /// Nothing of the mailbox is copied, and only the name of the folder tells a person what to do.
 #[tokio::test]
 async fn a_folder_that_the_new_mailbox_refuses_is_named() {
