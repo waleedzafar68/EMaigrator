@@ -285,14 +285,17 @@ impl GraphMailbox {
         .await
     }
 
-    /// Some of the newest messages of this folder and of others, one of each before the next ones. Every second folder
-    /// gives its oldest ones, and each folder begins at another place: bad messages can lie at the same one everywhere.
+    /// Some of the messages of this folder and of others, one of each before the next ones. Every second folder gives its
+    /// oldest ones, and with few folders each gives both, and each list begins at another place: bad messages can lie at
+    /// the same one everywhere.
     async fn elsewhere(&self, here: &str) -> Vec<String> {
         let folders = self.listings().folders.clone();
         let others = folders.iter().filter(|id| *id != here).take(OTHERS);
+        let all: Vec<_> = iter::once(here).chain(others.map(|id| &**id)).collect();
+        let ends = (0..2).flat_map(|turn| (turn..).zip(&all));
         let mut found = Vec::new();
-        for (n, folder) in iter::once(here).chain(others.map(|id| &**id)).enumerate() {
-            let order = if n % 2 == 0 { "desc" } else { "asc" };
+        for (n, (end, folder)) in ends.take(1 + OTHERS).enumerate() {
+            let order = if end % 2 == 0 { "desc" } else { "asc" };
             let path = format!(
                 "{}?$select=id&$orderby=receivedDateTime%20{order}&$top={FROM_EACH}",
                 messages_of(folder)

@@ -1009,26 +1009,42 @@ async fn good_messages_behind_bad_ones_are_found() {
         .await;
 }
 
-/// As after a day on which something was broken: the newest messages of every folder are bad.
+/// As after a day on which something was broken: the newest messages of every folder are bad, or the oldest ones.
 #[tokio::test(start_paused = true)]
-async fn good_messages_behind_the_newest_ones_are_found() {
+async fn good_messages_behind_the_bad_end_of_every_folder_are_found() {
     tick(50);
-    let fake = start().await;
-    let ids = fill(&fake, &INBOX, 1);
-    let mut bad = ids.clone();
-    for name in ["A", "B"] {
-        // Of 8 o'clock, and the bad ones of 9 o'clock.
-        fill_without_id(&fake, &[name], 30);
-        bad.extend(fill(&fake, &[name], 30));
-    }
-    for id in bad {
-        let files = format!("GET /messages/{id}/attachments");
-        fake.fault(&files, 1_000_000, Fault::Status(500));
-    }
-    let source = open(fake.urls()).await;
-    let inbox = folder(&*source, &INBOX).await;
-    let shown = pattern(&*source, &inbox, WITH_FILES).await;
-    assert_eq!(signs(&ids, &shown), "u");
+    let run = |(others, is_newest): (usize, bool)| async move {
+        let fake = start().await;
+        let ids = fill(&fake, &INBOX, 1);
+        let mut bad = ids.clone();
+        for n in 0..others {
+            // Of 8 and of 9 o'clock.
+            let name = format!("Folder {n}");
+            let old = fill_without_id(&fake, &[&name], 30);
+            let new = fill(&fake, &[&name], 30);
+            bad.extend(if is_newest { new } else { old });
+        }
+        for id in bad {
+            let files = format!("GET /messages/{id}/attachments");
+            fake.fault(&files, 1_000_000, Fault::Status(500));
+        }
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        let shown = pattern(&*source, &inbox, WITH_FILES).await;
+        assert_eq!(signs(&ids, &shown), "u", "{others} {is_newest}");
+    };
+    join_all(
+        [
+            (1, true),
+            (1, false),
+            (2, true),
+            (2, false),
+            (12, true),
+            (12, false),
+        ]
+        .map(run),
+    )
+    .await;
 }
 
 /// Only the files are away, and all the other messages of the mailbox are outside the dates.
