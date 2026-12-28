@@ -1468,9 +1468,9 @@ mod tests {
         for empty in [&[][..], &[("Files", Some(0)), ("Yammer", Some(0))]] {
             assert_eq!(plan(empty).issues, []);
         }
-        let end = "Outlook does not show such folders. Mostly programs keep their own data there. There is nothing to \
-                   do now. If you miss mail after the copy, keep the old mailbox and ask your administrator to search \
-                   it with eDiscovery in Microsoft Purview. That also finds messages in hidden folders.";
+        let end = "Outlook does not show such folders. Mostly programs keep their own data there. Before you \
+                   delete the old mailbox, check that you miss no mail. If you do, your administrator can search the \
+                   old mailbox for it.";
         let (a, b, c) = (("a", Some(1)), ("b", Some(20)), ("c/d", Some(300)));
         for (hidden, count, names) in [
             (vec![("0", Some(0)), a], 1, r#""a""#),

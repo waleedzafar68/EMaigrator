@@ -223,9 +223,8 @@ fn mailbox_issues(mailbox: &ScannedMailbox, seconds: u64) -> Vec<Issue> {
         // Only Microsoft 365 has such folders.
         let text = format!(
             "Mail in hidden folders is not copied. Messages: {messages}. Folders: {}. Outlook does not show such \
-             folders. Mostly programs keep their own data there. There is nothing to do now. If you miss mail after \
-             the copy, keep the old mailbox and ask your administrator to search it with eDiscovery in Microsoft \
-             Purview. That also finds messages in hidden folders.",
+             folders. Mostly programs keep their own data there. Before you delete the old mailbox, check that you \
+             miss no mail. If you do, your administrator can search the old mailbox for it.",
             first_three(names)
         );
         issues.push(Issue {

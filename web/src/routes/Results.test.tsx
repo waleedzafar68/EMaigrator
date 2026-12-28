@@ -1331,7 +1331,7 @@ describe("Results", () => {
     const stopped = (suggestion: string) => [{ ...done, status: "Failed" as const, error: { ...refused, suggestion } }];
     for (const [suggestion, isFirst] of [
       ["Look for the folder of this name. Rename it there, then run again.", true], ["Check the username and the password.", true],
-      ["Check the address and that the user has a licence with a mailbox. If only some messages failed, run the migration again instead.", true],
+      ["Check the address and that the user has a licence with a mailbox. If only some messages failed, run the migration again instead. If the same message fails again, copy it by hand.", true],
       ["Try again. If it happens again, report the problem with this code.", false], // an unknown code
       ["Run again. If it fails again, report it.", false], ["Use Check and repair.", false], ["If this goes on, check the host name.", false], ["Nothing to do. The run waits.", false],
     ] as const) {
