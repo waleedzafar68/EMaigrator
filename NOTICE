@@ -8,15 +8,6 @@ Apache License, Version 2.0 (see the LICENSE file).
 Third-party components with notable licensing terms
 ------------------------------------------------------------------------------
 
-QuestPDF (https://www.questpdf.com)
-  Used to render the downloadable PDF migration report. QuestPDF is distributed
-  under the QuestPDF Community License. It is free of charge for individuals and
-  for organizations below QuestPDF's published annual-revenue threshold; larger
-  commercial users must obtain a paid QuestPDF Professional/Enterprise license.
-  This is NOT a plain MIT license. Anyone self-hosting or commercially deploying
-  EMaigrator is responsible for their own QuestPDF license compliance.
-  See https://www.questpdf.com/license/ for current terms.
-
 SecLists 2026.2 (https://github.com/danielmiessler/SecLists)
   crates/engine/src/common_passwords.txt is a part of one of its lists.
 
@@ -43,5 +34,5 @@ SecLists 2026.2 (https://github.com/danielmiessler/SecLists)
   SOFTWARE.
 
 All other dependencies are consumed under their own permissive open-source
-licenses (see the NuGet package metadata under /src and the npm manifest under
-/web for the authoritative per-package license list).
+licenses (see THIRD-PARTY-LICENSES, and the npm manifest under /web for the
+authoritative per-package license list).

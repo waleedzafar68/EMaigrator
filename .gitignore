@@ -1,15 +1,3 @@
-# ---- .NET ----
-src/**/bin/
-src/**/obj/
-*.user
-*.suo
-.vs/
-src/**/[Dd]ebug/
-src/**/[Rr]elease/
-artifacts/
-*.nupkg
-project.lock.json
-
 # ---- Rust ----
 target/
 
@@ -59,5 +47,5 @@ plans/
 # ---- Brand-source kit (not shipped in the repo) ----
 logo_kit/
 
-# ---- Local tool cache (e.g. the gitleaks binary fetched by scripts/scan-secrets.ps1) ----
+# ---- Local tool cache (machine-local; e.g. a gitleaks binary) ----
 .tools/

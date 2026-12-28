@@ -95,9 +95,7 @@ hosted-only features out of this repository.
 
 ## License
 
-[Apache License 2.0](LICENSE). See [`NOTICE`](NOTICE) for third-party attribution, including QuestPDF's
-revenue-gated Community License (used for the PDF migration report) — self-hosters and commercial deployers
-are responsible for their own QuestPDF license compliance.
+[Apache License 2.0](LICENSE). See [`NOTICE`](NOTICE) for third-party attribution.
 
 ## Check a release
 

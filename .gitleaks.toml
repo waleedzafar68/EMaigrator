@@ -3,7 +3,7 @@
 # Extends gitleaks' default ruleset and allowlists three KNOWN, verified test
 # fixtures (full-history audit, 2026-06) that are NOT real secrets. Keep this
 # list surgical: only add entries that are provably non-secret test data, and
-# always say why. Scan with: pwsh -NoProfile -File scripts/scan-secrets.ps1
+# always say why. The job "secrets-scan" in .github/workflows/ci.yml runs the scan.
 
 title = "EMaigrator gitleaks config"
 
