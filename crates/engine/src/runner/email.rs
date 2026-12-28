@@ -130,7 +130,7 @@ impl Engine {
         let changed = changed.flatten().map_or_else(String::new, |rule| {
             // Without the records it never runs again, and has no report.
             let next = if is_deleted {
-                "Its records were deleted, so it cannot run again. Start a new migration to copy the new mail."
+                "The records of this migration were deleted, so it cannot run again. Start a new migration to copy the new mail."
             } else {
                 rule.suggestion
             };

@@ -418,7 +418,7 @@ async fn new_mail_at_the_source_has_its_line() {
     // It comes for each end of a run, and another code of a mailbox has no line.
     // Without the records there is no other run, and no report.
     let after_deletion = format!(
-        "Failed: 0\n{} Its records were deleted, so it cannot run again. Start a new migration to copy the new mail.\n\n",
+        "Failed: 0\n{} The records of this migration were deleted, so it cannot run again. Start a new migration to copy the new mail.\n\n",
         rule.diagnosis
     );
     let codes = [
