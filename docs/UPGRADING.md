@@ -144,7 +144,8 @@ keys and `WEB_ORIGIN` there: `WEB_ORIGIN` means something else now. Copy `COMPOS
 another name is another, empty installation. Then start it:
 
 ```sh
-grep -q '^EMAIGRATOR_VERSION=' deploy/.env &&
+git checkout v0.2.0 &&
+  grep -q '^EMAIGRATOR_VERSION=' deploy/.env &&
   docker compose -f deploy/docker-compose.yml up -d --wait
 ```
 
