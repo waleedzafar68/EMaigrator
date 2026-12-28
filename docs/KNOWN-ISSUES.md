@@ -130,8 +130,8 @@ the second. A check and repair is less strict: when only one message there has t
 
 A message can be there twice:
 
-- A new migration of the same mailbox copies again mail that you moved to another folder in the new mailbox, mail without a Message-ID,
-  and at a Gmail destination archived mail that brought labels.
+- A new migration of the same mailbox copies again mail that you moved to another folder in the old or the new mailbox, mail without a
+  Message-ID, and at a Gmail destination archived mail that brought labels.
 - A copy that a person or another tool made before does not count in a run when it has another received time. The mail is copied again.
 - When two old mailboxes go into one new one, a mail that both of them have arrives twice if they got it at different seconds.
 - At an IMAP destination, a later run also reports mail that you moved in the new mailbox as missing, and a check and repair copies it again.
