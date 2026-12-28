@@ -1078,8 +1078,12 @@ async fn a_mailbox_that_is_away_does_not_hide_the_wrong_passwords() {
     for (user, _) in [C, D] {
         world.imap.add_user(user, "changed");
     }
-    // The first mailbox gets it in each of the three tries.
+    // The first mailbox gets it in each of the three tries. The next one waits until its answer is ready.
     let full = "NO [LIMIT] too many connections";
+    let timing = Timing {
+        unit_waits: [Duration::from_secs(60); 4],
+        ..FAST
+    };
     let settings = EngineSettings {
         max_mailboxes: 1,
         ..EngineSettings::default()
@@ -1091,7 +1095,7 @@ async fn a_mailbox_that_is_away_does_not_hide_the_wrong_passwords() {
         settings,
         RetentionSettings::default(),
         "http://localhost:8080".into(),
-        FAST,
+        timing,
     );
     let db = &world.db;
     world.imap.answer("AUTHENTICATE", 1, full);
@@ -1103,6 +1107,7 @@ async fn a_mailbox_that_is_away_does_not_hide_the_wrong_passwords() {
         })
         .await;
         world.imap.answer("AUTHENTICATE", 1, full);
+        change(db, job, "update work set run_at = now() where job_id = $1").await;
     }
     let found = ended(db, job).await;
     running.stop().await;
