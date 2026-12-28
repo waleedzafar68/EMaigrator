@@ -171,7 +171,10 @@ the_stack_keeps_its_data_and_its_limits() {
       "TRUSTED_PROXIES": (.emaigrator.environment.EMAIGRATOR_TRUSTED_PROXIES == "10.0.0.0/8"),
       "WEB_BIND": ([.emaigrator.ports[].host_ip] == ["127.0.0.2"]),
       "health check of postgres, over TCP": (.postgres.healthcheck.test[0:4] == ["CMD", "pg_isready", "-h", "127.0.0.1"]),
-      "health check of emaigrator": (.emaigrator.healthcheck.test == ["CMD", "/emaigrator", "health"])
+      "health check of emaigrator": (.emaigrator.healthcheck.test == ["CMD", "/emaigrator", "health"]),
+      "no more rights for emaigrator": (.emaigrator | .privileged != true and .cap_add == null and .volumes == null),
+      "health check of caddy, over its network": (.caddy.healthcheck.test ==
+        ["CMD", "wget", "-q", "--spider", "http://emaigrator:8080/health/live"])
     } | to_entries[] | select(.value | not).key' ../config.json)
   [ -z "$wrong" ] || { echo "not as it must be: $wrong"; return 1; }
 }
@@ -189,6 +192,10 @@ g83_sign_in_lasts_on_http_localhost_and_on_https() {
   if echo "$head" | grep -i '^set-cookie:.*; *secure'; then echo "a browser drops this cookie on http"; return 1; fi
   answer=$(curl -s -m 10 -b ../cookies -o /dev/null -w '%{http_code}' "http://localhost:$port/api/v1/auth/me")
   [ "$answer" = 200 ] || { echo "signed in, and /auth/me answers $answer"; return 1; }
+  # The account is still there after "down": else the program asks for the first one again.
+  exits 0 stack down
+  up
+  [ -z "$(setup_code -f deploy/docker-compose.yml)" ] || { echo "after down and up the account is gone"; return 1; }
 
   up_https
   head=$(sign_in https://localhost)
@@ -204,7 +211,7 @@ g83_sign_in_lasts_on_http_localhost_and_on_https() {
 f11_https_profile_serves_the_app_and_live_events() {
   up_https
   web https://localhost/ | grep -qF '<div id="root">' || { echo "no page on https"; return 1; }
-  moved=$(web -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost/)
+  moved=$(web -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost/) || true
   case $moved in 30[1278]' https://localhost/') ;; *) echo "http answers: $moved"; return 1 ;; esac
   sign_in https://localhost >/dev/null
   id=$(web -b ../cookies -X POST -H 'Origin: https://localhost' https://localhost/api/v1/migrations | jq -r .id)

@@ -54,6 +54,11 @@ services:
     command: ["caddy", "reverse-proxy", "--from", "${DOMAIN:-localhost}", "--to", "emaigrator:8080"]
     ports: ["80:80", "443:443"]
     volumes: [caddy:/data]
+    healthcheck:                       # after a port conflict Docker can start the container without a network
+      test: ["CMD", "wget", "-q", "--spider", "http://emaigrator:8080/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
     depends_on:
       emaigrator: { condition: service_healthy }
 
