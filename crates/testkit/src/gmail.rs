@@ -2,7 +2,7 @@
 //! refuses: an unknown path, query option or search word never passes silently.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
@@ -40,8 +40,16 @@ const ISSUER: &str = "mover@project.iam.gserviceaccount.com";
 const KEY_ID: &str = "key-1";
 const AUDIENCE: &str = "https://oauth2.googleapis.com/token";
 const READ_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const LABELS_SCOPE: &str = "https://www.googleapis.com/auth/gmail.labels";
+const INSERT_SCOPE: &str = "https://www.googleapis.com/auth/gmail.insert";
+/// Bytes of a message.
+const LARGEST: usize = 157_286_400;
+/// Letters of the name of a label.
+const LONGEST: usize = 225;
+/// The history does not begin with 0 at Google either.
+const FIRST_CHANGE: u64 = 7_000;
 /// What Google shows in every mailbox.
-const SYSTEM_LABELS: [&str; 13] = [
+const SYSTEM_LABELS: [&str; 14] = [
     "CHAT",
     "SENT",
     "INBOX",
@@ -53,8 +61,23 @@ const SYSTEM_LABELS: [&str; 13] = [
     "CATEGORY_UPDATES",
     "CATEGORY_PERSONAL",
     "CATEGORY_PROMOTIONS",
+    "CATEGORY_SOCIAL",
     "STARRED",
     "UNREAD",
+];
+/// Names that Google keeps for itself, in any letter case. `INBOX/x` is a label like others, `Inbox/x` is refused.
+const RESERVED: [&str; 11] = [
+    "inbox",
+    "sent",
+    "draft",
+    "drafts",
+    "spam",
+    "trash",
+    "starred",
+    "important",
+    "unread",
+    "chat",
+    "chats",
 ];
 
 #[derive(Clone, Debug)]
@@ -99,6 +122,42 @@ struct Inner {
     /// How many pages were given. It makes each token a new one.
     given: usize,
     same_token: bool,
+    made_labels: usize,
+    /// Those that an import may not set.
+    refused: HashSet<String>,
+    /// The label ids of each import that worked.
+    imports: Vec<Vec<String>>,
+    /// How many changes the mailbox had, and the messages that were added, each with the number of its change.
+    changes: u64,
+    added: Vec<(u64, String)>,
+    /// The history knows only what came after this change.
+    forgotten: u64,
+    /// `made` of the last message that a search finds. `None`: it finds them all.
+    indexed: Option<u64>,
+}
+
+impl Inner {
+    /// Returns the id.
+    fn add(&mut self, labels: Vec<String>, internal_ms: i64, raw: Vec<u8>) -> String {
+        self.made += 1;
+        let number = self.made;
+        let id = format!("{:016x}", 0x18f0_bb33_0000_0000 + number * 0x1_0001);
+        let stored = Stored {
+            message: GmailMessage {
+                id: id.clone(),
+                labels,
+                internal_ms,
+                raw,
+            },
+            number,
+        };
+        let order = stored.order();
+        let at = self.messages.partition_point(|m| m.order() > order);
+        self.messages.insert(at, stored);
+        self.changes += 1;
+        self.added.push((self.changes, id.clone()));
+        id
+    }
 }
 
 struct Stored {
@@ -244,35 +303,56 @@ impl FakeGmail {
     /// Returns the id.
     pub fn add_message(&self, labels: &[&str], internal_ms: i64, raw: &[u8]) -> String {
         let mut state = self.shared.lock();
-        state.made += 1;
-        let number = state.made;
-        let id = format!("{:016x}", 0x18f0_bb33_0000_0000 + number * 0x1_0001);
-        let stored = Stored {
-            message: GmailMessage {
-                id: id.clone(),
-                labels: owned(labels),
-                internal_ms,
-                raw: raw.to_vec(),
-            },
-            number,
-        };
-        let order = stored.order();
-        let at = state.messages.partition_point(|m| m.order() > order);
-        state.messages.insert(at, stored);
-        id
+        state.add(owned(labels), internal_ms, raw.to_vec())
     }
 
     pub fn remove_message(&self, id: &str) {
         let mut state = self.shared.lock();
         let at = state.messages.iter().position(|m| m.message.id == id);
         state.messages.remove(sure(at, "no such message"));
+        state.changes += 1;
     }
 
     /// As a person does it: these are all its labels from now on.
-    pub fn relabel(&self, id: &str, labels: &[&str]) {
+    pub fn set_labels(&self, id: &str, labels: &[&str]) {
         let mut state = self.shared.lock();
         let stored = state.messages.iter_mut().find(|m| m.message.id == id);
         sure(stored, "no such message").message.labels = owned(labels);
+        state.changes += 1;
+    }
+
+    /// Id and name of each label that is not one of Google.
+    pub fn labels(&self) -> Vec<(String, String)> {
+        let state = self.shared.lock();
+        let of_the_user = |(id, _): &&(String, String)| !SYSTEM_LABELS.contains(&id.as_str());
+        state.labels.iter().filter(of_the_user).cloned().collect()
+    }
+
+    /// The label ids of each import that worked, as they were sent.
+    pub fn imports(&self) -> Vec<Vec<String>> {
+        self.shared.lock().imports.clone()
+    }
+
+    /// An import with this label gets a 400 from now on.
+    pub fn refuse_label(&self, id: &str) {
+        self.shared.lock().refused.insert(id.to_owned());
+    }
+
+    /// No search finds what comes from now on, until `catch_up`. The lists of a label and the history do.
+    pub fn delay_search(&self) {
+        let mut state = self.shared.lock();
+        state.indexed = Some(state.made);
+    }
+
+    pub fn catch_up(&self) {
+        self.shared.lock().indexed = None;
+    }
+
+    /// Every history id that was given so far is out of date.
+    pub fn forget_history(&self) {
+        let mut state = self.shared.lock();
+        state.changes += 1;
+        state.forgotten = state.changes;
     }
 
     /// Newest first.
@@ -532,28 +612,44 @@ impl Shared {
             .and_then(|t| t.strip_prefix("Bearer "));
         let scope = token.and_then(|token| self.lock().tokens.get(token).cloned());
         let scope = scope.ok_or_else(|| oops(401, "authError"))?;
-        let ["gmail", "v1", "users", user, rest @ ..] = &path[..] else {
+        let (["gmail", "v1", "users", user, rest @ ..]
+        | ["upload", "gmail", "v1", "users", user, rest @ ..]) = &path[..]
+        else {
             return Err(oops(404, "notFound"));
         };
+        let is_upload = path[0] == "upload";
         let user = percent_decode_str(user).decode_utf8_lossy();
         if user != "me" && !user.eq_ignore_ascii_case(&self.address) {
             return Err(oops(403, "forbidden"));
         }
-        if parts.method != Method::GET {
-            return Err(oops(404, "notFound"));
-        }
-        if !scope.split(' ').any(|scope| scope == READ_SCOPE) {
-            return Err(oops(403, "insufficientPermissions"));
+        let needs = |needed: &str| {
+            let has = scope.split(' ').any(|scope| scope == needed);
+            has.then_some(())
+                .ok_or_else(|| oops(403, "insufficientPermissions"))
+        };
+        match (&parts.method, is_upload, rest) {
+            (&Method::POST, true, ["messages", "import"]) => {
+                needs(INSERT_SCOPE)?;
+                return self.import(parts, body);
+            }
+            (&Method::POST, false, ["labels"]) => {
+                needs(LABELS_SCOPE)?;
+                options(parts, &[])?;
+                return self.create_label(body);
+            }
+            (&Method::GET, false, _) => needs(READ_SCOPE)?,
+            _ => return Err(oops(404, "notFound")),
         }
         match rest {
             ["profile"] => {
                 options(parts, &[])?;
-                let total = self.lock().messages.len();
+                let state = self.lock();
+                let total = state.messages.len();
                 Ok(json!({
                     "emailAddress": self.address,
                     "messagesTotal": total,
                     "threadsTotal": total,
-                    "historyId": "1",
+                    "historyId": (FIRST_CHANGE + state.changes).to_string(),
                 }))
             }
             ["labels"] => {
@@ -565,6 +661,7 @@ impl Shared {
                 });
                 Ok(json!({ "labels": labels.collect::<Vec<_>>() }))
             }
+            ["history"] => self.history(parts),
             ["messages"] => self.list(parts),
             ["messages", id] => self.get(id, parts),
             _ => Err(oops(404, "notFound")),
@@ -650,7 +747,10 @@ impl Shared {
             .filter(|m| after.is_none_or(|after| m.order() < after))
             .filter(|m| everywhere || !(m.has("SPAM") || m.has("TRASH")))
             .filter(|m| label.is_none_or(|label| m.has(label)))
-            .filter(|m| wanted.iter().all(|word| word.hits(&m.message)))
+            .filter(|m| {
+                let is_indexed = state.indexed.is_none_or(|last| m.number <= last);
+                (wanted.is_empty() || is_indexed) && wanted.iter().all(|word| word.hits(&m.message))
+            })
             .peekable();
         let mut shown = Vec::new();
         let mut last = after.unwrap_or((i64::MAX, u64::MAX));
@@ -675,6 +775,129 @@ impl Shared {
         }
         body.insert("resultSizeEstimate".into(), 1.into());
         Ok(body.into())
+    }
+
+    /// Only messages that were added, and only by pages that end after a whole change.
+    fn history(&self, parts: &Parts) -> Answer {
+        let known = ["startHistoryId", "historyTypes", "maxResults", "pageToken"];
+        let options = options(parts, &known)?;
+        let bad = || oops(400, "invalidArgument");
+        let number = |name: &str| options.get(name).map(|value| value.parse::<u64>());
+        let start = number("startHistoryId")
+            .ok_or_else(bad)?
+            .map_err(|_| bad())?;
+        if options.get("historyTypes").map(String::as_str) != Some("messageAdded") {
+            return Err(bad());
+        }
+        let most = number("maxResults").unwrap_or(Ok(100)).map_err(|_| bad())?;
+        let after = number("pageToken").transpose().map_err(|_| bad())?;
+        let state = self.lock();
+        let start = start.checked_sub(FIRST_CHANGE);
+        let start = start.filter(|start| (state.forgotten..=state.changes).contains(start));
+        let start = start.ok_or_else(|| oops(404, "notFound"))?;
+        let from = after.unwrap_or(start);
+        let mut rest = state.added.iter().filter(|(change, _)| *change > from);
+        let page: Vec<_> = rest
+            .by_ref()
+            .take(usize::try_from(most.clamp(1, 500)).unwrap_or(1))
+            .collect();
+        let mut body = Map::new();
+        let one = |(change, id): &&(u64, String)| {
+            let message = json!({"id": id, "threadId": id});
+            json!({
+                "id": (FIRST_CHANGE + change).to_string(),
+                "messages": [message],
+                "messagesAdded": [{"message": message}],
+            })
+        };
+        if !page.is_empty() {
+            body.insert("history".into(), page.iter().map(one).collect());
+        }
+        if let (Some(_), Some((last, _))) = (rest.next(), page.last()) {
+            body.insert("nextPageToken".into(), last.to_string().into());
+        }
+        let now = FIRST_CHANGE + state.changes;
+        body.insert("historyId".into(), now.to_string().into());
+        Ok(body.into())
+    }
+
+    fn create_label(&self, body: &[u8]) -> Answer {
+        let bad = || oops(400, "invalidArgument");
+        let body: Value = serde_json::from_slice(body).map_err(|_| bad())?;
+        let name = body["name"].as_str().ok_or_else(bad)?;
+        let plain = plain(name);
+        let is_reserved = RESERVED.contains(&plain.as_str());
+        let below_inbox = plain.starts_with("inbox/") && !name.starts_with("INBOX/");
+        let empty = plain.split('/').any(str::is_empty);
+        if is_reserved || below_inbox || empty || name.encode_utf16().count() > LONGEST {
+            return Err(bad());
+        }
+        let mut state = self.lock();
+        if state
+            .labels
+            .iter()
+            .any(|(_, known)| self::plain(known) == plain)
+        {
+            return Err(oops(409, "aborted"));
+        }
+        state.made_labels += 1;
+        // Never the id of a label that a test has made.
+        let id = format!("Label_9{:03}", state.made_labels);
+        state.labels.push((id.clone(), name.to_owned()));
+        Ok(json!({
+            "id": id,
+            "name": name,
+            "messageListVisibility": "show",
+            "labelListVisibility": "labelShow",
+        }))
+    }
+
+    fn import(&self, parts: &Parts, body: &[u8]) -> Answer {
+        let known = ["uploadType", "internalDateSource", "neverMarkSpam"];
+        let options = options(parts, &known)?;
+        let bad = || oops(400, "invalidArgument");
+        if options.get("uploadType").map(String::as_str) != Some("multipart") {
+            return Err(oops(400, "wrongUrlForUpload"));
+        }
+        let kind = parts.headers.get(header::CONTENT_TYPE);
+        let kind = kind.and_then(|kind| kind.to_str().ok()).ok_or_else(bad)?;
+        let (about, raw) = two_parts(kind, body).ok_or_else(bad)?;
+        if raw.len() > LARGEST {
+            return Err(oops(413, "uploadTooLarge"));
+        }
+        let about: Value = serde_json::from_slice(about).map_err(|_| bad())?;
+        let labels = about["labelIds"].as_array().map_or(&[][..], Vec::as_slice);
+        let labels = labels.iter().map(|label| label.as_str().map(str::to_owned));
+        let labels: Vec<String> = labels.collect::<Option<_>>().ok_or_else(bad)?;
+        let from_header = match options.get("internalDateSource").map(String::as_str) {
+            Some("dateHeader") | None => true,
+            Some("receivedTime") => false,
+            Some(_) => return Err(bad()),
+        };
+        // Google can put it into the spam folder otherwise, and this fake always does.
+        let mut stored = labels.clone();
+        if !flag(&options, "neverMarkSpam")? {
+            stored.push("SPAM".to_owned());
+        }
+        let date = MessageParser::new()
+            .parse(raw)
+            .ok_or_else(bad)?
+            .date()
+            .filter(mail_parser::DateTime::is_valid)
+            .map(|date| date.to_timestamp() * 1000);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = i64::try_from(now.unwrap_or_default().as_millis()).unwrap_or(i64::MAX);
+        let mut state = self.lock();
+        let is_known = |label: &String| {
+            state.labels.iter().any(|(id, _)| id == label) && !state.refused.contains(label)
+        };
+        if !labels.iter().all(is_known) {
+            return Err(bad());
+        }
+        let date = date.filter(|_| from_header).unwrap_or(now);
+        let id = state.add(stored.clone(), date, raw.to_vec());
+        state.imports.push(labels);
+        Ok(json!({"id": id, "threadId": id, "labelIds": stored}))
     }
 
     fn get(&self, id: &str, parts: &Parts) -> Answer {
@@ -708,6 +931,34 @@ impl Shared {
         }
         Ok(body.into())
     }
+}
+
+/// Names of labels that Google takes for the same one.
+fn plain(name: &str) -> String {
+    let parts: Vec<_> = name.split('/').map(str::trim).collect();
+    parts.join("/").to_lowercase()
+}
+
+/// The JSON and the message of a `multipart/related` body, which has exactly these two parts in this order.
+fn two_parts<'a>(kind: &str, body: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let boundary = kind.strip_prefix("multipart/related; boundary=")?;
+    let boundary = format!("--{}", boundary.trim_matches('"'));
+    let find = |text: &[u8], wanted: &[u8]| text.windows(wanted.len()).position(|at| at == wanted);
+    let part = |text: &'a [u8], kind: &str| {
+        let text = text.strip_prefix(boundary.as_bytes())?;
+        let text = text.strip_prefix(b"\r\n")?;
+        let at = find(text, b"\r\n\r\n")?;
+        let head = str::from_utf8(&text[..at]).ok()?.to_ascii_lowercase();
+        (head == format!("content-type: {kind}")).then_some(&text[at + 4..])
+    };
+    let about = part(body, "application/json; charset=utf-8")?;
+    let next = format!("\r\n{boundary}");
+    let end = find(about, next.as_bytes())?;
+    let message = part(&about[end + 2..], "message/rfc822")?;
+    let message = message.strip_suffix(format!("{next}--\r\n").as_bytes())?;
+    // A long one takes too long here.
+    let is_whole = message.len() > 1_000_000 || find(message, next.as_bytes()).is_none();
+    (is_whole && !message.is_empty()).then_some((&about[..end], message))
 }
 
 /// Name and value of each field. A folded value keeps its line ends.

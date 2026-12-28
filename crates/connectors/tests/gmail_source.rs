@@ -1439,10 +1439,10 @@ async fn a_change_at_any_moment_loses_no_message_and_doubles_none() {
         let [moves, archived, two, none] = ids.clone();
         let deleted = event == 4;
         let act = move |google: &FakeGmail| match event {
-            0 => google.relabel(&moves, &["Label_2"]),
-            1 => google.relabel(&none, &["Label_3"]),
-            2 => google.relabel(&archived, &["Label_2"]),
-            3 => google.relabel(&two, &["TRASH", "Label_1", "Label_2"]),
+            0 => google.set_labels(&moves, &["Label_2"]),
+            1 => google.set_labels(&none, &["Label_3"]),
+            2 => google.set_labels(&archived, &["Label_2"]),
+            3 => google.set_labels(&two, &["TRASH", "Label_1", "Label_2"]),
             4 => google.remove_message(&two),
             5 => google.rename_label("Label_1", "Renamed"),
             6 => google.remove_label("Label_1"),
@@ -1450,9 +1450,9 @@ async fn a_change_at_any_moment_loses_no_message_and_doubles_none() {
             // The list of labels has been read already, or it comes with this one.
             8 => {
                 google.add_label("Label_4", "Four");
-                google.relabel(&moves, &["Label_4"]);
+                google.set_labels(&moves, &["Label_4"]);
             }
-            _ => google.relabel(&moves, &[]),
+            _ => google.set_labels(&moves, &[]),
         };
         google.before("*", moment, act);
         let folders = source.list_folders().await.unwrap();
@@ -1600,7 +1600,7 @@ async fn an_answer_that_does_not_fit_is_not_believed() {
     let source = open(&google).await;
     let folders = source.list_folders().await.unwrap();
     let marks = ["CATEGORY_UPDATES", "IMPORTANT", "STARRED", "UNREAD"];
-    google.relabel(&ids[3], &marks);
+    google.set_labels(&ids[3], &marks);
     // These two can be used: labels without a type, and a message on two pages, because mail came
     // between them.
     let named = [("INBOX", "INBOX"), ("SENT", "SENT"), ("TRASH", "TRASH")];
@@ -2412,7 +2412,7 @@ async fn a_fault_at_the_name_of_a_label_ends_no_listing() {
     tick(10);
     let (google, ids, source, inbox) = inbox_of(3).await;
     google.add_label("Label_77", "later");
-    google.relabel(&ids[1], &["INBOX", "Label_77"]);
+    google.set_labels(&ids[1], &["INBOX", "Label_77"]);
     google.fault("GET /labels", 1, Fault::DropConnection);
     let found = metas(&*source, &inbox).await;
     assert_eq!(found[1].labels, ["later"]);
@@ -2615,11 +2615,11 @@ async fn an_open_after_a_restart_knows_the_labels() {
     assert_eq!(count(&google, "/labels"), 1);
     // A label that came later is looked up.
     google.add_label("Label_77", "later");
-    google.relabel(&ids[1], &["Label_77"]);
+    google.set_labels(&ids[1], &["Label_77"]);
     let opened = source.open(&stored("Label_10"), &at(&ids[1])).await;
     assert_eq!(opened.unwrap().labels, ["later"]);
     // One that no list has keeps its id as name.
-    google.relabel(&ids[1], &["Label_78"]);
+    google.set_labels(&ids[1], &["Label_78"]);
     let opened = source.open(&stored("Label_10"), &at(&ids[1])).await;
     assert_eq!(opened.unwrap().labels, ["Label_78"]);
     google.remove_message(&ids[1]);

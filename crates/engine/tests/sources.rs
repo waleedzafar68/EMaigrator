@@ -597,7 +597,7 @@ async fn mail_that_is_deleted_in_both_mailboxes_does_not_come_back() {
         assert_eq!(world.end(job).await, (JobStatus::Completed, None));
         for id in &ids[..3] {
             if from == ProviderId::Gmail {
-                world.google.relabel(id, &[trash]);
+                world.google.set_labels(id, &[trash]);
             } else {
                 world.graph.move_message(OLD, id, &[trash]);
             }
@@ -652,7 +652,7 @@ async fn mail_that_is_deleted_in_both_mailboxes_during_a_repair_does_not_come_ba
         let copies = "GET /users/x@new.example.com/mailFolders/*/messages";
         world.graph.before(copies, 0, move |graph| {
             if from == ProviderId::Gmail {
-                google.relabel(&id, &[trash]);
+                google.set_labels(&id, &[trash]);
             } else {
                 graph.move_message(OLD, &id, &[trash]);
             }
@@ -1090,7 +1090,7 @@ impl Person {
         let (now, id) = truth.live.get_mut(&n).unwrap();
         folder.clone_into(now);
         match label {
-            Some(label) => self.google.relabel(id, &[&label]),
+            Some(label) => self.google.set_labels(id, &[&label]),
             None => self.graph.move_message(&self.old, id, &[folder]),
         }
     }
