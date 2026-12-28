@@ -1732,9 +1732,9 @@ mod tests {
         let without = all(&job);
         job.results.notes = vec![(ErrorCode::new("gmail:date-from-header"), 2)];
         let with = all(&job);
-        let note = "Worth knowing about 2 messages: This mail has arrived, but Gmail may show another date for it than the old mailbox.";
+        let note = "Copied, with a change, 2 messages: This mail has arrived, but Gmail may show another date for it than the old mailbox.";
         assert!(
-            with.contains(note) && !without.contains("Worth knowing"),
+            with.contains(note) && !without.contains("with a change"),
             "{with}"
         );
         let answer = "Every message that this migration covers is at the destination.";

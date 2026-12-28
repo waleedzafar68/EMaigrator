@@ -506,6 +506,8 @@ describe("Results", () => {
     const list = section("Copied, with a change");
     expect(within(list).getAllByRole("listitem")).toHaveLength(1);
     expect(list).toHaveTextContent("2 messages: This mail has arrived, but Gmail may show another date for it.Nothing to do.");
+    // True also when the check misses one of them.
+    expect(list).toHaveTextContent("This mail was copied and does not count as failed. The change itself asks nothing of you.");
     expect(within(list).getByRole("link")).toHaveAttribute("href", helpUrl);
     // Nobody has to do anything about it, and it has the colour of no problem.
     expect(within(list).queryByRole("button")).not.toBeInTheDocument();

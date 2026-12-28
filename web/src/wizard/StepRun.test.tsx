@@ -243,25 +243,25 @@ describe("StepRun", () => {
     const waits = (...time: [number, number, number, number, number]) => ({ ...a, throttledUntil: new Date(...time).toISOString() });
     const slow = { ...job.progress!, throttled: true };
     const page = await openRun({ ...job, progress: slow }, {}, [waits(2027, 0, 4, 14, 5)]);
-    const text = (time: string) => `The mail server told us to wait until ${time}. ${what} continues by itself then. You do not need to do anything.`;
+    const text = (time: string) => `The mail server asked us to slow down. The program tries again at ${time}. You do not need to do anything.`;
     expect(says(text("14:05"))).toBe(true);
-    expect(screen.queryByText(/slow down/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/continues by itself/)).not.toBeInTheDocument();
     page.progress(slow, { mode: job.mode ?? "migrate", mailbox: waits(2027, 0, 5, 9, 30) });
     expect(says(text("5 January, 09:30"))).toBe(true);
     page.progress(slow, { mode: job.mode ?? "migrate", mailbox: waits(2027, 0, 4, 14, 10) });
     expect(says(text("14:10"))).toBe(true);
     // The time has come, and nothing else was told.
     await act(() => vi.advanceTimersByTimeAsync(10 * 60_000));
-    expect(screen.queryByText(/wait until/)).not.toBeInTheDocument();
-    expect(says(`The mail server told us to slow down. ${what} continues by itself. You do not need to do anything.`)).toBe(true);
+    expect(screen.queryByText(/tries again at/)).not.toBeInTheDocument();
+    expect(says(`The mail server asked us to slow down. ${what} continues by itself. You do not need to do anything.`)).toBe(true);
     page.progress(slow, { mode: job.mode ?? "migrate", mailbox: waits(2027, 0, 4, 14, 20) });
     expect(says(text("14:20"))).toBe(true);
   });
 
   it.each<[string, Partial<Migration>, string]>([
-    ["one mailbox", running, "The mail server told us to wait until 14:05. Copying continues by itself then. You do not need to do anything."],
-    ["a batch", batch, "The mail server told us to slow down for some mailboxes. Copying continues by itself. You do not need to do anything."],
-    ["a check and repair", repairing, "The mail server told us to wait until 14:05. The work continues by itself then. You do not need to do anything."],
+    ["one mailbox", running, "The mail server asked us to slow down. The program tries again at 14:05. You do not need to do anything."],
+    ["a batch", batch, "The mail server asked us to slow down for some mailboxes. Copying continues by itself. You do not need to do anything."],
+    ["a check and repair", repairing, "The mail server asked us to slow down. The program tries again at 14:05. You do not need to do anything."],
   ])("says above the buttons that the mail server is slow, only while the work goes on: %s", async (_, job, text) => {
     vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date(2027, 0, 4, 14, 0) });
     const until = new Date(2027, 0, 4, 14, 5).toISOString();
@@ -270,7 +270,7 @@ describe("StepRun", () => {
     expect(screen.getByText(text).compareDocumentPosition(button("Pause")!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(row("a@old.com")).toHaveTextContent("Waiting for the mail server");
     const isSilent = () => {
-      expect(screen.queryByText(/slow down|wait until/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/slow down/)).not.toBeInTheDocument();
       expect(row("a@old.com")).not.toHaveTextContent("Waiting for the mail server");
     };
     page.status("Paused"); // the worker has not let go yet
@@ -280,7 +280,7 @@ describe("StepRun", () => {
     page.progress({ ...job.progress!, throttled: true }, { ...slow, cancelling: true });
     isSilent();
     page.progress(job.progress!, slow);
-    expect(screen.queryByText(/slow down|wait until/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/slow down/)).not.toBeInTheDocument();
   });
 
   it("names the day of a wait that ends on another day, and shows a second wait in the same row", async () => {

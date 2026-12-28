@@ -169,7 +169,7 @@ fn table_notes(run: &RunResult) -> Vec<String> {
             ..
         } = explained(code);
         let of = some(*count, "message");
-        format!("Worth knowing about {of}: {diagnosis} {suggestion}")
+        format!("Copied, with a change, {of}: {diagnosis} {suggestion}")
     }));
     notes
 }

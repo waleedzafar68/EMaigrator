@@ -118,7 +118,7 @@ export function StepRun() {
   const slow = (time: string | null) => (
     <p className="flex items-start gap-2 text-sm">
       <RotateCcw size={16} aria-hidden className="mt-0.5 shrink-0 text-throttled" />
-      The mail server told us to {time ? `wait until ${time}` : `slow down${isBatch ? " for some mailboxes" : ""}`}. {mode === "reconcile" ? "The work" : "Copying"} continues by itself{time ? " then" : ""}. You do not need to do anything.
+      The mail server asked us to slow down{isBatch ? " for some mailboxes" : ""}. {time ? `The program tries again at ${time}` : `${mode === "reconcile" ? "The work" : "Copying"} continues by itself`}. You do not need to do anything.
     </p>
   );
   const repairs = repaired(job);

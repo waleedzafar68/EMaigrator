@@ -90,13 +90,13 @@ export function NoteList({ notes }: Pick<Results, "notes">) {
     <section className="space-y-3">
       <div>
         <h3 className="font-semibold">Copied, with a change</h3>
-        <p className="max-w-prose">This mail is in the new mailbox and counts as copied. You do not have to do anything about it. In the message log, each of these messages has the same note.</p>
+        <p className="max-w-prose">This mail was copied and does not count as failed. The change itself asks nothing of you. In the message log, each of these messages has its note.</p>
       </div>
       <ul className="space-y-3">
         {notes.map(({ error, count: number }) => (
           <li key={error.detail} className="flex items-start gap-2 rounded-[6px] border border-border bg-surface-raised p-3 text-sm">
             <Info size={16} className="mt-0.5 shrink-0 text-fg-muted" aria-hidden />
-            <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+            <div className="min-w-0 max-w-prose space-y-1 [overflow-wrap:anywhere]">
               <p>{count(number, "message")}: {error.diagnosis}</p>
               {error.suggestion ? <p>{error.suggestion}</p> : null}
               {error.helpUrl ? <HelpLink href={error.helpUrl}>Read the guide</HelpLink> : null}
