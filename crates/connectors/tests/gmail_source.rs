@@ -860,7 +860,6 @@ async fn mail_new_7_every_gmail_answer_has_its_own_code_and_class() {
     let transient = ErrorClass::Transient { retry_after: None };
     let throttled = |retry_after| ErrorClass::Throttled { retry_after };
     let seven = Some(Duration::from_secs(7));
-    let day = throttled(Some(Duration::from_mins(15)));
     let wait = |status| Trouble::Fault(Fault::StatusWithRetryAfter(status, "7".into()));
     let cases = [
         (
@@ -907,12 +906,12 @@ async fn mail_new_7_every_gmail_answer_has_its_own_code_and_class() {
         (
             Trouble::Refuse(403, "quotaExceeded"),
             "gmail:403:quotaExceeded",
-            day,
+            throttled(None),
         ),
         (
             Trouble::Refuse(403, "dailyLimitExceeded"),
             "gmail:403:dailyLimitExceeded",
-            day,
+            throttled(None),
         ),
         (
             Trouble::Fault(Fault::Status(403)),
@@ -1012,12 +1011,9 @@ enum Trouble {
 #[tokio::test(start_paused = true)]
 async fn a_throttle_with_status_403_holds_the_mailbox_back() {
     tick(10);
-    let (minute, day) = (Duration::from_mins(1), Duration::from_mins(15));
-    for (reason, retry_after, least, most) in [
-        ("rateLimitExceeded", None, Duration::from_secs(10), minute),
-        // The daily limit.
-        ("quotaExceeded", Some(day), day, day + minute),
-    ] {
+    let expected = Duration::from_secs(10)..Duration::from_mins(1);
+    // The second one is a daily limit.
+    for reason in ["rateLimitExceeded", "quotaExceeded"] {
         let google = FakeGmail::start(USER).await;
         let id = at(&google.add_message(&["INBOX"], MS, &mail("m")));
         let connectors = connectors_at(google.urls(), fast());
@@ -1027,12 +1023,12 @@ async fn a_throttle_with_status_403_holds_the_mailbox_back() {
         google.refuse(GET, 403, reason);
         let folder = stored("INBOX");
         let error = source.open(&folder, &id).await.unwrap_err();
-        let throttled = ErrorClass::Throttled { retry_after };
+        let throttled = ErrorClass::Throttled { retry_after: None };
         check(&error, &format!("gmail:403:{reason}"), throttled);
         let start = Instant::now();
         other.open(&folder, &id).await.unwrap();
         let took = start.elapsed();
-        assert!((least..most).contains(&took), "{reason}: {took:?}");
+        assert!(expected.contains(&took), "{reason}: {took:?}");
     }
 }
 

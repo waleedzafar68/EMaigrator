@@ -236,15 +236,20 @@ fn reason(reply: &Reply) -> Option<String> {
 
 /// The class of a bad answer. The order of the rules counts.
 fn failure(reply: &Reply) -> MailError {
-    const RATE: [&str; 2] = ["rateLimitExceeded", "userRateLimitExceeded"];
-    const DAY: [&str; 2] = ["quotaExceeded", "dailyLimitExceeded"];
+    /// The last two are the limits of a day.
+    const LIMITS: [&str; 4] = [
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "quotaExceeded",
+        "dailyLimitExceeded",
+    ];
     let (status, retry_after) = (reply.status, reply.retry_after);
     let reason = reason(reply);
     let named = |default: &str| {
         let reason = reason.as_deref().unwrap_or(default);
         format!("gmail:{status}:{reason}")
     };
-    let is = |known: [&str; 2]| reason.as_deref().is_some_and(|r| known.contains(&r));
+    let is_limit = reason.as_deref().is_some_and(|r| LIMITS.contains(&r));
     let throttled = |retry_after| ErrorClass::Throttled { retry_after };
     match status {
         429 => mail_error(throttled(retry_after), &named("rateLimitExceeded")),
@@ -258,11 +263,7 @@ fn failure(reply: &Reply) -> MailError {
         ..=399 => no_answer(NoAnswer::Connect),
         // A body that broke off is empty too. A throttle must not count as a refusal.
         _ if reply.body.is_empty() => no_answer(NoAnswer::Lost),
-        403 if is(RATE) => mail_error(throttled(retry_after), &named("forbidden")),
-        403 if is(DAY) => {
-            let wait = retry_after.unwrap_or(Duration::from_mins(15));
-            mail_error(throttled(Some(wait)), &named("forbidden"))
-        }
+        403 if is_limit => mail_error(throttled(retry_after), &named("forbidden")),
         403 => mail_error(ErrorClass::Fatal, &named("forbidden")),
         // Gmail is switched off for this person: no other request will do better.
         400 if reason.as_deref() == Some("failedPrecondition") => {
@@ -278,10 +279,10 @@ mod tests {
 
     use super::*;
 
-    /// The wait that the server names is kept, and without one each class has its own.
+    /// The wait that the server names is kept. Without one the runner guesses, also at the limit of a day.
     #[test]
     fn a_wait_of_the_server_reaches_the_runner() {
-        let (seven, day) = (Duration::from_secs(7), Duration::from_mins(15));
+        let seven = Duration::from_secs(7);
         let transient = |retry_after| ErrorClass::Transient { retry_after };
         let throttled = |retry_after| ErrorClass::Throttled { retry_after };
         for (status, reason, with, without) in [
@@ -304,13 +305,13 @@ mod tests {
                 403,
                 "quotaExceeded",
                 throttled(Some(seven)),
-                throttled(Some(day)),
+                throttled(None),
             ),
             (
                 403,
                 "dailyLimitExceeded",
                 throttled(Some(seven)),
-                throttled(Some(day)),
+                throttled(None),
             ),
         ] {
             for (retry_after, class) in [(Some(seven), with), (None, without)] {
