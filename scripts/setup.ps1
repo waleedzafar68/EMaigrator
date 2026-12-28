@@ -61,7 +61,24 @@ try {
         if ($old) {
             Stop-Setup 1 'deploy/.env is from an older version. Move it away, keep it, and run this again.'
         }
-        $text = @('deploy/.env already exists and was not changed. It holds the key and the password of this installation: with a new file the program cannot open its database.')
+        $noValue = @()
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            try {
+                $content = @(Get-Content -LiteralPath $path)
+                foreach ($name in 'POSTGRES_PASSWORD', 'SECRET_MASTER_KEY') {
+                    # As in setup.sh: the last such line counts, and quotes with nothing in them are no value.
+                    $last = @($content -cmatch "^[^#A-Za-z0-9_]*(export\s+)?$name\s*[=:]") | Select-Object -Last 1
+                    if (("$last" -creplace '^[^=:]*[=:]', '').Trim() -cmatch '\A((''''|"")(\s+#.*)?)?\z') {
+                        $noValue += "But $name has no value in it. Put that line back from your copy. If this installation never ran, move the file away and run this again."
+                    }
+                }
+            } catch { }
+        }
+        if ($noValue) {
+            $text = @('deploy/.env already exists and was not changed.') + $noValue
+        } else {
+            $text = @('deploy/.env already exists and was not changed. It holds the key and the password of this installation: with a new file the program cannot open its database.')
+        }
         if ($Domain) {
             $text += 'For an update, change EMAIGRATOR_VERSION in it. For https, add these lines to it:'
             $text += $https
@@ -69,7 +86,7 @@ try {
             $text += 'For an update, change EMAIGRATOR_VERSION in it.'
         }
         $text += 'Then run: docker compose -f deploy/docker-compose.yml up -d --wait'
-        $text += 'Move it away only for a new, empty installation, and keep it.'
+        $text += 'Move it away only for a new, empty installation, and keep it. In this folder, give the new one another COMPOSE_PROJECT_NAME in deploy/.env.'
         Stop-Setup 1 ($text -join "`n")
     }
     Stop-Setup 1 "deploy/.env could not be written. Delete the file if it is empty. $($_.Exception.Message)"
@@ -82,8 +99,12 @@ if ($env:OS -eq 'Windows_NT') {
 'In the folder of EMaigrator:'
 'Start:  docker compose -f deploy/docker-compose.yml up -d --wait'
 'Then:   docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or the reason why it does not start)'
-if ($Domain -ceq 'localhost') {
-    'The browser warns about https://localhost, because Caddy makes that certificate itself.'
+'If a port was in use: free it or choose another one, run docker compose -f deploy/docker-compose.yml down, then Start again.'
+# -match: a name in capital letters is the same name.
+if ($Domain -match '\A(.*\.)?localhost\z') {
+    "The browser warns about https://$Domain, because Caddy makes that certificate itself."
+} elseif ($Domain -match '\.(local|internal|home\.arpa)\z') {
+    "$Domain must lead to this server in your network. The browser warns about https://$Domain, because Caddy makes that certificate itself."
 } elseif ($Domain) {
-    "https needs a DNS record of $Domain for this server and its ports 80 and 443 open. What Caddy says: docker compose -f deploy/docker-compose.yml logs caddy"
+    "https needs a public DNS record of $Domain for this server and its ports 80 and 443 open. What Caddy says: docker compose -f deploy/docker-compose.yml logs caddy"
 }

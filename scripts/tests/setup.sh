@@ -112,7 +112,7 @@ a_refusal_never_advises_what_stops_an_installation() {
     says 'For an update, change EMAIGRATOR_VERSION in it.
 Then run: docker compose -f deploy/docker-compose.yml up -d --wait
 Move it away only'
-    says 'Move it away only for a new, empty installation, and keep it.'
+    says 'Move it away only for a new, empty installation, and keep it. In this folder, give the new one another COMPOSE_PROJECT_NAME in deploy/.env.'
     says_not https
     says_not 'older version'
     run 1 "$kind" "$clone" "$(option)" mail.example.com
@@ -161,6 +161,49 @@ Move it away only'
   done
 }
 
+# Compose says "run scripts/setup first" for such a file, so setup names what is missing.
+a_refusal_names_a_secret_without_a_value() {
+  for kind in $kinds; do
+    clone=$work/$kind-no-value
+    copy_to "$clone"
+    run 0 "$kind" "$clone"
+    cp "$clone/deploy/.env" "$clone/good"
+    run 1 "$kind" "$clone"
+    says_not 'has no value'
+    for name in POSTGRES_PASSWORD SECRET_MASTER_KEY; do
+      sed "/^$name=/d" "$clone/good" >"$clone/deploy/.env"
+      no_value "$name"
+      # As Compose reads them: these are empty, and the last line counts.
+      for line in "$name=" "$name=''" "  export $name = \"\" # old" "$name:   " "$name=$(printf '\r')"; do
+        { cat "$clone/good"; printf '%s\n' "$line"; } >"$clone/deploy/.env"
+        no_value "$name"
+      done
+      # And these have a value.
+      for line in "export $name=other-value" "$name : other-value" "$name=# other-value"; do
+        { sed "/^$name=/d" "$clone/good"; printf '%s\n' "$name=" "$line"; } >"$clone/deploy/.env"
+        run 1 "$kind" "$clone"
+        says 'It holds the key and the password'
+        says_not 'has no value'
+      done
+    done
+    cp deploy/.env.example "$clone/deploy/.env"
+    run 1 "$kind" "$clone"
+    says 'But POSTGRES_PASSWORD has no value in it.'
+    says 'But SECRET_MASTER_KEY has no value in it.'
+    says_not 'It holds the key'
+  done
+}
+
+# no_value <name>: the refusal for deploy/.env of $clone names this one, and only this one.
+no_value() {
+  run 1 "$kind" "$clone"
+  says "deploy/.env already exists and was not changed.
+But $1 has no value in it. Put that line back from your copy. If this installation never ran, move the file away and run this again.
+For an update"
+  says_not 'It holds the key'
+  [ "$(printf '%s\n' "$said" | grep -c 'has no value')" -eq 1 ] || { echo "$kind: names another one too"; echo "$said"; return 1; }
+}
+
 # Each write fails as on a full disk. Without the trap, the system ends the shell.
 on_a_full_disk() { (trap '' XFSZ; ulimit -f 0; "$@"); }
 
@@ -207,7 +250,7 @@ a_file_that_cannot_be_written_is_no_success() {
 
 setup_says_what_to_do_next() {
   for kind in $kinds; do
-    for domain in '' mail.example.com localhost; do
+    for domain in '' mail.example.com localhost mail.localhost server.local mail.internal NAS.Internal mail.home.arpa; do
       clone=$work/$kind-next$domain
       copy_to "$clone"
       if [ -z "$domain" ]; then run 0 "$kind" "$clone"; else run 0 "$kind" "$clone" "$(option)" "$domain"; fi
@@ -215,14 +258,26 @@ setup_says_what_to_do_next() {
       says 'In the folder of EMaigrator:
 Start:  docker compose -f deploy/docker-compose.yml up -d --wait'
       says 'docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or'
+      says 'reason why it does not start)
+If a port was in use: free it or choose another one, run docker compose -f deploy/docker-compose.yml down, then Start again.'
       says_not 'Other accounts'
-      if [ "$domain" = mail.example.com ]; then
-        says 'https needs a DNS record of mail.example.com for this server and its ports 80 and 443 open.'
-        says 'docker compose -f deploy/docker-compose.yml logs caddy'
-      else
-        says_not 'DNS record'
-      fi
-      if [ "$domain" = localhost ]; then says 'The browser warns about https://localhost'; fi
+      case $domain in
+        '') says_not 'DNS record'; says_not 'The browser warns' ;;
+        mail.example.com)
+          says 'https needs a public DNS record of mail.example.com for this server and its ports 80 and 443 open.'
+          says 'docker compose -f deploy/docker-compose.yml logs caddy'
+          says_not 'The browser warns'
+          ;;
+        *localhost)
+          says "The browser warns about https://$domain, because Caddy makes that certificate itself."
+          says_not 'DNS record'
+          says_not 'in your network'
+          ;;
+        *)
+          says "$domain must lead to this server in your network. The browser warns about https://$domain, because Caddy makes that certificate itself."
+          says_not 'DNS record'
+          ;;
+      esac
     done
   done
   case $kinds in *ps1*) ;; *) return 0 ;; esac
@@ -256,6 +311,7 @@ run_tests \
   g80_setup_writes_strong_secrets_and_keeps_an_existing_file \
   f11_setup_with_a_domain_writes_the_https_settings \
   a_refusal_never_advises_what_stops_an_installation \
+  a_refusal_names_a_secret_without_a_value \
   a_file_that_cannot_be_written_is_no_success \
   setup_says_what_to_do_next \
   an_exported_cdpath_changes_nothing \
