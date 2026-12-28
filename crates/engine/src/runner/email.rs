@@ -126,8 +126,15 @@ impl Engine {
             _ => String::new(),
         };
         let changed = changed.then(|| explain(&ErrorCode::new("engine:source-changed")));
+        let is_deleted = facts.is_deleted.unwrap_or_default();
         let changed = changed.flatten().map_or_else(String::new, |rule| {
-            let text = format!("{} {}\n", rule.diagnosis, rule.suggestion);
+            // Without the records it never runs again, and has no report.
+            let next = if is_deleted {
+                "Its records were deleted, so it cannot run again. Start a new migration to copy the new mail."
+            } else {
+                rule.suggestion
+            };
+            let text = format!("{} {next}\n", rule.diagnosis);
             if facts.mailboxes > Some(1) {
                 text.replacen("The old mailbox", "At least one old mailbox", 1)
             } else {
@@ -139,6 +146,11 @@ impl Engine {
         } else {
             ""
         };
+        let results = if is_deleted {
+            "Results"
+        } else {
+            "Results and report"
+        };
         Ok(Some(Mail {
             id: format!("{job}.{run}"),
             to: word(facts.email)?,
@@ -146,7 +158,7 @@ impl Engine {
             text: format!(
                 "Your migration from {from} to {to} {end}.\n\n\
                  Status: {status}\n{unfinished}Copied: {copied}\nAlready there: {already}\n{failed_label}: {failed}\n{compare}{changed}{shared}\n\
-                 Results and report: {url}/migrations/{job}/results\n"
+                 {results}: {url}/migrations/{job}/results\n"
             ),
         }))
     }

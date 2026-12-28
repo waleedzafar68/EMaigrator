@@ -4,6 +4,7 @@ select u.email, j.from_provider, j.to_provider, c.settings ->> 'kind' as source_
        sum(m.migrated)::int as migrated, sum(m.skipped)::int as skipped, sum(m.failed)::int as failed,
        count(*) filter (where m.status <> 'Completed')::int as unfinished, count(*)::int as mailboxes,
        bool_or(m.error_code = 'engine:source-changed') as source_changed,
+       bool_and(j.data_deleted_at is not null) as is_deleted,
        -- No folder was listed. After the deletion only the numbers tell that nothing was there.
        bool_and(case when j.data_deleted_at is null then not exists (select from folders f where f.mailbox_id = m.id) else m.total = 0 end) as is_empty,
        -- The deletion takes the codes, and with them how many a person has to compare.

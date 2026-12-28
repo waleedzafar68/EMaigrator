@@ -183,6 +183,11 @@ impl Desk {
     }
 }
 
+/// The text of a mail that goes out after the deletion.
+fn without_report(text: &str) -> String {
+    text.replace("Results and report:", "Results:")
+}
+
 const STATUS: &str = "select status from jobs where id = $job";
 const ITEM: &str =
     "select state from work where job_id = $job and kind = 'email' order by run_no desc";
@@ -411,26 +416,41 @@ async fn new_mail_at_the_source_has_its_line() {
     assert_eq!(text, expected.replace("Failed: 0\n\n", &of_three));
 
     // It comes for each end of a run, and another code of a mailbox has no line.
+    // Without the records there is no other run, and no report.
+    let after_deletion = format!(
+        "Failed: 0\n{} Its records were deleted, so it cannot run again. Start a new migration to copy the new mail.\n\n",
+        rule.diagnosis
+    );
     let codes = [
-        ("engine:source-changed", line.as_str()),
-        ("engine:not-checked", "Failed: 0\n\n"),
+        ("engine:source-changed", line.as_str(), false),
+        ("engine:not-checked", "Failed: 0\n\n", false),
+        ("engine:source-changed", after_deletion.as_str(), true),
     ];
-    for (nr, (code, line)) in (1..).zip(codes) {
+    for (nr, (code, line, is_deleted)) in (1..).zip(codes) {
         let other = desk.app.draft(&desk.client).await;
         desk.over_again(other, "Partial", &[[1, 0, 0]]).await;
         desk.sql(&format!(
             "update mailboxes set error_code = '{code}' where job_id = '{other}'"
         ))
         .await;
+        if is_deleted {
+            desk.sql(&format!(
+                "update jobs set data_deleted_at = now() where id = '{other}'"
+            ))
+            .await;
+        }
         desk.let_go().await;
         desk.mail_is_over(other).await;
-        let expected = desk.text(
+        let mut expected = desk.text(
             other,
             "IMAP",
             "Microsoft 365",
             "Needs your attention",
             [1, 0, 0],
         );
+        if is_deleted {
+            expected = without_report(&expected);
+        }
         assert_eq!(
             read(&server.mails()[nr]).2,
             expected.replace("Failed: 0\n\n", line)
@@ -449,11 +469,11 @@ async fn a_run_without_any_folder_copied_nothing() {
     let mut mails = 0;
     desk.hold_mails().await;
     let deleted = "delete from folders; update jobs set data_deleted_at = now()";
-    // `copied`: how many messages the second of the two mailboxes holds.
-    for (change, copied, status, expected, word) in [
+    // `second`: `[migrated, skipped, failed]` of the second of the two mailboxes.
+    for (change, second, status, expected, word) in [
         (
             "delete from folders",
-            0,
+            [0; 3],
             "Completed",
             nothing,
             "Nothing was copied",
@@ -461,28 +481,33 @@ async fn a_run_without_any_folder_copied_nothing() {
         // One mailbox of two has a folder.
         (
             "delete from folders where mailbox_id in (select id from mailboxes where position = 1)",
-            0,
+            [0; 3],
             "Completed",
             complete,
             "Complete",
         ),
         // Deleted before the mail went out: only the numbers can still tell.
-        (deleted, 0, "Completed", nothing, "Nothing was copied"),
-        (deleted, 2, "Completed", complete, "Complete"),
+        (deleted, [0; 3], "Completed", nothing, "Nothing was copied"),
+        (deleted, [2, 0, 0], "Completed", complete, "Complete"),
+        // A complete copy can be of nothing but mail that was there.
+        (deleted, [0, 2, 0], "Completed", complete, "Complete"),
         (
             "delete from folders",
-            0,
+            [0; 3],
             "Failed",
             "Your IMAP → Microsoft 365 migration failed",
             "Failed",
         ),
     ] {
-        let job = desk.over(status, &[[0; 3], [copied, 0, 0]]).await;
+        let job = desk.over(status, &[[0; 3], second]).await;
         desk.sql(change).await;
         desk.let_go().await;
         desk.mail_is_over(job).await;
-        assert_eq!(subject(mails), expected, "{change} {copied}");
-        let text = desk.text(job, "IMAP", "Microsoft 365", word, [copied, 0, 0]);
+        assert_eq!(subject(mails), expected, "{change} {second:?}");
+        let mut text = desk.text(job, "IMAP", "Microsoft 365", word, second);
+        if change == deleted {
+            text = without_report(&text);
+        }
         assert_eq!(read(&server.mails()[mails]).2, text);
         mails += 1;
     }
@@ -607,7 +632,7 @@ async fn only_a_mail_that_has_a_reader_and_is_not_sent_yet_goes_out() {
     assert_eq!(desk.value(nobodys, SENT).await, "");
     assert_eq!(server.attempts(), 1);
     let expected = desk.text(deleted, "IMAP", "Microsoft 365", "Complete", [3, 1, 0]);
-    assert_eq!(read(&server.mails()[0]).2, expected);
+    assert_eq!(read(&server.mails()[0]).2, without_report(&expected));
 }
 
 #[tokio::test(flavor = "multi_thread")]
