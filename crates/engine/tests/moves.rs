@@ -822,6 +822,49 @@ async fn a_check_that_goes_on_does_not_miss_the_copy_of_a_sent_draft() {
     }
 }
 
+/// The person drags a copied message into another folder, and its copy is lost. It is no draft, wherever it lies: when it
+/// moves on before the check, it is missing.
+#[tokio::test]
+async fn mail_that_lay_in_the_drafts_for_a_while_is_missed_like_any_other() {
+    for place in ["Drafts", "C"] {
+        let world = copied(&[
+            ("Inbox", 1),
+            ("Inbox", 2),
+            ("B", 3),
+            ("C", 4),
+            ("Drafts", 5),
+        ])
+        .await;
+        world.move_it("Inbox", 1, place);
+        world.fake.remove(NEW, &["Inbox"], 1);
+        let listing = world.fake.block("list_messages Inbox");
+        let person = async {
+            listing.reached().await;
+            let check = world.fake.block("list_messages Inbox");
+            drop(listing);
+            check.reached().await;
+            world.move_it(place, 1, "B");
+        };
+        let (end, ()) = tokio::join!(world.copy_again(), person);
+        let missing = Some("engine:missing-at-destination");
+        assert_eq!(
+            (end, world.code().await.as_deref()),
+            (PARTIAL, missing),
+            "{place}"
+        );
+        assert_eq!(world.matched().await, Some(false), "{place}");
+        // Only a repair writes a copy again.
+        let end = world.copy_again().await;
+        assert_eq!(
+            (end, world.code().await.as_deref()),
+            (PARTIAL, missing),
+            "{place}"
+        );
+        assert_eq!(world.again().await, COMPLETED);
+        assert_eq!(world.there(), ["B 1", "B 3", "C 4", "Drafts 5", "Inbox 2"]);
+    }
+}
+
 /// Its row has the key of its number. It keeps it, although the other row of its folder is free for a while.
 #[tokio::test]
 async fn a_message_that_comes_back_keeps_its_row() {

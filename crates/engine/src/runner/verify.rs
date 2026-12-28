@@ -8,6 +8,7 @@ use emaigrator_core::{
     ListQuery, MailError, MigrationKey, SourceRef, Window, in_scope, standard_folder,
 };
 use futures_util::{StreamExt, TryStreamExt};
+use sqlx::types::JsonValue;
 use time::OffsetDateTime;
 
 use super::mailbox::{CHUNK, Entries, Unit, caught, entries, lock, may_hold_moved, wanted};
@@ -21,11 +22,12 @@ struct Lost {
     id: Option<DestId>,
     at: SourceRef,
     is_live: bool,
+    /// Copied from this folder of drafts. Other mail can lie there for a while.
+    is_draft: bool,
 }
 
 struct Checked {
     folder: i64,
-    is_drafts: bool,
     /// Before the first listing.
     since: OffsetDateTime,
     source_count: usize,
@@ -212,8 +214,8 @@ async fn find_live(
     counted: Vec<(i64, Folder)>,
     mut moved: HashSet<SourceRef>,
 ) -> R<()> {
-    let mail = incomplete.iter_mut().filter(|it| !it.is_drafts);
-    let mut lost: Vec<_> = mail.flat_map(|it| &mut it.lost).collect();
+    let lost = incomplete.iter_mut().flat_map(|it| &mut it.lost);
+    let mut lost: Vec<_> = lost.filter(|row| !row.is_draft).collect();
     let is_unknown = |row: &&mut Lost| !row.is_live && !moved.contains(&row.at);
     if unit.from.caps().ids_survive_moves && lost.iter().any(is_unknown) {
         for (id, folder) in counted {
@@ -348,6 +350,8 @@ async fn compare(
     moved: &mut HashSet<SourceRef>,
 ) -> R<Checked> {
     let hold = unit.hold;
+    let is_drafts = folder.role == FolderRole::Drafts;
+    let here = JsonValue::from(folder.source.segments());
     let (mut known, mut lost, mut gone) = (HashSet::new(), Vec::new(), Vec::new());
     let read = async {
         let mut conn = hold.pool().acquire().await?;
@@ -358,6 +362,7 @@ async fn compare(
                 continue;
             }
             let dest_id = row.dest_id.map(DestId);
+            let is_draft = is_drafts && row.first_path == here;
             let OpenRow {
                 id, key, at, size, ..
             } = open_row!(row);
@@ -372,6 +377,7 @@ async fn compare(
                     id: dest_id,
                     at,
                     is_live,
+                    is_draft,
                 });
             }
         }
@@ -389,7 +395,6 @@ async fn compare(
     let new: Vec<_> = live.iter().filter(|at| !known.contains(at)).collect();
     Ok(Checked {
         folder: folder.id,
-        is_drafts: folder.role == FolderRole::Drafts,
         since,
         source_count: live.len(),
         has_new: has_new(unit, &new, moved).await?,
