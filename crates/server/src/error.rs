@@ -99,7 +99,7 @@ impl Code {
             Self::Forbidden => "This request is not allowed.",
             Self::NotFound => "There is nothing at this address.",
             Self::InvalidState => "This is not possible at this point of the migration.",
-            Self::DataDeleted => "The data of this migration was deleted. Start a new one.",
+            Self::DataDeleted => "The records of this migration were deleted. Start a new one.",
             // The store has one code for both.
             Self::ConnectionNotTested => {
                 "A connection must be tested again, or its password typed again. Passwords are deleted \

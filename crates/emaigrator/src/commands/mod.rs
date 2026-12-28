@@ -199,7 +199,7 @@ impl From<StoreError> for Failure {
                  This version needs an empty database.",
             ),
             StoreError::NotReady("DATA_DELETED") => {
-                Self::config("The data of this migration was deleted. Start a new one.")
+                Self::config("The records of this migration were deleted. Start a new one.")
             }
             other => Self::config(format!("Not possible: {other}.")),
         }
