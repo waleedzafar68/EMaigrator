@@ -598,7 +598,7 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
   const repairs = repaired(job);
   const missing = missingOf(results);
   const toCompare = compareOf(results);
-  const askAi = useAskAi(job.id, results.aiHelp);
+  const askAi = useAskAi(job.id, results.aiHelp, onRefused);
   // The deletion takes the folders, and with them how many of these a person has to compare.
   const isMixed = job.dataDeletedAt !== null && job.mode === "reconcile" && counts.failed > 0;
   const numbers: [string, number][] = [["Copied", counts.migrated], ["Already there", counts.skipped], [isMixed ? "Failed or to compare" : "Failed", uncopiedOf(results)],

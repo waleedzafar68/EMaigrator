@@ -1,4 +1,6 @@
 import { useCallback, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
+import { ApiError } from "../api/client";
 import { explain } from "../api/migrations";
 import type { AiExplanation, Explained } from "../api/types";
 import { ErrorAlert } from "../components/ErrorAlert";
@@ -11,24 +13,35 @@ const GENERAL = ["UNKNOWN_ERROR", "GRAPH_REQUEST_REFUSED", "GMAIL_REQUEST_REFUSE
 /** The server sends no code with other signs to the model: a mail server could have put a name or an address into it. */
 const isPlain = (detail: string) => /^[a-z0-9:-]+$/i.test(detail);
 
-/** `isNew`: also when the answer is known. */
+/** `isNew`: also when an answer is known. */
 export type AskAi = (code: string, isNew: boolean) => Promise<AiExplanation>;
 
 /**
  * Asks about the codes of this job. A small computer needs long for an answer, and many folders or mailboxes can have the
- * same code, so all rows share one question. `null` when no model is set up.
+ * same code, so all rows share one question and the last good answer. `null` when no model is set up.
+ * `onRefused`: the server does not know the code any more, so the job is not as this page shows it.
  */
-export function useAskAi(jobId: string, isSetUp: boolean): AskAi | null {
-  const known = useRef(new Map<string, Promise<AiExplanation>>());
-  const ask = useCallback((code: string, isNew: boolean) => {
-    const last = known.current.get(code);
-    if (last && !isNew) return last;
-    const answer = explain(jobId, { code });
-    known.current.set(code, answer);
-    const forget = () => { if (known.current.get(code) === answer) known.current.delete(code); };
-    answer.then(({ ok }) => { if (!ok) forget(); }, forget);
-    return answer;
-  }, [jobId]);
+export function useAskAi(jobId: string, isSetUp: boolean, onRefused: () => void): AskAi | null {
+  const good = useRef(new Map<string, AiExplanation>());
+  const open = useRef(new Map<string, Promise<AiExplanation>>());
+  const ask = useCallback(async (code: string, isNew: boolean) => {
+    const known = good.current.get(code);
+    if (known && !isNew) return known;
+    const last = open.current.get(code);
+    if (last) return last;
+    const question = explain(jobId, { code });
+    open.current.set(code, question);
+    try {
+      const answer = await question;
+      if (answer.ok) good.current.set(code, answer);
+      return answer;
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 404) onRefused();
+      throw failure;
+    } finally {
+      open.current.delete(code);
+    }
+  }, [jobId, onRefused]);
   return isSetUp ? ask : null;
 }
 
@@ -36,33 +49,51 @@ export function useAskAi(jobId: string, isSetUp: boolean): AskAi | null {
 export const AskLocalAi = ({ ask, error }: { ask: AskAi | null; error: Explained }) =>
   ask && GENERAL.includes(error.code) && isPlain(error.detail) ? <Ask ask={ask} code={error.detail} hasAdvice={error.suggestion !== ""} /> : null;
 
-/** `hasAdvice`: not for a job that cannot run again, where the page has no advice either. */
+/**
+ * `hasAdvice`: not for a job that cannot run again, where the page has no advice either.
+ * Known limit: the folder table has a row for wide and one for narrow screens, so an answer is not seen after a phone is turned.
+ */
 function Ask({ ask, code, hasAdvice }: { ask: AskAi; code: string; hasAdvice: boolean }) {
   const { run, busy, error } = useAction();
   const [answer, setAnswer] = useState<AiExplanation | null>(null);
+  const [isUnusable, setIsUnusable] = useState(false);
   return (
     // Not on paper: a printed page is kept as a proof, and this is a guess.
-    <div className="space-y-2 pt-1 print:hidden">
+    <div className="pt-1 print:hidden">
       <Button
         type="button" variant="outline" size="sm" aria-disabled={busy}
         onClick={() => {
           if (busy) return;
-          setAnswer(null);
-          void run(() => ask(code, answer !== null), setAnswer);
+          setIsUnusable(false);
+          void run(() => ask(code, answer !== null), (next) => (next.ok ? setAnswer(next) : setIsUnusable(true)));
         }}
       >
-        {busy ? "Asking the local AI…" : "Ask the local AI"}
+        {busy ? "Asking the local AI…" : answer ? "Ask again" : "Ask the local AI"}
       </Button>
-      <div role="status" className="space-y-1 empty:hidden">
-        {!answer ? null : !answer.ok ? "The model gave no usable answer." : (
-          <>
-            <p className="text-fg-muted">Suggestion from a local AI model. Not checked. It changes nothing.</p>
-            <p>{answer.cause}</p>
-            {hasAdvice ? <p>{answer.advice}</p> : null}
-          </>
+      {error ? <div className="mt-2"><ErrorAlert {...errorAlertProps(error)} /></div> : null}
+      {/* It is there from the start: a screen reader reads what changes in it. The width does not move the columns of the folder table. */}
+      <div role="status" className="w-0 min-w-[min(100%,65ch)] space-y-2 not-empty:mt-2">
+        {busy ? (
+          <p className="text-fg-muted">
+            <Loader2 size={16} aria-hidden className="mr-2.5 inline animate-spin" />
+            This can take up to a minute. The answer appears here. The question changes nothing in your mailboxes.
+          </p>
+        ) : !isUnusable ? null : answer ? <p>The new question gave no usable answer. This is the earlier one:</p> : (
+          <p>
+            The local AI gave no usable answer. {hasAdvice ? "Follow the advice above. " : ""}
+            If the model was still loading, it can help to ask again in a few minutes.
+          </p>
         )}
+        {answer ? (
+          <div className="space-y-1 border-l-2 border-border pl-3">
+            <p className="font-semibold">This is a guess by an AI model. It can be wrong.</p>
+            <p>Do not delete, move or change mail because of it.{hasAdvice ? " If it differs from the advice above, follow the advice above." : ""}</p>
+            <p className="font-medium">What {code} could mean:</p>
+            <p>{answer.cause}</p>
+            {hasAdvice ? <><p className="font-medium">What you could try:</p><p>{answer.advice}</p></> : null}
+          </div>
+        ) : null}
       </div>
-      {error ? <ErrorAlert {...errorAlertProps(error)} /> : null}
     </div>
   );
 }

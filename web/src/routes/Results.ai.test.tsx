@@ -7,12 +7,22 @@ import { fakeEventSource } from "../test/fakeEventSource";
 import { aFolder, aMailbox, aMigration, anExplained, aProgress, someResults } from "../test/fixtures";
 import { openStep, ready } from "../test/wizard";
 
-const LABEL = "Suggestion from a local AI model. Not checked. It changes nothing.";
-const NONE = "The model gave no usable answer.";
+const LABEL = "This is a guess by an AI model. It can be wrong.";
+const CARE = "Do not delete, move or change mail because of it.";
+const LOADING = "If the model was still loading, it can help to ask again in a few minutes.";
+const NONE = `The local AI gave no usable answer. Follow the advice above. ${LOADING}`;
+const EARLIER = "The new question gave no usable answer. This is the earlier one:";
+const WAIT = "This can take up to a minute. The answer appears here. The question changes nothing in your mailboxes.";
 const ASK = "Ask the local AI";
+const AGAIN = "Ask again";
+/** All that the page says about a code. */
+const guess = (code: string, cause = "The item was not saved.") =>
+  `${LABEL}${CARE} If it differs from the advice above, follow the advice above.What ${code} could mean:${cause}What you could try:Run the job again.`;
 const START = "2026-12-27T10:00:00Z";
 const answer = (change?: Partial<AiExplanation>) =>
   json(200, { ok: true, cause: "The item was not saved.", advice: "Run the job again.", model: "granite4.2:3b", ...change });
+const none = () => answer({ ok: false, cause: null, advice: null });
+const broken = () => refusal(500, "INTERNAL", "Something went wrong on the server.");
 const failure = (code: string, detail: string) => ({ error: anExplained({ code, detail, diagnosis: `About ${detail}` }), count: 1 });
 const unknown = failure("UNKNOWN_ERROR", "graph:unknown");
 
@@ -53,7 +63,7 @@ describe("AskLocalAi", () => {
       failures: [
         unknown, failure("GRAPH_REQUEST_REFUSED", "graph:400:ErrorItemSave"), failure("GMAIL_REQUEST_REFUSED", "gmail:400:invalidArgument"),
         failure("IMAP_COMMAND_REFUSED", "imap:command-no"), failure("GRAPH_ACCESS_DENIED", "graph:403:ErrorAccessDenied"),
-        failure("GRAPH_REQUEST_REFUSED", "graph:400:user_example.com"),
+        failure("GRAPH_REQUEST_REFUSED", "graph:400:user_example"), failure("GRAPH_REQUEST_REFUSED", "graph:400:example.com"),
       ],
       folders: [aFolder({ sourceCount: null, destFound: null, destMissing: null, error: anExplained({ code: "IMAP_COMMAND_REFUSED", detail: "imap:command-no", diagnosis: "About the folder" }) })],
     });
@@ -61,14 +71,15 @@ describe("AskLocalAi", () => {
       expect(asks(text), String(text)).toBeInTheDocument();
     }
     expect(asks(/About graph:403/)).toBeNull();
-    expect(asks(/user_example/)).toBeNull(); // the server refuses it
+    expect(asks(/user_example/)).toBeNull(); // the server refuses both
+    expect(asks(/example\.com/)).toBeNull();
     expect(document.body).not.toHaveTextContent(LABEL);
 
     await userEvent.click(asks(/About graph:400:ErrorItemSave/)!);
     const label = await screen.findByText(LABEL);
     expect(page.sent()).toEqual([["POST /explain", { code: "graph:400:ErrorItemSave" }]]);
     const said = label.closest<HTMLElement>("[role=status]")!;
-    expect([...said.children].map((line) => line.textContent)).toEqual([LABEL, "The item was not saved.", "Run the job again."]);
+    expect(said.textContent).toBe(guess("graph:400:ErrorItemSave"));
     expect(box(/About graph:400:ErrorItemSave/)).toContainElement(said);
   });
 
@@ -86,31 +97,74 @@ describe("AskLocalAi", () => {
     expect(document.querySelector("img[src=x]")).toBeNull();
   });
 
-  it("asks once while it waits, and says so", async () => {
+  it("asks once while it waits, and says so in a place that a screen reader knows", async () => {
     let end: (answer: Response) => void = () => {};
     const page = await openResults({}, () => new Promise((resolve) => { end = resolve; }));
     const button = asks(/About graph:unknown/)!;
+    const said = within(box(/About graph:unknown/)).getByRole("status");
+    expect(said).toBeEmptyDOMElement();
+    expect(said.className).not.toMatch(/hidden/); // it would not exist for a screen reader until the answer is in it
     await userEvent.click(button);
     expect(button).toHaveTextContent("Asking the local AI…");
     expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(said.textContent).toBe(WAIT);
     await userEvent.click(button);
     expect(page.sent()).toHaveLength(1);
-    end(answer({ ok: false, cause: null, advice: null }));
-    expect(await screen.findByText(NONE)).toHaveAttribute("role", "status");
-    expect(document.body).not.toHaveTextContent(LABEL);
+    end(none());
+    await waitFor(() => expect(said.textContent).toBe(NONE));
     expect(button).toHaveTextContent(ASK);
     expect(button).toHaveFocus();
   });
 
-  it("an old answer goes when the next question ends in an error", async () => {
-    let isBroken = false;
-    await openResults({}, () => (isBroken ? refusal(500, "INTERNAL", "Something went wrong on the server.") : answer()));
-    await userEvent.click(asks(/About graph:unknown/)!);
-    await screen.findByText(LABEL);
-    isBroken = true;
-    await userEvent.click(asks(/About graph:unknown/)!);
+  it("keeps the answer until the next question has one", async () => {
+    let next: () => Response | Promise<Response> = answer;
+    let end: (answer: Response) => void = () => {};
+    await openResults({}, () => next());
+    const button = asks(/About graph:unknown/)!;
+    const said = within(box(/About graph:unknown/)).getByRole("status");
+    await userEvent.click(button);
+    await waitFor(() => expect(said.textContent).toBe(guess("graph:unknown")));
+    expect(button).toHaveTextContent(AGAIN);
+
+    next = () => new Promise((resolve) => { end = resolve; });
+    await userEvent.click(button);
+    expect(said.textContent).toBe(WAIT + guess("graph:unknown"));
+    end(none());
+    await waitFor(() => expect(said.textContent).toBe(EARLIER + guess("graph:unknown")));
+
+    next = broken;
+    await userEvent.click(button);
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
-    await waitFor(() => expect(document.body).not.toHaveTextContent(LABEL));
+    expect(said.textContent).toBe(guess("graph:unknown"));
+
+    next = () => answer({ cause: "It is too old." });
+    await userEvent.click(button);
+    await waitFor(() => expect(said.textContent).toBe(guess("graph:unknown", "It is too old.")));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows each answer beside its own code", async () => {
+    const end: ((answer: Response) => void)[] = [];
+    await openResults({ failures: [unknown, failure("GRAPH_REQUEST_REFUSED", "graph:400:ErrorItemSave"), failure("GMAIL_REQUEST_REFUSED", "gmail:400:badRequest")] }, () => new Promise((resolve) => { end.push(resolve); }));
+    const [first, second, third] = [/About graph:unknown/, /About graph:400/, /About gmail:400/].map((text) => within(box(text)).getByRole("status"));
+    await userEvent.click(asks(/About graph:unknown/)!);
+    await userEvent.click(asks(/About graph:400/)!);
+    end[1]!(answer({ cause: "The second." }));
+    end[0]!(answer({ cause: "The first." }));
+    await waitFor(() => expect(first!.textContent).toBe(guess("graph:unknown", "The first.")));
+    expect(second!.textContent).toBe(guess("graph:400:ErrorItemSave", "The second."));
+    await userEvent.click(asks(/About gmail:400/)!); // nothing that is known fits it
+    end[2]!(answer({ cause: "The third." }));
+    await waitFor(() => expect(third!.textContent).toBe(guess("gmail:400:badRequest", "The third.")));
+  });
+
+  it("reads the job again when the server does not know the code any more", async () => {
+    let isDeleted = false;
+    const job = () => json(200, aMigration({ ...ended, dataDeletedAt: isDeleted ? "2026-12-27T12:00:00Z" : null }));
+    await openResults({}, () => refusal(404, "NOT_FOUND", "There is nothing at this address."), { getJob: job });
+    isDeleted = true; // in another window
+    await userEvent.click(asks(/About graph:unknown/)!);
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Why messages failed" })).toBeNull());
   });
 
   it("stands below the advice and the guide of the program, and only on the screen", async () => {
@@ -120,7 +174,7 @@ describe("AskLocalAi", () => {
     const button = within(row).getByRole("button", { name: ASK });
     await userEvent.click(button);
     await within(row).findByText(LABEL);
-    expect(row).toHaveTextContent(`2 messages with this problem: Refused.Run again.Read the guide (new tab)${ASK}${LABEL}The item was not saved.Run the job again.Technical details`);
+    expect(row).toHaveTextContent(`2 messages with this problem: Refused.Run again.Read the guide (new tab)${AGAIN}${guess("graph:400")}Technical details`);
     // Paper and the PDF of the browser are kept as a proof, and a guess is none.
     const part = button.closest(".print\\:hidden:not(button)");
     expect(part).toContainElement(within(row).getByText(LABEL));
@@ -137,7 +191,8 @@ describe("AskLocalAi", () => {
     const folders = ids.map((mailboxId) => aFolder({ mailboxId, sourceCount: null, destFound: null, destMissing: null, error: refused }));
     /** Of the wide table, in its order. */
     const cells = () => screen.getAllByText("About the folder").map((text) => text.closest("td")).filter((cell) => cell !== null);
-    const press = (row: number) => userEvent.click(within(cells()[row]!).getByRole("button", { name: /local AI/ }));
+    const press = (row: number) => userEvent.click(within(cells()[row]!).getByRole("button", { name: /local AI|Ask again/ }));
+    const said = (row: number) => within(cells()[row]!).getByRole("status").textContent;
 
     it("is one question, and only the rows that asked have the answer", async () => {
       let end: () => void = () => {};
@@ -157,17 +212,47 @@ describe("AskLocalAi", () => {
     });
 
     it.each([
-      ["no usable answer", () => answer({ ok: false, cause: null, advice: null }), NONE],
-      ["an error", () => refusal(500, "INTERNAL", "Something went wrong on the server."), "Something went wrong on the server."],
-    ])("does not hand on %s", async (_, bad, text) => {
-      let isBad = true;
-      const page = await openResults({ failures: [], folders }, () => (isBad ? bad() : answer()), ten);
+      ["no usable answer", none, NONE],
+      ["an error", broken, "Something went wrong on the server."],
+    ])("asks once more for all rows after %s", async (_, bad, text) => {
+      let next: () => Response | Promise<Response> = bad;
+      let end: () => void = () => {};
+      const page = await openResults({ failures: [], folders }, () => next(), ten);
       await press(0);
       expect(await within(cells()[0]!).findByText(text)).toBeInTheDocument();
-      isBad = false;
-      await press(1);
-      expect(await within(cells()[1]!).findByText(LABEL)).toBeInTheDocument();
+      await press(1); // what was not usable is not handed on
+      expect(await within(cells()[1]!).findByText(text)).toBeInTheDocument();
       expect(page.sent()).toHaveLength(2);
+      next = () => new Promise((resolve) => { end = () => resolve(answer()); });
+      await press(0);
+      await press(1);
+      end();
+      await waitFor(() => expect([said(0), said(1)]).toEqual([guess("imap:command-no"), guess("imap:command-no")]));
+      expect(page.sent()).toHaveLength(3);
+    });
+
+    it("is one question when two rows ask again, and a good answer stays for the others", async () => {
+      let next: () => Response | Promise<Response> = answer;
+      let end: () => void = () => {};
+      const page = await openResults({ failures: [], folders }, () => next(), ten);
+      await press(0);
+      await waitFor(() => expect(said(0)).toBe(guess("imap:command-no")));
+      await press(1);
+      next = () => new Promise((resolve) => { end = () => resolve(none()); });
+      await press(0);
+      await press(1);
+      end();
+      await waitFor(() => expect([said(0), said(1)]).toEqual([EARLIER + guess("imap:command-no"), EARLIER + guess("imap:command-no")]));
+      await press(2);
+      await waitFor(() => expect(said(2)).toBe(guess("imap:command-no")));
+      expect(page.sent()).toHaveLength(2);
+    });
+
+    it("has the button on a phone too", async () => {
+      await openResults({ failures: [], folders: folders.slice(0, 1) }, answer, ten);
+      const narrow = screen.getAllByText("About the folder").map((text) => text.closest("th")).find((cell) => cell !== null)!;
+      await userEvent.click(within(narrow).getByRole("button", { name: ASK }));
+      await waitFor(() => expect(within(narrow).getByRole("status").textContent).toBe(guess("imap:command-no")));
     });
   });
 
@@ -176,8 +261,14 @@ describe("AskLocalAi", () => {
     await openResults({ matched: null, failures: [], folders: [] }, answer, { job: { dataDeletedAt: "2026-12-27T12:00:00Z" } });
     expect(screen.getAllByRole("button", { name: ASK })).toHaveLength(1);
     await userEvent.click(asks("About the mailbox")!);
-    const said = (await screen.findByText(LABEL)).parentElement!;
-    expect([...said.children].map((line) => line.textContent)).toEqual([LABEL, "The item was not saved."]);
+    const said = (await screen.findByText(LABEL)).closest("[role=status]")!;
+    expect(said.textContent).toBe(`${LABEL}${CARE}What imap:command-ok could mean:The item was not saved.`);
+  });
+
+  it("does not name an advice that the page does not have", async () => {
+    await openResults({ matched: null, failures: [], folders: [] }, none, { job: { dataDeletedAt: "2026-12-27T12:00:00Z" } });
+    await userEvent.click(asks("About the mailbox")!);
+    expect(await screen.findByText(`The local AI gave no usable answer. ${LOADING}`)).toBeInTheDocument();
   });
 
   it("keeps an answer that comes while the result is in doubt, and gives the focus back", async () => {
@@ -201,6 +292,6 @@ describe("AskLocalAi", () => {
     act(() => read.forEach((give) => give()));
     await waitFor(() => expect(label).toBeVisible());
     expect(button).toHaveFocus();
-    expect(button).toHaveTextContent(ASK);
+    expect(button).toHaveTextContent(AGAIN);
   });
 });
