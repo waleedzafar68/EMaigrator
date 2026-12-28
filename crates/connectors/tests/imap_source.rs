@@ -638,7 +638,8 @@ async fn folders_have_real_names_roles_and_the_inbox_first() {
     assert_eq!(ids(&found), ["a@example.com"]);
 }
 
-/// MAIL-I30: they are listed, so that the plan can name them. Their marks take nothing from our folders.
+/// MAIL-I30: they are listed, so that the plan can name them. Their marks take nothing from our folders. The folder above them is
+/// theirs too, or the new mailbox gets an empty one.
 #[tokio::test]
 async fn folders_of_others_are_hidden() {
     for has_namespace in [true, false] {
@@ -647,7 +648,9 @@ async fn folders_of_others_are_hidden() {
             mailbox.fake.without("NAMESPACE");
         }
         for (name, attributes) in [
+            ("user", ""),
             ("user/ann/Sent", "\\Sent"),
+            ("#shared", ""),
             ("#shared/team", ""),
             ("Sent", ""),
             ("users", ""),
@@ -669,7 +672,9 @@ async fn folders_of_others_are_hidden() {
             ("INBOX", FolderRole::Inbox, false),
             ("Sent", sent(has_namespace), false),
             ("users", FolderRole::None, false),
+            ("user", FolderRole::None, has_namespace),
             ("user/ann/Sent", FolderRole::Sent, has_namespace),
+            ("#shared", FolderRole::None, has_namespace),
             ("#shared/team", FolderRole::None, has_namespace),
         ];
         if !has_namespace {

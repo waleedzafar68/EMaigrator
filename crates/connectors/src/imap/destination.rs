@@ -174,7 +174,7 @@ fn mailbox(native: &str) -> Result<Mailbox<'static>, MailError> {
 async fn read_names(session: &mut Session) -> Result<Names, MailError> {
     let spaces = namespace(session).await?;
     let mut out = list(session).await?;
-    spaces.take_others(&mut out);
+    spaces.take_others(&mut out, false);
     let separators = out.data.iter().filter_map(|data| match data {
         Data::List { delimiter, .. } => Some(delimiter.map(|separator| separator.inner())),
         _ => None,

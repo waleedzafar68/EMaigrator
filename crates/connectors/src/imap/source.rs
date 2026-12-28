@@ -629,13 +629,25 @@ impl Spaces {
     }
 
     /// Takes the folders of others out of a list, and gives them. Before the roles are given: else the
-    /// mark of their folder hides the name of ours.
-    pub(super) fn take_others(&self, out: &mut ImapSendOutput) -> Vec<Data<'static>> {
+    /// mark of their folder hides the name of ours. `with_top`: also the folder above them, as `user`
+    /// above `user/ann`. At a destination it stays: the person can have a folder with that name.
+    pub(super) fn take_others(
+        &self,
+        out: &mut ImapSendOutput,
+        with_top: bool,
+    ) -> Vec<Data<'static>> {
         let is_theirs = |data: &mut Data<'_>| match data {
             Data::List {
                 mailbox: Mailbox::Other(name),
+                delimiter,
                 ..
-            } => self.is_of_others(name.inner().as_ref()),
+            } => {
+                let separator = delimiter.filter(|_| with_top);
+                let separator = separator.and_then(|it| u8::try_from(it.inner()).ok());
+                let mut name = name.inner().as_ref().to_vec();
+                name.extend(separator);
+                self.is_of_others(&name)
+            }
             _ => false,
         };
         out.data.extract_if(.., is_theirs).collect()
@@ -783,7 +795,7 @@ impl MailSource for ImapSource {
         let session = slot.session().await?;
         let spaces = self.spaces.get_or_try_init(|| namespace(session)).await?;
         let mut out = list(slot.session().await?).await?;
-        let theirs = spaces.take_others(&mut out);
+        let theirs = spaces.take_others(&mut out, true);
         let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
         let mut folders = parse::folders(&out).ok_or_else(unreadable)?;
         // Nothing is copied from there (MAIL-I30).
