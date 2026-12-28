@@ -160,8 +160,8 @@ create table ledger (
     id           bigint generated always as identity primary key,
     mailbox_id   uuid   not null references mailboxes on delete cascade,
     folder_id    bigint not null references folders on delete cascade, -- the first folder: the key on the copy is made with it
-    moved_to     bigint references folders,            -- the folder in which the source has the message now, when it is not folder_id
-    copied_to    bigint references folders,            -- the folder with which the copy was written, when it is not folder_id
+    moved_to     bigint references folders on delete cascade,          -- the folder in which the source has the message now, when it is not folder_id
+    copied_to    bigint references folders on delete cascade,          -- the folder with which the copy was written, when it is not folder_id
     identity_key text   not null check (octet_length(identity_key) <= 520),
     occurrence   int    not null default 1 check (occurrence >= 1),
     source_ref   text   not null check (octet_length(source_ref) <= 1024),

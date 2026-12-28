@@ -9,8 +9,8 @@ mod common;
 use std::sync::Arc;
 
 use common::{Db, Fake, Msg, approved, db, engine, finished, msg, run_to_end};
-use emaigrator_core::{ErrorClass, ErrorCode, JobStatus, MailError};
-use emaigrator_engine::{AuditFilter, Page};
+use emaigrator_core::{ErrorClass, ErrorCode, JobStatus, MailError, RetentionSettings};
+use emaigrator_engine::{AuditFilter, Page, sweep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -74,9 +74,8 @@ impl World {
 
     /// Run again as a plain copy.
     async fn copy_again(&self) -> JobStatus {
-        let mode = "update jobs set mode = 'migrate' where id = $1";
-        let mode = sqlx::query(mode).bind(self.job).execute(&self.db.pool);
-        mode.await.unwrap();
+        self.sql("update jobs set mode = 'migrate' where id = $1")
+            .await;
         let (store, me) = (&self.db.store, self.db.me);
         store.rerun(me, self.job).await.unwrap();
         self.end().await
@@ -152,6 +151,11 @@ impl World {
         let mailboxes = self.db.store.mailboxes(self.db.me, self.job).await.unwrap();
         let code = mailboxes[0].error_code.as_ref();
         code.map(|code| code.as_str().to_owned())
+    }
+
+    async fn sql(&self, sql: &str) {
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned())).bind(self.job);
+        query.execute(&self.db.pool).await.unwrap();
     }
 }
 
@@ -664,5 +668,38 @@ async fn a_mark_goes_when_the_message_comes_back_without_a_copy() {
         assert_eq!(folders, [format!("{back} [1, 1, 0, 0, 1, 0]")]);
         let csv = [format!("m1 {back}>{back} Migrated")];
         assert_eq!(world.csv().await, csv);
+    }
+}
+
+/// "Delete my data", and the end of the time for which the ledger is kept. The folders go in any order.
+#[tokio::test]
+async fn the_data_of_a_job_with_moved_mail_can_be_deleted() {
+    let old = "update jobs set finished_at = now() - interval '400 days' where id = $1";
+    let left = "select (select count(*) from ledger) + (select count(*) from folders) + (select count(*) from credentials)";
+    for (from, n, to) in [("A", 1, "B"), ("B", 2, "A")] {
+        for by_the_user in [true, false] {
+            let world = copied(&[("A", 1), ("B", 2), ("A", 3), ("B", 4)]).await;
+            world.move_it(from, n, to);
+            world.move_it(from, n + 2, to);
+            // The copy of one of them is written in the new folder.
+            world.fake.remove(NEW, &[from], n);
+            assert_eq!(world.again().await, COMPLETED);
+            let marks = "select count(moved_to) || ' ' || count(copied_to) from ledger";
+            let marks: String = sqlx::query_scalar(marks)
+                .fetch_one(&world.db.pool)
+                .await
+                .unwrap();
+            assert_eq!(marks, "2 1");
+            if by_the_user {
+                let (store, me) = (&world.db.store, world.db.me);
+                store.delete_data(me, world.job).await.unwrap();
+            } else {
+                world.sql(old).await;
+                let settings = RetentionSettings::default();
+                sweep(&world.db.store, settings).await.unwrap();
+            }
+            let left = sqlx::query_scalar::<_, i64>(left);
+            assert_eq!(left.fetch_one(&world.db.pool).await.unwrap(), 0);
+        }
     }
 }
