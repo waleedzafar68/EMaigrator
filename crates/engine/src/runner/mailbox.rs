@@ -617,7 +617,7 @@ async fn work(hold: &Hold) -> R<()> {
     };
     // To open a mailbox may ask nobody. Before any work: while one side is away the other one still answers, and
     // what it brings must not look like progress.
-    let folders = unit.shown_folders().await.map_err(of_old)?;
+    let (folders, hidden) = unit.source_list().await.map_err(of_old)?;
     let (include, exclude) = (&unit.settings.include, &unit.settings.exclude);
     let is_inside = |folder: &Folder| in_scope(&folder.path, include, exclude);
     // Without a folder in scope there is nothing to make in the new mailbox, so an answer of it ends nothing.
@@ -630,7 +630,7 @@ async fn work(hold: &Hold) -> R<()> {
     _ = hold.answered.set(Instant::now());
     let mut dests = HashMap::new();
     if unit.settings.enumerated_run != Some(hold.run_no()) {
-        unit.list(folders, &mut dests).await?;
+        unit.list(folders, hidden, &mut dests).await?;
     }
     unit.copy(&mut dests).await?;
     verify_mailbox(&unit, &dests).await
@@ -717,20 +717,33 @@ pub(super) fn wanted(meta: &MessageMeta, window: Window) -> bool {
 
 /// Step 2: folders and messages.
 impl Unit<'_> {
-    /// The folders of the source, and the only way to them. Nothing is copied out of a hidden one: the plan names those.
-    pub(super) async fn shown_folders(&self) -> R<Vec<Folder>> {
-        let mut folders = self.hold.call(|| self.from.list_folders()).await?;
-        folders.retain(|folder| !folder.hidden);
-        Ok(folders)
+    /// The folders of the source, and the only way to them: first those that it shows. Nothing is copied out of a hidden one: the
+    /// plan names those.
+    async fn source_list(&self) -> R<(Vec<Folder>, Vec<Folder>)> {
+        let folders = self.hold.call(|| self.from.list_folders()).await?;
+        Ok(folders.into_iter().partition(|folder| !folder.hidden))
     }
 
-    /// `folders`: all of the source. Fills `dests`: the destination folder of each row of `folders`.
-    async fn list(&self, mut folders: Vec<Folder>, dests: &mut HashMap<i64, Folder>) -> R<()> {
+    pub(super) async fn shown_folders(&self) -> R<Vec<Folder>> {
+        self.source_list().await.map(|(shown, _)| shown)
+    }
+
+    /// `folders` and `hidden`: all of the source. Fills `dests`: the destination folder of each row of `folders`.
+    async fn list(
+        &self,
+        mut folders: Vec<Folder>,
+        mut hidden: Vec<Folder>,
+        dests: &mut HashMap<i64, Folder>,
+    ) -> R<()> {
         let (hold, run) = (self.hold, self.hold.run_no());
         let JobSettings {
             include, exclude, ..
         } = &self.settings;
         folders.retain(|folder| in_scope(&folder.path, include, exclude));
+        hidden.retain(|folder| {
+            let may_have_mail = folder.selectable && folder.count != Some(0);
+            may_have_mail && in_scope(&folder.path, include, exclude)
+        });
         let planned = self.plan(&folders).await?;
 
         let mut tx = hold.fenced().await?;
@@ -741,13 +754,23 @@ impl Unit<'_> {
             rows.push(hold.db(row).await?);
         }
         let listed: HashSet<_> = rows.iter().map(|row| row.id).collect();
+        let mut of_others = Vec::new();
         for row in hold.db(ledger::folders(&mut tx, hold.mailbox)).await? {
-            if !listed.contains(&row.id) {
-                // An earlier run saw it, and the source has it no more.
+            if listed.contains(&row.id) {
+                continue;
+            }
+            // An earlier run saw it. Now the source hides it, or has it no more.
+            if hidden.iter().any(|folder| folder.path == row.source) {
+                of_others.push(row.id);
+            } else {
                 hold.db(ledger::close_gone(&mut tx, row.id, run)).await?;
             }
         }
         hold.db(tx.commit()).await?;
+        for id in of_others {
+            let code = ErrorCode::new("engine:folder-of-others");
+            self.leave_out(id, &code).await?;
+        }
 
         for row in &rows {
             let dest = self.make_folder(row).await?;
@@ -809,7 +832,7 @@ impl Unit<'_> {
         Ok(dest)
     }
 
-    /// The source refuses to list this folder. The others go on.
+    /// The source refuses to list this folder, or hides it now. The others go on.
     pub(super) async fn leave_out(&self, folder: i64, code: &ErrorCode) -> R<()> {
         let hold = self.hold;
         tracing::warn!(folder, %code, "a folder is left out");

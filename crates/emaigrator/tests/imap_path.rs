@@ -1062,6 +1062,45 @@ async fn one_refusal_of_namespace_copies_no_mail_of_others() {
     }
 }
 
+/// The old server calls a folder shared only after the first run has copied it. Nobody may take its mail for deleted.
+#[tokio::test]
+async fn a_copied_folder_that_is_shared_now_is_left_out_by_name() {
+    let world = world(true).await;
+    world.old.answer("NAMESPACE", 9999, "BAD unknown command");
+    world.put("INBOX", MID, "one");
+    world.put("user", "<large@example.com>", "large");
+    world.put("user", "<two@example.com>", "two");
+    let job = world.job().await;
+    world.new.answer("APPEND user", 1, TOO_BIG);
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    assert_eq!(world.there("user"), ["two"]);
+
+    world.old.heal();
+    world.put("user", "<new@example.com>", "new");
+    // Run again, then check and repair.
+    for repairs in [false, true] {
+        let status = if repairs {
+            world.reconcile(job).await
+        } else {
+            world.rerun(job).await
+        };
+        assert_eq!(status, JobStatus::Partial, "{repairs}");
+        let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+        let refused = results.folders.iter().filter_map(|folder| {
+            let code = folder.error.as_ref()?;
+            Some((folder.source.to_string(), code.as_str()))
+        });
+        let refused: Vec<_> = refused.collect();
+        assert_eq!(refused, [("user".to_owned(), "engine:folder-of-others")]);
+        assert_eq!(results.counts.total, 3);
+        assert_ne!(results.matched, Some(true));
+        let rows = world.rows().await;
+        let too_big = ("Failed".into(), Some("imap:too-big".into()));
+        assert!(rows.contains(&too_big), "{rows:?}");
+        assert_eq!(world.there("user"), ["two"]);
+    }
+}
+
 /// Known limit, at every provider: a new message with the Message-ID and the size of one that left the folder counts as that one come back.
 #[tokio::test]
 async fn a_new_message_can_count_for_one_that_left() {

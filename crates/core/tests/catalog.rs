@@ -68,6 +68,7 @@ NOT_CHECKED: engine:not-checked
 MAILBOX_GAVE_UP: engine:worker-gave-up
 SERVER_UNREACHABLE: engine:unreachable
 FOLDER_PLAN_FAILED: engine:folder-plan-failed
+FOLDER_OF_OTHERS: engine:folder-of-others
 SECRET_UNREADABLE: engine:secret-unreadable
 KEY_SERVICE_FAILED: engine:key-service
 MESSAGE_CRASHED: engine:message-crashed

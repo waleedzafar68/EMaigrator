@@ -865,6 +865,59 @@ async fn a_refused_folder_is_left_out_and_named() {
     assert_eq!(ask(&db, job, folder).await, "");
 }
 
+/// Hidden is not gone: only of a folder that is gone, or that holds no mail any more, nothing can be missing.
+#[tokio::test]
+async fn a_copied_folder_that_is_hidden_now_is_left_out_and_named() {
+    for left_out in [false, true] {
+        let (db, fake, job) = one_job([1]).await;
+        for (folder, n) in [("Shared", 2), ("Emptied", 3), ("Gone", 4)] {
+            fake.put(OLD, &[folder], msgs([n]));
+            fake.fail(
+                &format!("write {n}"),
+                1,
+                error(ErrorClass::Rejected, "imap:too-big"),
+            );
+        }
+        assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Partial);
+
+        fake.put(OLD, &["Shared"], msgs([5]));
+        fake.hide(OLD, &["Shared"]);
+        fake.remove(OLD, &["Emptied"], 3);
+        fake.hide(OLD, &["Emptied"]);
+        fake.remove_folder(OLD, &["Gone"]);
+        if left_out {
+            let leave_out = "update jobs set exclude_folders = '[[\"Shared\"]]' where id = $1";
+            sqlx::query(leave_out)
+                .bind(job)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        db.store.rerun(db.me, job).await.unwrap();
+        let end = run_to_end(&db, &fake, job).await;
+        let named = "select string_agg(concat(f.source_path->>0, ' ', f.error_code), ', ') from folders f
+                     join mailboxes m on m.id = f.mailbox_id where m.job_id = $1 and f.error_code is not null";
+        let named = ask(&db, job, named).await;
+        let rows = [
+            row(&db, job, 2).await,
+            row(&db, job, 3).await,
+            row(&db, job, 4).await,
+        ];
+        let gone = "Skipped engine:source-gone";
+        if left_out {
+            assert_eq!((end, &*named), (JobStatus::Completed, ""));
+            assert_eq!(rows, [gone; 3]);
+        } else {
+            let others = "engine:folder-of-others";
+            assert_eq!(end, JobStatus::Partial);
+            assert_eq!(code(&first(&db, job).await), Some(others));
+            assert_eq!(named, format!("Shared {others}"));
+            assert_eq!(rows, ["Failed imap:too-big", gone, gone]);
+        }
+        assert_eq!(fake.mail_in(NEW, &["Shared"]), [""; 0]);
+    }
+}
+
 /// Without the reason a mailbox that waits for hours looks like one that hangs.
 #[tokio::test]
 async fn an_open_mailbox_says_why_it_waits_and_until_when() {
