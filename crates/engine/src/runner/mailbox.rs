@@ -571,8 +571,14 @@ async fn work(hold: &Hold) -> R<()> {
     };
     // To open a mailbox may ask nobody. Before any work: while one side is away the other one still answers, and
     // what it brings must not look like progress.
-    hold.call(|| unit.to.list_folders()).await?;
     let folders = unit.shown_folders().await?;
+    let (include, exclude) = (&unit.settings.include, &unit.settings.exclude);
+    let is_inside = |folder: &Folder| in_scope(&folder.path, include, exclude);
+    // Without a folder in scope there is nothing to make in the new mailbox, so an answer of it ends nothing.
+    if folders.iter().any(is_inside) {
+        // Also before the first folder is made, or a refusal of this reading would pass for a refusal of that folder.
+        hold.call(|| unit.to.list_folders()).await?;
+    }
     _ = unit.source_folders.set(folders.clone());
     _ = hold.answered.set(Instant::now());
     let mut dests = HashMap::new();
@@ -685,10 +691,6 @@ impl Unit<'_> {
         }
         hold.db(tx.commit()).await?;
 
-        // First, or a refusal of this reading would pass for a refusal of the first folder. Microsoft 365 reads it once.
-        if !rows.is_empty() {
-            hold.call(|| self.to.list_folders()).await?;
-        }
         for row in &rows {
             let dest = self.make_folder(row).await?;
             dests.insert(row.id, dest);
