@@ -1207,6 +1207,9 @@ async fn run_with_an_open_issue_exits_4_and_writes_nothing() {
     let folders = fakes.graph.folders(NEW);
     let blocked = cli(&fakes, &["run"], &[]).exits(4);
     assert!(blocked.err.contains("--accept-fixes"), "{blocked:?}");
+    // The only mailbox needs no name.
+    let warned = "IllegalFolderName: The folder name";
+    assert!(blocked.err.contains(warned), "{blocked:?}");
     assert_eq!(blocked.out, "");
     let wrote = |request: &&String| request.starts_with("POST") && request.contains("/messages");
     assert_eq!(fakes.graph.requests().iter().filter(wrote).count(), 0);

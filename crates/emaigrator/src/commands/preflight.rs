@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use emaigrator_core::{Access, ErrorCode, JobStatus, Mode, Plan, ProviderId, Severity, Side};
+use emaigrator_core::{
+    Access, ErrorCode, IssueType, JobStatus, Mode, Plan, ProviderId, Severity, Side,
+};
 use emaigrator_engine::{Mailbox, NewConnection, Pair, Scope, StoreError, control};
 use emaigrator_server::AppState;
 use secrecy::SecretString;
@@ -152,7 +154,10 @@ pub(super) async fn scan(
     let status = run_job(app, job, stop).await?;
     let found = find(store, access, job).await?;
     match (status, found.plan) {
-        (JobStatus::AwaitingApproval, Some(plan)) => Ok((found.preflight_no, plan)),
+        (JobStatus::AwaitingApproval, Some(mut plan)) => {
+            name_mailboxes(&mut plan, &store.mailboxes(access, job).await?);
+            Ok((found.preflight_no, plan))
+        }
         (JobStatus::PreFlight, _) => Err(Failure::cancelled()),
         (JobStatus::Draft, _) => {
             // The caller deletes the job, and with it these errors.
@@ -170,6 +175,24 @@ pub(super) async fn scan(
         (status, _) => {
             let text = format!("Somebody else changed the migration, it is {status:?} now.");
             Err(Failure::new(Exit::Failed, text))
+        }
+    }
+}
+
+/// Puts the old address before each issue of one mailbox, when the job has several.
+fn name_mailboxes(plan: &mut Plan, mailboxes: &[Mailbox]) {
+    if mailboxes.len() < 2 {
+        return;
+    }
+    for issue in &mut plan.issues {
+        // The text of these two names all its mailboxes.
+        let is_shared = matches!(
+            issue.issue_type,
+            IssueType::ScopeNotFound | IssueType::SharedDestination
+        );
+        let of = mailboxes.iter().find(|one| one.id == issue.mailbox_id);
+        if let (Some(mailbox), false) = (of, is_shared) {
+            issue.description = format!("{}: {}", mailbox.source.as_str(), issue.description);
         }
     }
 }
