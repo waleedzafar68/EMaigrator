@@ -56,5 +56,5 @@ json_logs = false
 
 # [ai]                                # explains an error code that has no rule of its own in the catalogue
 # url = "http://localhost:11434/v1"   # a server that answers POST /chat/completions
-# model = "granite4.2:3b"
+# model = "granite4.2:8b"             # about 6 GB of memory. With less: "granite4.2:3b", about 3 GB, less often right
 # api_key = ""                        # only with an https url, or on this machine
