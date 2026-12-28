@@ -10,7 +10,7 @@ import { AreaField, Choices, Field, Form } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { Skeleton } from "../components/states/Skeleton";
 import { Button } from "../components/ui/button";
-import { csvForm, folded, hasOwnPasswords, isSameAddress, MOST_FIELDS, typedFor } from "../lib/passwords";
+import { csvForm, folded, hasOwnPasswords, isSameAddress, MOST_FIELDS, sideOf, typedFor } from "../lib/passwords";
 import { useAction } from "../lib/useAction";
 import { count, day } from "./format";
 import { Address } from "./MailboxTable";
@@ -45,7 +45,8 @@ function atItsField(refused: unknown, rows: Row[]) {
   return new ApiError(refused.status, refused.message, { ...refused, fields: others.length ? { ...fields, pairs: others } : fields });
 }
 
-const isRefused = ({ code }: Explained) => code === "IMAP_AUTH_FAILED";
+/** The password of the new mailbox has no field here. */
+const isRefused = (error: Explained) => error.code === "IMAP_AUTH_FAILED" && sideOf(error) !== "to";
 
 const lines = (folders: FolderPath[]) => folders.map((path) => path.join("/")).join("\n");
 
@@ -187,12 +188,12 @@ export function StepScope() {
     return started;
   }
 
-  /** What the scan found stands at the mailbox that it is about. With one provider on both sides nobody can know which it is. */
+  /** What the scan found stands at the mailbox that it is about. */
   const reasonAt = (side: "from" | "to", { error }: Row) => {
     const to = connections.to?.provider;
     if (!error || (needsPasswords && isRefused(error))) return null; // that one stands at the password
     const isOfDest = to !== undefined && to !== source?.provider && error.code.startsWith(`${to.toUpperCase()}_`);
-    return isOfDest === (side === "to") ? <p className="text-error">{error.diagnosis}</p> : null;
+    return (sideOf(error) ?? (isOfDest ? "to" : "from")) === side ? <p className="text-error">{error.diagnosis}</p> : null;
   };
 
   /** What an empty field says about itself. */

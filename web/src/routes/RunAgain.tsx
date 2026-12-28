@@ -8,7 +8,7 @@ import { AreaField, Field, Form } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { Button } from "../components/ui/button";
 import { HELP } from "../lib/help";
-import { csvForm, hasOwnPasswords, isSameAddress, MOST_FIELDS, typedFor } from "../lib/passwords";
+import { csvForm, hasOwnPasswords, isSameAddress, MOST_FIELDS, sideOf, typedFor } from "../lib/passwords";
 import { useAction } from "../lib/useAction";
 import { count } from "../wizard/format";
 import { wayOut } from "../wizard/wayOut";
@@ -36,9 +36,9 @@ interface Asked {
 export const REFUSED_BY: Partial<Record<string, ProviderId>> = { IMAP_AUTH_FAILED: "imap", GRAPH_SIGN_IN_REFUSED: "graph", GMAIL_ADDRESS_OR_KEY_REFUSED: "gmail" };
 
 /** The sides that this refusal of a sign-in can be about. */
-export const refusedSides = ({ code }: Explained, job: Migration) => SIDES.filter((side) => {
+export const refusedSides = (error: Explained, job: Migration) => SIDES.filter((side) => {
   const connection = job.connections[side];
-  return connection && connection.provider === REFUSED_BY[code] && connection.auth !== "WorkMailImpersonation"; // that one has no secret of its own
+  return connection && connection.provider === REFUSED_BY[error.code] && (sideOf(error) ?? side) === side && connection.auth !== "WorkMailImpersonation"; // that one has no secret of its own
 });
 
 /** Why the last run was refused with the secret of this side. */

@@ -613,6 +613,21 @@ describe("StepScope", () => {
     }
   });
 
+  it("does not ask for the password of the old mailbox when the new one of the same provider refused", async () => {
+    const at = (side: string) => ({ ...authFailed, detail: `imap:auth-failed:${side}`, diagnosis: `The ${side} was refused.` });
+    const list = [
+      mailbox("a", { hasSecret: true, dest: "all@new.com", error: at("new-mailbox") }),
+      mailbox("b", { hasSecret: true, dest: "all@new.com", error: at("old-mailbox") }),
+    ];
+    const connections = { from: workmail, to: { ...workmail, settings: { ...workmail.settings, accountEmail: "all@new.com" } } };
+    await openStep("scope", { ...ready, to: "imap", isBatch: true, connections }, { "GET /mailboxes": () => json(200, list) });
+    await waitFor(() => expect(sources()).toEqual(["b@old.com", "a@old.com"]));
+    expect(passwordOf("b")).toHaveAccessibleDescription("The old-mailbox was refused. Type the right password.");
+    expect(passwordOf("a")).toHaveAccessibleDescription("Password saved. Type only to change it.");
+    expect(screen.getByText("The new-mailbox was refused.").closest("td")).toHaveTextContent("all@new.com");
+    expect(screen.getByText("The mail server refused 1 mailbox. It stands first.")).toBeInTheDocument();
+  });
+
   it("hides the list while a file is chosen, and brings back what was typed", async () => {
     const list = [mailbox("a"), mailbox("b")];
     const page = await openStep("scope", { ...ready, isBatch: true, mailboxCount: 2 }, { "GET /mailboxes": () => json(200, list) });

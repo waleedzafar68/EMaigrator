@@ -542,6 +542,24 @@ describe("RunAgain", () => {
     expect(other).toHaveAccessibleDescription(/^One of the two sign-ins was refused\. .* For the new mailbox\.$/);
   });
 
+  it("asks only for the password that was refused when the code names its mailbox", async () => {
+    const both = { from: workmail, to: { ...workmail, settings: { ...workmail.settings, accountEmail: "all@example.org" } } };
+    const at = (side: string) => ({ ...refused, error: { ...authFailed, detail: `imap:auth-failed:${side}` } });
+    const hint = `${authFailed.diagnosis} Enter the right password, or leave this empty to use the stored one again.`;
+    for (const [side, label] of [["old-mailbox", SOURCE], ["new-mailbox", "Password for all@example.org"]]) {
+      const page = await openEnded({ ...ended, status: "Failed", connections: both }, { "GET /mailboxes": () => json(200, [aMailbox(at(side))]) });
+      await press("Run again");
+      expect(fields()).toBe(1);
+      expect(field(label)).toHaveAccessibleDescription(expect.stringContaining(hint));
+      page.unmount();
+    }
+    // All pairs of a batch go into this one account. Their own passwords are not what is wrong.
+    await openEnded({ ...batch, status: "Partial", connections: both }, stored(at("new-mailbox"), at("new-mailbox")));
+    await press("Run a second pass");
+    await waitFor(() => expect(field("Password for all@example.org")).toBeInTheDocument());
+    expect(fields()).toBe(1);
+  });
+
   it("marks the refused key of Google like a refused password", async () => {
     const key: ConnectionView = { ...m365, provider: "gmail", auth: "GmailServiceAccountDwd" };
     const error = { ...authFailed, code: "GMAIL_ADDRESS_OR_KEY_REFUSED", diagnosis: "Google refused the key." };

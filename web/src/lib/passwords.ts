@@ -1,4 +1,4 @@
-import type { ConnectionView, ScopeRequest } from "../api/types";
+import type { ConnectionSide, ConnectionView, Explained, ScopeRequest } from "../api/types";
 
 /** Beyond this the passwords come from a CSV file: nobody types so many, and no page draws so many fields well. */
 export const MOST_FIELDS = 200;
@@ -12,6 +12,10 @@ export const typedFor = ({ auth, settings }: ConnectionView): ScopeRequest["sour
 /** The server compares addresses so: only A to Z have a small letter. */
 export const folded = (address: string) => address.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 export const isSameAddress = (one: string | undefined, other: string) => one !== undefined && folded(one) === folded(other);
+
+/** With one provider on both sides the code says at its end which mailbox it is about. */
+export const sideOf = ({ detail }: Explained): ConnectionSide | null =>
+  detail.endsWith(":old-mailbox") ? "from" : detail.endsWith(":new-mailbox") ? "to" : null;
 
 export function csvForm(file: File, scope: ScopeRequest) {
   const form = new FormData();
