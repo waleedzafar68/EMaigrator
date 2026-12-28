@@ -19,7 +19,8 @@
 //! A destination that stores no key (`MailDestination::stores_key`) shows only the Message-ID of a copy, so there the rules above are for all
 //! copies, our own too, and mode `Migrate` uses them as well, without the files. The rows look in turns (`TURNS`), and no row takes an
 //! entry that another one holds, may hold or waits for. A message whose write was cut off takes only an entry with its second, and in mode
-//! `Migrate` so does one that was never written. So what is said below about lost dates is for the other ones of mode `Reconcile` there. No
+//! `Migrate` so does one that was never written. So what is said below about lost dates is for the other ones of mode `Reconcile` there.
+//! Gmail shows no second at all: there the Message-ID alone decides in both modes, also between messages that came days apart. No
 //! id survives a move at an IMAP server, so a copy that the person moved is lost there. At Gmail each one does.
 //!
 //! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
@@ -38,6 +39,7 @@
 //!   message has no file, or that copy has all its files.
 //! - A tool lost the dates, and the person deleted the other message at the source between two runs: its copy counts.
 //! - A tool stored the time of the Date field, and the other message came in just that second.
+//! - It has the size of the other message, which left this folder at the source: the ledger takes it for that one come back.
 //! - Which of two copies that look alike belongs to which message is stored, also when nobody can know it. When the
 //!   person deletes one of them, or it loses a file, the answer can be that of the wrong message.
 //!
@@ -72,17 +74,23 @@
 //! A moved copy without its file, when the other message is possible: the row stays open until the person adds it.
 //!
 //! At a destination that stores no key, besides these:
-//! - Missing, and counts as copied, when the other message came in the same second:
+//! - Missing, and counts as copied, whatever the seconds are: the person deleted its copy, the server numbered the folder anew, and one
+//!   other entry there has the Message-ID.
+//! - Missing, and counts as copied, when the other message came in the same second, and at Gmail whenever it came:
 //!   - The person moved the copy of the other message to the folder where this one goes, and this one was not copied yet.
 //!   - The person deleted its copy, and the server numbered the folder anew. Mostly both rows fail then. Not when the other message left
 //!     the source, when a check and repair stopped between two folders that become one, or when the two copies had changed places
 //!     before: two that look alike can do that each time the server numbers the folder anew.
 //!   - Four answers in a row were lost for the other message, and then one for this one, at a server that does not tell `UIDNEXT`.
+//!   - An answer was lost for the other message, and then that one moved at the source.
 //! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. An answer was lost, the server had
 //!   numbered the folder anew at any time since our last write into it, and its search finds no Message-ID. The person moved its copy (at
 //!   Gmail: before a row had its id). It moved at the source after a lost answer, or between two folders that become one there, or the
 //!   server numbered the folder of its copy anew after the move. An answer that came too late was applied after the search. Mode
-//!   `Migrate`: the copy of the person or of a tool has another second.
+//!   `Migrate`: the copy of the person or of a tool has another second. The server stores another second than ours: after a lost answer, and
+//!   in each new migration, which then writes the whole mailbox again.
+//! - The row stays open: the server refused the other message for good and numbered the folder anew. The ledger knows that the other one was
+//!   sent, not that each try was refused.
 //! - Mode `Migrate` compares no files, so the copy of another tool counts also when it lacks one.
 //!
 //! Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as one

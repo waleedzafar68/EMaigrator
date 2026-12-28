@@ -122,38 +122,66 @@ the .NET API) vs cross-origin (then widen the `index.html` CSP `connect-src`, co
 and revisit the hub's no-`accessTokenFactory` stance), plus the tracked items: usage-data wiring,
 API-authoritative `canBatch`, cross-origin WS, per-row dashboard live updates.
 
+## Run again: a new message can count as one that has left
+
+Each mail has a Message-ID, a code that the first mail program gives to it. Two different messages can have the same one, for example a mail that came
+to you directly and once more through a mailing list. When a message leaves a folder of the old mailbox, and another one with the same Message-ID and
+the same size comes into this folder, the next run takes it for the first one that has come back. It does not copy it. This is rare, but it can happen
+at each kind of destination, Microsoft 365 too.
+
 ## IMAP and Gmail destinations: the server cannot store which copy is ours
+
+Mail can be in the new mailbox twice, and in rare cases a message is missing although the program says that it was copied. So keep the old mailbox
+until you have checked the new one, and move no mail in either of them before the migration is Completed. To copy new mail later, use Run again on the
+same migration: a new one does not know what was copied, and can copy it once more.
 
 A copy in such a mailbox shows only its Message-ID, a code that the first mail program gives to each message. So the program knows less there
 than at a Microsoft 365 destination. A run takes a message in the folder for the copy when both the Message-ID and the received time are the same, to
-the second. A check and repair is less strict: when only one message there has the Message-ID, it counts whatever its received time is.
+the second. A check and repair is less strict: when only one message there has the Message-ID, it counts whatever its received time is. Gmail does not
+show the received time, so at a Gmail destination the Message-ID alone decides, in a run too.
 
 A message can be there twice:
 
 - A new migration of the same mailbox copies again mail that you moved to another folder in the old or the new mailbox, mail without a
   Message-ID, and at a Gmail destination archived mail that brought labels.
-- A copy that a person or another tool made before does not count in a run when it has another received time. The mail is copied again.
-- When two old mailboxes go into one new one, a mail that both of them have arrives twice if they got it at different seconds.
+- A new migration also copies all sent mail again when the new mailbox has got another folder for sent mail since the first one, for example
+  `Sent Items` from a mail program.
+- An IMAP server can store another received time than the one that the program gives it. Then a new migration copies the whole mailbox again. With
+  such a server a message is also there twice when the connection breaks while it is written.
+- A copy that a person or another tool made before does not count in a run when it has another received time. The mail is copied again. This does not
+  happen at Gmail.
+- When two old mailboxes go into one new one at an IMAP server, a mail that both of them have arrives twice if they got it at different seconds.
 - At an IMAP destination, a later run also reports mail that you moved in the new mailbox as missing, and a check and repair copies it again.
 - When you move mail in an old IMAP mailbox after it was copied, the next run copies it again into its new folder. With an old mailbox at Microsoft 365
   or Google only a check and repair does so, after the new server gave all messages of the folder with the copy new numbers.
 - When the connection breaks during a write, the program looks for the copy before it writes again. It cannot find it when the message has no
   Message-ID. Nor can it when the server gave all messages of the folder new numbers during the run and cannot search for a Message-ID.
 
-A message can be missing although it counts as copied. Each of these cases needs two different messages with one Message-ID, and all but the first one
-need the same second too:
+A message can be missing although it counts as copied. Each of these cases needs two different messages with one Message-ID. The first two can happen
+whatever the received times are. The others need the same second too, but not at Gmail: there it can happen to messages that came days apart.
 
 - In a check and repair, mail in the folder that is no copy of the message can count as its copy: mail that you put there yourself, or that came from
   another old mailbox or another migration.
+- You delete a copy, and the server gives all messages of the folder new numbers. When one other mail there has the Message-ID, it counts as the copy.
+  No run says then that yours is missing.
 - You move a copy in the new mailbox to a folder where the other message still has to arrive, or another tool has put one there. A later run takes
   that copy for the other message. So wait with moving until the migration is Completed.
 - A migration does not know the copies of another migration or of another old mailbox into the same account. So the copy of the one message can
   count for the other one, also when the first message is no longer in the old mailbox.
 - You delete one of the two copies, and the server gives all messages of the folder new numbers. When the two copies look alike, a later run can
   name the wrong message as missing.
+- The connection breaks again and again while the one message is written, and later while the other one is. This needs an IMAP server that does not
+  tell the number of its next message.
+- The connection breaks while a message is written, and then you move this message in the old mailbox. The copy in the folder where it was can count
+  for the other message.
 
 When the program cannot tell which of two such messages is there, it copies neither and reports `engine:same-message-id`. If that was a new
-migration, use Run again on the first one: it knows which message is missing.
+migration, use Run again on the first one: it knows which message is missing. When this does not help, copy the missing message by hand. That is so when
+the server has refused one of the two, for example as too big, and later gave all messages of the folder new numbers. Then the program goes on
+reporting the other one, although its copy is there.
+
+An attachment can be missing too. A run compares no attachments, so a copy that another tool made without one counts as whole. A check and repair
+reports it.
 
 ## IMAP destinations: names of folders
 

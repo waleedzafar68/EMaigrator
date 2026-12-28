@@ -989,6 +989,95 @@ async fn folders_of_others_are_named_in_the_plan_and_stay_where_they_are() {
     }
 }
 
+/// Known limit, at every provider: a new message with the Message-ID and the size of one that left the folder counts as that one come back.
+#[tokio::test]
+async fn a_new_message_can_count_for_one_that_left() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    let uid = world.old.messages(OLD, "INBOX")[0].uid;
+    world.old.remove(OLD, "INBOX", uid);
+    world.put_at("INBOX", MID, "two", LATER);
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one"]);
+}
+
+/// Known limit: `one` arrives and its answer is lost, then `two` is refused or lost. `two` counts as copied when no look for `one` got an
+/// answer and the server does not tell its next number, or when `one` moved in the old mailbox before the next run.
+#[tokio::test]
+async fn a_lost_answer_can_leave_a_copy_to_the_twin() {
+    let world = world(true).await;
+    world.put_twins();
+    let job = world.job().await;
+    world.new.answer("STATUS", 100, "NO not told");
+    world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+    (world.new).fault("UID SEARCH HEADER", 3, Fault::DropConnection);
+    world.new.fault("APPEND", 1, Fault::DropConnection);
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    world.new.heal();
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one", "one"]);
+
+    let world = self::world(true).await;
+    world.graph.add_mailbox(OLD);
+    world.graph.add_folder(OLD, &["Work"]);
+    let put = |name| {
+        let (mime, date) = (mail(MID, name), "2026-01-05T10:00:00Z");
+        let size = i32::try_from(mime.len()).unwrap();
+        (world.graph).add_message(OLD, &["Work"], &mime, date, size)
+    };
+    let one = put("one");
+    put("two");
+    let job = world.job_from(ProviderId::Graph).await;
+    world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+    (world.new).fault("UID SEARCH UID", 3, Fault::DropConnection);
+    world.new.answer("APPEND", 1, TOO_BIG);
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    world.graph.move_message(OLD, &one, &["Inbox"]);
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one"]);
+    assert_eq!(world.there("Work"), ["one"]);
+}
+
+/// Known limit: the person deleted the copy, and the server gave the folder new numbers. Then the only mail with the Message-ID counts,
+/// whatever its second is.
+#[tokio::test]
+async fn after_new_numbers_other_mail_can_count_for_a_deleted_copy() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    let uid = world.new.messages(NEW, "INBOX")[0].uid;
+    world.new.remove(NEW, "INBOX", uid);
+    (world.new).append(NEW, "INBOX", "", LATER, &mail(MID, "of the list"));
+    assert_eq!(world.rerun(job).await, JobStatus::Partial);
+    world.new.set_uidvalidity(NEW, "INBOX", 77);
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["of the list"]);
+}
+
+/// Known limit: two old folders become one, the server refuses one of two twins for good, and it gives the folder new numbers. The ledger
+/// knows only that the refused one was sent, so nobody can say whose copy is there. Both stay open, and nothing is lost without a word.
+#[tokio::test]
+async fn a_refused_twin_can_keep_the_other_one_open() {
+    let world = world(true).await;
+    world.put("Sent", MID, "one");
+    world.put("Sent Items", MID, "three");
+    let job = world.job().await;
+    world.new.answer("APPEND", 1, TOO_BIG);
+    assert_eq!(world.end(job).await, JobStatus::Partial);
+    world.new.set_uidvalidity(NEW, "Sent", 77);
+    for _ in 0..2 {
+        world.new.answer("APPEND", 1, TOO_BIG);
+        assert_eq!(world.reconcile(job).await, JobStatus::Partial);
+        let code = world.rows().await.remove(1).1;
+        assert_eq!(code.as_deref(), Some("engine:same-message-id"));
+        assert_eq!(world.there("Sent"), ["three"]);
+    }
+}
+
 /// Both got the mail, each in its own second and with its own text.
 #[tokio::test]
 async fn two_old_mailboxes_with_one_message_id_both_arrive() {
