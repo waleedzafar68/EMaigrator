@@ -19,3 +19,14 @@ async fn core_new_18_scan_finds_a_marker_in_bytea_text_and_json() {
     assert_eq!(found, ["T 2.A b", "T 2.e", "t.a", "t.b", "t.c"]);
     assert_eq!(read, 6);
 }
+
+#[tokio::test]
+#[should_panic = "t.a has the type tsvector, which the scan does not know"]
+async fn core_new_18_scan_fails_on_a_type_it_does_not_search() {
+    let pool = database().await;
+    sqlx::raw_sql("create table t (a tsvector)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    columns_holding(&pool, "body-canary-7319").await;
+}
