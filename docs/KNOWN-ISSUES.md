@@ -124,10 +124,15 @@ API-authoritative `canBatch`, cross-origin WS, per-row dashboard live updates.
 
 ## Run again: a new message can count as one that has left
 
-Each mail has a Message-ID, a code that the first mail program gives to it. Two different messages can have the same one, for example a mail that came
-to you directly and once more through a mailing list. When a message leaves a folder of the old mailbox, and another one with the same Message-ID and
-the same size comes into this folder, the next run takes it for the first one that has come back. It does not copy it. This is rare, but it can happen
-at each kind of destination, Microsoft 365 too.
+Almost each mail has a Message-ID, a code that the first mail program gives to it. Two different messages can have the same one, for example a mail
+that came to you directly and once more through a mailing list. When a message leaves a folder of the old mailbox, and another one with the same
+Message-ID and the same size comes into this folder, the next run takes it for the first one that has come back. It does not copy it. This is rare,
+but it can happen at each kind of destination, Microsoft 365 too.
+
+## IMAP source: folders that other people share with you
+
+They are not copied, and the check before the run names them. Some mail servers cannot say which folders are shared. Then these are copied too. Leave
+them out in the folder list.
 
 ## IMAP and Gmail destinations: the server cannot store which copy is ours
 
@@ -141,9 +146,10 @@ want to run it again. It is best to move no mail in the old mailbox either.
 A later run is Run again, or a second pass, on the same migration. A new migration is one that you set up once more for the same mailboxes. Check and
 repair is the run that compares both mailboxes and copies what is missing.
 
-A copy in such a mailbox shows only its Message-ID, a code that the first mail program gives to each message. So the program knows less there
+A copy in such a mailbox shows only its Message-ID, a code that the first mail program gives to almost each message. So the program knows less there
 than at a Microsoft 365 destination. A run takes a message in the folder for the copy when both the Message-ID and the received time are the same, to
-the second. Check and repair is less strict: when only one message there has the Message-ID, it counts whatever its received time is.
+the second. Check and repair is less strict: when only one message there has the Message-ID, it counts whatever its received time is. Only a message
+whose writing was cut off needs the same received time here too.
 
 Gmail does not show the received time. So at a Gmail destination the Message-ID alone decides, in a run too. The message that counts as the copy can
 then be one that came days before or after.
@@ -181,8 +187,8 @@ A new migration:
 
 - It copies again mail without a Message-ID, and mail that you moved to another folder in the old or the new mailbox. A folder that you renamed counts
   as another one.
-- It copies all sent mail again when the new mailbox has got another folder for sent mail since the first migration, for example `Sent Items` from a
-  mail program.
+- It can also copy all sent mail again when the new mailbox has got another folder for sent mail since the first migration, for example `Sent Items`
+  from a mail program.
 - An IMAP server can store another received time than the one that the program gives it. Then a new migration copies the whole mailbox again.
 - When Google shows new mail in a folder late, a new migration that starts in that time copies this mail again. The same happens to a message that
   Google cannot give at that moment.
