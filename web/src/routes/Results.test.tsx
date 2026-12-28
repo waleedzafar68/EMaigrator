@@ -497,7 +497,7 @@ describe("Results", () => {
   it("mail_new_16_notes_say_what_changed_and_are_no_failures", async () => {
     const redated = anExplained({
       code: "GMAIL_DATE_FROM_HEADER", detail: "gmail:date-from-header", helpUrl,
-      diagnosis: "The message has arrived, but Gmail may show another date for it.", suggestion: "Nothing to do.",
+      diagnosis: "This mail has arrived, but Gmail may show another date for it.", suggestion: "Nothing to do.",
     });
     const notes = [{ error: redated, count: 2 }];
     await openResults({ results: { notes, aiHelp: true } });
@@ -505,7 +505,7 @@ describe("Results", () => {
     expect(says(TRUE)).toBe(true);
     const list = section("Copied, with a change");
     expect(within(list).getAllByRole("listitem")).toHaveLength(1);
-    expect(list).toHaveTextContent("2 messages with this note: The message has arrived, but Gmail may show another date for it.Nothing to do.");
+    expect(list).toHaveTextContent("2 messages: This mail has arrived, but Gmail may show another date for it.Nothing to do.");
     expect(within(list).getByRole("link")).toHaveAttribute("href", helpUrl);
     // Nobody has to do anything about it, and it has the colour of no problem.
     expect(within(list).queryByRole("button")).not.toBeInTheDocument();

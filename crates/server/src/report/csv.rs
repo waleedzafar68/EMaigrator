@@ -543,10 +543,12 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "\"Worth knowing about 1,200 messages: The message has arrived, but Gmail may show another date for it than the \
-                 old mailbox. Nothing to do. Gmail takes the date from the message itself, and nobody can change it there.\"",
-                "\"Worth knowing about 1 message: The message has arrived, but Gmail did not accept one of its labels. Look for \
-                 it in All Mail. Sent mail may be under Sent Mail (imported), and drafts under Drafts (imported).\"",
+                "\"Worth knowing about 1,200 messages: This mail has arrived, but Gmail may show another date for it than the \
+                 old mailbox. Nothing to do. Gmail takes the date from the message, usually the day on which it was sent. \
+                 This cannot be changed.\"",
+                "\"Worth knowing about 1 message: This mail has arrived, but Gmail did not accept one of its labels. Gmail uses \
+                 labels in place of folders. Nothing to do. The mail is in its folder or in All Mail. Sent mail may be under \
+                 Sent Mail (imported), and drafts under Drafts (imported). The results still show the old name of the folder.\"",
             ]
         );
     }

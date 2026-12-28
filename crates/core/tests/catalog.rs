@@ -1,7 +1,8 @@
 //! The error codes and the rule each one reaches. The codes are stored, so a line here does not change.
 
 use emaigrator_core::{
-    ERROR_RULES, ErrorCode, ErrorRule, RemediationAction, Side, explain, while_waiting, whose,
+    ERROR_RULES, ErrorCode, ErrorRule, RemediationAction, Severity, Side, explain, while_waiting,
+    whose,
 };
 
 /// Each rule's public code and the codes the connectors and the engine send for it.
@@ -296,6 +297,21 @@ fn a_missing_key_names_the_settings_and_the_vault() {
     // A damaged password does not come back with a key.
     let damaged = self::rule("engine:secret-unreadable").unwrap();
     assert!(!damaged.suggestion.contains("key"));
+}
+
+/// The message has arrived, so no reader may take its note for a problem or for work.
+#[test]
+fn mail_new_16_a_note_asks_for_nothing() {
+    for code in ["gmail:date-from-header", "gmail:label-replaced"] {
+        let rule = rule(code).unwrap();
+        let kind = (rule.action, rule.severity);
+        assert_eq!(kind, (RemediationAction::None, Severity::Info), "{code}");
+        assert!(
+            rule.diagnosis.starts_with("This mail has arrived, but"),
+            "{code}"
+        );
+        assert!(rule.suggestion.starts_with("Nothing to do. "), "{code}");
+    }
 }
 
 #[test]
