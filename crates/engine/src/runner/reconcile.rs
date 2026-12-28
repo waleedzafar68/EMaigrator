@@ -80,8 +80,9 @@
 //!   - Four answers in a row were lost for the other message, and then one for this one, at a server that does not tell `UIDNEXT`.
 //! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. An answer was lost, the server had
 //!   numbered the folder anew at any time since our last write into it, and its search finds no Message-ID. The person moved its copy (at
-//!   Gmail: before a row had its id). It moved at the source after a lost answer, or between two folders that become one there. An answer
-//!   that came too late was applied after the search. Mode `Migrate`: the copy of the person or of a tool has another second.
+//!   Gmail: before a row had its id). It moved at the source after a lost answer, or between two folders that become one there, or the
+//!   server numbered the folder of its copy anew after the move. An answer that came too late was applied after the search. Mode
+//!   `Migrate`: the copy of the person or of a tool has another second.
 //! - Mode `Migrate` compares no files, so the copy of another tool counts also when it lacks one.
 //!
 //! Messages with one Message-ID that are equal in time, size, files and (where it is stored) subject count as one

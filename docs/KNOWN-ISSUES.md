@@ -135,7 +135,8 @@ A message can be there twice:
 - A copy that a person or another tool made before does not count in a run when it has another received time. The mail is copied again.
 - When two old mailboxes go into one new one, a mail that both of them have arrives twice if they got it at different seconds.
 - At an IMAP destination, a later run also reports mail that you moved in the new mailbox as missing, and a check and repair copies it again.
-- When you move mail in an old IMAP mailbox after it was copied, the next run copies it again into its new folder.
+- When you move mail in an old IMAP mailbox after it was copied, the next run copies it again into its new folder. With an old mailbox at Microsoft 365
+  or Google only a check and repair does so, after the new server gave all messages of the folder with the copy new numbers.
 - When the connection breaks during a write, the program looks for the copy before it writes again. It cannot find it when the message has no
   Message-ID. Nor can it when the server gave all messages of the folder new numbers during the run and cannot search for a Message-ID.
 
