@@ -137,7 +137,7 @@ describe("Results", () => {
     expect(points()).toEqual([`Check and repair copies the missing messages again.${ON_PURPOSE}`]); // no reason of a failure is known
     expect(page()).not.toContain("Not found.");
     expect(says("Copied and Already there also count the 3 messages that are missing at the destination now.")).toBe(true);
-    expect(says("Every message and what became of it. This migration does not store subjects, so the log shows the ID of each message. 3 of the copied messages are not at the destination any more. The log cannot tell which. The table Folders shows in which folders they are missing.")).toBe(true);
+    expect(says("Every message and what became of it. This migration does not store subjects, so the log shows the Message-ID of each message. 3 of the copied messages are not at the destination any more. The log cannot tell which. The table Folders shows in which folders they are missing.")).toBe(true);
     await userEvent.click(screen.getByRole("link", { name: "See what to do next" }));
     expect(screen.getByRole("heading", { name: "What to do next" })).toHaveFocus();
     // Only this one brings them back.
@@ -795,6 +795,7 @@ describe("Results", () => {
         expect(part.closest("[hidden]")).toBeNull();
       }
       expect(screen.getByRole("status", { name: "Loading the results" })).toBeVisible();
+      expect(screen.getByText("Loading the results")).toBeVisible();
       expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
       act(() => answer!());
       await waitFor(() => expect(verdict).toBeVisible());
@@ -1317,14 +1318,57 @@ describe("Results", () => {
   });
 
   it("names first what a person has to do before a new run helps", async () => {
-    const stopped = (suggestion: string) => [{ ...done, status: "Failed" as const, error: { ...denied, suggestion } }];
+    const stopped = (suggestion: string) => [{ ...done, status: "Failed" as const, error: { ...refused, suggestion } }];
     for (const [suggestion, isFirst] of [
       ["Look for the folder of this name. Rename it there, then run again.", true], ["Check the username and the password.", true],
+      ["Check the address and that the user has a licence with a mailbox. If only some messages failed, run the migration again instead.", true],
+      ["Try again. If it happens again, report the problem with this code.", false], // an unknown code
       ["Run again. If it fails again, report it.", false], ["Use Check and repair.", false], ["If this goes on, check the host name.", false], ["Nothing to do. The run waits.", false],
     ] as const) {
       await openResults({ job: { status: "Failed" }, boxes: stopped(suggestion), results: { matched: null, folders: [] } });
       const first = isFirst ? "First do what stands under What went wrong. Then use Run again." : "Recommended now.";
       expect(screen.getByRole("button", { name: "Run again" }), suggestion).toHaveAccessibleDescription(`${first} Run again copies the mail that was not copied yet and tries failed messages once more.`);
+      cleanup();
+    }
+  });
+
+  it("names the password first when a refused sign-in is all that is wrong", async () => {
+    const { from, to } = ready.connections!;
+    const check = (code: string, suggestion = "Check it.") => ({ ...done, status: "Failed" as const, error: anExplained({ code, detail: code, suggestion }) });
+    const key = { ...to!, provider: "gmail" as const, auth: "GmailServiceAccountDwd" as const };
+    const WRONG = "First do what stands under What went wrong. Then use Run again.";
+    const ways: [string, MailboxProgress[], Migration["connections"]?][] = [
+      ["Use Run again and enter the right password.", [check("IMAP_AUTH_FAILED")]],
+      ["Use Run again and enter the right client secret.", [check("GRAPH_SIGN_IN_REFUSED")]],
+      ["Use Run again and enter the right service account key.", [check("GMAIL_ADDRESS_OR_KEY_REFUSED")], { from, to: key }],
+      ["Use Run again and enter the right password and client secret.", [check("IMAP_AUTH_FAILED"), { ...check("GRAPH_SIGN_IN_REFUSED"), id: "b2" }]],
+      // Beside a refusal that is over by itself.
+      ["Use Run again and enter the right password.", [check("IMAP_AUTH_FAILED"), { ...check("IMAP_UNAVAILABLE", "If this goes on, check the host name."), id: "b2" }]],
+      [WRONG, [check("IMAP_AUTH_FAILED"), { ...check("GRAPH_MAILBOX_FULL"), id: "b2" }]],
+      [WRONG, [check("IMAP_AUTH_FAILED")], { from: { ...from!, auth: "WorkMailImpersonation" }, to }], // it has no field
+    ];
+    for (const [lead, boxes, connections] of ways) {
+      await openResults({ job: { status: "Failed", ...(boxes.length > 1 ? { isBatch: true, mailboxCount: 2 } : {}), ...(connections ? { connections } : {}) }, boxes, results: { matched: null, folders: [] } });
+      expect(screen.getByRole("button", { name: "Run again" })).toHaveAccessibleDescription(`${lead} Run again copies the mail that was not copied yet and tries failed messages once more.`);
+      cleanup();
+    }
+  });
+
+  it("says for how many mailboxes the run stopped", async () => {
+    const failed = { ...done, status: "Failed" as const, error: denied };
+    const NOT_BEGUN = { ...failed, startedAt: null };
+    const of = (...boxes: MailboxProgress[]) => boxes.map((box, i) => ({ ...box, id: `m${i}`, source: `m${i}@old.com`, dest: `m${i}@new.com` }));
+    for (const [status, boxes, text] of [
+      ["Partial", of(done, failed), "Not complete: the run stopped before its end for 1 mailbox."],
+      ["Failed", of(failed, failed), "Not complete: the run stopped before its end for 2 mailboxes."],
+      ["Cancelled", of(failed, { ...failed, status: "Cancelled" }, done), "Not complete: the run stopped before its end for 2 mailboxes."],
+      ["Partial", of(done, failed, NOT_BEGUN), "Not complete: the run stopped before its end for 1 mailbox."], // a reason names the other one
+      ["Partial", of(done, NOT_BEGUN), STOPPED],
+      ["Failed", of(failed), STOPPED],
+      ["Partial", of(done, done), NULL],
+    ] as const) {
+      await openResults({ job: { ...(boxes.length > 1 ? batch : {}), mailboxCount: boxes.length, status }, boxes, results: { matched: null } });
+      expect(says(text), `${status} ${text}`).toBe(true);
       cleanup();
     }
   });

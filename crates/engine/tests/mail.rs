@@ -951,19 +951,30 @@ async fn a_mail_says_how_many_mailboxes_are_not_finished() {
 #[tokio::test]
 async fn a_mail_says_when_two_old_mailboxes_went_into_one() {
     // Only A to Z are the same letter in both sizes: the rule of the page and of the scan.
+    let team = ["team@new.example.com", "TEAM@new.example.com"];
+    let letters = ["\u{e4}@new.example.com", "\u{c4}@new.example.com"];
     let cases = [
-        (["team@new.example.com", "TEAM@new.example.com"], true),
-        (["\u{e4}@new.example.com", "\u{c4}@new.example.com"], false),
+        (team, 1, "Completed", Some("Needs your attention")),
+        (letters, 1, "Completed", None),
+        // Nothing came from the second one.
+        (team, 0, "Completed", None),
+        // The results page has the reason, and the mail does not say that all is there.
+        (team, 1, "Failed", None),
+        (team, 1, "Cancelled", None),
     ];
-    for (dests, is_shared) in cases {
+    for (dests, second_total, end, shared) in cases {
         let (db, fake) = (db().await, Fake::new());
         ended(&db, 1).await;
         let second = "insert into mailboxes (id, job_id, position, source_account, dest_account, status)
              select gen_random_uuid(), job_id, 1, 'second@old.example.com', $1, 'Completed' from mailboxes";
         let second = sqlx::query(second).bind(dests[1]);
         second.execute(&db.pool).await.unwrap();
-        let first = "update mailboxes set total = 1, dest_account = case position when 0 then $1 else dest_account end";
-        let first = sqlx::query(first).bind(dests[0]);
+        let first = "with e as (update job_emails set status = $3)
+             update mailboxes set total = case position when 0 then 1 else $2 end, dest_account = case position when 0 then $1 else dest_account end";
+        let first = sqlx::query(first)
+            .bind(dests[0])
+            .bind(second_total)
+            .bind(end);
         first.execute(&db.pool).await.unwrap();
         // Else the mail says that nothing was copied.
         sqlx::query("insert into folders (mailbox_id, source_path, native, dest_path) select id, '[\"Inbox\"]', 'Inbox', '[\"Inbox\"]' from mailboxes")
@@ -977,12 +988,8 @@ async fn a_mail_says_when_two_old_mailboxes_went_into_one() {
         run.abort();
         let text = post.mails.lock().unwrap()[0].text.clone();
         let line = "More than one old mailbox went into the same new one. Compare by hand the mail that more than one of them had. The results page says how.\n";
-        assert_eq!(text.contains(line), is_shared, "{text}");
-        let status = if is_shared {
-            "Needs your attention"
-        } else {
-            "Complete"
-        };
+        assert_eq!(text.contains(line), shared.is_some(), "{text}");
+        let status = shared.unwrap_or(if end == "Completed" { "Complete" } else { end });
         assert!(text.contains(&format!("Status: {status}\n")), "{text}");
     }
 }

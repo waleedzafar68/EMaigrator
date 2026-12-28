@@ -39,6 +39,13 @@ const NewJobLink = ({ isMain = true }: { isMain?: boolean }) => (
   <Link to="/migrations/new" className={buttonVariants({ variant: isMain ? "default" : "outline" })}>Start a new migration</Link>
 );
 
+const Loading = () => (
+  <div className="space-y-2">
+    <p aria-hidden className="text-sm text-fg-muted">Loading the results</p>
+    <Skeleton label="Loading the results" />
+  </div>
+);
+
 /** What the last run has done. */
 interface Outcome { job: Migration; mailboxes: MailboxProgress[]; results: ResultsData }
 
@@ -69,7 +76,7 @@ function JobResults({ id }: { id: string }) {
     );
   }
   if (error) return <Unread error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} />;
-  if (!first) return <Skeleton label="Loading the results" />;
+  if (!first) return <Loading />;
   if (isOpen(first) || first.status === "PreFlight") return <Navigate to={`/migrations/${id}`} replace />;
   return <Page first={first} />;
 }
@@ -200,12 +207,12 @@ function Page({ first }: { first: Migration }) {
         ) : isDoubted && unread ? <Unread error={unread} retry={look} />
           : held ? (
             <div className="relative">
-              {isDoubted ? <div className="absolute inset-x-0 top-0"><Skeleton label="Loading the results" /></div> : null}
+              {isDoubted ? <div className="absolute inset-x-0 top-0"><Loading /></div> : null}
               <div {...hidden}><Verdict {...held} sources={sources} onShowFailed={showFailed} /></div>
             </div>
           )
           : error ? <Unread error={error} retry={retry} />
-          : <Skeleton label="Loading the results" />}
+          : <Loading />}
       </div>
 
       {held ? (
@@ -306,7 +313,11 @@ function factsOf(outcome: Outcome): string {
   if (refused) facts.push(`${count(refused, "folder")} could not be read at the source`);
   if (failed) facts.push(`${count(failed, "message")} could not be copied`);
   if (missing) facts.push(`${failed ? missing.toLocaleString() : count(missing, "message")} ${missing === 1 ? "is" : "are"} missing at the destination`);
-  if (matched === null && !facts.length && job.status === "Failed") return "Not complete: the run stopped before its end.";
+  if (matched === null && !facts.length && (job.status === "Failed" || mailboxes.some(({ status }) => status === "Failed"))) {
+    // One that never began is among the reasons.
+    const stopped = mailboxes.filter((box) => box.startedAt && !hasEnded(box)).length;
+    return `Not complete: the run stopped before its end${mailboxes.length > 1 && stopped ? ` for ${count(stopped, "mailbox")}` : ""}.`;
+  }
   if (matched === null && !refused) facts.push("not every folder was compared");
   // Beside another fact it is among the reasons.
   const changed = mailboxes.filter(({ error }) => isSource(error)).length;
@@ -586,7 +597,12 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
 /** Before the button for the run that is recommended. An advice that is more than a new run comes first, or the run fails again. */
 function leadOf(outcome: Outcome, now: number): string {
   const { job } = outcome;
-  if (reasonsOf(outcome).some(({ error }) => error.suggestion && !/^(Run|Use Check and repair|If |Nothing to do)/.test(error.suggestion))) {
+  const first = reasonsOf(outcome).map(({ error }) => error).filter(({ suggestion }) => suggestion && !/^(Run|Try again|Use Check and repair|If |Nothing to do)/.test(suggestion));
+  if (first.length) {
+    // The button asks for these.
+    if (first.every((error) => refusedSides(error, job).length)) {
+      return `Use ${againLabel(job)} and enter the right ${joined([...new Set(first.map(({ code }) => SECRETS[REFUSED_BY[code]!] ?? "password"))])}.`;
+    }
     return `First do what stands under What went wrong. Then use ${againLabel(job)}.`;
   }
   return canPassAgain(job) && !outsideText(job, now) ? "Recommended now, and again in step 6." : "Recommended now.";

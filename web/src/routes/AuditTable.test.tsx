@@ -77,7 +77,7 @@ describe("AuditTable", () => {
 
   it("names a message by its ID when there is no subject, which can also be one that is forgotten", () => {
     render(<AuditTable entries={[{ ...entry, subject: null }, { ...entry, id: "2", subject: null, messageId: null }]} />);
-    expect(rows().map((row) => row.querySelector("th")!.textContent)).toEqual(["m-1@example.com", "No message ID"]);
+    expect(rows().map((row) => row.querySelector("th")!.textContent)).toEqual(["m-1@example.com", "No Message-ID"]);
   });
 });
 
@@ -319,8 +319,8 @@ describe("MessageLog", () => {
 
   it("offers no search by subject when the job keeps none", async () => {
     await open({ storeSubjects: false });
-    expect(screen.getByRole("searchbox", { name: "Search by folder or message ID" })).toBeInTheDocument();
-    expect(screen.getByText(/does not store subjects, so the log shows the ID of each message/)).toBeInTheDocument();
-    expect(screen.getAllByRole("columnheader")[0]).toHaveTextContent("Message ID");
+    expect(screen.getByRole("searchbox", { name: "Search by folder or Message-ID" })).toBeInTheDocument();
+    expect(screen.getByText(/does not store subjects, so the log shows the Message-ID of each message/)).toBeInTheDocument();
+    expect(screen.getAllByRole("columnheader")[0]).toHaveTextContent("Message-ID");
   });
 });

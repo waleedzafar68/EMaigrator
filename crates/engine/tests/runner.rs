@@ -845,6 +845,23 @@ async fn a_folder_that_the_new_mailbox_refuses_is_named() {
     assert_eq!(first(&db, job).await.current_folder, None);
 }
 
+/// The run has nothing to make in the new mailbox, so an answer of it ends nothing.
+#[tokio::test]
+async fn a_mailbox_without_a_folder_in_scope_asks_nothing_of_the_new_one() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.put(OLD, INBOX, msgs([1]));
+    let job = ready(&db, &[A]).await;
+    let mut filter = scope(&[A]);
+    filter.include = vec![FolderPath(vec!["Work".to_owned()])];
+    db.store.set_scope(db.me, job, filter).await.unwrap();
+    awaiting(&db, job, vec![]).await;
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+    let unknown = error(ErrorClass::Fatal, "graph:404:ErrorItemNotFound");
+    fake.fail("list_folders at the destination", FOREVER, unknown);
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+    assert_eq!(times(&fake, "list_folders at the destination"), 0);
+}
+
 /// A person looks for the folder in the new mailbox, so it has the name that it was to get there.
 #[tokio::test]
 async fn a_refused_folder_has_its_name_in_the_new_mailbox() {

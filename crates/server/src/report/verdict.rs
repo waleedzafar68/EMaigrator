@@ -350,8 +350,10 @@ impl RunResult {
             facts.push(format!("{messages} {are} missing at the destination"));
         }
         if matched.is_none() && refused == 0 {
-            if facts.is_empty() && self.job.status == JobStatus::Failed {
-                return "Not complete: the run stopped before its end.".to_owned();
+            if facts.is_empty()
+                && let Some(stopped) = self.stopped()
+            {
+                return stopped;
             }
             if facts.is_empty() {
                 return format!("Not checked: {PART}.");
@@ -376,6 +378,23 @@ impl RunResult {
             return "Not complete.".to_owned();
         }
         format!("Not complete: {}.", joined(&facts))
+    }
+
+    /// The headline when a mailbox failed. One that never began stands in the list.
+    fn stopped(&self) -> Option<String> {
+        let has_failed = |row: &Mailbox| row.status == MailboxStatus::Failed;
+        if self.job.status != JobStatus::Failed && !self.mailboxes.iter().any(has_failed) {
+            return None;
+        }
+        let stopped = self.mailboxes.iter();
+        let stopped = stopped.filter(|row| row.started_at.is_some() && !has_ended(row));
+        let of = match stopped.count() {
+            0 => String::new(),
+            _ if !self.is_batch() => String::new(),
+            1 => " for 1 mailbox".to_owned(),
+            more => format!(" for {} mailboxes", grouped(size(more))),
+        };
+        Some(format!("Not complete: the run stopped before its end{of}."))
     }
 
     /// The filters of the job fit no folder.
@@ -1120,6 +1139,13 @@ mod tests {
             "ATTACHMENTS_DIFFER",
             "SAME_MESSAGE_ID",
         ];
+        let page = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../web/src/routes/FailureList.tsx"
+        );
+        let page = std::fs::read_to_string(page).unwrap();
+        let listed = page.split_once("isTooLarge(failure) || [").unwrap().1;
+        let listed = listed.split_once(']').unwrap().0;
         for rule in ERROR_RULES {
             let is_one = rule.action == RemediationAction::SkipMessage
                 && !rule.suggestion.contains("Run again")
@@ -1130,6 +1156,9 @@ mod tests {
                 "{}",
                 rule.public_code
             );
+            let on_page = listed.contains(&format!("\"{}\"", rule.public_code));
+            let is_listed = is_one && !is_too_large(rule.public_code);
+            assert_eq!(on_page, is_listed, "{}", rule.public_code);
         }
     }
 
@@ -1201,6 +1230,14 @@ mod tests {
         // Nothing of the second one was copied yet.
         batch.mailboxes[0].counts.total = 1;
         assert_eq!(said(&batch)[0], GOOD);
+        // Only A to Z are the same letter in both sizes: the rule of the page and of the scan.
+        let mut letters = batch.clone();
+        letters.mailboxes[0] = mailbox(1, "a@old.com", "\u{e4}@new.com");
+        letters.mailboxes[1] = mailbox(2, "b@old.com", "\u{c4}@new.com");
+        for mailbox in &mut letters.mailboxes {
+            mailbox.counts.total = 1;
+        }
+        assert_eq!(said(&letters)[0], GOOD);
         for mailbox in &mut batch.mailboxes {
             mailbox.counts.total = 1;
         }
@@ -1294,8 +1331,26 @@ mod tests {
         second.job.since = None;
         second.mailboxes[0].status = MailboxStatus::Failed;
         second.results.folders.clear();
-        let answer = "Not checked: not every folder was compared.";
+        let answer = "Not complete: the run stopped before its end.";
         assert_eq!(said(&second), [answer, KEEP, NEXT, OPEN]);
+        // For how many, and not for one that never began: the list names that one.
+        second.mailboxes.push(mailbox(2, "b@old.com", "b@old.com"));
+        second.mailboxes.push(mailbox(3, "c@old.com", "c@old.com"));
+        let one = "Not complete: the run stopped before its end for 1 mailbox.";
+        assert_eq!(said(&second)[0], one);
+        second.mailboxes[1].status = MailboxStatus::Cancelled;
+        let two = "Not complete: the run stopped before its end for 2 mailboxes.";
+        assert_eq!(said(&second)[0], two);
+        second.mailboxes[1].started_at = None;
+        assert_eq!(said(&second)[0], one);
+        second.mailboxes[0].started_at = None;
+        assert_eq!(said(&second)[0], answer);
+        // Nobody stopped, and a folder of the new mailbox could not be read.
+        for mailbox in &mut second.mailboxes {
+            mailbox.status = MailboxStatus::Completed;
+        }
+        let answer = "Not checked: not every folder was compared.";
+        assert_eq!(said(&second)[0], answer);
 
         let empty = run(JobStatus::Completed, None, vec![]);
         let answer = "This migration covered no folder.";

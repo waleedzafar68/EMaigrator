@@ -30,7 +30,7 @@ function fateOf({ status, error }: AuditEntry, isRunning: boolean, isProven: boo
 export interface AuditTableProps {
   entries: AuditEntry[];
   isRunning?: boolean;
-  /** The job keeps the subjects. Without them the message ID says which one it is. */
+  /** The job keeps the subjects. Without them the Message-ID says which one it is. */
   hasSubjects?: boolean;
   /** The address of each mailbox, when there is more than one. */
   sources?: Map<string, string> | null;
@@ -45,7 +45,7 @@ export const AuditTable = memo(function AuditTable({ entries, isRunning = false,
       <table className="w-full text-left text-sm">
         <thead>
           <tr className="border-b border-border text-xs text-fg-muted max-sm:sr-only [&>*]:px-3 [&>*]:py-2 [&>*]:font-medium">
-            <th scope="col">{hasSubjects ? "Subject" : "Message ID"}</th>
+            <th scope="col">{hasSubjects ? "Subject" : "Message-ID"}</th>
             <th scope="col">Result</th>
             <th scope="col">Folder</th>
             <th scope="col">Date</th>
@@ -60,7 +60,7 @@ export const AuditTable = memo(function AuditTable({ entries, isRunning = false,
               <tr key={id} tabIndex={-1} className="border-b border-border align-top last:border-0 max-sm:block max-sm:py-2 [&>*]:px-3 max-sm:[&>*]:block max-sm:[&>*]:py-0.5 sm:[&>*]:py-2">
                 <th scope="row" className="font-medium sm:min-w-40 lg:min-w-64 [overflow-wrap:anywhere]">
                   {/* The server forgets the subjects before the rest of the log. */}
-                  {subject ? <span dir="auto">{subject}</span> : <span className="mono">{messageId ?? "No message ID"}</span>}
+                  {subject ? <span dir="auto">{subject}</span> : <span className="mono">{messageId ?? "No Message-ID"}</span>}
                   {/* The advice says to look for it. */}
                   {subject && messageId && isToCompare({ error }) ? <span className="mono block text-xs font-normal"> {messageId}</span> : null}
                 </th>
@@ -176,7 +176,7 @@ export function MessageLog({ job, sources, missing, hasToCompare = false, isProv
         <h3 id="message-log" tabIndex={-1} className="font-semibold outline-none!">Message log</h3>
         <p className="text-sm text-fg-muted">
           Every message and what became of it.
-          {storeSubjects ? "" : " This migration does not store subjects, so the log shows the ID of each message."}
+          {storeSubjects ? "" : " This migration does not store subjects, so the log shows the Message-ID of each message."}
           {isRunning ? " Messages that are copied from now on appear here when the run ends." : ""}
           {missing ? ` ${missing.toLocaleString()} of the copied messages ${missing === 1 ? "is" : "are"} not at the destination any more. The log cannot tell which. The table Folders shows in which ${missing === 1 ? "folder it is" : "folders they are"} missing.` : ""}
         </p>
@@ -187,7 +187,7 @@ export function MessageLog({ job, sources, missing, hasToCompare = false, isProv
       {/* On paper they say that the log below is not whole. */}
       <div className={`flex flex-wrap items-end gap-x-4 gap-y-2 ${q || failuresOnly ? "" : "print:hidden"}`}>
         <div className="w-full space-y-1.5 sm:w-80">
-          <label htmlFor="log-search" className="text-sm font-medium">Search by {storeSubjects ? "subject, " : ""}folder or message ID</label>
+          <label htmlFor="log-search" className="text-sm font-medium">Search by {storeSubjects ? "subject, " : ""}folder or Message-ID</label>
           <Input ref={search} id="log-search" type="search" autoComplete="off" spellCheck={false} maxLength={500} value={text} onChange={(event) => setText(event.target.value)} />
         </div>
         <label className="flex min-h-9 items-center gap-2 text-sm">
