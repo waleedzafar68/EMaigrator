@@ -83,8 +83,8 @@
 //!   - The person deleted its copy, and the server numbered the folder anew. Mostly both rows fail then. Not when the other message left
 //!     the source, when a check and repair stopped between two folders that become one, or when the two copies had changed places
 //!     before: two that look alike can do that each time the server numbers the folder anew.
-//!   - All answers were lost for the other message, and then one for this one, at a server that does not tell `UIDNEXT`. At Gmail, where the
-//!     second says nothing: when Google does not know its history any more.
+//!   - All answers were lost for the other message, and then one for this one, at a server that does not tell `UIDNEXT`, or at Gmail when
+//!     Google does not know its history any more.
 //!   - An answer was lost for the other message, and then that one moved at the source.
 //! - There twice: it has no Message-ID, and an answer was lost or the server numbered the folder anew. An answer was lost, the server had
 //!   numbered the folder anew at any time since our last write into it, and its search finds no Message-ID. The person moved its copy (at

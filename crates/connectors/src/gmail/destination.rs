@@ -6,11 +6,17 @@
 //! stands in the ledger as the draft of the message, so it survives a stop. Each way alone finds the copy.
 //!
 //! Known limits. A message is there twice:
-//! - It has no Message-ID, and an answer was lost (R-25).
+//! - It has no Message-ID, and an answer was lost, or the program stopped before the row had the id of the copy (R-25).
 //! - Google carried an import out only after we had looked, or does not know its history any more while the search is late.
+//! - Google refused it, and the person then copied it by hand under another label.
+//! - A new migration of the same mailbox starts while the list of a label does not show the copy yet, or Google did not give the copy
+//!   when that migration read the list.
 //!
-//! A message is missing and counts as copied: all answers were lost for another message with the same Message-ID, so that its row
-//! failed although its copy is there, then one for this message, which never arrived, and Google does not know its history any more.
+//! A message is missing and counts as copied. The answer to its import was lost, and it never arrived. Then other mail with its
+//! Message-ID counts as its copy:
+//! - Mail that came into the mailbox under any label after our first try, and that no row holds.
+//! - Mail in its folder, when Google does not know its history any more. That can be the copy of a message that failed because all
+//!   answers were lost.
 
 use std::{
     collections::{HashMap, HashSet},

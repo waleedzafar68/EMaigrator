@@ -228,6 +228,23 @@ After a break of the connection a message can be in this list although its copy 
 Gmail two messages that are both there can wait for each other for ever when you moved or archived one of the copies. Then Run again and Check and
 repair do not help, only the comparison by hand.
 
+## Gmail destinations: Google limits what one account takes in a day
+
+Google limits the upload into one mailbox. Its [page on errors of the Gmail API](https://developers.google.com/workspace/gmail/api/guides/handle-errors)
+says that this limit is equal to the one of IMAP, and its [page on bandwidth](https://knowledge.workspace.google.com/admin/gmail/gmail-bandwidth-limits)
+names 500 MB a day for that. So a mailbox of 5 GB can need about 10 days. We have not tested yet how strict Google is.
+
+You do not have to do anything. When the limit is reached, the run waits and goes on by itself. When Google names no time, the program asks
+again after 10 seconds, and then waits twice as long each time, up to one hour.
+
+## Gmail destinations: labels and notes
+
+- Gmail has no folder for archived mail. You find it in All Mail. Archived mail that had labels in the old mailbox also gets the label `Archive`.
+- When Google refuses a message in Sent or Drafts, the new mailbox can keep an empty label `Sent Mail (imported)` or `Drafts (imported)`. You can
+  delete it.
+- The results name the messages whose date or label changed. Only the run that wrote a message knows that. A new migration does not
+  repeat these notes, and neither does a later run that finds the copy after the connection broke.
+
 ## IMAP destinations: names of folders
 
 - The check before the run says that `Foo` and `foo` become one folder. Many IMAP servers keep both, and then you get both.
