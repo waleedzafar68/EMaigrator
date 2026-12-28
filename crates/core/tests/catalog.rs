@@ -244,6 +244,10 @@ fn the_advice_is_true_wherever_the_code_comes_from() {
     for code in ["imap:folder-not-created", "graph:400:ErrorFolderSave"] {
         assert!(text(code).contains(help), "{code}");
     }
+    // Nobody can make a folder by hand whose name the server refuses.
+    let refused = text("imap:folder-not-created");
+    let other = "rename it in the old mailbox, or leave it out in a new migration";
+    assert!(refused.contains(other), "{refused}");
     // A folder has no message that somebody could copy.
     let refused = text("imap:command-no");
     assert!(refused.contains("the mail of this folder"), "{refused}");
