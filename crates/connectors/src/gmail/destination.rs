@@ -12,9 +12,10 @@
 //! - A new migration of the same mailbox starts while the list of a label does not show the copy yet, or Google did not give the copy
 //!   when that migration read the list.
 //!
-//! A message is missing and counts as copied. The answer to its import was lost, and it never arrived. Then other mail with its
-//! Message-ID counts as its copy:
-//! - Mail that came into the mailbox under any label after our first try, and that no row holds.
+//! A message is missing and counts as copied. Its import broke off, or a limit of Google (429) put it off, and it never arrived. Then
+//! other mail with its Message-ID counts as its copy:
+//! - Mail that came into the mailbox under any label after our first try, and that no row holds. That can also be another message
+//!   whose import Google carried out late.
 //! - Mail in its folder, when Google does not know its history any more. That can be the copy of a message that failed because all
 //!   answers were lost.
 
@@ -509,10 +510,10 @@ impl GmailDestination {
         start: Option<Start>,
         taken: &[DestId],
     ) -> Result<Left, MailError> {
-        // Google refused the last try.
-        if start.as_ref().is_some_and(|start| start.history.is_empty()) {
+        // A place is saved before each import. Without one nothing was sent, or Google refused the last try.
+        let Some(start) = start.filter(|start| !start.history.is_empty()) else {
             return Ok(Left::Nothing(None));
-        }
+        };
         let is_free = |id: &str| !taken.iter().any(|taken| taken.0 == id);
         let (mut found, mut here) = (HashMap::new(), None);
         // It would be two words, so only the history finds such a message.
@@ -533,9 +534,6 @@ impl GmailDestination {
             }
         }
         let here = here.unwrap_or(Left::Nothing(None));
-        let Some(start) = start else {
-            return Ok(here);
-        };
         let is_recent = start.is_recent() || !can_search;
         if found.is_empty() && !is_recent {
             return Ok(Left::Nothing(Some(start.history)));

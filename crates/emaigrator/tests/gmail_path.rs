@@ -1129,6 +1129,12 @@ fn trouble(world: &World, dice: &mut Dice) {
         let request = ["GET /messages", "GET /messages/*", "GET /history"][dice.roll(3)];
         world.new.fault(request, 1, Fault::DropConnection);
     }
+    // Right before the first import of a message, or before the choice of its labels.
+    if dice.one_in(2) {
+        let request = ["GET /profile", "GET /labels"][dice.roll(2)];
+        world.new.fault(request, dice.roll(4), Fault::Delay(ms(0)));
+        world.new.fault(request, 1, Fault::DropConnection);
+    }
 }
 
 async fn history(seed: u64) -> [usize; 3] {
@@ -1241,4 +1247,34 @@ async fn gmail_many_histories_lose_nothing_in_silence() {
         sum = [0, 1, 2].map(|at| sum[at] + one[at]);
     }
     println!("runs, messages that were told to be missing, unclear at the end: {sum:?}");
+}
+
+/// The request right before the first import of the second one failed, so nothing of it was sent. The copy that is there is that of the
+/// first one, whose row says that it failed.
+#[tokio::test]
+async fn gmail_a_fault_right_before_the_first_import_loses_no_twin() {
+    let later = Fault::StatusWithRetryAfter(429, "0".into());
+    for fault in [Fault::Status(503), later, Fault::DropConnection] {
+        let what = format!("{fault:?}");
+        let world = world().await;
+        world.put("INBOX", MID, "one");
+        world.put("INBOX", MID, "three");
+        let job = world.job().await;
+        world.new.fault("GET /messages", 1, Fault::Delay(ms(0)));
+        world.new.fault(IMPORT, 1, Fault::ApplyThenDrop);
+        world.new.fault("GET /messages", 3, Fault::DropConnection);
+        world.new.fault("GET /profile", 1, Fault::Delay(ms(0)));
+        world.new.fault("GET /profile", 1, fault);
+        assert_eq!(world.end(job).await, JobStatus::Partial, "{what}");
+        let first = (world.subjects(), world.rows().await);
+        let status = world.rerun(job).await;
+        let after = (status, world.results(job).await, world.rows().await);
+        assert_eq!(
+            world.subjects(),
+            ["one", "three"],
+            "{what} {first:?} {after:?}"
+        );
+        assert_eq!(status, JobStatus::Completed, "{what}");
+        assert_eq!(world.ids().await, (2, 2), "{what}");
+    }
 }

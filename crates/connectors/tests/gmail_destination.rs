@@ -174,6 +174,15 @@ async fn write(
     attempt(to, folder, mail, journal, Attempt::First, &[]).await
 }
 
+/// The ledger of a message that was tried when the history of the mailbox was here.
+fn tried_at(place: &str) -> Journal {
+    let journal = Journal::default();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let draft = id(&format!("history:{place}:{now}"));
+    journal.drafts.lock().unwrap().push(draft);
+    journal
+}
+
 /// As the runner does it: with the draft that the ledger has.
 async fn repeat(
     to: &dyn MailDestination,
@@ -988,7 +997,7 @@ async fn gmail_a_copy_that_another_row_holds_is_not_ours() {
             vec![]
         };
         let second = mail(Some(MID), "two");
-        let done = repeat(&*to, &inbox, &second, &Journal::default(), &taken).await;
+        let done = repeat(&*to, &inbox, &second, &tried_at("1"), &taken).await;
         if is_taken {
             assert_ne!(created(done.unwrap()), there.0);
         } else {
@@ -998,6 +1007,22 @@ async fn gmail_a_copy_that_another_row_holds_is_not_ours() {
         assert_eq!(setup.count(), 1 + new);
         assert_eq!(setup.google.imports().len(), new);
     }
+}
+
+/// The ledger counts a try from its beginning, and a place is saved right before the import. Without one nothing was sent.
+#[tokio::test]
+async fn a_repeat_of_what_was_never_sent_takes_no_copy() {
+    let setup = Setup::new().await;
+    let one = message(Some(MID), "s", "one", &[]);
+    setup.google.add_message(&["INBOX"], 0, &one);
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let (two, journal) = (mail(Some(MID), "two"), Journal::default());
+    setup.google.fault("GET /profile", 1, Fault::Status(503));
+    write(&*to, &inbox, &two, &journal).await.unwrap_err();
+    assert_eq!(journal.draft(), None);
+    created(repeat(&*to, &inbox, &two, &journal, &[]).await.unwrap());
+    assert_eq!(setup.count(), 2);
 }
 
 /// It can be the copy of another message for which all answers were lost.
@@ -1049,7 +1074,9 @@ async fn a_copy_in_another_folder_is_not_ours() {
     ] {
         let there = setup.google.add_message(labels, 0, &one);
         let to_folder = folder(&*to, from).await;
-        let (two, journal) = (mail(Some(MID), "two"), Journal::default());
+        // Then only the folder tells whose copy it is.
+        setup.google.forget_history();
+        let (two, journal) = (mail(Some(MID), "two"), tried_at("1"));
         let done = repeat(&*to, &to_folder, &two, &journal, &[]).await;
         let done = done.unwrap();
         let is_found = done == Written::AlreadyThere(id(&there));
@@ -1224,7 +1251,7 @@ async fn an_archived_message_with_labels_is_found_in_the_archive() {
         assert_eq!(names.collect::<Vec<_>>(), expected);
     }
     let to = setup.open().await;
-    let again = repeat(&*to, &archive, &ours, &Journal::default(), &[]).await;
+    let again = repeat(&*to, &archive, &ours, &tried_at("1"), &[]).await;
     assert_eq!(again.unwrap(), Written::AlreadyThere(id(&copy)));
     // Without that label it gets none, and the page says so.
     setup.google.remove_label(&setup.google.labels()[1].0);
@@ -1378,7 +1405,7 @@ async fn a_message_that_was_unreadable_once_is_read_again() {
     let nameless = |found: Vec<DestEntry>| found.iter().filter(|e| e.message_id.is_none()).count();
     assert_eq!(nameless(entries(&*to, &inbox).await), 1);
     setup.google.heal();
-    let again = repeat(&*to, &inbox, &ours, &Journal::default(), &[]).await;
+    let again = repeat(&*to, &inbox, &ours, &tried_at("1"), &[]).await;
     assert_eq!(again.unwrap(), Written::AlreadyThere(id(&there)));
     assert_eq!(nameless(entries(&*to, &inbox).await), 0);
 }
