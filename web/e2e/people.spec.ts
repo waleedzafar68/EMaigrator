@@ -58,9 +58,8 @@ for (const width of [390, 1280]) {
   });
 }
 
-/** The text about the last change makes no room when the next question opens: a slow second click would hit its button. */
-test("a slow second click after a removal changes nothing", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 800 });
+/** The own row and six others. Gives what was sent to change one of them. */
+async function sixOthers(page: Page) {
   const { id } = await (await page.request.get("/api/v1/auth/me")).json() as { id: string };
   const people = [id, "a", "b", "c", "d", "e", "f"].map((it) => ({ id: it, email: `${it}@example.com`, isAdmin: it === id, createdAt: "2026-12-01T10:00:00Z" }));
   const sent: string[] = [];
@@ -70,6 +69,28 @@ test("a slow second click after a removal changes nothing", async ({ page }) => 
     return route.fulfill({ status: 204 });
   });
   await page.goto("/people");
+  return sent;
+}
+
+/** A question that opens does not move the page: the second click would hit its button. */
+test("a slow second click on a fresh page changes nothing", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 664 });
+  const sent = await sixOthers(page);
+  const name = "Make admin: a@example.com";
+  const spot = (await page.getByRole("button", { name }).boundingBox())!;
+  const [x, y] = [spot.x + spot.width / 2, spot.y + spot.height / 2];
+  await page.mouse.click(x, y);
+  await expect(page.getByRole("group", { name })).toBeFocused();
+  await page.waitForTimeout(650); // slower than a double click
+  await page.mouse.click(x, y);
+  await page.waitForTimeout(300);
+  expect(sent).toEqual([]);
+});
+
+/** The text about the last change makes no room when the next question opens: a slow second click would hit its button. */
+test("a slow second click after a removal changes nothing", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const sent = await sixOthers(page);
   await page.getByRole("button", { name: "Remove a@example.com" }).click();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "a@example.com was removed" })).toBeVisible();
@@ -82,6 +103,7 @@ test("a slow second click after a removal changes nothing", async ({ page }) => 
     await expect(page.getByRole("group", { name })).toBeFocused();
     await page.waitForTimeout(650); // slower than a double click
     await page.mouse.click(x, y);
+    await page.waitForTimeout(300);
     expect(sent).toEqual(["DELETE a"]);
     await page.reload();
     await page.getByRole("button", { name: "Remove a@example.com" }).click();

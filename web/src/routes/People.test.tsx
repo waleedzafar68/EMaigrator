@@ -21,6 +21,10 @@ describe("Invite", () => {
 
   it("f10_an_admin_makes_an_invite_link", async () => {
     const user = await make();
+    expect(screen.getByText(
+      "Make a link for one person and send it to them yourself. They choose their own password. "
+      + "If you use a sign-in service in front of EMaigrator, such as Cloudflare Access, add them there first.",
+    )).toBeVisible();
     const field = await screen.findByLabelText<HTMLInputElement>("Invite link for second@example.com");
     expect(field).toHaveValue(link);
     expect(field).toHaveAttribute("readonly");
@@ -218,7 +222,8 @@ describe("People", () => {
     // It does not stand beside the next question. Its place stays until then, or the buttons would move under the pointer.
     await press("End admin right: cem@example.com");
     expect(said).not.toBeVisible();
-    expect(rows()).toHaveLength(3);
+    expect(said).toBeInTheDocument();
+    expect(rows()).toHaveLength(2); // and nobody hears of an empty row
     await press("Cancel");
     expect(rows()).toHaveLength(2);
   });
@@ -240,7 +245,8 @@ describe("People", () => {
       ["Make admin: bea@example.com", "Make admin", "Make bea@example.com an admin? They can then invite and remove people, including you.", "bea@example.com is an admin now.", true],
       [
         "End admin right: bea@example.com", "End admin right",
-        "End the admin right of bea@example.com? They can still see and run all migrations, but can no longer invite or remove people.",
+        "End the admin right of bea@example.com? They can still see and run all migrations, but can no longer invite or remove people. "
+          + "Unused invite links they made keep working.",
         "bea@example.com is no longer an admin.", false,
       ],
     ] as const) {
@@ -320,6 +326,7 @@ describe("People", () => {
     expect(changes()).toHaveLength(1); // a held Enter does not try again
     expect(panel(opener)).toContainElement(alert);
     expect(alert).toHaveTextContent("Something went wrong on the server.");
+    expect(alert).not.toHaveTextContent("It is not known");
     expect(rows()).toHaveLength(2);
     await press(no);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -368,6 +375,9 @@ describe("People", () => {
     expect(await within(row("bea@example.com")).findByText("Admin")).toBeInTheDocument();
     // The question is still the same one, so a second try does the same.
     expect(panel("Make admin: bea@example.com")).toContainElement(screen.getByRole("alert"));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      'The server cannot be reached. It is not known whether the change was made. Press "Make admin" again to be sure.',
+    );
     await press("Make admin");
     expect(changes()).toEqual(Array(2).fill(["PATCH /people/u2", { isAdmin: true }]));
     await screen.findByRole("alert");
@@ -418,6 +428,43 @@ describe("People", () => {
     await press("Remove");
     expect(panel("Remove bea@example.com")).toContainElement(await screen.findByRole("alert"));
     expect(row("bea@example.com")).toBeInTheDocument();
+  });
+
+  it("shows what came of a removal at the place of the row, also when a newer list was there first", async () => {
+    const dora = { ...cem, id: "u4", email: "dora@example.com" };
+    let people = [own, bea, cem, dora];
+    let answer: (response: Response) => void = () => {};
+    await list(people, { "GET /people": () => json(200, { people }), "DELETE /people/u2": () => new Promise((resolve) => { answer = resolve; }) });
+    await press("Remove bea@example.com");
+    await press("Remove");
+    people = [own, cem, dora];
+    await comeBack();
+    expect(rows()).toHaveLength(3);
+    await act(async () => answer(gone()));
+    expect(rows()).toHaveLength(4);
+    expect(rows()[1]).toHaveTextContent(`bea@example.com was removed and signed out. ${service}`);
+  });
+
+  it("asks for the list once more when a change fails while an older list is on its way", async () => {
+    const waiting: (() => void)[] = [];
+    let isSlow = false;
+    const { calls } = await list([own, bea], {
+      "GET /people": () => {
+        const answer = json(200, { people: [own, bea] });
+        return isSlow ? new Promise<Response>((resolve) => { waiting.push(() => resolve(answer)); }) : answer;
+      },
+      "DELETE /people/u2": () => refusal(500, "INTERNAL", "Something went wrong on the server."),
+    });
+    const reads = () => calls.filter(([call]) => call === "GET /people").length;
+    isSlow = true;
+    await comeBack();
+    const before = reads();
+    await press("Remove bea@example.com");
+    await press("Remove");
+    await screen.findByRole("alert");
+    expect(reads()).toBe(before);
+    await act(async () => waiting.forEach((answer) => answer()));
+    expect(reads()).toBe(before + 1);
   });
 
   it("keeps two changes whose answers come together", async () => {

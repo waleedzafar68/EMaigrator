@@ -8,13 +8,13 @@ Everyone with an account can see and run all migrations. Admins can also invite 
 2. Open **People** in the side bar, type the email address, and press **Make invite link**.
 3. Send the link yourself. It is valid for 7 days and only for that address.
 
-The list shows accounts only. A link that is not used yet is not in it.
+The list shows accounts only. A link that is not used yet is not in it, and you cannot withdraw it by itself. It ends after 7 days.
 
 ## Make a second admin
 
 Press **Make admin** beside the person, then confirm. Do this early. You cannot remove yourself or end your own admin right; only another admin can.
 
-To end the admin right of another person, press **End admin right** beside them, then confirm.
+To end the admin right of another person, press **End admin right** beside them, then confirm. Unused invite links that they made keep working.
 
 ## Remove a person
 

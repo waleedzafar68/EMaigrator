@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { getMe, invite, listPeople, removePerson, setAdmin } from "../api/auth";
 import { ApiError } from "../api/client";
@@ -86,10 +86,14 @@ function Everybody({ own }: { own?: string }) {
               onStart={() => set((last) => ({ ...last, said: null }))}
               onChange={(next, text) => {
                 changes.current++;
-                set((last) => ({
-                  people: last.people!.flatMap((one) => (one.id === person.id ? (next ?? []) : one)),
-                  said: { person, text, at: next ? undefined : last.people!.findIndex((one) => one.id === person.id) },
-                }));
+                set((last) => {
+                  const now = last.people!.findIndex((one) => one.id === person.id);
+                  return {
+                    people: last.people!.flatMap((one) => (one.id === person.id ? (next ?? []) : one)),
+                    // A list without the person can be here before the answer. `people` is the one from the start of the change.
+                    said: { person, text, at: next ? undefined : now < 0 ? people.indexOf(person) : now },
+                  };
+                });
               }}
               onDoubt={() => {
                 changes.current++;
@@ -130,7 +134,8 @@ const words = (question: Question, email: string) => ({
   },
   end: {
     name: `End admin right: ${email}`, yes: "End admin right", busy: "Please wait…", no: "Cancel",
-    text: `End the admin right of ${email}? They can still see and run all migrations, but can no longer invite or remove people.`,
+    text: `End the admin right of ${email}? They can still see and run all migrations, but can no longer invite or remove people. `
+      + "Unused invite links they made keep working.",
   },
   remove: {
     name: `Remove ${email}`, yes: "Remove", busy: "Removing…", no: "Keep",
@@ -155,7 +160,8 @@ function Row({ person: { id, email, isAdmin, createdAt }, own, nextId, said, onA
   const panel = useRef<HTMLDivElement>(null);
   const asked = useRef<Question | null>(null);
   const textId = useId();
-  useEffect(() => {
+  // Before the layout effect of `useKeepFocus` in the list, which would focus the frame and so scroll the page.
+  useLayoutEffect(() => {
     // A scroll could put the button under the pointer, where a slow second click hits it.
     if (asks) panel.current?.focus({ preventScroll: true });
     else if (asked.current) document.getElementById(`${asked.current === "remove" ? "remove" : "right"}-${id}`)?.focus(); // it is back only now
@@ -198,7 +204,7 @@ function Row({ person: { id, email, isAdmin, createdAt }, own, nextId, said, onA
   const heir = `person-${asks === "remove" ? nextId : id}`;
   const openers: ["right" | "remove", Question][] = [["right", isAdmin ? "end" : "make"], ["remove", "remove"]];
   return (
-    <li id={`person-${id}`} tabIndex={-1} className="space-y-3 px-4 py-3">
+    <li id={`person-${id}`} tabIndex={-1} aria-hidden={isGone && said.isOld} className="px-4 py-3">
       {isGone ? null : (
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <div className="min-w-0 [overflow-wrap:anywhere]">
@@ -228,13 +234,14 @@ function Row({ person: { id, email, isAdmin, createdAt }, own, nextId, said, onA
         <div
           ref={panel} role="group" aria-label={asking.name} tabIndex={-1} data-heir={heir}
           onKeyDown={(event) => { if (event.key === "Escape") ask(null); }}
-          className="space-y-3"
+          className="mt-3 space-y-3"
         >
           <p id={textId} className="max-w-prose [overflow-wrap:anywhere]">{asking.text}</p>
           {error ? (
             <ErrorAlert
               {...errorAlertProps(error)}
               {...(isCode(error, "FORBIDDEN") ? { message: "Nothing was changed. You may no longer be an admin. Reload the page, or ask another admin." } : {})}
+              {...(error.code === null ? { message: `${error.message} It is not known whether the change was made. Press "${asking.yes}" again to be sure.` } : {})}
             />
           ) : null}
           <div className="flex flex-wrap gap-2">
@@ -249,7 +256,7 @@ function Row({ person: { id, email, isAdmin, createdAt }, own, nextId, said, onA
         </div>
       ) : null}
       {/* It is always there, or a screen reader does not say its text. */}
-      <p role="status" className={said ? "text-sm [overflow-wrap:anywhere]" : "sr-only"} style={said?.isOld ? { visibility: "hidden" } : undefined}>{said?.text}</p>
+      <p role="status" className={said ? `text-sm [overflow-wrap:anywhere] ${isGone ? "" : "mt-3"}` : "sr-only"} style={said?.isOld ? { visibility: "hidden" } : undefined}>{said?.text}</p>
     </li>
   );
 }
@@ -261,6 +268,7 @@ function Invite() {
       <h2 className="font-semibold">Invite a colleague</h2>
       <p className="text-sm text-fg-muted">
         Make a link for one person and send it to them yourself. They choose their own password.
+        If you use a sign-in service in front of EMaigrator, such as Cloudflare Access, add them there first.
       </p>
       <Form
         isBelow
