@@ -99,7 +99,7 @@ if ($env:OS -eq 'Windows_NT') {
 'In the folder of EMaigrator:'
 'Start:  docker compose -f deploy/docker-compose.yml up -d --wait'
 'Then:   docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or the reason why it does not start)'
-'If a port was in use: free it or choose another one, run docker compose -f deploy/docker-compose.yml down, then Start again.'
+'If a port was in use: free it (for the web page you can also change WEB_PORT), run docker compose -f deploy/docker-compose.yml down, then Start again.'
 # -match: a name in capital letters is the same name.
 if ($Domain -match '\A(.*\.)?localhost\z') {
     "The browser warns about https://$Domain, because Caddy makes that certificate itself."

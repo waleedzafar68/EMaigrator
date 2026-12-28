@@ -152,7 +152,8 @@ Move it away only'
     if [ "$(id -u)" -ne 0 ]; then
       chmod 000 "$clone/deploy/.env"
       run 1 "$kind" "$clone"
-      says 'already exists and was not changed'
+      says 'It holds the key and the password'
+      says_not 'has no value'
     fi
     rm -f "$clone/deploy/.env"
     mkdir "$clone/deploy/.env"
@@ -174,7 +175,7 @@ a_refusal_names_a_secret_without_a_value() {
       sed "/^$name=/d" "$clone/good" >"$clone/deploy/.env"
       no_value "$name"
       # As Compose reads them: these are empty, and the last line counts.
-      for line in "$name=" "$name=''" "  export $name = \"\" # old" "$name:   " "$name=$(printf '\r')"; do
+      for line in "$name=" "$name=''" "  export $name = \"\" # old" "$name:   " "$name=$(printf '\r')" "$name=''   "; do
         { cat "$clone/good"; printf '%s\n' "$line"; } >"$clone/deploy/.env"
         no_value "$name"
       done
@@ -185,6 +186,10 @@ a_refusal_names_a_secret_without_a_value() {
         says 'It holds the key and the password'
         says_not 'has no value'
       done
+      # Compose tells capital and small letters apart, so this is another name.
+      { cat "$clone/good"; echo "$name=" | tr '[:upper:]' '[:lower:]'; } >"$clone/deploy/.env"
+      run 1 "$kind" "$clone"
+      says_not 'has no value'
     done
     cp deploy/.env.example "$clone/deploy/.env"
     run 1 "$kind" "$clone"
@@ -192,6 +197,13 @@ a_refusal_names_a_secret_without_a_value() {
     says 'But SECRET_MASTER_KEY has no value in it.'
     says_not 'It holds the key'
   done
+  # A hand-made form that neither script reads as Compose does. Both answer it alike.
+  case $kinds in *ps1*) ;; *) return 0 ;; esac
+  { sed '/^POSTGRES_PASSWORD=/d' "$clone/good"; echo "POSTGRES_PASSWORD='' x"; } >"$clone/deploy/.env"
+  run 1 sh "$clone"
+  from_sh=$said
+  run 1 ps1 "$clone"
+  [ "$said" = "$from_sh" ] || { printf '%s\n' "sh says:" "$from_sh" "ps1 says:" "$said"; return 1; }
 }
 
 # no_value <name>: the refusal for deploy/.env of $clone names this one, and only this one.
@@ -250,7 +262,8 @@ a_file_that_cannot_be_written_is_no_success() {
 
 setup_says_what_to_do_next() {
   for kind in $kinds; do
-    for domain in '' mail.example.com localhost mail.localhost server.local mail.internal NAS.Internal mail.home.arpa; do
+    for domain in '' mail.example.com localhost mail.localhost server.local mail.internal NAS.Internal mail.home.arpa mail.nonlocal \
+      mail.notlocalhost; do
       clone=$work/$kind-next$domain
       copy_to "$clone"
       if [ -z "$domain" ]; then run 0 "$kind" "$clone"; else run 0 "$kind" "$clone" "$(option)" "$domain"; fi
@@ -259,12 +272,12 @@ setup_says_what_to_do_next() {
 Start:  docker compose -f deploy/docker-compose.yml up -d --wait'
       says 'docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or'
       says 'reason why it does not start)
-If a port was in use: free it or choose another one, run docker compose -f deploy/docker-compose.yml down, then Start again.'
+If a port was in use: free it (for the web page you can also change WEB_PORT), run docker compose -f deploy/docker-compose.yml down, then Start again.'
       says_not 'Other accounts'
       case $domain in
         '') says_not 'DNS record'; says_not 'The browser warns' ;;
-        mail.example.com)
-          says 'https needs a public DNS record of mail.example.com for this server and its ports 80 and 443 open.'
+        mail.example.com | mail.nonlocal | mail.notlocalhost)
+          says "https needs a public DNS record of $domain for this server and its ports 80 and 443 open."
           says 'docker compose -f deploy/docker-compose.yml logs caddy'
           says_not 'The browser warns'
           ;;

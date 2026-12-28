@@ -99,7 +99,7 @@ deploy/.env is written. Keep a copy of it somewhere else, because without the ke
 In the folder of EMaigrator:
 Start:  docker compose -f deploy/docker-compose.yml up -d --wait
 Then:   docker compose -f deploy/docker-compose.yml logs emaigrator   (the "Setup link" for the first account, or the reason why it does not start)
-If a port was in use: free it or choose another one, run docker compose -f deploy/docker-compose.yml down, then Start again.
+If a port was in use: free it (for the web page you can also change WEB_PORT), run docker compose -f deploy/docker-compose.yml down, then Start again.
 TEXT
 # A name in capital letters is the same name.
 case $(printf %s "$domain" | tr '[:upper:]' '[:lower:]') in
