@@ -54,7 +54,8 @@ json_logs = false
 # otlp_endpoint = "http://localhost:4318"   # traces only, OTLP over HTTP. The program adds /v1/traces
 # metrics_listen = "127.0.0.1:9464"
 
-# [ai]                                # explains an error code that has no rule of its own in the catalogue
-# url = "http://localhost:11434/v1"   # a server that answers POST /chat/completions
-# model = "granite4.2:8b"             # about 6 GB of memory. With less: "granite4.2:3b", about 3 GB, less often right
-# api_key = ""                        # only with an https url, or on this machine
+# [ai]                                # optional: a model guesses what an unknown error code could mean. It can be wrong
+# url = "http://localhost:11434/v1"   # a server that answers POST /chat/completions. Without that path at the end
+# model = "granite4.2:8b"             # right for 6 or 7 of 10 codes, about 6 GB of memory. "granite4.2:3b": 3 or 4 of 10, about 3 GB
+#                                     # with OLLAMA_CONTEXT_LENGTH=4096. Without it Ollama can take several times as much
+# api_key = ""                        # only with an https url, or for a server at localhost
