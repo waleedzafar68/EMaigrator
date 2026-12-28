@@ -642,6 +642,54 @@ async fn a_throttled_message_waits_and_never_fails() {
     assert_eq!(ask(&db, job, attempt).await, "0");
 }
 
+/// With two copies at a time the short wait of one message would hide the long one of the other.
+#[tokio::test]
+async fn the_later_end_of_two_waits_is_shown() {
+    let (db, fake, job) = one_job(1..=3).await;
+    let wait = |retry_after| error(ErrorClass::Throttled { retry_after }, "graph:429");
+    fake.fail("write 1", 1, wait(Some(Duration::from_secs(3600))));
+    fake.fail("write 3", 1, wait(Some(ms(100))));
+    let block = fake.block("write 2");
+    let two = EngineSettings {
+        copies_per_mailbox: 2,
+        ..EngineSettings::default()
+    };
+    let run = start(engine_with(&db, &fake, two));
+    let is_long = async || {
+        let until = first(&db, job).await.throttled_until;
+        until.is_some_and(|until| until > OffsetDateTime::now_utc() + ms(1_800_000))
+    };
+    until("the long wait", is_long).await;
+    drop(block);
+    let is_copied = async || first(&db, job).await.counts.migrated == 2;
+    until("the other two messages", is_copied).await;
+    assert!(is_long().await);
+    run.stop().await;
+}
+
+/// Else nobody knows why a mailbox stands still, or the check before a run.
+#[tokio::test]
+async fn a_long_wait_that_we_guess_is_in_the_log() {
+    for (secs, is_told) in [(60, false), (61, true)] {
+        let (db, fake, job) = one_job(1..=1).await;
+        fake.fail("write 1", 1, throttled());
+        let throttle = Duration::from_secs(secs);
+        let timing = Timing { throttle, ..FAST };
+        let log = Log::default();
+        let guard = log.catch();
+        let settings = EngineSettings::default();
+        let run = start(engine_on(&db.store, &fake, settings, timing));
+        let waits = async || first(&db, job).await.throttled_until.is_some();
+        until("the wait", waits).await;
+        run.stop().await;
+        drop(guard);
+        let text = log.text();
+        let mut lines = text.lines().filter(|line| line.contains(" WARN "));
+        let told = lines.any(|line| line.contains("graph:429") && line.contains("seconds="));
+        assert_eq!(told, is_told, "{text}");
+    }
+}
+
 #[tokio::test]
 async fn a_transient_error_is_tried_four_times() {
     let (db, fake, job) = one_job(1..=5).await;

@@ -301,7 +301,8 @@ impl Hold {
         let throttled = matches!(error.class, ErrorClass::Throttled { .. });
         let wait = retry_wait(self.timing(), error, failures)?;
         if throttled {
-            lock(&self.progress).throttled_until = Some(OffsetDateTime::now_utc() + wait);
+            let until = &mut lock(&self.progress).throttled_until;
+            *until = (*until).max(Some(OffsetDateTime::now_utc() + wait));
         }
         self.unless_stopped(sleep(wait)).await
     }

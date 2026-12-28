@@ -431,7 +431,12 @@ pub(super) fn retry_wait(
             }
             let times = 2_u32.saturating_pow(failures.unnamed);
             failures.unnamed += 1;
-            Ok(timing.throttle.saturating_mul(times).min(LONGEST_GUESS))
+            let wait = timing.throttle.saturating_mul(times).min(LONGEST_GUESS);
+            if wait > Duration::from_secs(60) {
+                let (code, seconds) = (&error.code, wait.as_secs());
+                tracing::warn!(%code, seconds, "a server slows us down and names no time, so the waits get longer");
+            }
+            Ok(wait)
         }
         ErrorClass::Transient { retry_after } => {
             let wait = *timing.message_waits.get(failures.transient).ok_or(error)?;
