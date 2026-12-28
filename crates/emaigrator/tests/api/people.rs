@@ -706,6 +706,14 @@ async fn a_removed_person_has_no_way_back_but_a_new_invite() {
     let reset = app.state.store.request_reset(&account(email)).await;
     let (_, reset) = reset.unwrap().unwrap();
 
+    app.second_tenant().await;
+    app.sql(
+        "insert into one_time_codes (code_hash, kind, tenant_id, email, expires_at)
+             select sha256('theirs'), 'invite', id, 'second@example.com', now() + interval '1 day'
+             from tenants where name = 'second'",
+    )
+    .await;
+
     let id = joined["id"].as_str().unwrap();
     let removed = app.remove(&admin, id).await.is(204);
     assert_eq!(removed.body, Value::Null);
@@ -726,6 +734,9 @@ async fn a_removed_person_has_no_way_back_but_a_new_invite() {
         late.refused(403, "REGISTRATION_CLOSED");
     }
     app.remove(&admin, id).await.refused(404, "NOT_FOUND");
+    let theirs = "one_time_codes where code_hash = sha256('theirs')";
+    assert_eq!(app.count(theirs).await, 1);
+    app.sql("delete from tenants where name = 'second'").await;
     assert_eq!(app.accounts().await, [format!("{ADMIN} admin")]);
     assert_eq!(app.count("sessions").await, 1);
 
@@ -737,6 +748,142 @@ async fn a_removed_person_has_no_way_back_but_a_new_invite() {
     let back = app.register(&code, email, NEXT).await.is(201).body;
     assert_eq!(back["isAdmin"], false);
     assert_ne!(back["id"], id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_ends_the_invites_that_the_person_made() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let (maker, id) = app.person("second@example.com", true).await;
+    let [early, late] = [
+        app.invite(&maker, "third@example.com").await,
+        app.invite(&maker, "fourth@example.com").await,
+    ];
+    let other = app.invite(&admin, "fifth@example.com").await;
+    // Without the right to make new ones, the old ones stay.
+    app.set_admin(&admin, id, false).await.is(200);
+    let joined = app.register(&early, "third@example.com", PASSWORD).await;
+    joined.is(201);
+    app.remove(&admin, id).await.is(204);
+    let refused = app.register(&late, "fourth@example.com", PASSWORD).await;
+    refused.refused(403, "REGISTRATION_CLOSED");
+    let joined = app.register(&other, "fifth@example.com", PASSWORD).await;
+    joined.is(201);
+    let accounts = [
+        &format!("{ADMIN} admin"),
+        "fifth@example.com -",
+        "third@example.com -",
+    ];
+    assert_eq!(app.accounts().await, accounts);
+}
+
+/// The first person is removed meanwhile. The second one is still signed in, but no admin.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invite_whose_body_ends_after_the_right_is_gone_is_not_made() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let ask = "POST /api/v1/auth/invites";
+    let body = r#"{"email":"x@example.com"}"#;
+    let mut answers = Vec::new();
+    for removes in [true, false] {
+        let (_, id) = app.person(&format!("{removes}@example.com"), true).await;
+        let meanwhile = async {
+            if removes {
+                app.remove(&admin, id).await.is(204);
+            } else {
+                app.set_admin(&admin, id, false).await.is(200);
+            }
+        };
+        let (status, body) = app.late(id, ask, "application/json", body, meanwhile).await;
+        answers.push((status, body["code"].clone()));
+    }
+    let expected = [(401, json!("UNAUTHENTICATED")), (403, json!("FORBIDDEN"))];
+    assert_eq!(answers, expected);
+    assert_eq!(app.count("one_time_codes where kind = 'invite'").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_body_ends_after_a_removal_does_nothing() {
+    const JSON: &str = "application/json";
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let job = app.job_ready_to_scan(&admin).await;
+    let desk = Desk {
+        app: &app,
+        client: admin.clone(),
+        id: job,
+    };
+    mail(&app, 1..=1);
+    desk.scan().await;
+    let before = desk.rows().await;
+    let approve = format!("POST /api/v1/migrations/{job}/approve");
+    let plan = r#"{"scanNo":1,"resolutions":[]}"#;
+    let scope = format!("PUT /api/v1/migrations/{job}/scope");
+    let pairs = r#"{"isBatch":false,"pairs":[]}"#;
+    let file = "--cut\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.csv\"\r\n\r\nno header\r\n--cut--\r\n";
+    let mut answers = Vec::new();
+    for (what, kind, body) in [
+        (&approve, JSON, plan),
+        (&scope, "multipart/form-data; boundary=cut", file),
+        (&scope, JSON, pairs),
+    ] {
+        let (_, id) = app.person("second@example.com", false).await;
+        let removal = async {
+            app.remove(&admin, id).await.is(204);
+        };
+        let (status, body) = app.late(id, what, kind, body, removal).await;
+        answers.push((status, body["code"].clone()));
+    }
+    let expected = (401, json!("UNAUTHENTICATED"));
+    assert_eq!(answers, vec![expected; 3]);
+    assert_eq!(desk.rows().await, before);
+    // Without a removal it works.
+    let (_, id) = app.person("second@example.com", false).await;
+    let (status, _) = app.late(id, &approve, JSON, plan, async {}).await;
+    assert_eq!(status, 200);
+}
+
+/// Both are past the look at the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invite_that_waits_for_a_removal_is_not_made() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let (person, id) = app.person("second@example.com", true).await;
+    let mut held = app.pool.begin().await.unwrap();
+    let lock = "select pg_advisory_xact_lock(4993763454845285477)";
+    sqlx::query(lock).execute(&mut *held).await.unwrap();
+    let late = async {
+        app.waiting(1).await;
+        let body = json!({ "email": "third@example.com" });
+        app.post(&person, "invites", body).await
+    };
+    let done = async {
+        app.waiting(2).await;
+        held.commit().await.unwrap();
+    };
+    let (removed, late, ()) = tokio::join!(app.remove(&admin, id), late, done);
+    removed.is(204);
+    late.refused(403, "FORBIDDEN");
+    assert_eq!(app.count("one_time_codes where kind = 'invite'").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migration_that_waits_for_a_removal_is_not_made() {
+    let app = TestApp::start().await;
+    app.admin().await;
+    let (person, id) = app.person("second@example.com", false).await;
+    // What a removal does, held open.
+    let mut removal = app.pool.begin().await.unwrap();
+    let gone = sqlx::query("delete from users where id = $1").bind(id);
+    gone.execute(&mut *removal).await.unwrap();
+    let late = send(person.post(format!("{}/api/v1/migrations", app.url)));
+    let done = async {
+        app.waiting(1).await;
+        removal.commit().await.unwrap();
+    };
+    let (late, ()) = tokio::join!(late, done);
+    late.refused(401, "UNAUTHENTICATED");
+    assert_eq!(app.count("jobs").await, 0);
 }
 
 /// The code was good when the person sent it.

@@ -20,7 +20,7 @@ use tracing::Instrument;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::wire::ApiErrorBody;
+use crate::{session::Session, wire::ApiErrorBody};
 
 /// For a whole JSON body, not for each piece of it.
 const BODY_TIME: Duration = Duration::from_secs(30);
@@ -258,11 +258,12 @@ pub(crate) async fn answer(request: Request, next: Next) -> Response {
 /// A JSON body. The refusals of `axum` have statuses of their own and repeat pieces of the input.
 pub struct ApiJson<T>(pub T);
 
-impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
+impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
-        match timeout(BODY_TIME, Json::from_request(request, state)).await {
+    async fn from_request(mut request: Request, state: &S) -> Result<Self, ApiError> {
+        let session = request.extensions_mut().remove::<Session>();
+        let read = match timeout(BODY_TIME, Json::from_request(request, state)).await {
             Ok(Ok(Json(body))) => Ok(Self(body)),
             Ok(Err(refused)) if refused.status() == StatusCode::PAYLOAD_TOO_LARGE => {
                 Err(ApiError::new(Code::TooLarge))
@@ -272,7 +273,9 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
                 message: "The request took too long to arrive.".to_owned(),
                 ..ApiError::new(Code::InvalidJson)
             }),
-        }
+        }?;
+        Session::is_open(session).await?;
+        Ok(read)
     }
 }
 

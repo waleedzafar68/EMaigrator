@@ -349,18 +349,21 @@ impl Store {
         Ok(())
     }
 
-    /// Valid for 7 days, for this address only.
+    /// Valid for 7 days, for this address only, and not longer than the account of `by`.
     pub async fn invite(&self, by: &User, email: &Account) -> R<SecretString> {
         let (code, hash) = new_code()?;
+        let mut tx = self.as_admin(by).await?;
         sqlx::query_file!(
             "src/sql/new_invite.sql",
             hash,
             by.tenant.get(),
-            stored(email)
+            stored(email),
+            by.id
         )
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotReady("EMAIL_TAKEN"))?;
+        tx.commit().await?;
         Ok(code)
     }
 
@@ -374,9 +377,8 @@ impl Store {
         Ok(people.fetch_all(self.pool()).await?)
     }
 
-    /// Changes of people happen one after the other. `FORBIDDEN`: `by` has lost the right since the request came.
-    /// `OWN_ACCOUNT`: whoever makes a change stays an admin, so there is always one.
-    async fn change_of(&self, id: Uuid, by: &User) -> R<PgTransaction<'static>> {
+    /// What admins do happens one after the other. `FORBIDDEN`: `by` has lost the right since the request came.
+    async fn as_admin(&self, by: &User) -> R<PgTransaction<'static>> {
         let mut tx = self.pool().begin().await?;
         lock_install(&mut tx).await?;
         let is_admin = sqlx::query_scalar!("select is_admin from users where id = $1", by.id)
@@ -385,6 +387,12 @@ impl Store {
         if is_admin != Some(true) {
             return Err(StoreError::NotReady("FORBIDDEN"));
         }
+        Ok(tx)
+    }
+
+    /// `OWN_ACCOUNT`: whoever makes a change stays an admin, so there is always one.
+    async fn change_of(&self, id: Uuid, by: &User) -> R<PgTransaction<'static>> {
+        let tx = self.as_admin(by).await?;
         if id == by.id {
             return Err(StoreError::NotReady("OWN_ACCOUNT"));
         }
@@ -414,7 +422,7 @@ impl Store {
         Ok(person)
     }
 
-    /// With every session, reset code and invite of the person. The jobs stay. `NotFound`: not in the tenant of `by`.
+    /// With every session and reset code of the person, and every invite for or by them. The jobs stay. `NotFound`: not in the tenant of `by`.
     pub async fn remove_person(&self, by: &User, id: Uuid) -> R<()> {
         let mut tx = self.change_of(id, by).await?;
         let email = sqlx::query_scalar!(
@@ -506,7 +514,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query!(
-            "delete from one_time_codes where user_id = $1 and used_at is null",
+            "delete from one_time_codes where user_id = $1 and kind = 'reset' and used_at is null",
             user
         )
         .execute(&mut *tx)

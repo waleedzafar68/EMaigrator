@@ -304,11 +304,18 @@ impl Store {
         Ok(id)
     }
 
+    /// `UNAUTHENTICATED`: the account `by` was removed meanwhile.
     pub async fn create_job(&self, tenant: TenantId, by: Option<Uuid>) -> Result<Job, StoreError> {
         let id = Uuid::now_v7();
         sqlx::query_file!("src/sql/job_new.sql", id, tenant.get(), by)
             .execute(self.pool())
-            .await?;
+            .await
+            .map_err(|error| match error.as_database_error() {
+                Some(refused) if refused.is_foreign_key_violation() => {
+                    StoreError::NotReady("UNAUTHENTICATED")
+                }
+                _ => error.into(),
+            })?;
         self.job(Access::Tenant(tenant), id).await
     }
 

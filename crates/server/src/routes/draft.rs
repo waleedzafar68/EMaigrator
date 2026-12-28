@@ -37,7 +37,7 @@ use crate::{
     AppState,
     error::{ApiError, ApiJson, Code, JobId},
     pairs_csv::{MOST_ERRORS, MOST_PAIRS, RawPair, check, read_csv},
-    session::SignedIn,
+    session::{Session, SignedIn},
     wire::{
         self, ApiErrorBody, ConnectionRequest, ConnectionTestResult, MailboxProgress, Migration,
         PageOf, ScopeForm, ScopeRequest, SetEndpointsRequest, SetModeRequest, SourceConnection,
@@ -459,6 +459,7 @@ impl<S: Send + Sync> FromRequest<S> for ScopeBody {
             return Ok(Self::Json(scope));
         }
         DefaultBodyLimit::max(UPLOAD).apply(&mut request);
+        let session = request.extensions_mut().remove::<Session>();
         let parts = Multipart::from_request(request, state).await;
         let parts = parts.map_err(|_| no_file(FORM))?;
         let mut form = Form::default();
@@ -476,6 +477,7 @@ impl<S: Send + Sync> FromRequest<S> for ScopeBody {
             Ok(Ok(())) if form.strange => return Err(no_file(FORM)),
             Ok(Ok(())) => {}
         }
+        Session::is_open(session).await?;
         let file = form.file.ok_or_else(|| no_file(FORM))?;
         let scope = form.scope.map(|text| Json::from_bytes(&text));
         let scope = scope

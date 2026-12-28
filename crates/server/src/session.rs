@@ -27,6 +27,24 @@ pub struct SignedIn {
     pub token: SessionToken,
 }
 
+/// `SignedIn` leaves it in the request for whoever reads the body.
+#[derive(Clone)]
+pub(crate) struct Session {
+    app: AppState,
+    token: SessionToken,
+}
+
+impl Session {
+    /// Asks once more, when the whole body is there. `None`: a route without a session.
+    pub(crate) async fn is_open(session: Option<Self>) -> Result<(), ApiError> {
+        if let Some(Self { app, token }) = session {
+            let user = app.store.session(&token).await?;
+            user.ok_or_else(|| ApiError::new(Code::Unauthenticated))?;
+        }
+        Ok(())
+    }
+}
+
 /// In place of `SignedIn`, for what only an admin may do.
 pub struct Admin(pub User);
 
@@ -77,6 +95,10 @@ impl FromRequestParts<AppState> for SignedIn {
         let nobody = || ApiError::new(Code::Unauthenticated);
         let token = token(&app.settings, &parts.headers).ok_or_else(nobody)?;
         let user = app.store.session(&token).await?.ok_or_else(nobody)?;
+        parts.extensions.insert(Session {
+            app: app.clone(),
+            token: token.clone(),
+        });
         Ok(Self { user, token })
     }
 }

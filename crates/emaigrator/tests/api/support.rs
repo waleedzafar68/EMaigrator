@@ -15,7 +15,10 @@ use emaigrator_testkit::{FakeGraph, FakeImap, database};
 use reqwest::{Client, header};
 use serde_json::{Value, json};
 use sqlx::{ConnectOptions, PgPool};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
@@ -157,6 +160,40 @@ impl TestApp {
         let made = made.bind(token.as_bytes()).execute(&self.pool).await;
         assert_eq!(made.unwrap().rows_affected(), 1);
         (with_session(&token), id)
+    }
+
+    /// A request of `user` whose body comes after `meanwhile`. `what`: the method and the path.
+    pub async fn late(
+        &self,
+        user: Uuid,
+        what: &str,
+        kind: &str,
+        body: &str,
+        meanwhile: impl Future<Output = ()>,
+    ) -> (u16, Value) {
+        let token = Uuid::now_v7().to_string();
+        let made = "insert into sessions (token_hash, user_id, expires_at) values (sha256($1), $2, now() + interval '1 hour')";
+        let made = sqlx::query(made).bind(token.as_bytes()).bind(user);
+        made.execute(&self.pool).await.unwrap();
+        let host = self.url.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(host).await.unwrap();
+        let head = format!(
+            "{what} HTTP/1.1\r\nHost: {host}\r\nCookie: emaigrator={token}\r\nConnection: close\r\n\
+             Content-Type: {kind}\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // The server says this when it begins to read the body.
+        let mut go = [0; 25];
+        stream.read_exact(&mut go).await.unwrap();
+        assert_eq!(&go, b"HTTP/1.1 100 Continue\r\n\r\n");
+        meanwhile.await;
+        stream.write_all(body.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or_default())
     }
 
     /// The body of `PUT connection/from`: the fake IMAP server, with this account.
