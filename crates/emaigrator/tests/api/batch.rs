@@ -329,6 +329,22 @@ async fn a_draft_asks_again_for_a_password_that_no_key_opens_and_keeps_it() {
     assert_eq!(desk.value(all).await, stored);
 }
 
+/// The page leads to the passwords with this code. The list of mailboxes itself is right.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_asks_for_the_password_of_a_mailbox_that_has_lost_it() {
+    let app = TestApp::start().await;
+    let (desk, source) = connected(&app).await;
+    let pairs = [of("a", None), of("b", Some("pw-b"))];
+    scope(&desk, &typed(&source, &pairs)).await.is(200);
+    tested(&desk).await;
+    desk.sql("delete from credentials where mailbox_id is not null")
+        .await;
+    for path in ["/preflight", "/reconcile"] {
+        let answer = desk.post(path).await;
+        answer.refused(409, "CONNECTION_NOT_TESTED");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_batch_runs_again_with_another_key() {
     let app = TestApp::start().await;

@@ -2058,19 +2058,24 @@ const MAIL: &[u8] = b"Message-ID: <m1@example.com>\r\n\r\nt1 {3}\r\n";
 /// The first write into a folder asks where the next message goes.
 const NEXT: &str = "* STATUS x (UIDNEXT 9 UIDVALIDITY 7)";
 
+/// The date of what `write` sends, as a command has it.
+const DATED: &str = "\"05-Jan-2026 10:00:00 +0000\"";
+
 /// Answers one command after the other. For each literal of a command it says `go` first, and `seen` gets the command with its
 /// literals in it. An answer that comes before a literal has `!` in front: the client must not send the literal then.
-fn takes_mail(
-    go: &'static str,
-    answers: &[&'static str],
-) -> (DuplexStream, Arc<Mutex<Vec<String>>>) {
+fn takes_mail(go: &'static str, answers: &[&str]) -> (DuplexStream, Arc<Mutex<Vec<String>>>) {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (log, answers) = (seen.clone(), answers.to_vec());
+    let answers: Vec<_> = [&["OK in"][..], answers]
+        .concat()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let log = seen.clone();
     tokio::spawn(async move {
         let mut io = tokio::io::BufReader::new(server);
         io.write_all(GREETING.as_bytes()).await.unwrap();
-        for answer in [&["OK in"][..], &answers].concat() {
+        for answer in answers {
             let mut command = Vec::new();
             loop {
                 let read = tokio::io::AsyncBufReadExt::read_until(&mut io, b'\n', &mut command);
@@ -2095,8 +2100,8 @@ fn takes_mail(
             log.lock().unwrap().push(rest.trim_end().to_owned());
             let answer = answer.trim_start_matches('!');
             let line = match answer {
-                NEXT => format!("{answer}\r\n{tag} OK done\r\n"),
                 _ if answer.starts_with("* BYE") => format!("{answer}\r\n"),
+                _ if answer.starts_with('*') => format!("{answer}\r\n{tag} OK done\r\n"),
                 _ => format!("{tag} {answer}\r\n"),
             };
             io.write_all(line.as_bytes()).await.unwrap();
@@ -2143,7 +2148,7 @@ async fn write(
         at: at(1),
         identity: IdentityKey::from_message_id(id).unwrap(),
         message_id: Some(id.into()),
-        received_at: None,
+        received_at: Some(time::macros::datetime!(2026-01-05 10:00 UTC)),
         subject: None,
         flags: Flags::default(),
         labels: Vec::new(),
@@ -2256,9 +2261,38 @@ async fn a_message_goes_out_after_the_server_has_asked() {
         let done = write(vec![server], "INBOX", 1).await;
         assert_eq!(created(&done[0]), "7:9:INBOX", "{go:?}");
         let mail = String::from_utf8_lossy(MAIL);
-        let command = format!("APPEND INBOX {{{}}}\r\n{}", MAIL.len(), mail.trim_end());
+        let size = MAIL.len();
+        let command = format!("APPEND INBOX {DATED} {{{size}}}\r\n{}", mail.trim_end());
         let seen = seen.lock().unwrap();
         assert_eq!(seen[1..], ["STATUS INBOX (UIDNEXT UIDVALIDITY)", &command]);
+    }
+}
+
+/// Without `APPENDUID` the folder is searched. The person can have put other mail with this Message-ID there since the write.
+#[tokio::test(start_paused = true)]
+async fn the_number_of_a_copy_is_that_of_its_second() {
+    let mail = |uid: u32, second: u32| {
+        format!(
+            "* {uid} FETCH (UID {uid} INTERNALDATE \"05-Jan-2026 10:00:0{second} +0000\" ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL \
+             NIL \"<m1@example.com>\"))"
+        )
+    };
+    for (seconds, expected) in [
+        ([0, 1], "7:9:INBOX"),
+        ([1, 0], "7:10:INBOX"),
+        ([1, 1], "7:0:INBOX"),
+    ] {
+        let both = format!("{}\r\n{}", mail(9, seconds[0]), mail(10, seconds[1]));
+        let answers = [
+            NEXT,
+            "OK done",
+            "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] v",
+            "* SEARCH 9 10",
+            &both,
+        ];
+        let (server, _) = takes_mail("+ go\r\n", &answers);
+        let done = write(vec![server], "INBOX", 1).await;
+        assert_eq!(created(&done[0]), expected, "{seconds:?}");
     }
 }
 
@@ -2275,7 +2309,8 @@ async fn a_refusal_before_the_message_keeps_it_here() {
     );
     assert_eq!(created(&done[1]), "7:9:INBOX");
     let seen = seen.lock().unwrap();
-    assert_eq!(seen[2], format!("APPEND INBOX {{{}}}", MAIL.len()));
+    let command = format!("APPEND INBOX {DATED} {{{}}}", MAIL.len());
+    assert_eq!(seen[2], command);
     assert_eq!(seen.len(), 4);
 }
 
@@ -2310,6 +2345,7 @@ async fn a_name_with_other_signs_goes_back_as_it_came() {
     let done = write(vec![server], "Grüße", 1).await;
     assert_eq!(created(&done[0]), "7:9:Grüße");
     let command = &seen.lock().unwrap()[2];
-    let start = format!("APPEND {{7}}\r\nGrüße {{{}}}\r\nMessage-ID", MAIL.len());
+    let size = MAIL.len();
+    let start = format!("APPEND {{7}}\r\nGrüße {DATED} {{{size}}}\r\nMessage-ID");
     assert!(command.starts_with(&start), "{command:?}");
 }
