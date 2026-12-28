@@ -929,15 +929,19 @@ impl<'a> Listing<'a> {
                 source.known().given = Some(Given { id, asks });
                 Ok(())
             }
-            // Any answer to the smallest question is one, but not a refusal: that is no fault of a message.
-            Others::Left if !has_changed => match source.patient(|| source.profile()).await {
-                Err(error) => match error.class {
-                    ErrorClass::Transient { .. } => Ok(()),
-                    ErrorClass::Gone | ErrorClass::Rejected => Err(away),
-                    _ => Err(error),
-                },
-                Ok(_) => Ok(()),
-            },
+            Others::Left if !has_changed => {
+                let has_proof = source.known().has_proof();
+                source.waits.alone(has_proof).await;
+                // Any answer to the smallest question is one, but not a refusal: that is no fault of a message.
+                match source.patient(|| source.profile()).await {
+                    Err(error) => match error.class {
+                        ErrorClass::Transient { .. } => Ok(()),
+                        ErrorClass::Gone | ErrorClass::Rejected => Err(away),
+                        _ => Err(error),
+                    },
+                    Ok(_) => Ok(()),
+                }
+            }
             _ => Err(away),
         }
     }

@@ -1208,6 +1208,27 @@ async fn a_refusal_of_everything_blames_no_message_of_a_small_mailbox() {
     }
 }
 
+/// Half a minute is enough: a refusal that passes names no message of a mailbox in which nobody else can be asked.
+#[tokio::test(start_paused = true)]
+async fn a_short_refusal_blames_no_message_of_a_small_mailbox() {
+    tick(10);
+    for n in [12, 1] {
+        let fake = start().await;
+        fill(&fake, &INBOX, n);
+        let source = open(fake.urls()).await;
+        let inbox = folder(&*source, &INBOX).await;
+        fake.fault(FILES, 1_000_000, Fault::Status(400));
+        let healed = fake.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(25)).await;
+            healed.heal();
+        });
+        let shown = pattern(&*source, &inbox, WITH_FILES).await;
+        assert!(shown.values().all(|sign| *sign == 'r'), "{shown:?}");
+        assert_eq!(shown.len(), n);
+    }
+}
+
 /// A server that fails now and then must not make a good message unreadable.
 #[tokio::test(start_paused = true)]
 async fn a_held_message_is_read_again_with_patience() {

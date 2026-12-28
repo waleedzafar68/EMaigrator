@@ -695,6 +695,8 @@ impl<'a> Listing<'a> {
                 Ok(())
             }
             Others::Left if !has_changed => {
+                let has_proof = mailbox.listings().known.has_proof();
+                mailbox.waits.alone(has_proof).await;
                 let path = format!("/mailFolders/{}?$select=id", encode(&self.folder.native));
                 match patient(&[], || mailbox.get::<Named>(&path)).await {
                     Err(error) => match error.class {

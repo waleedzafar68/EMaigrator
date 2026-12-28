@@ -4,8 +4,8 @@
 //!
 //! Known limits:
 //! - A mailbox in which fewer than [`OTHERS`] other messages can be asked: when one kind of request is away for longer than
-//!   the waits, good messages are named as unreadable. One that was read before prevents that, but only in the same
-//!   session, so for one claim of the runner.
+//!   the waits, or refused for longer than half a minute, good messages are named as unreadable. One that was read before
+//!   prevents that, but only in the same session, so for one claim of the runner.
 //! - More bad messages than [`OTHERS`] at every place where the source asks: the listing ends, each time.
 //! - After [`PROVEN`] bad ones each one still costs about 18 seconds. 10,000 of them need two days for each listing.
 
@@ -36,6 +36,16 @@ impl Default for Waits {
             again: [seconds(5), seconds(30), seconds(120)],
             last: [seconds(2), seconds(10)],
             away: Duration::from_mins(15),
+        }
+    }
+}
+
+impl Waits {
+    /// When no other message can be asked, only time shows whether a refusal passes. With proof each bad message would
+    /// cost this wait.
+    pub(crate) async fn alone(&self, has_proof: bool) {
+        if !has_proof {
+            sleep(self.again[1]).await;
         }
     }
 }
@@ -172,4 +182,29 @@ where
     }
     let is_away = has_changed || has_failed && asked.len() == OTHERS;
     Ok(if is_away { Others::Away } else { Others::Left })
+}
+
+#[cfg(test)]
+mod tests {
+    use emaigrator_core::ErrorCode;
+    use futures_util::{future::ready, stream};
+
+    use super::*;
+
+    /// Ten deleted ones are no ten that fail, and one behind them still shows that the server is there.
+    #[tokio::test]
+    async fn a_deleted_message_is_no_outage() {
+        for (good, is_found) in [("9", true), ("10", false)] {
+            let ask = |(), id: String| {
+                let class = ErrorClass::Gone;
+                let code = ErrorCode::new("graph:404");
+                let is_good = id == good;
+                ready(is_good.then_some(()).ok_or(MailError { class, code }))
+            };
+            let others = stream::iter((0..20).map(|n| n.to_string()));
+            let found = ask_others(others, &[()], None, ask).await.unwrap();
+            assert_eq!(matches!(found, Others::Good(_)), is_found);
+            assert!(!matches!(found, Others::Away));
+        }
+    }
 }

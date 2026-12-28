@@ -2471,6 +2471,22 @@ async fn a_refusal_of_every_message_blames_none() {
     }
 }
 
+/// Half a minute is enough: a refusal that passes names no message of a mailbox in which nobody else can be asked.
+#[tokio::test(start_paused = true)]
+async fn a_short_refusal_blames_no_message_of_a_small_mailbox() {
+    tick(10);
+    for n in [12, 1] {
+        let (google, ids, source, inbox) = inbox_of(n).await;
+        google.fault(GET, 1_000_000, Fault::Status(400));
+        let healed = google.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(25)).await;
+            healed.heal();
+        });
+        assert_eq!(pattern(&*source, &inbox).await, "r".repeat(ids.len()));
+    }
+}
+
 /// One refusal is no proof: the message is asked again after another one was read.
 #[tokio::test(start_paused = true)]
 async fn one_wrong_refusal_hides_no_message() {
