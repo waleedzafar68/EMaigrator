@@ -658,7 +658,11 @@ async fn folders_of_others_are_hidden() {
             mailbox.fake.add_folder(USER, name, attributes);
             mailbox.add(name, "", DATE, "a@example.com");
         }
+        let (log, _guard) = Log::start();
         let folders = mailbox.open().await.list_folders().await.unwrap();
+        let log = log.text();
+        let told = r##"prefixes=["user/", "#shared/", "#public/"] folders=4"##;
+        assert_eq!(log.contains(told), has_namespace, "{log}");
         let seen = folders.iter().map(|f| (&*f.native, f.role, f.hidden));
         let seen: Vec<_> = seen.collect();
         let sent = |is_ours| {
