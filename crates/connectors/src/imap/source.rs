@@ -209,7 +209,7 @@ pub(super) async fn fetch_one(
     answer.found.remove(&uid).ok_or_else(missing)
 }
 
-fn body(section: Option<Section<'static>>) -> MessageDataItemName<'static> {
+pub(super) fn body(section: Option<Section<'static>>) -> MessageDataItemName<'static> {
     MessageDataItemName::BodyExt {
         section,
         partial: None,

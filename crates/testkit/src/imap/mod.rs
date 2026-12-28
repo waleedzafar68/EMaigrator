@@ -67,6 +67,7 @@ struct Inner {
     without: HashSet<String>,
     prefix: String,
     finds_no_headers: bool,
+    has_bad_envelopes: bool,
 }
 
 /// A message as it lies in a folder.
@@ -348,6 +349,11 @@ impl FakeImap {
     /// From now on a search for a header finds nothing, as at a server whose index does not have it (Stalwart 1.3 and `Message-ID`).
     pub fn find_no_headers(&self) {
         self.shared.lock().finds_no_headers = true;
+    }
+
+    /// From now on each `ENVELOPE` lacks most of its fields, so nobody can read it.
+    pub fn break_envelopes(&self) {
+        self.shared.lock().has_bad_envelopes = true;
     }
 
     /// The server numbers the folder anew, from the first number on. So another message can have an old number.
@@ -664,6 +670,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                     without,
                     prefix,
                     finds_no_headers,
+                    has_bad_envelopes,
                     ..
                 } = &mut *state;
                 let user = self.user.as_ref().and_then(|user| users.get_mut(user));
@@ -693,7 +700,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                         let Some(folder) = folder else { return bad() };
                         match argument(1).to_uppercase().as_str() {
                             "SEARCH" => search(folder, &words[2..], !*finds_no_headers),
-                            "FETCH" if words.len() == 4 => fetch(folder, argument(2), argument(3)),
+                            "FETCH" if words.len() == 4 => {
+                                fetch(folder, argument(2), argument(3), !*has_bad_envelopes)
+                            }
                             _ => bad(),
                         }
                     }
@@ -988,7 +997,8 @@ fn in_set(set: &str, uid: u32, last: u32) -> Option<bool> {
     Some(inside)
 }
 
-fn fetch(folder: &mut Folder, set: &str, items: &str) -> Reply {
+/// `has_envelopes`: else nobody can read an `ENVELOPE`.
+fn fetch(folder: &mut Folder, set: &str, items: &str, has_envelopes: bool) -> Reply {
     let last = folder.mails.last().map_or(0, |mail| mail.it.uid);
     let items = unwrapped(items).unwrap_or(items);
     let mut out = Vec::new();
@@ -1006,7 +1016,8 @@ fn fetch(folder: &mut Folder, set: &str, items: &str) -> Reply {
                 "FLAGS" => format!("({})", mail.it.flags.join(" ")).into_bytes(),
                 "INTERNALDATE" => wire::string(mail.it.internal_date.as_bytes()),
                 "RFC822.SIZE" => mail.it.mime.len().to_string().into_bytes(),
-                "ENVELOPE" => wire::envelope(&mail.it.mime),
+                "ENVELOPE" if has_envelopes => wire::envelope(&mail.it.mime),
+                "ENVELOPE" => b"(NIL \"s\")".to_vec(),
                 "BODYSTRUCTURE" => wire::body_structure(&mail.it.mime),
                 "BODY[]" | "BODY.PEEK[]" => wire::literal(&mail.it.mime),
                 "BODY[HEADER]" | "BODY.PEEK[HEADER]" => {

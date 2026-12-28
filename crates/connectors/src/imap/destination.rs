@@ -17,7 +17,7 @@ use io_imap::types::{
     core::{AString, Literal},
     datetime::DateTime,
     extensions::binary::LiteralOrLiteral8,
-    fetch::MessageDataItemName,
+    fetch::{MessageDataItemName, Section},
     flag::Flag,
     mailbox::Mailbox,
     response::{Code, Data},
@@ -31,7 +31,9 @@ use tokio::sync::{Mutex, MutexGuard};
 use super::{
     client::{Session, Stage, error},
     parse::{encoded, folders, is_unreadable, path_of},
-    source::{ImapSource, Slot, enter, examine, fetch, fetch_one, list, message, search},
+    source::{
+        ImapSource, Slot, body, enter, examine, fetch, fetch_one, incomplete, list, message, search,
+    },
 };
 use crate::content_key::head;
 
@@ -260,13 +262,30 @@ fn has_no_number(id: &DestId) -> bool {
     parts_of(id).is_some_and(|(_, uid, _)| uid == 0)
 }
 
+/// A message in the open folder.
+struct Hit {
+    uid: NonZeroU32,
+    received_at: Option<OffsetDateTime>,
+}
+
+impl Hit {
+    /// Other mail with the same Message-ID has another second: that of the person, or of another
+    /// program. `sent`: the date that we gave to ours.
+    fn has_date(&self, sent: Option<OffsetDateTime>) -> bool {
+        let dates = self.received_at.zip(sent);
+        dates.is_none_or(|(there, sent)| there.unix_timestamp() == sent.unix_timestamp())
+    }
+}
+
 /// The messages of the open folder with this Message-ID, by number. For a message without one: those
 /// that have none either. `from`: only from this number on, and no index has to know them.
 async fn alike(
     session: &mut Session,
     id: Option<&str>,
     from: Option<NonZeroU32>,
-) -> Result<Vec<NonZeroU32>, MailError> {
+) -> Result<Vec<Hit>, MailError> {
+    use MessageDataItemName::{Envelope, InternalDate, Uid};
+
     let wanted = id.and_then(IdentityKey::from_message_id);
     let key = match (id.and_then(bracketed_message_id), from) {
         (_, Some(from)) => SearchKey::Uid(SequenceSet::from(from..)),
@@ -295,11 +314,22 @@ async fn alike(
     hits.retain(|uid| uid.get() >= least);
     let mut same = Vec::new();
     for hits in hits.chunks(SET) {
-        let items = vec![MessageDataItemName::Uid, MessageDataItemName::Envelope];
-        for (uid, record) in fetch(session, Stage::Fetch, hits, items).await?.found {
+        let items = vec![Uid, InternalDate, Envelope];
+        let mut found = fetch(session, Stage::Fetch, hits, items).await?.found;
+        for &uid in hits {
+            let mut record = found.remove(&uid).unwrap_or_default();
+            if record.header.is_none() {
+                // Its `ENVELOPE` could not be read. Taken for another message, ours would be written again.
+                let items = vec![Uid, InternalDate, body(Some(Section::Header(None)))];
+                record = match fetch_one(session, Stage::Fetch, uid, items).await {
+                    Err(error) if error.class == ErrorClass::Gone => continue,
+                    whole => whole?,
+                };
+            }
             let id = record.header.and_then(|header| head(&header).message_id);
             if id.as_deref().and_then(IdentityKey::from_message_id) == wanted {
-                same.push(uid);
+                let received_at = record.received_at;
+                same.push(Hit { uid, received_at });
             }
         }
     }
@@ -509,7 +539,9 @@ impl ImapDestination {
             let uidvalidity = examine(session, native).await?.uidvalidity;
             let next = next.filter(|next| next.uidvalidity == uidvalidity);
             let same = alike(session, message_id, next.map(|next| next.uid)).await;
-            Ok::<_, MailError>((uidvalidity, same.unwrap_or_default().pop()))
+            let mut same = same.unwrap_or_default().into_iter().rev();
+            let ours = same.find(|hit| hit.has_date(received_at));
+            Ok::<_, MailError>((uidvalidity, ours.map(|hit| hit.uid)))
         };
         let (uidvalidity, uid) = found.await.unwrap_or_default();
         Ok(self.arrived(key, native, uidvalidity, uid).await)
@@ -518,8 +550,8 @@ impl ImapDestination {
     /// The copy that an earlier try has left, when its answer was lost.
     ///
     /// Known limit: where the place of the first try says nothing, because the server does not tell it
-    /// or has numbered the folder anew since, only the search is left. When that does not find this
-    /// header either, the message is written again and is there twice.
+    /// or has numbered the folder anew since we last wrote into it, only the search is left. When that
+    /// does not find this header either, the message is written again and is there twice.
     async fn look_first(
         &self,
         native: &str,
@@ -537,11 +569,21 @@ impl ImapDestination {
             Err(error) if error.class == ErrorClass::Gone => return Ok(None),
             Err(error) => return Err(error),
         };
-        let tried = self.numbers.lock().await.tried.get(&request.key).copied();
-        let since = tried.filter(|next| next.uidvalidity == uidvalidity);
+        let since = {
+            let mut numbers = self.numbers.lock().await;
+            // A place in the old numbers says nothing any more. The next try asks for a new one.
+            let is_past = |next: &Next| next.uidvalidity != uidvalidity;
+            if numbers.next.get(native).is_some_and(is_past) {
+                numbers.next.remove(native);
+            }
+            if numbers.tried.get(&request.key).is_some_and(is_past) {
+                numbers.tried.remove(&request.key);
+            }
+            numbers.tried.get(&request.key).copied()
+        };
         let hits = alike(session, id, since.map(|next| next.uid)).await?;
-        let is_free = |uid: &NonZeroU32| {
-            let id = dest_id(uidvalidity, uid.get(), native);
+        let is_free = |hit: &Hit| {
+            let id = dest_id(uidvalidity, hit.uid.get(), native);
             !request.taken.contains(&id)
         };
         // The copy of an old id has another number now, and it is older than ours. Of those that came
@@ -551,11 +593,12 @@ impl ImapDestination {
             None => is_old(id, uidvalidity, native),
         };
         let old = request.taken.iter().filter(old).count();
-        let Some(uid) = hits.into_iter().filter(is_free).nth(old) else {
+        let mut free = hits.into_iter().filter(is_free).skip(old);
+        let Some(ours) = free.find(|hit| hit.has_date(request.meta.received_at)) else {
             return Ok(None);
         };
         let key = Some(request.key);
-        let there = self.arrived(key, native, uidvalidity, Some(uid)).await;
+        let there = self.arrived(key, native, uidvalidity, Some(ours.uid)).await;
         Ok(Some(there))
     }
 
@@ -619,10 +662,19 @@ impl MailDestination for ImapDestination {
         request: WriteRequest<'_>,
         _journal: &dyn WriteJournal,
     ) -> Result<Written, MailError> {
-        if let Attempt::Repeat { .. } = request.attempt
-            && let Some(there) = self.look_first(&to.native, &request).await?
-        {
-            return Ok(Written::AlreadyThere(there));
+        if let Attempt::Repeat { .. } = request.attempt {
+            let found = self.look_first(&to.native, &request).await;
+            let found = found.map_err(|error| {
+                if error.class != ErrorClass::Rejected {
+                    return error;
+                }
+                // It says nothing about the message, whose copy may be there.
+                tracing::warn!(code = %error.code, "the server refuses the look for a copy");
+                incomplete()
+            });
+            if let Some(there) = found? {
+                return Ok(Written::AlreadyThere(there));
+            }
         }
         let meta = request.meta;
         let id = meta.message_id.as_deref();

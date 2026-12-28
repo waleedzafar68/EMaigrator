@@ -20,6 +20,8 @@ use time::{OffsetDateTime, macros::datetime};
 const USER: &str = "user@new.example.com";
 const PASSWORD: &str = "app-pass \"1\"";
 const DATE: &str = "05-Jan-2026 10:00:00 +0000";
+/// Of the messages that a test writes.
+const SENT: &str = "24-Dec-2025 18:30:00 +0000";
 const MID: &str = "<m1@example.com>";
 const TEST_FOLDER: &str = "EMaigrator test";
 
@@ -252,7 +254,7 @@ async fn mail_new_9_a_copy_that_another_row_holds_is_not_ours() {
         for setup in on_both('/').await {
             setup.fake.set_uidvalidity(USER, "INBOX", 7);
             let there = message(Some(MID), "s", "one", &[]);
-            setup.fake.append(USER, "INBOX", "", DATE, &there);
+            setup.fake.append(USER, "INBOX", "", SENT, &there);
             let to = setup.open().await;
             let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
             let taken: Vec<_> = taken.iter().map(|&text| id(text)).collect();
@@ -350,7 +352,7 @@ async fn after_a_lost_answer_only_a_copy_without_a_number_can_be_the_one_of_a_tw
         write(&*to, &inbox, &ours, None).await.unwrap_err();
         for _ in 0..copies {
             let there = message(Some(MID), "s", "b", &[]);
-            setup.fake.append(USER, "INBOX", "", DATE, &there);
+            setup.fake.append(USER, "INBOX", "", SENT, &there);
         }
         let again = write(&*to, &inbox, &ours, Some(&[id(held)])).await;
         let again = again.unwrap();
@@ -368,7 +370,7 @@ async fn a_renumbered_copy_hides_only_one_message() {
     let setup = Setup::new('/').await;
     for body in ["one", "two"] {
         let there = message(Some(MID), "s", body, &[]);
-        setup.fake.append(USER, "INBOX", "", DATE, &there);
+        setup.fake.append(USER, "INBOX", "", SENT, &there);
     }
     let to = setup.open().await;
     let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
@@ -376,6 +378,107 @@ async fn a_renumbered_copy_hides_only_one_message() {
     let done = write(&*to, &inbox, &mail(Some(MID), "two"), Some(&taken)).await;
     let last = Written::AlreadyThere(id("1700000001:102:INBOX"));
     assert_eq!(done.unwrap(), last);
+}
+
+/// The person or another program puts mail with this Message-ID into the folder between two tries. Its second says that it is not ours.
+#[tokio::test]
+async fn other_mail_with_this_id_is_not_ours() {
+    for (fault, is_there) in [(Fault::ApplyThenDrop, true), (Fault::DropConnection, false)] {
+        for setup in on_both('/').await {
+            let to = setup.open().await;
+            let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+            let ours = mail(Some(MID), "ours");
+            let other = message(Some(MID), "s", "other", &[]);
+            let put = || setup.fake.append(USER, "INBOX", "", DATE, &other);
+            setup.fake.fault("APPEND", 1, fault.clone());
+            write(&*to, &inbox, &ours, None).await.unwrap_err();
+            put();
+            if !is_there {
+                put();
+            }
+            // In the same session, and in one that knows no place of the first try.
+            let later = setup.open().await;
+            let again = write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
+            let expected = if is_there {
+                Written::AlreadyThere(id("1700000001:101:INBOX"))
+            } else {
+                Written::Created(id("1700000001:103:INBOX"))
+            };
+            assert_eq!(again, expected);
+            let again = write(&*later, &inbox, &ours, Some(&[])).await.unwrap();
+            let (Written::Created(ours_id) | Written::AlreadyThere(ours_id)) = expected;
+            assert_eq!(again, Written::AlreadyThere(ours_id));
+        }
+    }
+}
+
+/// Then the header itself is read, as in a listing.
+#[tokio::test]
+async fn a_lost_answer_is_found_where_no_envelope_can_be_read() {
+    for finds_headers in [true, false] {
+        for setup in on_both('/').await {
+            setup.fake.break_envelopes();
+            if !finds_headers {
+                setup.fake.find_no_headers();
+            }
+            let to = setup.open().await;
+            let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+            let ours = mail(Some(MID), "ours");
+            setup.fake.fault("APPEND", 1, Fault::ApplyThenDrop);
+            write(&*to, &inbox, &ours, None).await.unwrap_err();
+            let again = write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
+            assert_eq!(again, Written::AlreadyThere(id("1700000001:101:INBOX")));
+            // Without `APPENDUID` the number is found in the same way.
+            let next = mail(Some("<m2@example.com>"), "next");
+            let next = write(&*to, &inbox, &next, None).await.unwrap();
+            assert_eq!(next, Written::Created(id("1700000001:102:INBOX")));
+        }
+    }
+}
+
+/// The message can be there, so a refusal here is no answer about it: the runner looks again.
+#[tokio::test]
+async fn a_refused_look_after_a_lost_answer_is_a_passing_error() {
+    for (command, answer) in [
+        ("EXAMINE", "NO not now (hunter2)"),
+        ("UID SEARCH", "NO not now (hunter2)"),
+        ("UID SEARCH", "BAD what (hunter2)"),
+        ("UID FETCH", "NO bad message (hunter2)"),
+    ] {
+        let setup = Setup::new('/').await;
+        let to = setup.open().await;
+        let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+        let ours = mail(Some(MID), "ours");
+        setup.fake.fault("APPEND", 1, Fault::ApplyThenDrop);
+        write(&*to, &inbox, &ours, None).await.unwrap_err();
+        setup.fake.answer(command, 1, answer);
+        let error = write(&*to, &inbox, &ours, Some(&[])).await.unwrap_err();
+        let passing = ErrorClass::Transient { retry_after: None };
+        assert_eq!(parts(&error), ("imap:protocol-error", passing), "{answer}");
+        let again = write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
+        assert_eq!(again, Written::AlreadyThere(id("1700000001:101:INBOX")));
+    }
+}
+
+/// Known limit: a server that finds no header numbers the folder anew, and then an answer is lost. The message is there twice, but not
+/// once more for each answer that is lost after that.
+#[tokio::test]
+async fn a_folder_that_is_numbered_anew_doubles_a_message_only_once() {
+    for setup in on_both('/').await {
+        setup.fake.find_no_headers();
+        let to = setup.open().await;
+        let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+        let first = mail(Some("<first@example.com>"), "first");
+        write(&*to, &inbox, &first, None).await.unwrap();
+        setup.fake.set_uidvalidity(USER, "INBOX", 7);
+        let ours = mail(Some(MID), "ours");
+        setup.fake.fault("APPEND", 3, Fault::ApplyThenDrop);
+        write(&*to, &inbox, &ours, None).await.unwrap_err();
+        write(&*to, &inbox, &ours, Some(&[])).await.unwrap_err();
+        let again = write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
+        assert_eq!(again, Written::AlreadyThere(id("7:103:INBOX")));
+        assert_eq!(setup.count("INBOX"), 3);
+    }
 }
 
 /// A new number of the folder is not the same as a copy that somebody deleted, and only the connector can read its ids.
