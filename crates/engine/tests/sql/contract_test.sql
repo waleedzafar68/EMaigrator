@@ -126,6 +126,36 @@ update folders set role = 'drafts' where id = :fid;
 execute moved_here(:'d_mailbox_id', :nid, 6, '{9:1}', '{mid:1}');
 select pg_temp.ok(:ROW_COUNT = 0 and (select moved_to is null from ledger where id = :l1), 'a draft that was sent is another message'); rollback;
 
+-- a destination that stores no key: the ledger says where the copies lie and whose they are
+begin; insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["Old"]', 'Old', '["Old"]') returning id as kid \gset
+insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["New"]', 'New', '["New"]') returning id as nid \gset
+execute folder_dest(:kid, 'INBOX.Old');
+execute save_folder(:'d_mailbox_id', '["Old"]', 'Old', 'none', '["Else"]') \gset v_
+select pg_temp.ok(:'v_dest_ref' = 'INBOX.Old' and (select count(dest_ref) = 1 from folders), 'a folder that is listed again still knows where its copies lie');
+execute seed(:'d_mailbox_id', :kid, 1, '{mid:1}', '{1}', '{9:8}', '{<1>}', '{10}', '{now}', '{null}');
+update ledger set status = 'Migrated', attempts = 1, dest_id = '7:9:INBOX.Old' where folder_id = :kid;
+create temp table there_1 as execute rows_elsewhere(:fid, array[:fid, :kid]);
+select pg_temp.ok((select "is_merged!" and "lies_here!" from there_1), 'the message and its copy are in a folder that becomes one with this one');
+update ledger set moved_to = :nid where folder_id = :kid;
+create temp table there_2 as execute rows_elsewhere(:fid, array[:fid, :kid]);
+select pg_temp.ok((select not "is_merged!" and "lies_here!" from there_2), 'a message that moved at the source leaves its copy where it is');
+update ledger set copied_to = :nid where folder_id = :kid;
+create temp table there_3 as execute rows_elsewhere(:fid, array[:fid, :kid]);
+select pg_temp.ok((select not "is_merged!" and not "lies_here!" from there_3), 'a copy that was written again lies in the folder of that time');
+create temp table taken as execute taken_ids(:l1);
+select pg_temp.ok((select array_agg("dest_id!") = '{7:9:INBOX.Old}' from taken), 'the copy of another message is taken wherever it lies, and the own one is not');
+execute taken_ids(:l2);
+select pg_temp.ok(:ROW_COUNT = 2, 'the copies of both other messages with this identity are taken');
+execute taken_ids(:l3);
+select pg_temp.ok(:ROW_COUNT = 0, 'a copy of another identity is not taken');
+update ledger set status = 'Failed' where folder_id = :kid;
+execute taken_ids(:l1);
+select pg_temp.ok(:ROW_COUNT = 0, 'a message that failed holds no copy');
+update ledger set status = 'Migrated' where folder_id = :kid;
+update folders set mailbox_id = (select id from mailboxes where id <> :'d_mailbox_id') where id = :kid;
+execute taken_ids(:l1);
+select pg_temp.ok(:ROW_COUNT = 0, 'a copy in another mailbox is not taken'); rollback;
+
 -- numbers of equal messages (CONTRACTS section 3): 9:4 and 9:5 are copied, 9:4 leaves the source, 9:6 is new
 insert into folders (mailbox_id, source_path, native, dest_path) values (:'d_mailbox_id', '["Twins"]', 'Twins', '["Twins"]');
 select id as tid from folders where native = 'Twins' \gset

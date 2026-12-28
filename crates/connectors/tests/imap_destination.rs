@@ -306,6 +306,11 @@ async fn a_lost_answer_is_found_by_its_header_where_no_number_helps() {
             let to = setup.open().await;
             let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
             let ours = mail(Some(MID), "ours");
+            // The person deletes it, so in the new numbers ours comes before the place of the first try.
+            if renumbered {
+                let old = message(Some("<old@example.com>"), "s", "b", &[]);
+                setup.fake.append(USER, "INBOX", "", DATE, &old);
+            }
             if !renumbered {
                 setup.fake.answer("STATUS", 1, "NO not now (hunter2)");
             }
@@ -314,6 +319,7 @@ async fn a_lost_answer_is_found_by_its_header_where_no_number_helps() {
             let mut validity = 1_700_000_001;
             if renumbered {
                 validity += 1;
+                setup.fake.remove(USER, "INBOX", 101);
                 setup.fake.set_uidvalidity(USER, "INBOX", validity);
             }
             let again = write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
@@ -574,6 +580,20 @@ async fn imap_special_folder_is_found_in_any_language() {
         .unwrap();
     assert_eq!(setup.count("Sent"), 1);
     assert_eq!(setup.sent("CREATE"), [""; 0]);
+}
+
+/// Else the next run would write into the other one, and miss the copies there.
+#[tokio::test]
+async fn of_two_folders_for_one_standard_name_each_run_takes_the_same() {
+    for names in [["Sent", "Sent Items"], ["Sent Items", "Sent"]] {
+        let setup = Setup::new('/').await;
+        for name in names {
+            setup.fake.add_folder(USER, name, "");
+        }
+        let to = setup.open().await;
+        let sent = to.ensure_folder(&path(&["Sent Items"])).await.unwrap();
+        assert_eq!(sent.native, "Sent");
+    }
 }
 
 /// The plan says that two names of one standard folder become one, so they must.

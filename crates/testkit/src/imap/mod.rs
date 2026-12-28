@@ -350,8 +350,16 @@ impl FakeImap {
         self.shared.lock().finds_no_headers = true;
     }
 
+    /// The server numbers the folder anew, from the first number on. So another message can have an old number.
     pub fn set_uidvalidity(&self, user: &str, folder: &str, value: u32) {
-        self.folder(user, folder, |folder| folder.uidvalidity = value);
+        self.folder(user, folder, |folder| {
+            folder.uidvalidity = value;
+            folder.next_uid = FIRST_UID;
+            for mail in &mut folder.mails {
+                mail.it.uid = folder.next_uid;
+                folder.next_uid += 1;
+            }
+        });
     }
 
     fn user<T>(&self, user: &str, act: impl FnOnce(&mut User) -> T) -> T {

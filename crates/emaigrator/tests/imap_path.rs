@@ -68,10 +68,15 @@ fn settings_for(old: &FakeImap, new: &FakeImap) -> ImapSettings {
 
 /// `uidplus`: the new server tells the number of a message that it takes.
 async fn world(uidplus: bool) -> World {
+    world_with(uidplus, '/').await
+}
+
+/// `separator`: between the levels of a folder name of the new server.
+async fn world_with(uidplus: bool, separator: char) -> World {
     let (db, old, new, graph) = (
         db().await,
         FakeImap::start('/').await,
-        FakeImap::start('/').await,
+        FakeImap::start(separator).await,
         FakeGraph::start().await,
     );
     old.add_user(OLD, "old-pw");
@@ -483,10 +488,16 @@ async fn imap_reconcile_after_a_new_uidvalidity_loses_nothing() {
 /// The copy of `one` has a new number, and its row, of the folder whose turn comes later, still has the old one. It counts once.
 #[tokio::test]
 async fn a_lost_answer_beside_a_renumbered_copy_writes_once() {
-    for (uidplus, finds_headers) in SERVERS {
+    let others = [(true, true, false), (false, true, false)];
+    let servers = SERVERS.map(|(uidplus, finds_headers)| (uidplus, finds_headers, true));
+    for (uidplus, finds_headers, tells_next) in servers.into_iter().chain(others) {
         let world = world(uidplus).await;
         if !finds_headers {
             world.new.find_no_headers();
+        }
+        // Then the header is all that the connector can look for.
+        if !tells_next {
+            world.new.answer("STATUS", 999, "NO not now");
         }
         world.old.add_folder(OLD, "Sent", "");
         world.put("Sent Items", MID, "one");
@@ -523,6 +534,90 @@ async fn a_deleted_twin_in_a_renumbered_folder_is_never_called_copied() {
         Some("engine:same-message-id".to_owned()),
     );
     assert_eq!(world.rows().await, vec![unclear; 2]);
+}
+
+/// The check stores the new numbers, so after it everybody knows again whose copy is gone.
+#[tokio::test]
+async fn the_check_learns_the_new_numbers_of_a_folder() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    world.put("INBOX", MID, "three");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    world.new.set_uidvalidity(NEW, "INBOX", 77);
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    let of_one = world.new.messages(NEW, "INBOX")[0].uid;
+    world.new.remove(NEW, "INBOX", of_one);
+
+    assert_eq!(world.rerun(job).await, JobStatus::Partial);
+    assert_eq!(world.missing("INBOX").await, Some(1));
+    assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one", "three"]);
+}
+
+/// The server has no such name for a folder, so its copies are found by the name that the ledger has kept.
+#[tokio::test]
+async fn a_folder_with_another_name_at_the_server_is_found_by_the_check() {
+    let world = world_with(true, '.').await;
+    world.put("v1.0", MID, "one");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.new.folders(NEW), ["INBOX", "v1_0"]);
+    world.new.set_uidvalidity(NEW, "v1_0", 77);
+    // Until the connector gives up. The next claim goes on with the check, and asks for no folder any more.
+    world.new.answer("EXAMINE", 4, "NO [UNAVAILABLE] later");
+    let sign_ins = || {
+        let all = world.new.commands();
+        all.iter().filter(|line| line.starts_with("AUTH")).count()
+    };
+    let before = sign_ins();
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(sign_ins(), before + 2);
+    assert_eq!(world.missing("v1.0").await, Some(0));
+}
+
+/// In a new number there is no sign that a copy was moved, so nobody searches the whole mailbox for each of them.
+#[tokio::test]
+async fn new_numbers_make_nobody_read_the_other_folders() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    world.new.add_folder(NEW, "Kept", "");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    world.new.set_uidvalidity(NEW, "INBOX", 77);
+    let before = world.new.commands().len();
+    assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+    let commands = world.new.commands().split_off(before);
+    assert!(
+        commands.iter().any(|line| line == "EXAMINE INBOX"),
+        "{commands:?}"
+    );
+    assert!(
+        !commands.iter().any(|line| line == "EXAMINE Kept"),
+        "{commands:?}"
+    );
+    assert_eq!(world.writes("INBOX"), 1);
+}
+
+/// We wrote it whole or not at all, so nobody asks for the files of our copies, however the server shows them.
+#[tokio::test]
+async fn the_files_of_our_own_copies_are_not_compared() {
+    for numbered_anew in [false, true] {
+        let world = world(true).await;
+        let with_file = message(Some(MID), "one", "b", &[("a.pdf", 5_000)]);
+        world.old.append(OLD, "INBOX", "", DATE, &with_file);
+        let job = world.job().await;
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        if numbered_anew {
+            world.new.set_uidvalidity(NEW, "INBOX", 77);
+        }
+        let before = world.new.commands().len();
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        let commands = world.new.commands().split_off(before);
+        let asks = |line: &String| line.contains("BODYSTRUCTURE");
+        assert!(!commands.iter().any(asks), "{commands:?}");
+        assert_eq!(world.there("INBOX"), ["one"]);
+    }
 }
 
 /// A message that moved at the source keeps its copy, and that copy still counts for the folder in which it lies: `three` goes there after
@@ -726,6 +821,22 @@ async fn imap_a_deleted_copy_is_missed_and_repaired() {
     }
 }
 
+/// The person deleted it, so only check and repair may bring it back.
+#[tokio::test]
+async fn a_new_run_does_not_bring_back_what_the_person_deleted() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    let of_one = world.new.messages(NEW, "INBOX")[0].uid;
+    world.new.remove(NEW, "INBOX", of_one);
+    // Something to do in the same folder.
+    world.put("INBOX", "<m2@example.com>", "two");
+    assert_eq!(world.rerun(job).await, JobStatus::Partial);
+    assert_eq!(world.there("INBOX"), ["two"]);
+    assert_eq!(world.missing("INBOX").await, Some(1));
+}
+
 /// The copy that the person deleted was that of `one`, and what is left is that of `two`, also when nobody knows yet
 /// that it is.
 #[tokio::test]
@@ -781,6 +892,49 @@ async fn the_scan_names_the_mailbox_that_refused() {
             assert_eq!(format!("{} ", answer.diagnosis), start);
         }
     }
+}
+
+/// A server that is away is asked again for a day. A password that it refuses is not: that needs the person.
+#[tokio::test]
+async fn a_new_server_that_is_away_is_waited_for_and_a_refused_password_is_not() {
+    let world = world(true).await;
+    world.put("INBOX", MID, "one");
+    let job = world.job().await;
+    for sign_in in ["AUTHENTICATE", "LOGIN"] {
+        world
+            .new
+            .answer(sign_in, 999, "NO [UNAVAILABLE] later (hunter2)");
+    }
+    let is_waiting = "select count(*) from work where kind = 'mailbox' and failing_since is not null and last_error = 'imap:unavailable'";
+    let heal = async {
+        while sqlx::query_scalar::<_, i64>(is_waiting)
+            .fetch_one(&world.db.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            sleep(ms(5)).await;
+        }
+        assert_eq!(world.writes("INBOX"), 0);
+        world.new.heal();
+    };
+    let (status, ()) = tokio::join!(world.end(job), heal);
+    assert_eq!(status, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one"]);
+
+    world.put("INBOX", "<m2@example.com>", "two");
+    for sign_in in ["AUTHENTICATE", "LOGIN"] {
+        world
+            .new
+            .answer(sign_in, 999, "NO [AUTHENTICATIONFAILED] no (hunter2)");
+    }
+    assert_eq!(world.rerun(job).await, JobStatus::Failed);
+    let code = world.code(job).await;
+    assert_eq!(code.as_deref(), Some("imap:auth-failed"));
+    // The message is not lost: its row is open.
+    world.new.heal();
+    assert_eq!(world.rerun(job).await, JobStatus::Completed);
+    assert_eq!(world.there("INBOX"), ["one", "two"]);
 }
 
 const NOT_THE_ACCOUNT: &str = "Destination mailbox at row 2 is not the account of the connection.";
