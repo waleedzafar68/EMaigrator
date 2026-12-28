@@ -137,7 +137,8 @@ impl Connectors {
                     ..imap::Limits::default()
                 };
                 let mailbox = Arc::new(self.open(at, limits).await?);
-                let folders = mailbox.list_folders().await?;
+                let mut folders = mailbox.list_folders().await?;
+                folders.retain(|folder| !folder.hidden);
                 if side == Side::To {
                     ImapDestination::new(mailbox).may_write(left).await?;
                 }

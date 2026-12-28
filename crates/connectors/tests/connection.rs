@@ -851,6 +851,9 @@ async fn probe_reads_an_imap_mailbox() {
             fake.append(OLD, &folder, "", DATE, &mail);
         }
     }
+    // Nothing is copied from there, so nobody may count it.
+    fake.add_folder(OLD, "user/ann", "");
+    fake.append(OLD, "user/ann", "", DATE, &mail);
     let connectors = connectors(
         imap_settings(&fake),
         LimitSettings::default(),
@@ -864,7 +867,8 @@ async fn probe_reads_an_imap_mailbox() {
     assert_eq!(probe, Ok(expected));
     for line in fake.commands() {
         let word = line.split(' ').next().unwrap_or_default();
-        assert!(["AUTHENTICATE", "LIST", "STATUS"].contains(&word), "{line}");
+        let reads = ["AUTHENTICATE", "NAMESPACE", "LIST", "STATUS"];
+        assert!(reads.contains(&word), "{line}");
     }
 
     // A folder that gives no count makes the total unknown, not smaller.

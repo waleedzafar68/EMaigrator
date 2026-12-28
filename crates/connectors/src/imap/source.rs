@@ -21,6 +21,7 @@ use io_imap::{
         command::CommandBody,
         core::{IString, Vec1},
         datetime::NaiveDate,
+        extensions::namespace::Namespace,
         fetch::{MessageDataItemName, Section},
         mailbox::{ListMailbox, Mailbox},
         response::{Code, Data},
@@ -32,14 +33,14 @@ use io_imap::{
 use secrecy::{ExposeSecret as _, SecretString};
 use time::{Date, OffsetDateTime, UtcOffset};
 use tokio::{
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, OnceCell},
     time::{Instant, timeout_at},
 };
 
 use super::{
     Dialer, Limits,
     client::{Selected, Session, Stage, TRANSIENT, error},
-    parse::{Record, Records, folders, is_unreadable, lost_a_search, records},
+    parse::{self, Record, Records, is_unreadable, lost_a_search, records},
 };
 use crate::{
     Pacer,
@@ -60,6 +61,8 @@ pub struct ImapSource {
     pacer: Arc<Pacer>,
     limits: Limits,
     session: Mutex<Option<Session>>,
+    /// Asked once.
+    spaces: OnceCell<Spaces>,
 }
 
 /// The one session, for one caller at a time.
@@ -604,6 +607,77 @@ pub(super) async fn list(session: &mut Session) -> Result<ImapSendOutput, MailEr
     session.exchange(Stage::List, command).await
 }
 
+/// What `NAMESPACE` tells: the prefixes, as they came. Empty when the server cannot tell.
+#[derive(Default)]
+pub(super) struct Spaces {
+    /// Prefix and separator of the first one of ours.
+    pub first: Option<(String, Option<char>)>,
+    own: Vec<Vec<u8>>,
+    of_others: Vec<Vec<u8>>,
+}
+
+impl Spaces {
+    /// Where one prefix is below another one, the longer one counts. Cyrus gives the folders of all an
+    /// empty one: then only what is below a prefix of ours is ours, unless the server tells none.
+    pub(super) fn is_of_others(&self, name: &[u8]) -> bool {
+        let longest = |prefixes: &[Vec<u8>]| {
+            let fitting = prefixes.iter().filter(|prefix| name.starts_with(prefix));
+            fitting.map(Vec::len).max()
+        };
+        let ours = longest(&self.own).or(self.own.is_empty().then_some(0));
+        longest(&self.of_others) > ours
+    }
+
+    /// Takes the folders of others out of a list, and gives them. Before the roles are given: else the
+    /// mark of their folder hides the name of ours.
+    pub(super) fn take_others(&self, out: &mut ImapSendOutput) -> Vec<Data<'static>> {
+        let is_theirs = |data: &mut Data<'_>| match data {
+            Data::List {
+                mailbox: Mailbox::Other(name),
+                ..
+            } => self.is_of_others(name.inner().as_ref()),
+            _ => false,
+        };
+        out.data.extract_if(.., is_theirs).collect()
+    }
+}
+
+/// Asks at once when the server did not say with the sign-in what it can do: one that does not know
+/// the command refuses it.
+pub(super) async fn namespace(session: &mut Session) -> Result<Spaces, MailError> {
+    let told = &session.capabilities;
+    // The library reads this word as one that it does not know.
+    let mut words = told.iter().map(ToString::to_string);
+    if !told.is_empty() && !words.any(|word| word.eq_ignore_ascii_case("NAMESPACE")) {
+        return Ok(Spaces::default());
+    }
+    let out = match session.exchange(Stage::Other, CommandBody::Namespace).await {
+        Err(refused) if refused.class == ErrorClass::Rejected => return Ok(Spaces::default()),
+        out => out?,
+    };
+    let told = out.data.iter().find_map(|data| match data {
+        Data::Namespace {
+            personal,
+            other,
+            shared,
+        } => Some((personal, other, shared)),
+        _ => None,
+    });
+    let Some((personal, other, shared)) = told else {
+        return Ok(Spaces::default());
+    };
+    let first = personal.first().and_then(|own| {
+        let prefix = String::from_utf8(own.prefix.as_ref().to_vec()).ok()?;
+        Some((prefix, own.delimiter.map(|separator| separator.inner())))
+    });
+    let prefix = |space: &Namespace<'_>| space.prefix.as_ref().to_vec();
+    Ok(Spaces {
+        first,
+        own: personal.iter().map(prefix).collect(),
+        of_others: other.iter().chain(shared).map(prefix).collect(),
+    })
+}
+
 async fn count(session: &mut Session, native: &str) -> Result<Option<u64>, MailError> {
     let Ok(mailbox) = Mailbox::try_from(native.to_owned()) else {
         return Ok(None);
@@ -639,6 +713,7 @@ impl ImapSource {
             pacer,
             limits,
             session: Mutex::new(None),
+            spaces: OnceCell::new(),
         }
     }
 
@@ -694,9 +769,19 @@ impl MailSource for ImapSource {
 
     async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
         let mut slot = self.slot().await;
-        let out = list(slot.session().await?).await?;
+        let session = slot.session().await?;
+        let spaces = self.spaces.get_or_try_init(|| namespace(session)).await?;
+        let mut out = list(slot.session().await?).await?;
+        let theirs = spaces.take_others(&mut out);
         let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
-        let mut folders = folders(out).ok_or_else(unreadable)?;
+        let mut folders = parse::folders(&out).ok_or_else(unreadable)?;
+        // Nothing is copied from there (MAIL-I30).
+        (out.data, out.skipped) = (theirs, Vec::new());
+        let theirs = parse::folders(&out).ok_or_else(unreadable)?;
+        folders.extend(theirs.into_iter().map(|folder| Folder {
+            hidden: true,
+            ..folder
+        }));
         let odd = folders.iter().filter(|f| is_unreadable(&f.native)).count();
         if odd > 0 {
             tracing::warn!(folders = odd, "folders with a name that cannot be read");

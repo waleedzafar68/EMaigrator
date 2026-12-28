@@ -22,8 +22,8 @@ use emaigrator::{
 };
 use emaigrator_connectors::{BaseUrls, ConnectionSpec, Connectors, ImapTls, Waits};
 use emaigrator_core::{
-    Access, AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, JobStatus,
-    LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
+    Access, AuthMethod, EngineSettings, ErrorCode, GraphSettings, ImapSettings, IssueType,
+    JobStatus, LimitSettings, ProviderId, RemediationAction, RetentionSettings, Side,
 };
 use emaigrator_engine::{Engine, NewConnection, Resolution, Scope};
 use emaigrator_testkit::{FakeGraph, FakeImap, Fault, message};
@@ -943,6 +943,49 @@ async fn mail_never_goes_into_a_shared_folder_at_the_top() {
         assert_eq!(world.end(job).await, JobStatus::Completed, "{what}");
         assert_eq!(world.there(folder), [""; 0], "{what}");
         assert_eq!(world.there(&own), ["private"], "{what}");
+    }
+}
+
+/// The old server shows folders of other people too (MAIL-I30). Their mail is not for the new mailbox of this person, and the plan says so.
+#[tokio::test]
+async fn folders_of_others_are_named_in_the_plan_and_stay_where_they_are() {
+    for has_others in [true, false] {
+        let world = world(true).await;
+        world.put("INBOX", MID, "one");
+        world.put("Work", MID, "three");
+        if has_others {
+            world.put("user/ann", "<ann@example.com>", "of ann");
+            world.put("#shared/team", "<team@example.com>", "of all");
+            world.old.add_folder(OLD, "#shared/empty", "");
+        }
+        let job = world.job().await;
+        let plan = world.db.store.job(world.db.me, job).await.unwrap().plan;
+        let plan = plan.unwrap();
+        assert_eq!(
+            (plan.estimate.folder_count, plan.estimate.message_count),
+            (2, 2)
+        );
+        let named = plan
+            .issues
+            .iter()
+            .map(|issue| (issue.issue_type, issue.count));
+        let expected = [(IssueType::HiddenFolders, Some(2))];
+        assert_eq!(
+            named.collect::<Vec<_>>(),
+            expected[..usize::from(has_others)]
+        );
+        if has_others {
+            let theirs = r##"Folders: "user/ann" and "#shared/team"."##;
+            assert!(plan.issues[0].description.contains(theirs), "{plan:?}");
+        }
+
+        // The copy, then check and repair. Nobody calls the rest missing.
+        assert_eq!(world.end(job).await, JobStatus::Completed);
+        assert_eq!(world.reconcile(job).await, JobStatus::Completed);
+        assert_eq!(world.new.folders(NEW), ["INBOX", "Work"]);
+        assert_eq!(world.there("INBOX"), ["one"]);
+        let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+        assert_eq!((results.counts.total, results.matched), (2, Some(true)));
     }
 }
 

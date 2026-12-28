@@ -23,7 +23,7 @@ use io_imap::types::{
     command::CommandBody,
     core::{AString, Literal},
     datetime::DateTime,
-    extensions::{binary::LiteralOrLiteral8, namespace::Namespace},
+    extensions::binary::LiteralOrLiteral8,
     fetch::{MessageDataItemName, Section},
     flag::Flag,
     mailbox::Mailbox,
@@ -39,8 +39,8 @@ use super::{
     client::{Session, Stage, error},
     parse::{encoded, folders, is_unreadable, path_of, role_of_the_name},
     source::{
-        ImapSource, Slot, body, enter, examine, fetch, fetch_one, incomplete, is_passing, list,
-        message, search,
+        ImapSource, Slot, Spaces, body, enter, examine, fetch, fetch_one, incomplete, is_passing,
+        list, message, namespace, search,
     },
 };
 use crate::content_key::head;
@@ -86,26 +86,6 @@ struct Names {
     /// `None`: the server has no levels.
     separator: Option<char>,
     spaces: Spaces,
-}
-
-/// The prefixes that `NAMESPACE` tells, as they came. Empty when the server cannot tell.
-#[derive(Default)]
-struct Spaces {
-    own: Vec<Vec<u8>>,
-    of_others: Vec<Vec<u8>>,
-}
-
-impl Spaces {
-    /// Where one prefix is below another one, the longer one counts. Cyrus gives the folders of all an
-    /// empty one: then only what is below a prefix of ours is ours, unless the server tells none.
-    fn is_of_others(&self, name: &[u8]) -> bool {
-        let longest = |prefixes: &[Vec<u8>]| {
-            let fitting = prefixes.iter().filter(|prefix| name.starts_with(prefix));
-            fitting.map(Vec::len).max()
-        };
-        let ours = longest(&self.own).or(self.own.is_empty().then_some(0));
-        longest(&self.of_others) > ours
-    }
 }
 
 /// Where a path begins.
@@ -190,16 +170,9 @@ fn mailbox(native: &str) -> Result<Mailbox<'static>, MailError> {
 }
 
 async fn read_names(session: &mut Session) -> Result<Names, MailError> {
-    let (first, spaces) = namespace(session).await?;
+    let spaces = namespace(session).await?;
     let mut out = list(session).await?;
-    // Before the roles are given: else the mark of their folder hides the name of ours.
-    out.data.retain(|data| match data {
-        Data::List {
-            mailbox: Mailbox::Other(name),
-            ..
-        } => !spaces.is_of_others(name.inner().as_ref()),
-        _ => true,
-    });
+    spaces.take_others(&mut out);
     let separators = out.data.iter().filter_map(|data| match data {
         Data::List { delimiter, .. } => Some(delimiter.map(|separator| separator.inner())),
         _ => None,
@@ -207,7 +180,8 @@ async fn read_names(session: &mut Session) -> Result<Names, MailError> {
     // Some servers give none for INBOX.
     let of_list = separators.max().flatten();
     let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
-    let folders = folders(out).ok_or_else(unreadable)?;
+    let folders = folders(&out).ok_or_else(unreadable)?;
+    let first = spaces.first.clone();
     let (prefix, separator) = first.unwrap_or_else(|| (guessed_prefix(&folders, of_list), of_list));
     let mut names = Names {
         folders: Vec::new(),
@@ -232,52 +206,6 @@ async fn read_names(session: &mut Session) -> Result<Names, MailError> {
         names.folders.push(folder);
     }
     Ok(names)
-}
-
-/// Prefix and separator of the first own namespace, `None` when the server cannot tell, and the
-/// prefixes of all.
-async fn namespace(
-    session: &mut Session,
-) -> Result<(Option<(String, Option<char>)>, Spaces), MailError> {
-    let out = session
-        .exchange(Stage::Other, CommandBody::Capability)
-        .await?;
-    let is_known = out.data.iter().any(|data| match data {
-        // The library reads this word as one that it does not know.
-        Data::Capability(words) => {
-            let mut words = words.as_ref().iter().map(ToString::to_string);
-            words.any(|word| word.eq_ignore_ascii_case("NAMESPACE"))
-        }
-        _ => false,
-    });
-    if !is_known {
-        return Ok(Default::default());
-    }
-    let out = match session.exchange(Stage::Other, CommandBody::Namespace).await {
-        Err(refused) if refused.class == ErrorClass::Rejected => return Ok(Default::default()),
-        out => out?,
-    };
-    let told = out.data.iter().find_map(|data| match data {
-        Data::Namespace {
-            personal,
-            other,
-            shared,
-        } => Some((personal, other, shared)),
-        _ => None,
-    });
-    let Some((personal, other, shared)) = told else {
-        return Ok(Default::default());
-    };
-    let first = personal.first().and_then(|own| {
-        let prefix = String::from_utf8(own.prefix.as_ref().to_vec()).ok()?;
-        Some((prefix, own.delimiter.map(|separator| separator.inner())))
-    });
-    let prefix = |space: &Namespace<'_>| space.prefix.as_ref().to_vec();
-    let spaces = Spaces {
-        own: personal.iter().map(prefix).collect(),
-        of_others: other.iter().chain(shared).map(prefix).collect(),
-    };
-    Ok((first, spaces))
 }
 
 /// `INBOX.` when every other folder is below INBOX.

@@ -264,6 +264,7 @@ async fn g10_a_queued_scan_ends_in_awaiting_approval() {
     let reads = [
         "CAPABILITY",
         "AUTHENTICATE",
+        "NAMESPACE",
         "LIST",
         "STATUS",
         "EXAMINE",

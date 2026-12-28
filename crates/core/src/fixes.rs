@@ -1457,7 +1457,7 @@ mod tests {
 
     #[test]
     fn hidden_folders_with_messages_are_named_once_for_each_mailbox() {
-        let plan = |hidden: &[(&str, Option<u64>)]| {
+        let plan_from = |from, hidden: &[(&str, Option<u64>)]| {
             let hidden = hidden.iter().map(|&(name, count)| Folder {
                 hidden: true,
                 count,
@@ -1468,8 +1468,9 @@ mod tests {
                 hidden: hidden.collect(),
                 ..mailbox(2, vec![scanned("Inbox", 3, 0)])
             };
-            analyze(ProviderId::Graph, ProviderId::Graph, &[one, two])
+            analyze(from, ProviderId::Graph, &[one, two])
         };
+        let plan = |hidden: &[(&str, Option<u64>)]| plan_from(ProviderId::Graph, hidden);
         for empty in [&[][..], &[("Files", Some(0)), ("Yammer", Some(0))]] {
             assert_eq!(plan(empty).issues, []);
         }
@@ -1506,6 +1507,29 @@ mod tests {
                 "Mail in hidden folders is not copied. Messages: {count}. Folders: {names}."
             );
             assert_eq!(issue.description, format!("{begin} {end}"));
+        }
+
+        // At an IMAP server they are those of others, and it can fail to count one.
+        for (hidden, count, begin) in [
+            (
+                vec![a, b],
+                Some(21),
+                r#" Messages: 21. Folders: "a" and "b"."#,
+            ),
+            (vec![a, ("d", None)], None, r#" Folders: "a" and "d"."#),
+        ] {
+            let found = plan_from(ProviderId::Imap, &hidden).issues;
+            let [issue] = &found[..] else {
+                panic!("{found:?}");
+            };
+            assert_eq!(issue.issue_type, IssueType::HiddenFolders);
+            assert_eq!((&issue.options[..], issue.count), (&[][..], count));
+            let text = format!(
+                "Mail in shared folders is not copied.{begin} They belong to other people or to a group, and the old \
+                 mailbox only shows them. If you need this mail, copy it in the old mailbox into a folder of this \
+                 mailbox. Then scan again."
+            );
+            assert_eq!(issue.description, text);
         }
     }
 

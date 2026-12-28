@@ -605,12 +605,12 @@ const CREATE = "Check the address. When it is right, create the mailbox first, t
     expect(await screen.findByText("3,201 messages")).toBeInTheDocument();
   });
 
-  it("names hidden folders in a note that needs no answer", async () => {
+  it("names folders that are not copied in a note that needs no answer", async () => {
     const description = 'Mail in hidden folders is not copied. Messages: 3. Folders: "Files".';
     const issue = anIssue({ issueType: "HiddenFolders", path: [], options: [], recommendedAction: "None", count: 3, description });
     await openStep("review", waiting, { "GET /preflight": () => json(200, aPlan({ issues: [issue] })) });
     const note = (await screen.findByText(description)).closest("li")!;
-    expect(note).toHaveTextContent(`Hidden folders${description}`);
+    expect(note).toHaveTextContent(`Folders that are not copied${description}`);
     expect(within(note).queryByRole("combobox")).not.toBeInTheDocument();
     expect(start()).toBeEnabled();
   });

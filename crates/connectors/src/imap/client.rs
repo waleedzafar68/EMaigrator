@@ -33,7 +33,7 @@ use io_imap::{
         auth::AuthMechanism,
         command::{Command, CommandBody},
         core::{Tag, TagGenerator},
-        response::StatusKind,
+        response::{Capability, StatusKind},
     },
 };
 use rustls_platform_verifier::Verifier;
@@ -420,6 +420,8 @@ pub struct Session {
     /// session must not be used again.
     pub broken: bool,
     pub selected: Option<Selected>,
+    /// What the server said with the sign-in that it can do. Often nothing.
+    pub capabilities: Vec<Capability<'static>>,
     _permit: Permit,
 }
 
@@ -453,6 +455,7 @@ impl Session {
             pacer: pacer.clone(),
             broken: false,
             selected: None,
+            capabilities: Vec::new(),
             _permit: permit,
         };
         let Self { imap, broken, .. } = &mut session;
@@ -463,17 +466,19 @@ impl Session {
             call(broken, pacer, Stage::SignIn, imap.capability()).await?
         };
         let password = password.expose_secret();
-        if has_imap_capability!(capabilities, Auth(AuthMechanism::Plain)) {
+        // The list from before the sign-in is often a shorter one.
+        let told = if has_imap_capability!(capabilities, Auth(AuthMechanism::Plain)) {
             let options = ImapAuthPlainOptions {
                 initial_request: has_imap_capability!(capabilities, SaslIr),
                 ..ImapAuthPlainOptions::default()
             };
             let sign_in = imap.auth_plain(None, account, password, options);
-            call(broken, pacer, Stage::SignIn, sign_in).await?;
+            call(broken, pacer, Stage::SignIn, sign_in).await?
         } else {
             let sign_in = imap.login(account, password, ImapLoginOptions::default());
-            call(broken, pacer, Stage::SignIn, sign_in).await?;
-        }
+            call(broken, pacer, Stage::SignIn, sign_in).await?
+        };
+        session.capabilities = told;
         Ok(session)
     }
 

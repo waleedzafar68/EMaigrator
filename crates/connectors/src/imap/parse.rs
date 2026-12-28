@@ -144,7 +144,7 @@ pub fn is_unreadable(native: &str) -> bool {
 /// The folders of a `LIST` answer, INBOX first. `native` is the name as the server wrote it, so
 /// that it goes back unchanged. A line that the library cannot read is a folder of its own that
 /// cannot be read. `None` when not even its name can be guessed.
-pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
+pub fn folders(out: &ImapSendOutput) -> Option<Vec<Folder>> {
     // `native` decides which folder it is, because it tells a name from a guess.
     let mut found: Vec<(Vec<u8>, Folder)> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
@@ -164,7 +164,7 @@ pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
         found.push((name, folder));
         Some(())
     };
-    for data in out.data {
+    for data in &out.data {
         let Data::List {
             items,
             delimiter,
@@ -173,7 +173,7 @@ pub fn folders(out: ImapSendOutput) -> Option<Vec<Folder>> {
         else {
             continue;
         };
-        let name = match &mailbox {
+        let name = match mailbox {
             Mailbox::Inbox => b"INBOX".to_vec(),
             Mailbox::Other(name) => name.inner().as_ref().to_vec(),
         };

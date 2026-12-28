@@ -31,7 +31,7 @@ const FIX: Partial<Record<IssueType, Partial<Record<RemediationAction, string>>>
 /** An entry of the lists is written as it was typed. */
 const nameOf = ({ path, issueType }: PreflightIssue) =>
   issueType === "SharedDestination" ? "Several mailboxes, one destination"
-  : issueType === "HiddenFolders" ? "Hidden folders"
+  : issueType === "HiddenFolders" ? "Folders that are not copied"
   : path.join(issueType === "ScopeNotFound" ? "/" : " › ") || "The whole mailbox";
 
 /** They are about the whole list, and their text names its mailboxes. */

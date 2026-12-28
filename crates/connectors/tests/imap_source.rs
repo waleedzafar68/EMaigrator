@@ -638,6 +638,49 @@ async fn folders_have_real_names_roles_and_the_inbox_first() {
     assert_eq!(ids(&found), ["a@example.com"]);
 }
 
+/// MAIL-I30: they are listed, so that the plan can name them. Their marks take nothing from our folders.
+#[tokio::test]
+async fn folders_of_others_are_hidden() {
+    for has_namespace in [true, false] {
+        let mailbox = start().await;
+        if !has_namespace {
+            mailbox.fake.without("NAMESPACE");
+        }
+        for (name, attributes) in [
+            ("user/ann/Sent", "\\Sent"),
+            ("#shared/team", ""),
+            ("Sent", ""),
+            ("users", ""),
+        ] {
+            mailbox.fake.add_folder(USER, name, attributes);
+            mailbox.add(name, "", DATE, "a@example.com");
+        }
+        let folders = mailbox.open().await.list_folders().await.unwrap();
+        let seen = folders.iter().map(|f| (&*f.native, f.role, f.hidden));
+        let seen: Vec<_> = seen.collect();
+        let sent = |is_ours| {
+            if is_ours {
+                FolderRole::Sent
+            } else {
+                FolderRole::None
+            }
+        };
+        let mut expected = vec![
+            ("INBOX", FolderRole::Inbox, false),
+            ("Sent", sent(has_namespace), false),
+            ("users", FolderRole::None, false),
+            ("user/ann/Sent", FolderRole::Sent, has_namespace),
+            ("#shared/team", FolderRole::None, has_namespace),
+        ];
+        if !has_namespace {
+            // In the order of the server.
+            expected[1..].rotate_left(2);
+        }
+        assert_eq!(seen, expected);
+        assert!(folders[1..].iter().all(|f| f.count == Some(1)));
+    }
+}
+
 #[tokio::test]
 async fn a_message_without_an_id_gets_the_key_of_its_content() {
     let mailbox = start().await;

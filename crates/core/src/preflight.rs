@@ -30,6 +30,7 @@ pub enum IssueType {
     ScopeNotFound,
     FolderNotRead,
     SharedDestination,
+    /// Folders that the source lists and nobody copies: hidden ones at Microsoft 365, those of other people at an IMAP server.
     HiddenFolders,
 }
 
@@ -104,7 +105,7 @@ pub struct ScannedMailbox {
     /// Entries of the include and exclude lists that are the path of no folder here.
     pub scope_missing: BTreeSet<FolderPath>,
     pub folders: Vec<ScannedFolder>,
-    /// Those of the source that people cannot see, as it lists them. Nothing is copied from there.
+    /// Those of the source that people cannot see, or that belong to others, as it lists them. Nothing is copied from there.
     pub hidden: Vec<Folder>,
 }
 
@@ -142,7 +143,7 @@ pub fn analyze(from: ProviderId, to: ProviderId, mailboxes: &[ScannedMailbox]) -
     analyze_with(&destination_limits(to), from, to, mailboxes)
 }
 
-/// `from` and `to` decide the speed only.
+/// `from` and `to` decide the speed, and `from` why a folder is hidden.
 pub(crate) fn analyze_with(
     limits: &Limits,
     from: ProviderId,
@@ -166,7 +167,7 @@ pub(crate) fn analyze_with(
         estimate.total_bytes += bytes;
         estimate.estimated_duration_seconds += seconds;
 
-        let mut issues = mailbox_issues(mailbox, seconds);
+        let mut issues = mailbox_issues(from, mailbox, seconds);
         let own = |issue: &&Issue| issue.mailbox_id == mailbox.mailbox_id;
         issues.extend(of_several.iter().filter(own).cloned());
         issues.extend(all_folder_issues(limits, &mailbox.folders));
@@ -196,7 +197,7 @@ fn duration(from: ProviderId, to: ProviderId, messages: u64, bytes: u64) -> u64 
     }
 }
 
-fn mailbox_issues(mailbox: &ScannedMailbox, seconds: u64) -> Vec<Issue> {
+fn mailbox_issues(from: ProviderId, mailbox: &ScannedMailbox, seconds: u64) -> Vec<Issue> {
     let whole = FolderPath::default();
     let mut issues: Vec<_> = mailbox
         .caps_missing
@@ -211,24 +212,36 @@ fn mailbox_issues(mailbox: &ScannedMailbox, seconds: u64) -> Vec<Issue> {
         let text = format!("This mailbox needs about {hours} hours.");
         issues.push(Issue::new(IssueType::SlowRun, &whole, &[], text));
     }
-    let with_mail = mailbox
-        .hidden
-        .iter()
-        .filter(|folder| folder.count.is_some_and(|n| n > 0));
-    let messages: u64 = with_mail.clone().filter_map(|folder| folder.count).sum();
-    if messages > 0 {
-        let names = with_mail
-            .map(|folder| format!("\"{}\"", folder.path))
-            .collect();
-        // Only Microsoft 365 has such folders.
+    // An IMAP server can fail to count one.
+    let may_have_mail = |folder: &&Folder| folder.selectable && folder.count != Some(0);
+    let with_mail = mailbox.hidden.iter().filter(may_have_mail);
+    let names: Vec<_> = with_mail
+        .clone()
+        .map(|folder| format!("\"{}\"", folder.path))
+        .collect();
+    if !names.is_empty() {
+        let count: Option<u64> = with_mail.map(|folder| folder.count).sum();
+        let messages = count.map_or_default(|count| format!(" Messages: {count}."));
+        let (which, advice) = if from == ProviderId::Graph {
+            (
+                "hidden",
+                "Outlook does not show such folders. Mostly programs keep their own data there. Before you delete the \
+                 old mailbox, check that you miss no mail. If you do, your administrator can search the old mailbox \
+                 for it.",
+            )
+        } else {
+            (
+                "shared",
+                "They belong to other people or to a group, and the old mailbox only shows them. If you need this \
+                 mail, copy it in the old mailbox into a folder of this mailbox. Then scan again.",
+            )
+        };
         let text = format!(
-            "Mail in hidden folders is not copied. Messages: {messages}. Folders: {}. Outlook does not show such \
-             folders. Mostly programs keep their own data there. Before you delete the old mailbox, check that you \
-             miss no mail. If you do, your administrator can search the old mailbox for it.",
+            "Mail in {which} folders is not copied.{messages} Folders: {}. {advice}",
             first_three(names)
         );
         issues.push(Issue {
-            count: Some(messages),
+            count,
             ..Issue::new(IssueType::HiddenFolders, &whole, &[], text)
         });
     }
