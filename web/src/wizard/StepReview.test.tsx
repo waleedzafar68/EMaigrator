@@ -427,6 +427,16 @@ const CREATE = "Check the address. When it is right, create the mailbox first, t
     }
   });
 
+  it("knows the side of a mail server from the providers when the code does not name it", async () => {
+    for (const [from, to, step] of [[m365, workmail, "connect/to"], [workmail, m365, "scope"]] as const) {
+      const job = { ...ready, isBatch: true, error: authFailed, connections: { from, to } };
+      const page = await openStep("review", job, { "GET /mailboxes": () => json(200, [aMailbox({ error: authFailed })]) });
+      const link = await screen.findByRole("link", { name: step === "scope" ? correct : "Correct the destination connection" });
+      expect(link).toHaveAttribute("href", expect.stringMatching(new RegExp(`/${step}$`)));
+      page.unmount();
+    }
+  });
+
   it("says after a scan that nothing tries again by itself", async () => {
     const cases = [
       ["IMAP_UNAVAILABLE", `${WAIT} If it fails again, check the host name, the port and the firewall.`],

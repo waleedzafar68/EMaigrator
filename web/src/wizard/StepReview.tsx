@@ -3,7 +3,7 @@ import { Link, Navigate } from "react-router-dom";
 import { CheckCircle2, Loader2, TriangleAlert } from "lucide-react";
 import { ApiError } from "../api/client";
 import { approve, getMailboxes, getMigration, getPreflight, startPreflight } from "../api/migrations";
-import type { Explained, IssueType, MailboxProgress, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
+import type { Explained, IssueType, MailboxProgress, Migration, PreflightIssue, PreflightPlan, RemediationAction } from "../api/types";
 import { ErrorAlert, ExplainedAlert, HelpLink } from "../components/ErrorAlert";
 import { Field, Form, SelectField } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
@@ -193,7 +193,7 @@ export function StepReview() {
         </>
       ) : isIdle ? (
         migration.error && migration.isBatch ? (
-          <Unopened id={id} error={migration.error} scanAgain={(variant) => again("Scan again", scan, variant)} />
+          <Unopened id={id} error={migration.error} connections={migration.connections} scanAgain={(variant) => again("Scan again", scan, variant)} />
         ) : migration.error ? (
           <ExplainedAlert error={ofScan(migration.error)}>
             <Connections id={id} />
@@ -253,7 +253,9 @@ function reasonOf(error: Explained) {
 const SHORT_LIST = 5;
 
 /** Why a batch has no plan. The scan goes on after a mailbox that it could not open, so there can be more than the one that the job names. */
-function Unopened({ id, error, scanAgain }: { id: string; error: Explained; scanAgain: (variant: "default" | "outline") => ReactNode }) {
+function Unopened({ id, error, connections: { from, to }, scanAgain }: {
+  id: string; error: Explained; connections: Migration["connections"]; scanAgain: (variant: "default" | "outline") => ReactNode;
+}) {
   const { run, error: unread } = useAction();
   const [all, setAll] = useState<MailboxProgress[] | null>(null);
   const title = useId();
@@ -263,7 +265,8 @@ function Unopened({ id, error, scanAgain }: { id: string; error: Explained; scan
   const errors = failed.length ? failed.map((box) => box.error) : [error];
   const isLater = errors.every(isPassing);
   // Every pair goes into the one account of an IMAP destination, so the list of mailboxes has nothing to correct.
-  const isOfDest = errors.every((one) => one.detail.startsWith("imap:") && sideOf(one) === "to");
+  const imapSide = to?.provider === "imap" && from?.provider !== "imap" ? "to" : "from";
+  const isOfDest = errors.every((one) => one.detail.startsWith("imap:") && (sideOf(one) ?? imapSide) === "to");
   const correct = (
     <Button key="correct" asChild variant={isLater ? "outline" : "default"} className="h-auto min-h-9 text-center whitespace-normal">
       {isOfDest ? <Link to={`/migrations/${id}/connect/to`}>Correct the destination connection</Link>
