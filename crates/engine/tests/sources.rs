@@ -507,6 +507,96 @@ async fn a_message_that_is_shown_and_not_found_is_counted_and_named() {
     }
 }
 
+/// The copy lacks a file. Somebody deletes the message for good after its folder was listed, right before the program opens it.
+#[tokio::test]
+async fn mail_that_is_deleted_during_a_repair_is_no_failure() {
+    let whole = message(Some("<m1@x.example>"), "s1", "text", &[("a.pdf", 400)]);
+    for from in [ProviderId::Graph, ProviderId::Gmail] {
+        let world = world().await;
+        let id = if from == ProviderId::Gmail {
+            world.google.add_message(&["INBOX"], MS, &whole)
+        } else {
+            world.put(&["Inbox"], &whole, AT)
+        };
+        // Another tool made it.
+        world.graph.add_message(NEW, &["Inbox"], &mail(1), AT, 9);
+        let job = world.job(from, &[(OLD, NEW)]).await;
+        world.approved(job).await;
+        let repair = "update jobs set mode = 'reconcile' where id = $1";
+        let repair = sqlx::query(repair).bind(job).execute(&world.db.pool);
+        repair.await.unwrap();
+        // Gmail gives the names of the files with the whole message, in the listing.
+        let gone = id.clone();
+        let open = format!("GET /messages/{id}?format=raw");
+        world
+            .google
+            .before(&open, 1, move |google| google.remove_message(&gone));
+        let gone = id.clone();
+        let open = format!("GET /messages/{id}");
+        world
+            .graph
+            .before(&open, 0, move |graph| graph.remove(OLD, &["Inbox"], &gone));
+        for run in 0..2 {
+            let what = format!("{from:?}, run {run}");
+            assert_eq!(world.end(job).await, (JobStatus::Completed, None), "{what}");
+            assert_eq!(world.failures(job).await, [], "{what}");
+            assert_eq!(world.mail_of(NEW).len(), 1, "{what}");
+            world.db.store.reconcile(world.db.me, job).await.unwrap();
+        }
+    }
+}
+
+/// The trash is not copied. An id finds its message there too.
+#[tokio::test]
+async fn mail_that_is_deleted_in_both_mailboxes_does_not_come_back() {
+    for (from, trash) in [
+        (ProviderId::Graph, "Deleted Items"),
+        (ProviderId::Gmail, "TRASH"),
+    ] {
+        let world = world().await;
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            ids.push(if from == ProviderId::Gmail {
+                let at = MS + i64::try_from(n).unwrap() * 1000;
+                world.google.add_message(&["INBOX"], at, &mail(n))
+            } else {
+                world.put(&["Inbox"], &mail(n), AT)
+            });
+        }
+        let job = world.job(from, &[(OLD, NEW)]).await;
+        let left_out = "update jobs set exclude_folders = jsonb_build_array(jsonb_build_array($2)) where id = $1";
+        let left_out = sqlx::query(left_out).bind(job).bind(trash);
+        left_out.execute(&world.db.pool).await.unwrap();
+        world.approved(job).await;
+        assert_eq!(world.end(job).await, (JobStatus::Completed, None));
+        for id in &ids[..3] {
+            if from == ProviderId::Gmail {
+                world.google.relabel(id, &[trash]);
+            } else {
+                world.graph.move_message(OLD, id, &[trash]);
+            }
+        }
+        for copy in world.graph.folder(NEW, &["Inbox"]) {
+            if copy.mime != mail(3) {
+                world.graph.remove(NEW, &["Inbox"], &copy.id);
+            }
+        }
+        for run in 0..2 {
+            world.db.store.reconcile(world.db.me, job).await.unwrap();
+            let what = format!("{from:?}, run {run}");
+            assert_eq!(world.end(job).await, (JobStatus::Completed, None), "{what}");
+            let there = world.mail_of(NEW);
+            assert!(there.len() == 1 && there[0].1 == mail(3), "{what}");
+            let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+            assert_eq!(
+                (results.counts.total, results.matched),
+                (1, Some(true)),
+                "{what}"
+            );
+        }
+    }
+}
+
 /// Check and repair asks for the files of each message, and for six of them nobody ever answers.
 #[tokio::test]
 async fn bad_files_do_not_stop_check_and_repair() {

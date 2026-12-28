@@ -86,7 +86,7 @@ use tokio::sync::SemaphorePermit;
 use super::mailbox::{
     CHUNK, Names, Route, Unit, caught, copy_row, failure, find_moved, lock, or_gone, wanted,
 };
-use crate::ledger::{self, FolderRow, OpenRow, open_row};
+use crate::ledger::{self, FolderRow, OpenRow, Outcome, open_row};
 
 type R<T> = Result<T, MailError>;
 
@@ -399,6 +399,24 @@ async fn repair(unit: &Unit<'_>, folder: i64, route: &Route, rows: &Rows, names:
     for chunk in complete.chunks(CHUNK) {
         hold.check().await?;
         settle(unit, folder, chunk).await?;
+    }
+    // `open` finds a message by its id in every folder, also in one that the job leaves out, and a draft that was sent.
+    let is_lost = |row: &Row, place: &Option<Place>| row.done && place.is_none();
+    if unit.from.caps().ids_survive_moves
+        && work.iter().any(|(_, (row, place, ..))| is_lost(row, place))
+    {
+        let shown = match hold.call(|| shown(unit, &route.source)).await {
+            Err(error) if error.class == ErrorClass::Rejected => {
+                return unit.leave_out(folder, &error.code).await;
+            }
+            shown => shown?,
+        };
+        let left = work.extract_if(.., |(_, (row, place, ..))| {
+            is_lost(row, place) && !shown.contains(&row.message.at)
+        });
+        for (_, (row, ..)) in left {
+            forget(unit, row.message.id).await?;
+        }
     }
     unit.in_groups(work, |(row, place, files, whose)| async move {
         match place {
@@ -855,6 +873,20 @@ async fn copy_again(unit: &Unit<'_>, route: &Route, row: &Row) -> R<()> {
     copy_row(unit, route, &row.message).await
 }
 
+/// The message left the folder, and somebody deleted its copy.
+async fn forget(unit: &Unit<'_>, row: i64) -> R<()> {
+    let hold = unit.hold;
+    hold.check().await?;
+    let gone = ErrorCode::new("engine:source-gone");
+    // Both at once: the next claim would copy an open row.
+    let mut tx = hold.fenced().await?;
+    hold.db(ledger::reopen_row(&mut tx, row, hold.run_no()))
+        .await?;
+    let end = ledger::finish_row(&mut tx, row, hold.run_no(), Outcome::Skipped(&gone));
+    hold.db(end).await?;
+    hold.db(tx.commit()).await
+}
+
 /// A row that counted as done does so no more. `count` at the end of the folder is exact.
 fn not_done(unit: &Unit<'_>) {
     let counts = &mut lock(&unit.hold.progress).counts;
@@ -942,7 +974,9 @@ async fn opened<'h>(
         let at = &row.message.at;
         let mut message = unit.from.open(&route.source, at).await;
         if matches!(&message, Err(error) if error.class == ErrorClass::Gone) {
-            if !or_gone(shows(unit, &route.source, at).await)? {
+            // Gmail answers `list_refs` from the last list of folders.
+            unit.from.list_folders().await?;
+            if !shown(unit, &route.source).await?.contains(at) {
                 return Ok(None);
             }
             message = unit.from.open(&route.source, at).await;
@@ -956,15 +990,9 @@ async fn opened<'h>(
     Ok(tries.opened.as_ref().map(|(_, raw)| raw.clone()))
 }
 
-/// Whether the folder of the source has the message now.
-async fn shows(unit: &Unit<'_>, folder: &Folder, at: &SourceRef) -> R<bool> {
-    let mut refs = unit.from.list_refs(folder);
-    while let Some(shown) = refs.next().await {
-        if shown? == *at {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The messages that the folder of the source has now.
+async fn shown(unit: &Unit<'_>, folder: &Folder) -> R<HashSet<SourceRef>> {
+    or_gone(unit.from.list_refs(folder).try_collect().await)
 }
 
 /// One try. It looks first: an answer that was lost may have come after the files had arrived.

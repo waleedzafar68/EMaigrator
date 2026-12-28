@@ -1383,18 +1383,24 @@ async fn a_copy_that_lacks_a_file_fails_when_the_source_shows_the_message_and_do
 #[tokio::test]
 async fn a_message_that_vanishes_at_the_source_changes_nothing() {
     // Its copy lacks a file, or there is no copy.
-    let (db, fake, job) = bare(with_pdf()).await;
-    let block = fake.block("open Inbox 1");
-    db.store.reconcile(db.me, job).await.unwrap();
-    let vanish = async {
-        block.reached().await;
-        fake.remove(OLD, INBOX, 1);
-        drop(block);
-    };
-    let (status, ()) = tokio::join!(run_to_end(&db, &fake, job), vanish);
-    assert_eq!(status, COMPLETED);
-    assert_eq!(changes(&fake), [""; 0]);
-    assert_eq!(row(&db, job, 1).await, "Migrated");
+    for with_its_folder in [false, true] {
+        let (db, fake, job) = bare(with_pdf()).await;
+        let block = fake.block("open Inbox 1");
+        db.store.reconcile(db.me, job).await.unwrap();
+        let vanish = async {
+            block.reached().await;
+            if with_its_folder {
+                fake.remove_folder(OLD, INBOX);
+            } else {
+                fake.remove(OLD, INBOX, 1);
+            }
+            drop(block);
+        };
+        let (status, ()) = tokio::join!(run_to_end(&db, &fake, job), vanish);
+        assert_eq!(status, COMPLETED);
+        assert_eq!(changes(&fake), [""; 0]);
+        assert_eq!(row(&db, job, 1).await, "Migrated");
+    }
 
     let vanished = error(ErrorClass::Gone, "imap:message-gone");
     let (db, fake, job) = copied(&[(INBOX, msgs([1, 2]))]).await;

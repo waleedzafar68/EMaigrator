@@ -157,6 +157,13 @@ impl World {
         let query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned())).bind(self.job);
         query.execute(&self.db.pool).await.unwrap();
     }
+
+    /// How often the source was asked for the messages of the folder.
+    fn lists_of(&self, folder: &str) -> usize {
+        let name = format!("list_messages {folder}");
+        let journal = self.fake.journal().into_iter();
+        journal.filter(|call| *call == name).count()
+    }
 }
 
 #[tokio::test]
@@ -669,6 +676,82 @@ async fn a_mark_goes_when_the_message_comes_back_without_a_copy() {
         let csv = [format!("m1 {back}>{back} Migrated")];
         assert_eq!(world.csv().await, csv);
     }
+}
+
+/// The copy of a sent draft, or of a message that somebody deleted in both mailboxes: `open` still finds the message by its
+/// id. A plain copy leaves it alone too.
+#[tokio::test]
+async fn a_message_that_left_its_folder_is_not_copied_into_it_again() {
+    let world = copied(&[("Drafts", 1), ("Sent", 2)]).await;
+    world.move_it("Drafts", 1, "Sent");
+    assert_eq!(world.again().await, COMPLETED);
+    world.fake.remove(NEW, &["Drafts"], 1);
+    for _ in 0..2 {
+        assert_eq!(world.again().await, COMPLETED);
+        assert_eq!(world.there(), ["Sent 1", "Sent 2"]);
+        assert_eq!(world.folders().await, ["Sent [2, 0, 2, 0, 2, 0]"]);
+        assert_eq!(world.matched().await, Some(true));
+    }
+
+    let mail = [
+        ("Inbox", 1),
+        ("Inbox", 2),
+        ("Inbox", 3),
+        ("Inbox", 4),
+        ("Trash", 5),
+    ];
+    let world = self::world(&mail).await;
+    world
+        .sql("update jobs set exclude_folders = '[[\"Trash\"]]' where id = $1")
+        .await;
+    assert_eq!(world.end().await, COMPLETED);
+    for n in 1..4 {
+        world.move_it("Inbox", n, "Trash");
+        world.fake.remove(NEW, &["Inbox"], n);
+    }
+    assert_eq!(world.copy_again().await, COMPLETED);
+    assert_eq!(world.there(), ["Inbox 4"]);
+    let before = world.lists_of("Inbox");
+    assert_eq!(world.again().await, COMPLETED);
+    assert_eq!(world.there(), ["Inbox 4"]);
+    assert_eq!(world.folders().await, ["Inbox [1, 0, 1, 0, 1, 0]"]);
+    // The listing, one look for all three, and the check.
+    assert_eq!(world.lists_of("Inbox") - before, 3);
+    // Back again, it is a message like any other.
+    world.move_it("Trash", 1, "Inbox");
+    assert_eq!(world.again().await, COMPLETED);
+    assert_eq!(world.there(), ["Inbox 1", "Inbox 4"]);
+}
+
+/// The folder was listed, and then it refuses the look that says whether the message is still there. Nobody copies it
+/// unseen, and the folder has its error.
+#[tokio::test]
+async fn a_folder_that_refuses_the_second_look_gets_no_copy() {
+    let world = copied(&[("A", 1), ("A", 2), ("B", 3)]).await;
+    world.fake.remove(NEW, &["A"], 1);
+    let first = world.fake.block("list_messages A");
+    let refuse = async {
+        first.reached().await;
+        let second = world.fake.block("list_messages A");
+        drop(first);
+        second.reached().await;
+        world.fake.fail("list_messages A", usize::MAX, refused());
+        drop(second);
+    };
+    let (end, ()) = tokio::join!(world.again(), refuse);
+    assert_eq!(
+        (end, world.there()),
+        (PARTIAL, vec!["A 2".into(), "B 3".into()])
+    );
+    let failed = "select error_code from folders where error_code is not null";
+    let failed: Vec<String> = sqlx::query_scalar(failed)
+        .fetch_all(&world.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed, ["graph:400:ErrorInvalidRequest"]);
+    world.fake.heal();
+    assert_eq!(world.again().await, COMPLETED);
+    assert_eq!(world.there(), ["A 1", "A 2", "B 3"]);
 }
 
 /// "Delete my data", and the end of the time for which the ledger is kept. The folders go in any order.
