@@ -741,16 +741,15 @@ async fn missing_fields_of_a_folder_are_filled_in() {
 #[tokio::test]
 async fn a_hidden_folder_never_takes_the_mail_of_one_that_people_see() {
     let (fake, client) = start().await;
-    let hidden: [&[&str]; 4] = [&["Files"], &["Files_"], &["Work", "Sub"], &["Archiv"]];
+    let hidden: [&[&str]; 3] = [&["Files"], &["Files_"], &["Work", "Sub"]];
     for names in hidden {
         fake.add_folder(USER, names);
         fake.hide(USER, names);
     }
-    let cases: [(&[&str], &[&str]); 5] = [
+    let cases: [(&[&str], &[&str]); 4] = [
         (&["files", "Sub"], &["files__", "Sub"]),
         (&["Files"], &["files__"]),
         (&["Work", "Sub"], &["Work", "Sub_"]),
-        (&["Archiv"], &["Archiv_"]),
         // Made while the mailbox is open. The server says that the name is taken.
         (&["New"], &["New_"]),
     ];
@@ -765,7 +764,18 @@ async fn a_hidden_folder_never_takes_the_mail_of_one_that_people_see() {
         }
     }
     // Four of these are new, and one clashed.
-    assert_eq!(posts(&fake), 6);
+    assert_eq!(posts(&fake), 5);
+
+    // All names of the archive mean one folder, but not a hidden one.
+    for (asked, given) in [("Archivio", "Archivio_"), ("Archive", "Archive")] {
+        let (fake, client) = start().await;
+        fake.add_folder(USER, &["Archivio"]);
+        fake.hide(USER, &["Archivio"]);
+        for _ in 0..2 {
+            let folder = ensure(&client.open(), &[asked]).await;
+            assert_eq!((folder.path, folder.hidden), (path(&[given]), false));
+        }
+    }
 }
 
 /// The database refuses U+0000. The name as the program shows it finds the folder again.

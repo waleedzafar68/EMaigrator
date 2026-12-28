@@ -840,17 +840,24 @@ async fn a_message_that_comes_back_keeps_its_row() {
     }
 }
 
-/// The copy is lost twice, and each time the message lies in the other folder.
+/// The copy is lost twice, and each time the message lies in the other folder. The third time it is there and stays.
 #[tokio::test]
 async fn the_csv_names_the_folder_of_the_last_write() {
     let world = copied(&[("Quux", 1)]).await;
-    for (from, to) in [("Quux", "Zork"), ("Zork", "Quux")] {
+    for (from, to, is_lost) in [
+        ("Quux", "Zork", true),
+        ("Zork", "Quux", true),
+        ("Quux", "Zork", false),
+    ] {
         world.move_it(from, 1, to);
-        world.fake.remove(NEW, &[from], 1);
+        if is_lost {
+            world.fake.remove(NEW, &[from], 1);
+        }
         assert_eq!(world.again().await, COMPLETED);
-        assert_eq!(world.there(), [format!("{to} 1")]);
-        assert_eq!(world.csv().await, [format!("m1 {to}>{to} Migrated")]);
-        for (text, count) in [(to, 1), (from, 0)] {
+        let (at, not) = if is_lost { (to, from) } else { (from, to) };
+        assert_eq!(world.there(), [format!("{at} 1")]);
+        assert_eq!(world.csv().await, [format!("m1 {at}>{at} Migrated")]);
+        for (text, count) in [(at, 1), (not, 0)] {
             let filter = AuditFilter {
                 search: Some(text.to_owned()),
                 ..AuditFilter::default()
