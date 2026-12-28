@@ -73,9 +73,10 @@ async fn start(context: Context<'_, '_>) -> Result<Exit, Failure> {
         .note("The database is being brought up to date. This can take some minutes.");
     let prepared = async { prepare(&state).await.map_err(migrate::refused) };
     let setup_link = unless(&context.stop, prepared).await?;
-    context
-        .console
-        .note(&format!("The server listens on {address}."));
+    let public_url = &state.settings.public_url;
+    context.console.note(&format!(
+        "The server listens on {address}. Open it at {public_url}"
+    ));
     if let Some(link) = setup_link {
         // On standard error and never in a span, so no trace export has it. Whoever collects the output of the
         // container gets it too.

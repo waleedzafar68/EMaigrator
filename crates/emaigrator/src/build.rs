@@ -78,7 +78,12 @@ pub(crate) fn database(error: &sqlx::Error) -> String {
     tracing::debug!("the database: {error}");
     match error {
         sqlx::Error::Database(answer) => {
-            format!("The database refused: {}.", answer.message())
+            let mut text = format!("The database refused: {}.", answer.message());
+            // A wrong password: only the first start sets it, so a new one in the file does not help.
+            if answer.code().as_deref() == Some("28P01") {
+                text.push_str(" database.password (with Docker: POSTGRES_PASSWORD in deploy/.env) must be the one of the first start.");
+            }
+            text
         }
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => {
             "The database cannot be reached.".to_owned()
@@ -93,6 +98,10 @@ pub(crate) fn database(error: &sqlx::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
+    use sqlx::error::{DatabaseError, ErrorKind};
+
     use super::database;
 
     #[test]
@@ -100,5 +109,52 @@ mod tests {
         let away = "The database cannot be reached.";
         assert_eq!(database(&sqlx::Error::PoolTimedOut), away);
         assert_ne!(database(&sqlx::Error::RowNotFound), away);
+    }
+
+    #[test]
+    fn a_wrong_password_names_the_one_of_the_first_start() {
+        let text = database(&refusal("28P01"));
+        assert_eq!(
+            text,
+            "The database refused: no. database.password (with Docker: POSTGRES_PASSWORD in deploy/.env) must be the one of the first start."
+        );
+        assert_eq!(database(&refusal("42501")), "The database refused: no.");
+    }
+
+    /// What a server answers, with this code.
+    fn refusal(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Refusal(code)))
+    }
+
+    #[derive(Debug)]
+    struct Refusal(&'static str);
+
+    impl std::fmt::Display for Refusal {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("no")
+        }
+    }
+
+    impl std::error::Error for Refusal {}
+
+    impl DatabaseError for Refusal {
+        fn message(&self) -> &'static str {
+            "no"
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
     }
 }

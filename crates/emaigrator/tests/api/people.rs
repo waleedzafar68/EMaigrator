@@ -1521,6 +1521,10 @@ async fn the_setup_link_is_one_line_on_standard_error() {
         // A long migration must not look like a server that does nothing.
         let (before, _) = text.split_once("The server listens on").unwrap();
         assert!(before.contains("brought up to date"), "{text}");
+        assert!(
+            text.contains(". Open it at http://localhost:8080"),
+            "{text}"
+        );
         codes.push(code.unwrap().to_owned());
     }
     assert_ne!(codes[0], codes[1]);
