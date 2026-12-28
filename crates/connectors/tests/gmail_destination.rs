@@ -383,6 +383,32 @@ async fn a_label_google_refuses_falls_back() {
     }
 }
 
+/// Two rows could get the same copy otherwise, and one message would be missing without a word.
+#[tokio::test]
+async fn a_message_is_listed_once() {
+    let setup = Setup::new().await;
+    setup.google.add_label("Label_1", "Sent Mail (imported)");
+    let one = message(Some(MID), "s", "one", &[]);
+    let both = setup.google.add_message(&["SENT", "Label_1"], 0, &one);
+    let to = setup.open().await;
+    let sent = folder(&*to, &["Sent"]).await;
+    let found = entries(&*to, &sent).await;
+    assert_eq!(
+        found.into_iter().map(|e| e.id.0).collect::<Vec<_>>(),
+        [both]
+    );
+
+    let none = setup.google.add_message(&[], 0, &one);
+    let twice = format!(r#"{{"messages":[{{"id":"{none}"}},{{"id":"{none}"}}]}}"#);
+    let archive = folder(&*to, &["Archive"]).await;
+    setup.google.answer("GET /messages", 200, &twice);
+    let found = entries(&*to, &archive).await;
+    assert_eq!(
+        found.into_iter().map(|e| e.id.0).collect::<Vec<_>>(),
+        [none]
+    );
+}
+
 /// A message that Google refuses for itself gets no other label, and says nothing about the next one.
 #[tokio::test]
 async fn a_refused_message_is_no_refused_label() {
@@ -590,6 +616,91 @@ async fn what_never_arrived_is_written_again() {
     }
 }
 
+/// Google refused the last try, so nothing of ours is there, and mail of somebody else that comes later is not ours.
+#[tokio::test]
+async fn after_a_refusal_no_later_mail_counts_as_the_copy() {
+    // Whether an earlier try got no answer.
+    for lost in [false, true] {
+        let setup = Setup::new().await;
+        setup.google.add_label("Label_1", "Other");
+        let to = setup.open().await;
+        let inbox = folder(&*to, &["Inbox"]).await;
+        let (ours, journal) = (mail(Some(MID), "ours"), Journal::default());
+        if lost {
+            setup.google.fault(IMPORT, 1, Fault::DropConnection);
+            write(&*to, &inbox, &ours, &journal).await.unwrap_err();
+        }
+        setup.google.refuse(IMPORT, 413, "uploadTooLarge");
+        let refused = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+        assert_eq!(refused.unwrap_err().class, ErrorClass::Rejected);
+        let theirs = message(Some(MID), "s", "theirs", &[]);
+        setup.google.add_message(&["Label_1"], 0, &theirs);
+        setup.google.fault(IMPORT, 1, Fault::ApplyThenDrop);
+        repeat(&*to, &inbox, &ours, &journal, &[])
+            .await
+            .unwrap_err();
+        // Nobody asks what came meanwhile. The new try has a place in the history of its own.
+        assert_eq!(setup.sent("GET /history").len(), usize::from(lost));
+        let copy = id(&setup.google.messages()[0].id);
+        setup.google.set_labels(&copy.0, &["Label_1"]);
+        let again = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+        assert_eq!(again.unwrap(), Written::AlreadyThere(copy), "{lost}");
+        assert_eq!(setup.count(), 2);
+    }
+}
+
+/// A place that Google does not take, for whatever reason, must not hold back the message in each run.
+#[tokio::test]
+async fn a_history_that_google_refuses_is_not_known() {
+    for (status, reason) in [
+        (400, "invalidArgument"),
+        (404, "notFound"),
+        (412, "conditionNotMet"),
+    ] {
+        let setup = Setup::new().await;
+        let to = setup.open().await;
+        let inbox = folder(&*to, &["Inbox"]).await;
+        let (ours, journal) = (mail(Some(MID), "ours"), Journal::default());
+        setup.google.fault(IMPORT, 1, Fault::DropConnection);
+        write(&*to, &inbox, &ours, &journal).await.unwrap_err();
+        // A fault that passes says nothing about the place.
+        setup.google.fault("GET /history", 1, Fault::Status(500));
+        let lost = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+        assert_eq!(lost.unwrap_err().code.as_str(), "gmail:500:backendError");
+        setup.google.refuse("GET /history", status, reason);
+        let again = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+        created(again.unwrap());
+        assert_eq!(setup.count(), 1);
+    }
+}
+
+/// The search is late for up to ten minutes. It never finds an id with a space, so there the history always counts.
+#[tokio::test]
+async fn the_history_is_read_for_as_long_as_the_search_can_miss_the_copy() {
+    for (message_id, minutes) in [(MID, 9), ("<a b@example.com>", 11)] {
+        let setup = Setup::new().await;
+        let to = setup.open().await;
+        let inbox = folder(&*to, &["Inbox"]).await;
+        let (ours, journal) = (mail(Some(message_id), "ours"), Journal::default());
+        setup.google.delay_search();
+        setup.google.fault(IMPORT, 1, Fault::ApplyThenDrop);
+        write(&*to, &inbox, &ours, &journal).await.unwrap_err();
+        wait(&journal, minutes);
+        let again = repeat(&*to, &inbox, &ours, &journal, &[]).await;
+        let there = id(&setup.google.messages()[0].id);
+        assert_eq!(again.unwrap(), Written::AlreadyThere(there), "{message_id}");
+        assert_eq!(setup.count(), 1);
+    }
+}
+
+/// The program goes on this many minutes after its last try.
+fn wait(journal: &Journal, minutes: i64) {
+    let place = history_of(&journal.draft().unwrap());
+    let then = OffsetDateTime::now_utc().unix_timestamp() - minutes * 60;
+    let draft = id(&format!("history:{place}:{then}"));
+    journal.drafts.lock().unwrap().push(draft);
+}
+
 fn history_of(draft: &DestId) -> String {
     let mut parts = draft.0.split(':');
     assert_eq!(parts.next(), Some("history"));
@@ -621,14 +732,7 @@ async fn a_repeat_reads_only_what_can_be_its_copy() {
     assert_eq!(setup.sent("GET /history").len(), 1);
     assert_eq!(setup.sent("GET /messages/"), [""; 0]);
 
-    // The same draft, eleven minutes later.
-    let place = history_of(&journal.draft().unwrap());
-    let then = OffsetDateTime::now_utc().unix_timestamp() - 660;
-    journal
-        .drafts
-        .lock()
-        .unwrap()
-        .push(id(&format!("history:{place}:{then}")));
+    wait(&journal, 11);
     created(repeat(&*to, &inbox, &ours, &journal, &[]).await.unwrap());
     assert_eq!(setup.sent("GET /history").len(), 1);
     assert_eq!(setup.count(), 6);
@@ -692,10 +796,7 @@ async fn a_moved_copy_is_found_on_a_later_page_of_the_history() {
     }
     // The import came late, and the person has moved it.
     let copy = setup.google.add_message(&["Label_1"], 0, &ours.raw);
-    let place = history_of(&journal.draft().unwrap());
-    let then = OffsetDateTime::now_utc().unix_timestamp() - 660;
-    let draft = id(&format!("history:{place}:{then}"));
-    journal.drafts.lock().unwrap().push(draft);
+    wait(&journal, 11);
     let again = repeat(&*to, &inbox, &ours, &journal, &[]).await;
     assert_eq!(again.unwrap(), Written::AlreadyThere(id(&copy)));
     assert_eq!(setup.sent("GET /history").len(), 2);
@@ -1026,6 +1127,26 @@ async fn one_unreadable_message_does_not_end_the_listing() {
         google.remove_message(&gone);
     });
     assert_eq!(entries(&*to, &inbox).await.len(), 2);
+}
+
+/// Nobody knows its Message-ID, and that is not the same as none.
+#[tokio::test]
+async fn a_message_that_was_unreadable_once_is_read_again() {
+    let setup = Setup::new().await;
+    let ours = mail(Some(MID), "ours");
+    let there = setup.google.add_message(&["INBOX"], 0, &ours.raw);
+    let other = message(Some("<z@x.example>"), "s", "z", &[]);
+    setup.google.add_message(&["INBOX"], 0, &other);
+    let to = setup.open().await;
+    let inbox = folder(&*to, &["Inbox"]).await;
+    let bad = format!("GET /messages/{there}");
+    setup.google.fault(&bad, 100, Fault::Status(500));
+    let nameless = |found: Vec<DestEntry>| found.iter().filter(|e| e.message_id.is_none()).count();
+    assert_eq!(nameless(entries(&*to, &inbox).await), 1);
+    setup.google.heal();
+    let again = repeat(&*to, &inbox, &ours, &Journal::default(), &[]).await;
+    assert_eq!(again.unwrap(), Written::AlreadyThere(id(&there)));
+    assert_eq!(nameless(entries(&*to, &inbox).await), 0);
 }
 
 #[tokio::test]

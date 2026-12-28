@@ -142,7 +142,8 @@ fn archive() -> Folder {
     folder("", path, FolderRole::Archive)
 }
 
-/// Where the history of the mailbox stood before the first try of a message, and when the last one ended.
+/// Where the history of the mailbox stood before the first try of a message, and when the last one ended. The draft has no
+/// place when Google refused the last try: nothing of ours is there, and no mail that comes later is ours.
 struct Start {
     history: String,
     tried: OffsetDateTime,
@@ -156,6 +157,9 @@ impl Start {
 
     fn read(draft: &DestId) -> Option<Self> {
         let (history, tried) = draft.0.strip_prefix("history:")?.split_once(':')?;
+        if history.is_empty() {
+            return None;
+        }
         Some(Self {
             history: history.to_owned(),
             tried: OffsetDateTime::from_unix_timestamp(tried.parse().ok()?).ok()?,
@@ -437,17 +441,14 @@ impl GmailDestination {
     }
 
     async fn search(&self, message_id: &str) -> Result<Vec<Named>, MailError> {
-        // It would be two words. The history finds such a message all the same.
-        if message_id.contains(char::is_whitespace) {
-            return Ok(Vec::new());
-        }
         let query = encode(&format!("rfc822msgid:{message_id}"));
         let path = format!("/messages?includeSpamTrash=true&maxResults=500&q={query}");
         let page: Page = self.mailbox.json(Call::List, &path).await?;
         Ok(page.messages)
     }
 
-    /// The messages that came into the mailbox after this change, oldest first. `None`: Google does not know it any more.
+    /// The messages that came into the mailbox after this change, oldest first. `None`: Google does not know it any more, or
+    /// does not take it.
     async fn added_since(&self, history: &str) -> Result<Option<Vec<String>>, MailError> {
         let history = encode(history);
         let first =
@@ -455,7 +456,7 @@ impl GmailDestination {
         let (mut path, mut added) = (first.clone(), Vec::new());
         for _ in 0..PAGES {
             let page: Changes = match self.mailbox.json(Call::History, &path).await {
-                Err(error) if error.code.as_str().starts_with("gmail:404") => return Ok(None),
+                Err(error) if error.class == ErrorClass::Rejected => return Ok(None),
                 page => page?,
             };
             let changes = page.history.into_iter();
@@ -480,7 +481,14 @@ impl GmailDestination {
     ) -> Result<Left, MailError> {
         let is_free = |id: &str| !taken.iter().any(|taken| taken.0 == id);
         let mut elsewhere = HashMap::new();
-        for Named { id } in self.search(message_id).await? {
+        // It would be two words, so only the history finds such a message.
+        let can_search = !message_id.contains(char::is_whitespace);
+        let hits = if can_search {
+            self.search(message_id).await?
+        } else {
+            Vec::new()
+        };
+        for Named { id } in hits {
             if is_free(&id)
                 && let Some(labels) = self.labels_of(&id, wanted).await?
             {
@@ -493,7 +501,7 @@ impl GmailDestination {
         let Some(start) = start else {
             return Ok(Left::Nothing(None));
         };
-        let is_recent = start.is_recent();
+        let is_recent = start.is_recent() || !can_search;
         if elsewhere.is_empty() && !is_recent {
             return Ok(Left::Nothing(Some(start.history)));
         }
@@ -543,6 +551,7 @@ impl GmailDestination {
         Err(error)
     }
 
+    /// Each id once, or two rows could get one copy.
     async fn ids_of(&self, folder: &Folder) -> Result<Vec<String>, MailError> {
         // A label that somebody has just made would put its mail into `Archive`.
         let names = self.mailbox.patient(|| self.read_names()).await?;
@@ -552,6 +561,8 @@ impl GmailDestination {
             if let Some(other) = names.fallback(&folder.native) {
                 ids.extend(self.ids(Some(other)).await?.unwrap_or_default());
             }
+            let mut seen = HashSet::new();
+            ids.retain(|id| seen.insert(id.clone()));
             return Ok(ids);
         }
         // All of them first: a message that comes meanwhile is in no list of a label, and not in this one by mistake.
@@ -575,7 +586,7 @@ impl GmailDestination {
                 others.remove(&id);
             }
         }
-        ids.retain(|id| !others.contains(id));
+        ids.retain(|id| others.insert(id.clone()));
         Ok(ids)
     }
 
@@ -587,17 +598,20 @@ impl GmailDestination {
             known
         } else {
             let read = || self.mailbox.read(Call::Metadata, id);
-            let message_id = match self.mailbox.patient(read).await {
-                Ok(read) => head(&read.text.0).message_id,
+            match self.mailbox.patient(read).await {
+                Ok(read) => {
+                    let message_id = head(&read.text.0).message_id;
+                    let mut known = lock(&self.session.known);
+                    known.entry(id.clone()).or_insert(message_id).clone()
+                }
                 Err(error) if error.class == ErrorClass::Gone => return Ok(None),
                 Err(error) if is_doubt(&error) => {
                     self.gives_others(ids, id, error).await?;
+                    // Not kept: Google can give the message the next time.
                     None
                 }
                 Err(error) => return Err(error),
-            };
-            let mut known = lock(&self.session.known);
-            known.entry(id.clone()).or_insert(message_id).clone()
+            }
         };
         Ok(Some(DestEntry {
             id: DestId(id.clone()),
@@ -703,7 +717,8 @@ impl MailDestination for GmailDestination {
             let now = self.mailbox.profile().await?.history_id;
             history = Some(now.ok_or_else(lost)?);
         }
-        let save = async || match &history {
+        let history = history.as_deref();
+        let save = async |history: Option<&str>| match history {
             Some(history) => journal.draft_created(&Start::draft(history)).await,
             None => Ok(()),
         };
@@ -711,11 +726,13 @@ impl MailDestination for GmailDestination {
             if labels.lacks {
                 journal.note(ErrorCode::new(RELABELLED));
             }
-            save().await?;
+            save(history).await?;
             let done = self.import(&labels.ids, &raw, message_id, taken).await;
-            // A large message can take longer than the search is late.
-            if matches!(&done, Err(error) if matches!(error.class, ErrorClass::Transient { .. })) {
-                save().await?;
+            match done.as_ref().map_err(|error| error.class) {
+                // A large message can take longer than the search is late.
+                Err(ErrorClass::Transient { .. }) => save(history).await?,
+                Err(ErrorClass::Rejected) => save(history.map(|_| "")).await?,
+                _ => {}
             }
             done
         };

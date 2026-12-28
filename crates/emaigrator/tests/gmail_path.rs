@@ -481,6 +481,44 @@ async fn gmail_a_moved_copy_does_not_answer_for_the_refused_twin() {
     }
 }
 
+/// It came after our first try, but nothing of ours is there after a refusal.
+#[tokio::test]
+async fn mail_of_somebody_else_does_not_answer_for_a_refused_message() {
+    for is_repair in [false, true] {
+        let world = world().await;
+        world.new.add_label("Label_1", "List");
+        world.put("INBOX", MID, "ours");
+        let job = world.job().await;
+        world.new.refuse(IMPORT, 400, "invalidArgument");
+        assert_eq!(world.end(job).await, JobStatus::Partial);
+        world
+            .new
+            .add_message(&["Label_1"], DATE_MS, &mail(MID, "theirs"));
+        let status = if is_repair {
+            world.reconcile(job).await
+        } else {
+            world.rerun(job).await
+        };
+        assert_eq!(world.subjects(), ["ours", "theirs"], "{is_repair}");
+        assert_eq!(status, JobStatus::Completed);
+    }
+}
+
+/// It stands in the lists of both labels, and each of the two rows could take it.
+#[tokio::test]
+async fn a_copy_with_both_labels_of_a_folder_answers_for_one_message() {
+    let world = world().await;
+    world.new.add_label("Label_1", "Sent Mail (imported)");
+    let labels = ["SENT", "Label_1"];
+    world.new.add_message(&labels, DATE_MS, &mail(MID, "one"));
+    world.put("Sent", MID, "one");
+    world.put("Sent", MID, "two");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.subjects(), ["one", "two"]);
+    assert_eq!(world.ids().await, (2, 2));
+}
+
 #[tokio::test]
 async fn gmail_second_job_copies_nothing_twice() {
     let world = world().await;
