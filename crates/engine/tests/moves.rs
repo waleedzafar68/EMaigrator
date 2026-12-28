@@ -819,3 +819,45 @@ async fn a_check_that_goes_on_does_not_miss_the_copy_of_a_sent_draft() {
         );
     }
 }
+
+/// Its row has the key of its number. It keeps it, although the other row of its folder is free for a while.
+#[tokio::test]
+async fn a_message_that_comes_back_keeps_its_row() {
+    for repairs in [true, false] {
+        let world = copied(&[("A", 1), ("B", 3)]).await;
+        world.move_it("A", 1, "B");
+        assert_eq!(world.copy_again().await, COMPLETED);
+        world.move_it("B", 1, "A");
+        let twin = Msg { n: 2, ..msg(1) };
+        world.fake.put(OLD, &["A"], vec![twin]);
+        let end = if repairs {
+            world.again().await
+        } else {
+            world.copy_again().await
+        };
+        assert_eq!(end, COMPLETED);
+        assert_eq!(world.there(), ["A 1", "A 2", "B 3"]);
+    }
+}
+
+/// The copy is lost twice, and each time the message lies in the other folder.
+#[tokio::test]
+async fn the_csv_names_the_folder_of_the_last_write() {
+    let world = copied(&[("Quux", 1)]).await;
+    for (from, to) in [("Quux", "Zork"), ("Zork", "Quux")] {
+        world.move_it(from, 1, to);
+        world.fake.remove(NEW, &[from], 1);
+        assert_eq!(world.again().await, COMPLETED);
+        assert_eq!(world.there(), [format!("{to} 1")]);
+        assert_eq!(world.csv().await, [format!("m1 {to}>{to} Migrated")]);
+        for (text, count) in [(to, 1), (from, 0)] {
+            let filter = AuditFilter {
+                search: Some(text.to_owned()),
+                ..AuditFilter::default()
+            };
+            let (store, me) = (&world.db.store, world.db.me);
+            let rows = store.audit(me, world.job, filter, Page::default()).await;
+            assert_eq!(rows.unwrap().len(), count, "{text}, moved to {to}");
+        }
+    }
+}
