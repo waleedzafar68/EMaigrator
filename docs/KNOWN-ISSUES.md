@@ -144,8 +144,8 @@ need the same second too:
 
 - In a check and repair, mail in the folder that is no copy of the message can count as its copy: mail that you put there yourself, or that came from
   another old mailbox or another migration.
-- You move a copy in the new mailbox before the migration has ended Completed, and the other message still has to arrive in the folder where you
-  put it. A later run takes the moved copy for it. So wait with moving until the migration is Completed.
+- You move a copy in the new mailbox to a folder where the other message still has to arrive, or another tool has put one there. A later run takes
+  that copy for the other message. So wait with moving until the migration is Completed.
 - A migration does not know the copies of another migration or of another old mailbox into the same account. So the copy of the one message can
   count for the other one, also when the first message is no longer in the old mailbox.
 - You delete one of the two copies, and the server gives all messages of the folder new numbers. When the two copies look alike, a later run can
