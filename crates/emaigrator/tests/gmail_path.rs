@@ -671,6 +671,31 @@ async fn a_refused_label_of_google_is_a_note_and_the_mail_is_whole() {
     assert_eq!(world.there(), expected);
 }
 
+/// The person archives one copy during the run. The check looks for it in every folder, and needs only the ids of what is there.
+#[tokio::test]
+async fn a_moved_copy_does_not_make_the_check_read_the_mailbox() {
+    let world = world().await;
+    world.new.add_label("Label_1", "Private");
+    for n in 0..20 {
+        let private = mail(&format!("<p{n}@example.com>"), "private");
+        world.new.add_message(&["Label_1"], DATE_MS, &private);
+    }
+    for n in 0..3 {
+        world.put("INBOX", &format!("<m{n}@example.com>"), &format!("m{n}"));
+    }
+    let job = world.job().await;
+    world.new.before(IMPORT, 2, |google| {
+        let all = google.messages();
+        let copy = all.iter().find(|message| message.labels == ["INBOX"]);
+        google.set_labels(&copy.unwrap().id, &[]);
+    });
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    assert_eq!(world.results(job).await, (Some(true), vec![], vec![]));
+    let requests = world.new.requests();
+    let reads = requests.iter().filter(|line| line.contains("/messages/1"));
+    assert_eq!(reads.count(), 0);
+}
+
 /// The person threw one copy away and called another one spam. Both stay where they are, and the program makes no new one.
 #[tokio::test]
 async fn a_copy_in_the_bin_is_not_copied_again() {

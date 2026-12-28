@@ -1195,7 +1195,7 @@ pub(super) fn or_gone<T: Default>(found: R<T>) -> R<T> {
 /// Reads a whole destination folder. `others`: also the ids of the entries without a key.
 pub(super) async fn entries(to: &dyn MailDestination, folder: &Folder, others: bool) -> R<Entries> {
     let mut found = Entries::default();
-    let mut entries = to.list_entries(folder);
+    let mut entries = to.list_ids(folder);
     while let Some(entry) = entries.next().await {
         let entry = entry?;
         match entry.key {
@@ -1213,7 +1213,7 @@ pub(super) fn may_hold_moved(folder: &Folder) -> bool {
 }
 
 /// Where the destination has this migration key or this id, when the own folder of the row does not have it: the user moved the message.
-/// The first call reads `list_entries` of every destination folder that holds mail, `Drafts` left out, in mode `Reconcile` twice. Later calls of the same claim use what it found.
+/// The first call reads `list_ids` of every destination folder that holds mail, `Drafts` left out, in mode `Reconcile` twice. Later calls of the same claim use what it found.
 /// `held`: the copy of another tool that the row had. The copy step passes `None`, because the id of an open row may be a draft.
 pub(super) async fn find_moved(
     unit: &Unit<'_>,

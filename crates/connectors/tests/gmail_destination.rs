@@ -1252,6 +1252,13 @@ async fn a_listing_reads_only_what_this_session_does_not_know() {
     setup.google.add_message(&["INBOX", "TRASH"], 0, &one(99));
     let to = setup.open().await;
     let inbox = folder(&*to, &["Inbox"]).await;
+    let listed: Vec<_> = to.list_ids(&inbox).try_collect().await.unwrap();
+    assert_eq!(listed.len(), 13);
+    assert!(
+        old.iter()
+            .all(|id| listed.iter().any(|entry| entry.id.0 == *id))
+    );
+    assert_eq!(setup.sent("GET /messages/").len(), 0);
     let mine = mail(Some(MID), "mine");
     let new = created(
         write(&*to, &inbox, &mine, &Journal::default())

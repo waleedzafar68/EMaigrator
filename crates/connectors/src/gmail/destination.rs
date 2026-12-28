@@ -25,7 +25,7 @@ use emaigrator_core::{
     WriteJournal, WriteRequest, Written, destination_limits, lower, standard_folder,
 };
 use futures_core::stream::BoxStream;
-use futures_util::{StreamExt as _, future::ready, stream};
+use futures_util::{StreamExt as _, TryFutureExt as _, future::ready, stream};
 use serde::Deserialize;
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -231,6 +231,17 @@ fn is_redated(received_at: Option<OffsetDateTime>, header: Option<OffsetDateTime
         (_, None) => true,
         (Some(received_at), Some(header)) => (received_at - header).abs() > Duration::DAY,
         (None, Some(_)) => false,
+    }
+}
+
+fn entry_of(id: String, message_id: Option<String>) -> DestEntry {
+    DestEntry {
+        id: DestId(id),
+        message_id,
+        key: None,
+        // The time that Gmail has is that of the `Date` header.
+        received_at: None,
+        attachments: Attachments::Unknown,
     }
 }
 
@@ -634,14 +645,7 @@ impl GmailDestination {
                 Err(error) => return Err(error),
             }
         };
-        Ok(Some(DestEntry {
-            id: DestId(id.clone()),
-            message_id,
-            key: None,
-            // The time that Gmail has is that of the `Date` header.
-            received_at: None,
-            attachments: Attachments::Unknown,
-        }))
+        Ok(Some(entry_of(id.clone(), message_id)))
     }
 
     /// `Ok` when Google gives another message: then this one is bad itself, and it must not hold back all the others.
@@ -808,6 +812,15 @@ impl MailDestination for GmailDestination {
             entries.filter_map(ready).boxed()
         };
         Box::pin(stream::once(entries).flatten())
+    }
+
+    /// To read the Message-ID of each message costs 20 units, and the mailbox can be full of older mail.
+    fn list_ids<'a>(&'a self, folder: &'a Folder) -> BoxStream<'a, Result<DestEntry, MailError>> {
+        let ids = self.ids_of(folder).map_ok(|ids| {
+            let entries = ids.into_iter().map(|id| Ok(entry_of(id, None)));
+            stream::iter(entries)
+        });
+        ids.try_flatten_stream().boxed()
     }
 
     async fn add_attachments(

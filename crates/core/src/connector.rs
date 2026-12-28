@@ -155,6 +155,10 @@ pub trait MailDestination: Send + Sync {
         &'a self,
         folder: &'a Folder,
     ) -> BoxStream<'a, Result<DestEntry, MailError>>;
+    /// The same for a caller that needs only `id` and `key`: the other fields can be empty.
+    fn list_ids<'a>(&'a self, folder: &'a Folder) -> BoxStream<'a, Result<DestEntry, MailError>> {
+        self.list_entries(folder)
+    }
     async fn add_attachments(
         &self,
         folder: &Folder,
