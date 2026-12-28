@@ -12,7 +12,7 @@ const isRaisable = ({ error }: Results["failures"][number]) => error.code === "G
  * Only a person can bring such a message over or decide to leave it, in the words of the catalog. Not one that a new run can copy. The reports have the same codes.
  */
 export const isForHand = (failure: Results["failures"][number]) =>
-  isTooLarge(failure) || ["GRAPH_MESSAGE_UNREADABLE", "GRAPH_VIRUS_FOUND", "GRAPH_RECIPIENT_INVALID", "GRAPH_DETAIL_REFUSED", "GRAPH_REQUEST_NOT_UNDERSTOOD", "IMAP_CANNOT_ADD_ATTACHMENT"].includes(failure.error.code);
+  isTooLarge(failure) || ["GRAPH_MESSAGE_UNREADABLE", "GRAPH_VIRUS_FOUND", "GRAPH_RECIPIENT_INVALID", "GRAPH_DETAIL_REFUSED", "GRAPH_REQUEST_NOT_UNDERSTOOD", "IMAP_CANNOT_ADD_ATTACHMENT", "GMAIL_CANNOT_ADD_ATTACHMENT"].includes(failure.error.code);
 
 /** After a step that only a person can do. */
 export const STAYS = "The page cannot see this, so its warning stays.";

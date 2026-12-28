@@ -76,7 +76,7 @@ impl Verdict {
 }
 
 /// "1 message", "1,200 messages"
-fn some(count: i64, what: &str) -> String {
+pub(super) fn some(count: i64, what: &str) -> String {
     let end = if count == 1 { "" } else { "s" };
     format!("{} {what}{end}", grouped(count))
 }
@@ -124,13 +124,14 @@ fn is_too_large(code: &str) -> bool {
 
 /// Only a person can bring such a message over or decide to leave it. The page has the same codes.
 fn is_for_hand(code: &str) -> bool {
-    const OTHERS: [&str; 6] = [
+    const OTHERS: [&str; 7] = [
         "GRAPH_MESSAGE_UNREADABLE",
         "GRAPH_VIRUS_FOUND",
         "GRAPH_RECIPIENT_INVALID",
         "GRAPH_DETAIL_REFUSED",
         "GRAPH_REQUEST_NOT_UNDERSTOOD",
         "IMAP_CANNOT_ADD_ATTACHMENT",
+        "GMAIL_CANNOT_ADD_ATTACHMENT",
     ];
     is_too_large(code) || OTHERS.contains(&code)
 }

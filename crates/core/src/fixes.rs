@@ -1219,7 +1219,7 @@ mod tests {
                 (None, Some(225)),
                 "/".to_owned(),
                 '/',
-                (Some(36_700_160), None),
+                (Some(157_286_400), None),
                 "STARRED IMPORTANT UNREAD CHAT CATEGORY_PERSONAL CATEGORY_SOCIAL \
                  CATEGORY_PROMOTIONS CATEGORY_UPDATES CATEGORY_FORUMS"
                     .to_owned()

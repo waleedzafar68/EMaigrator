@@ -59,6 +59,9 @@ GMAIL_SWITCHED_OFF: gmail:400:failedPrecondition gmail:403:failedPrecondition gm
 GMAIL_ACCESS_DENIED: gmail:401:authError gmail:403:insufficientPermissions
 GMAIL_NOT_FOUND: gmail:404:notFound gmail:label-not-found
 GMAIL_MESSAGE_TOO_LARGE: gmail:413 gmail:too-large
+GMAIL_DATE_FROM_HEADER: gmail:date-from-header
+GMAIL_LABEL_REPLACED: gmail:label-replaced
+GMAIL_CANNOT_ADD_ATTACHMENT: gmail:cannot-add-attachment
 GMAIL_REQUEST_REFUSED: gmail:400:invalidArgument
 GMAIL_SETTINGS_INVALID: gmail:config
 SOURCE_MESSAGE_GONE: engine:source-gone

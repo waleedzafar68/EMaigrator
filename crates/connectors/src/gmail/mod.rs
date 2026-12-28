@@ -1,15 +1,22 @@
 //! One Gmail mailbox, through the Gmail API v1.
 
 mod auth;
+mod destination;
 mod source;
 
 use std::{sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use emaigrator_core::{AuthMethod, ErrorClass, ErrorCode, MailError, Side};
-use reqwest::{Method, Request, Url, header::AUTHORIZATION};
+use reqwest::{
+    Method, Request, Url,
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 pub use auth::scope;
+pub(crate) use destination::{GmailDestination, Session};
 pub(crate) use source::GmailSource;
 
 use self::auth::SignIn;
@@ -22,6 +29,7 @@ use crate::{
 pub enum Call {
     Profile,
     Labels,
+    History,
     CreateLabel,
     List,
     Metadata,
@@ -34,6 +42,7 @@ pub enum Call {
 pub fn cost(call: Call) -> u32 {
     match call {
         Call::Profile | Call::Labels => 1,
+        Call::History => 2,
         Call::CreateLabel | Call::List => 5,
         Call::Metadata => 20,
         Call::Raw => 60,
@@ -52,6 +61,8 @@ struct Client {
     sign_in: SignIn,
     /// The address of the mailbox in the API, without a `/` at the end and without its name.
     mailbox: String,
+    /// The same for a request with a message in it.
+    upload: String,
 }
 
 impl Client {
@@ -74,21 +85,84 @@ impl Client {
             pacer,
             // The token names the mailbox, so the address of a person stands in no request.
             mailbox: format!("{}/gmail/v1/users/me", urls.google),
+            upload: format!("{}/upload/gmail/v1/users/me", urls.google),
         })
     }
 
-    /// Sends once, renews the token once on 401, turns a bad status into a `MailError`. `path`
-    /// begins with `/`. Values in it go through `encode`.
+    /// `path` begins with `/`. Values in it go through `encode`.
     async fn get(&self, call: Call, path: &str) -> Result<Reply, MailError> {
         let url = Url::parse(&format!("{}{path}", self.mailbox)).map_err(|_| config())?;
+        let get = || Request::new(Method::GET, url.clone());
+        self.signed(call, get, |request| {
+            self.http.send_units(&self.pacer, cost(call), request)
+        })
+        .await
+    }
+
+    async fn create_label(&self, name: &str) -> Result<Reply, MailError> {
+        let url = Url::parse(&format!("{}/labels", self.mailbox)).map_err(|_| config())?;
+        let body = json!({ "name": name }).to_string();
+        let post = || {
+            let mut request = Request::new(Method::POST, url.clone());
+            let kind = HeaderValue::from_static("application/json; charset=UTF-8");
+            request.headers_mut().insert(CONTENT_TYPE, kind);
+            *request.body_mut() = Some(body.clone().into());
+            request
+        };
+        let call = Call::CreateLabel;
+        self.signed(call, post, |request| {
+            self.http.send_units(&self.pacer, cost(call), request)
+        })
+        .await
+    }
+
+    /// `about` stands in front of the message, whose bytes go out as they are and are not copied.
+    async fn import(&self, about: &Value, message: &Bytes) -> Result<Reply, MailError> {
+        let query = "uploadType=multipart&internalDateSource=dateHeader&neverMarkSpam=true";
+        let url = format!("{}/messages/import?{query}", self.upload);
+        let url = Url::parse(&url).map_err(|_| config())?;
+        // Nobody who writes a message can know it, so none ends too early.
+        let mut random = [0; 16];
+        aws_lc_rs::rand::fill(&mut random).map_err(|_| config())?;
+        let boundary = format!("{:032x}", u128::from_ne_bytes(random));
+        let kind = format!("multipart/related; boundary={boundary}");
+        let kind = HeaderValue::from_str(&kind).map_err(|_| config())?;
+        let head = format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{about}\r\n\
+             --{boundary}\r\nContent-Type: message/rfc822\r\n\r\n"
+        );
+        let tail = format!("\r\n--{boundary}--\r\n");
+        let parts = [head.into(), message.clone(), tail.into()];
+        let post = || {
+            let mut request = Request::new(Method::POST, url.clone());
+            request.headers_mut().insert(CONTENT_TYPE, kind.clone());
+            request
+        };
+        let call = Call::Import;
+        self.signed(call, post, |request| {
+            let parts = parts.to_vec();
+            self.http.upload(&self.pacer, cost(call), request, parts)
+        })
+        .await
+    }
+
+    /// Sends once, renews the token once on 401, turns a bad status into a `MailError`.
+    async fn signed<F>(
+        &self,
+        call: Call,
+        make: impl Fn() -> Request,
+        send: impl Fn(Request) -> F,
+    ) -> Result<Reply, MailError>
+    where
+        F: Future<Output = Result<Reply, NoAnswer>>,
+    {
         let mut refused = None;
         loop {
             let token = self.sign_in.token(refused.as_ref()).await?;
-            let mut request = Request::new(Method::GET, url.clone());
+            let mut request = make();
             *request.timeout_mut() = Some(WHOLE);
             request.headers_mut().insert(AUTHORIZATION, token.clone());
-            let sent = self.http.send_units(&self.pacer, cost(call), request).await;
-            let reply = sent.map_err(|none| {
+            let reply = send(request).await.map_err(|none| {
                 let error = no_answer(none);
                 tracing::debug!(?call, code = %error.code, "no answer");
                 error

@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::{
     BaseUrls, ConnectionSpec, ConnectorFactory, Endpoint, Pacer, Rates, StartError, Waits,
-    gmail::GmailSource,
+    gmail::{GmailDestination, GmailSource, Session},
     graph::{GraphMailbox, Tokens},
     http::Http,
     imap::{self, ImapDestination, ImapSource},
@@ -50,6 +50,8 @@ pub struct Connectors {
     pacers: Mutex<HashMap<Key, Arc<Pacer>>>,
     /// The IMAP mailboxes that are open for writing.
     written: Mutex<HashMap<Key, Weak<ImapSource>>>,
+    /// What the open destinations of a Gmail mailbox know.
+    sessions: Mutex<HashMap<Key, Weak<Session>>>,
 }
 
 impl Connectors {
@@ -90,6 +92,7 @@ impl Connectors {
             tokens,
             pacers: Mutex::default(),
             written: Mutex::default(),
+            sessions: Mutex::default(),
         }))
     }
 
@@ -123,8 +126,8 @@ impl Connectors {
     async fn test(&self, side: Side, at: &Endpoint, left: &AtomicBool) -> Result<Probe, MailError> {
         // `all`: no folder can be missing from the list.
         let (folders, all) = match (side, at.spec.provider()) {
-            // It counts without a look at the messages.
-            (Side::From, ProviderId::Gmail) => return self.gmail(at).await?.probe().await,
+            // It counts without a look at the messages. The sign-in fails without the rights of this side.
+            (side, ProviderId::Gmail) => return self.gmail(at, side).await?.probe().await,
             (Side::From, ProviderId::Graph) => {
                 let mailbox = self.graph(at)?;
                 let (mut folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
@@ -144,7 +147,7 @@ impl Connectors {
                 }
                 (folders, true)
             }
-            (Side::To, _) => {
+            (Side::To, ProviderId::Graph) => {
                 let mailbox = self.graph(at)?;
                 let (folders, all) = mailbox.folders_until(Instant::now() + WALK).await?;
                 mailbox.may_write(all.then_some(folders.as_slice())).await?;
@@ -160,11 +163,22 @@ impl Connectors {
         })
     }
 
-    async fn gmail(&self, at: &Endpoint) -> Result<GmailSource, MailError> {
+    async fn gmail(&self, at: &Endpoint, side: Side) -> Result<GmailSource, MailError> {
         let pacer = self.pacer(at, Rates::gmail(&self.limits));
-        let mut source = GmailSource::open(Arc::clone(&self.http), pacer, &self.urls, at).await?;
-        source.waits = self.waits;
-        Ok(source)
+        let http = Arc::clone(&self.http);
+        let mut mailbox = GmailSource::open(http, pacer, &self.urls, at, side).await?;
+        mailbox.waits = self.waits;
+        Ok(mailbox)
+    }
+
+    async fn gmail_to_write(&self, at: &Endpoint) -> Result<GmailDestination, MailError> {
+        let mailbox = self.gmail(at, Side::To).await?;
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = sessions.get(&key(at)).and_then(Weak::upgrade);
+        let session = session.unwrap_or_default();
+        sessions.retain(|_, session| session.strong_count() > 0);
+        sessions.insert(key(at), Arc::downgrade(&session));
+        Ok(GmailDestination::new(mailbox, session))
     }
 
     fn graph(&self, at: &Endpoint) -> Result<GraphMailbox, MailError> {
@@ -220,7 +234,7 @@ fn unfit(at: &Endpoint) -> MailError {
 impl ConnectorFactory for Connectors {
     async fn source(&self, at: &Endpoint) -> Result<Box<dyn MailSource>, MailError> {
         match at.spec.provider() {
-            ProviderId::Gmail => Ok(Box::new(self.gmail(at).await?)),
+            ProviderId::Gmail => Ok(Box::new(self.gmail(at, Side::From).await?)),
             ProviderId::Graph => Ok(Box::new(self.graph(at)?)),
             ProviderId::Imap => Ok(Box::new(self.open(at, imap::Limits::default()).await?)),
         }
@@ -229,7 +243,8 @@ impl ConnectorFactory for Connectors {
     async fn destination(&self, at: &Endpoint) -> Result<Box<dyn MailDestination>, MailError> {
         match at.spec.provider() {
             ProviderId::Imap => Ok(Box::new(self.open_to_write(at).await?)),
-            ProviderId::Graph | ProviderId::Gmail => Ok(Box::new(self.graph(at)?)),
+            ProviderId::Graph => Ok(Box::new(self.graph(at)?)),
+            ProviderId::Gmail => Ok(Box::new(self.gmail_to_write(at).await?)),
         }
     }
 

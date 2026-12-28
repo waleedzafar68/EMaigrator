@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// The system labels that hold mail. The first one that a message has is its place (D-9).
-const SYSTEM: [(&str, FolderRole); 5] = [
+pub(super) const SYSTEM: [(&str, FolderRole); 5] = [
     ("TRASH", FolderRole::Trash),
     ("SPAM", FolderRole::Junk),
     ("DRAFT", FolderRole::Drafts),
@@ -48,11 +48,11 @@ const SYSTEM: [(&str, FolderRole); 5] = [
     ("INBOX", FolderRole::Inbox),
 ];
 /// Not mail: an old conversation.
-const CHAT: &str = "CHAT";
+pub(super) const CHAT: &str = "CHAT";
 /// Not a label: the place of mail without one. No label of a user has such an id.
 const ARCHIVE: &str = "ARCHIVE";
 /// Lists of ids that are read at the same time. The pacer lets no more through.
-const LISTS: usize = 4;
+pub(super) const LISTS: usize = 4;
 /// A longer wait is worth a line in every log.
 const LONG: Duration = Duration::from_mins(1);
 /// Ten million messages. No list goes on for ever.
@@ -65,42 +65,48 @@ struct Labels {
 }
 
 #[derive(Deserialize)]
-struct Label {
-    id: String,
+pub(super) struct Label {
+    pub id: String,
     #[serde(default)]
-    name: String,
+    pub name: String,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
 
+/// A label of Google that says nothing about the place of a message.
+pub(super) fn is_mark(id: &str) -> bool {
+    ["IMPORTANT", "STARRED", "UNREAD", CHAT].contains(&id) || id.starts_with("CATEGORY_")
+}
+
 impl Label {
-    fn is_of_the_user(&self) -> bool {
+    pub(super) fn is_of_the_user(&self) -> bool {
         let id = self.id.as_str();
         self.kind.as_deref() != Some("system")
             && !SYSTEM.iter().any(|(system, _)| *system == id)
-            && !["IMPORTANT", "STARRED", "UNREAD", CHAT].contains(&id)
-            && !id.starts_with("CATEGORY_")
+            && !is_mark(id)
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page {
+pub(super) struct Page {
     /// Google leaves it out when the page is empty, also when more pages follow.
     #[serde(default)]
-    messages: Vec<Named>,
+    pub messages: Vec<Named>,
     next_page_token: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Named {
-    id: String,
+pub(super) struct Named {
+    pub id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Profile {
+pub(super) struct Profile {
     messages_total: u64,
+    /// The number of the last change of the mailbox.
+    pub history_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,20 +139,20 @@ struct Header {
 }
 
 /// One message as one request gave it.
-struct Read {
-    labels: Vec<String>,
+pub(super) struct Read {
+    pub labels: Vec<String>,
     received_at: Option<OffsetDateTime>,
     size: Option<u64>,
     /// The header block, or the whole message when it was asked for.
-    text: RawMessage,
+    pub text: RawMessage,
 }
 
-fn lost() -> MailError {
+pub(super) fn lost() -> MailError {
     no_answer(NoAnswer::Lost)
 }
 
 /// An answer that cannot be read is as good as a lost one.
-fn parse<'a, T: Deserialize<'a>>(reply: &'a Reply) -> Result<T, MailError> {
+pub(super) fn parse<'a, T: Deserialize<'a>>(reply: &'a Reply) -> Result<T, MailError> {
     serde_json::from_slice(&reply.body).map_err(|_| lost())
 }
 
@@ -172,7 +178,7 @@ fn block(headers: &[Header]) -> Vec<u8> {
 }
 
 /// `/` parts the names. PostgreSQL refuses U+0000.
-fn path_of(name: &str) -> FolderPath {
+pub(super) fn path_of(name: &str) -> FolderPath {
     let decoded = |part: &str| part.replace('\0', "\u{fffd}");
     path_from(name.as_bytes(), Some('/'), decoded)
 }
@@ -219,7 +225,7 @@ impl Placement {
 
 /// One open mailbox. Never changes it.
 pub(crate) struct GmailSource {
-    client: Client,
+    pub(super) client: Client,
     /// Id and name, `None` for a label of Google. Empty before the first request.
     names: std::sync::Mutex<HashMap<String, Option<String>>>,
     placement: Mutex<Option<Arc<Placement>>>,
@@ -231,14 +237,15 @@ pub(crate) struct GmailSource {
 }
 
 impl GmailSource {
-    /// Signs in, so that a wrong key or a missing right is known now.
+    /// Signs in, so that a wrong key or a missing right is known now. `side`: whose rights it asks for.
     pub async fn open(
         http: Arc<Http>,
         pacer: Arc<Pacer>,
         urls: &BaseUrls,
         at: &Endpoint,
+        side: Side,
     ) -> Result<Self, MailError> {
-        let client = Client::new(http, pacer, urls, at, Side::From)?;
+        let client = Client::new(http, pacer, urls, at, side)?;
         client.sign_in.token(None).await?;
         Ok(Self {
             client,
@@ -262,13 +269,13 @@ impl GmailSource {
     }
 
     /// The smallest question.
-    async fn profile(&self) -> Result<Profile, MailError> {
+    pub(super) async fn profile(&self) -> Result<Profile, MailError> {
         self.json(Call::Profile, "/profile").await
     }
 
     /// Asks again inside a listing. Ends with `Transient` when Google answers the smallest question
     /// but not this one, and with `Unavailable` when nobody answers for `Waits::away`.
-    async fn patient<T, F>(&self, ask: impl Fn() -> F) -> Result<T, MailError>
+    pub(super) async fn patient<T, F>(&self, ask: impl Fn() -> F) -> Result<T, MailError>
     where
         F: Future<Output = Result<T, MailError>>,
     {
@@ -343,11 +350,15 @@ impl GmailSource {
         *is_noted |= is_named || lasts > LONG;
     }
 
-    async fn json<T: DeserializeOwned>(&self, call: Call, path: &str) -> Result<T, MailError> {
+    pub(super) async fn json<T: DeserializeOwned>(
+        &self,
+        call: Call,
+        path: &str,
+    ) -> Result<T, MailError> {
         parse(&self.client.get(call, path).await?)
     }
 
-    async fn labels(&self) -> Result<Vec<Label>, MailError> {
+    pub(super) async fn labels(&self) -> Result<Vec<Label>, MailError> {
         let answer: Labels = self.json(Call::Labels, "/labels").await?;
         let names = answer.labels.iter().map(|label| {
             let name = label.is_of_the_user().then(|| label.name.clone());
@@ -374,9 +385,19 @@ impl GmailSource {
         Ok(find().0)
     }
 
-    /// Reads all pages of ids. `query` begins with `&` or is empty.
-    async fn ids(&self, query: &str, mut take: impl FnMut(Vec<Named>)) -> Result<(), MailError> {
-        let first = format!("/messages?includeSpamTrash=true&maxResults=500{query}");
+    /// Reads all pages of ids, bin and spam too. `query` begins with `&` or is empty.
+    async fn ids(&self, query: &str, take: impl FnMut(Vec<Named>)) -> Result<(), MailError> {
+        self.ids_in(true, query, take).await
+    }
+
+    /// `everywhere`: bin and spam too.
+    pub(super) async fn ids_in(
+        &self,
+        everywhere: bool,
+        query: &str,
+        mut take: impl FnMut(Vec<Named>),
+    ) -> Result<(), MailError> {
+        let first = format!("/messages?includeSpamTrash={everywhere}&maxResults=500{query}");
         let mut path = first.clone();
         let mut seen = HashSet::new();
         loop {
@@ -535,7 +556,7 @@ impl GmailSource {
     }
 
     /// One request: `Call::Metadata` or `Call::Raw`. `Gone` only when Google says so.
-    async fn read(&self, call: Call, id: &str) -> Result<Read, MailError> {
+    pub(super) async fn read(&self, call: Call, id: &str) -> Result<Read, MailError> {
         let is_raw = call == Call::Raw;
         let format = if is_raw { "raw" } else { "metadata" };
         let path = format!("/messages/{}?format={format}", encode(id));

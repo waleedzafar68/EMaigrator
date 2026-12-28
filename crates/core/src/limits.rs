@@ -42,7 +42,7 @@ pub fn destination_limits(provider: ProviderId) -> Limits {
             max_path: Some(225),
             illegal: &['/'],
             separator: '/',
-            max_message: Some(35 * 1024 * 1024),
+            max_message: Some(150 * 1024 * 1024),
             warn_message: None,
             reserved: &[
                 "STARRED",
