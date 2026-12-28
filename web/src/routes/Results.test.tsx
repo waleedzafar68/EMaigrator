@@ -2063,7 +2063,8 @@ describe("Results", () => {
   it.each<[string, Parameters<typeof openResults>[0], string[], string[]]>([
     ["only a person can go on", { job: { status: "Partial" }, results: large }, [PASS, LIST], [COPY]],
     ["not compared", { job: { status: "Partial" }, results: { matched: null } }, [PASS, COPY], [LIST]],
-    ["a check and repair", { job: { mode: "reconcile" } }, [], [PASS]],
+    ["a message to compare", { job: { status: "Partial" }, results: { ...large, failures: [tooLarge(1, "SAME_MESSAGE_ID")] } }, ["tick Only failed messages and messages to compare under"], []],
+    ["a check and repair", { job: { mode: "reconcile" } }, [], ["since this run, choose"]], // its button is "Run again"
     ["no folder was covered", { results: { matched: null, folders: [], counts: { total: 0, migrated: 0, skipped: 0, failed: 0 } } }, [], [PASS]],
   ])("hands the panel the facts of the page: %s", async (_, options, has, hasNot) => {
     await openResults(options);
@@ -2110,6 +2111,7 @@ describe("Results", () => {
   it("g57_delete_now_asks_once_then_deletes: also a migration that was cancelled before its first run", async () => {
     const { asked, sent } = await openResults({ job: { status: "Cancelled", startedAt: null, finishedAt: null } }, { "DELETE /data": gone });
     expect(says("Here you can delete any folder names, passwords and keys that are stored for this migration. No mail is deleted.")).toBe(true);
+    expect(page()).not.toContain("Deleted:"); // nothing is, before the click
     await userEvent.click(opener()!);
     const panel = screen.getByRole("group", { name: SECTION });
     expect(within(panel).queryByRole("link")).not.toBeInTheDocument();

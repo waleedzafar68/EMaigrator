@@ -125,6 +125,7 @@ describe("DeleteData", () => {
   it.each([
     ["the server cannot be reached", () => { throw new TypeError("network"); }],
     ["the server failed", () => refusal(500, "INTERNAL", "Something went wrong.")],
+    ["the sign-in has ended", () => refusal(401, "UNAUTHENTICATED", "Sign in first.")],
   ])("g57_delete_now_asks_once_then_deletes: a failure is not a deletion, and reads the job: %s", async (_, answer) => {
     const { onDeleted, onAsk } = open({}, { [CALL]: answer });
     await press(OPEN);
@@ -172,6 +173,12 @@ describe("DeleteData", () => {
     expect(never).toContain("any folder names");
     expect(never).toContain("the two mailbox addresses and the other settings");
     expect(never.join(" ")).not.toMatch(/message log|folder numbers|report/);
+  });
+
+  it("g85_panel_says_what_stays: a run that was cancelled after its start did run", async () => {
+    const stopped = await shown({ job: { ...job, status: "Cancelled", startedAt: "2027-01-04T10:00:00Z" } });
+    expect(stopped[0]).toBe(FINAL);
+    expect(stopped).toContain("the two mailbox addresses, the totals of each mailbox and the other settings");
   });
 
   it("g85_panel_says_what_stays: it warns when something is open, and says what to save", async () => {
