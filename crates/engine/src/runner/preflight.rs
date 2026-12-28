@@ -251,7 +251,7 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
         let (job, code) = (lease.job, &error.code);
         tracing::warn!(%job, mailbox = %id, %code, "the scan of a mailbox failed");
         *note = Some(error.clone());
-        let is_server = is_away(&error) && code.as_str() != LIMIT;
+        let is_server = is_away(&error) && code.side().0 != LIMIT;
         let last = is_server.then(|| error.code.clone());
         away = match last {
             // Nobody asked the server.

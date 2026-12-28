@@ -8,8 +8,8 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{
-    Db, FAST, Fake, Log, Msg, SHORT_LEASE, account, db, engine, engine_on, msg, ready, run_to_end,
-    scope,
+    Db, FAST, Fake, Log, Msg, SHORT_LEASE, account, db, engine, engine_on, msg, ready, ready_imap,
+    run_to_end, scope,
 };
 use emaigrator_connectors::{ConnectionSpec, ConnectorFactory, Connectors, ImapTls};
 use emaigrator_core::{
@@ -1243,18 +1243,55 @@ async fn hidden_folders_are_named_when_the_job_takes_them() {
 async fn mailboxes_at_their_limit_do_not_end_the_scan() {
     let (db, fake) = (db().await, Fake::new());
     let all = many(7);
-    let pairs: Vec<_> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let pairs: Vec<_> = all.iter().map(|(a, _)| (a.as_str(), A.1)).collect();
     for (source, _) in &pairs[..6] {
         let full = failing(ErrorClass::Unavailable, "imap:limit");
         fake.fail(&format!("source {source}"), 1000, full);
     }
     let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
     fake.fail(&format!("source {}", pairs[6].0), 1000, wrong);
-    let job = ready(&db, &pairs).await;
-    scan_in_turn(&db, &fake, job).await;
-    let mut named = vec![Some("imap:limit".to_owned()); 6];
-    named.push(Some("imap:auth-failed".to_owned()));
-    assert_eq!(errors(&db, job).await, named);
+    let two_kinds = ready(&db, &pairs).await;
+    // The codes name the side then.
+    let one_kind = ready_imap(&db, &pairs).await;
+    for (job, side) in [(two_kinds, ""), (one_kind, ":old-mailbox")] {
+        scan_in_turn(&db, &fake, job).await;
+        let mut named = vec![Some(format!("imap:limit{side}")); 6];
+        named.push(Some(format!("imap:auth-failed{side}")));
+        assert_eq!(errors(&db, job).await, named);
+    }
+}
+
+/// Two servers of one kind refuse with the same codes, so the code names the mailbox. Else the person
+/// would change the wrong password.
+#[tokio::test]
+async fn a_refusal_of_two_servers_of_one_kind_names_the_mailbox() {
+    let (source, dest) = (format!("source {OLD}"), format!("destination {}", A.1));
+    let refused = "imap:command-no";
+    for (call, code, expected) in [
+        (&*source, refused, "imap:command-no:old-mailbox"),
+        (&*dest, refused, "imap:command-no:new-mailbox"),
+        ("list_folders", refused, "imap:command-no:old-mailbox"),
+        (
+            "list_folders at the destination",
+            refused,
+            "imap:command-no:new-mailbox",
+        ),
+        (
+            "list_messages Inbox",
+            refused,
+            "imap:command-no:old-mailbox",
+        ),
+        // Our own words are of no mailbox.
+        (&*source, "engine:timeout", "engine:timeout"),
+    ] {
+        let (db, fake) = (db().await, Fake::new());
+        fake.put(OLD, &["Inbox"], vec![msg(1)]);
+        fake.fail(call, 1, failing(ErrorClass::Fatal, code));
+        let job = ready_imap(&db, &[A]).await;
+        scan_in_turn(&db, &fake, job).await;
+        let expected = [Some(expected.to_owned())];
+        assert_eq!(errors(&db, job).await, expected, "{call}");
+    }
 }
 
 /// A provider can lock an account after some wrong passwords.

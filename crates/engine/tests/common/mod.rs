@@ -208,11 +208,26 @@ pub fn scope(pairs: &[(&str, &str)]) -> Scope {
 /// so that a test may run the job again. The password of a source is `pw-<address>`. The first pair
 /// uses the one of the connection, each further pair has its own `source_secret`.
 pub async fn ready(db: &Db, pairs: &[(&str, &str)]) -> Uuid {
+    ready_to(db, pairs, graph()).await
+}
+
+/// The same with IMAP at both sides.
+pub async fn ready_imap(db: &Db, pairs: &[(&str, &str)]) -> Uuid {
+    let side = Side::To;
+    let to = NewConnection {
+        side,
+        ..imap(pairs[0].1)
+    };
+    ready_to(db, pairs, to).await
+}
+
+async fn ready_to(db: &Db, pairs: &[(&str, &str)], to: NewConnection) -> Uuid {
     let (store, me) = (&db.store, db.me);
     let job = store.create_job(db.tenant, None).await.unwrap().id;
-    let (from, to) = (ProviderId::Imap, ProviderId::Graph);
-    store.set_providers(me, job, from, to).await.unwrap();
-    for connection in [imap(pairs[0].0), graph()] {
+    let providers = (ProviderId::Imap, to.spec.provider());
+    let saved = store.set_providers(me, job, providers.0, providers.1).await;
+    saved.unwrap();
+    for connection in [imap(pairs[0].0), to] {
         let saved = store.set_connection(me, job, connection.clone()).await;
         saved.unwrap();
         assert!(tested(db, job, &connection, Ok(())).await);
