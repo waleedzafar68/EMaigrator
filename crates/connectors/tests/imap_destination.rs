@@ -264,6 +264,98 @@ async fn mail_new_9_a_copy_that_another_row_holds_is_not_ours() {
     }
 }
 
+/// After a lost answer the messages that came since are looked at, because the search of a server can miss a new message or this header.
+#[tokio::test]
+async fn a_lost_answer_is_found_without_a_search_for_the_header() {
+    for (fault, is_there) in [(Fault::ApplyThenDrop, true), (Fault::DropConnection, false)] {
+        for setup in on_both('/').await {
+            setup.fake.find_no_headers();
+            // Of the person, and older than ours.
+            for body in ["x", "y"] {
+                let there = message(Some(MID), "s", body, &[]);
+                setup.fake.append(USER, "INBOX", "", DATE, &there);
+            }
+            let to = setup.open().await;
+            let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+            let ours = mail(Some(MID), "ours");
+            setup.fake.fault("APPEND", 1, fault.clone());
+            let lost = write(&*to, &inbox, &ours, None).await.unwrap_err();
+            assert!(matches!(lost.class, ErrorClass::Transient { .. }));
+            // Mail that came later.
+            let later = message(Some("<later@example.com>"), "s", "z", &[]);
+            setup.fake.append(USER, "INBOX", "", DATE, &later);
+
+            let taken = [id("1700000001:101:INBOX"), id("1700000001:102:INBOX")];
+            let again = write(&*to, &inbox, &ours, Some(&taken)).await.unwrap();
+            let expected = if is_there {
+                Written::AlreadyThere(id("1700000001:103:INBOX"))
+            } else {
+                Written::Created(id("1700000001:104:INBOX"))
+            };
+            assert_eq!(again, expected);
+            assert_eq!(setup.count("INBOX"), 4);
+        }
+    }
+}
+
+/// Where the place of the first try is not known any more, the search has to do.
+#[tokio::test]
+async fn a_lost_answer_is_found_by_its_header_where_no_number_helps() {
+    for renumbered in [true, false] {
+        for setup in on_both('/').await {
+            let to = setup.open().await;
+            let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+            let ours = mail(Some(MID), "ours");
+            if !renumbered {
+                setup.fake.answer("STATUS", 1, "NO not now (hunter2)");
+            }
+            setup.fake.fault("APPEND", 1, Fault::ApplyThenDrop);
+            write(&*to, &inbox, &ours, None).await.unwrap_err();
+            let mut validity = 1_700_000_001;
+            if renumbered {
+                validity += 1;
+                setup.fake.set_uidvalidity(USER, "INBOX", validity);
+            }
+            let again = write(&*to, &inbox, &ours, Some(&[])).await.unwrap();
+            assert_eq!(
+                again,
+                Written::AlreadyThere(id(&format!("{validity}:101:INBOX")))
+            );
+            assert_eq!(setup.count("INBOX"), 1);
+        }
+    }
+}
+
+/// Our copy and that of a twin, whose row holds this id, came after our first try.
+#[tokio::test]
+async fn after_a_lost_answer_only_a_copy_without_a_number_can_be_the_one_of_a_twin() {
+    for (held, copies, is_there) in [
+        // From before: it lies in front of the first try.
+        ("6:55:INBOX", 1, true),
+        // The server never told its number, so it can be the one that is there.
+        ("1700000001:0:INBOX", 1, false),
+        ("1700000001:0:INBOX", 2, true),
+    ] {
+        let setup = Setup::new('/').await;
+        let to = setup.open().await;
+        let inbox = to.ensure_folder(&path(&["INBOX"])).await.unwrap();
+        let ours = mail(Some(MID), "ours");
+        setup.fake.fault("APPEND", 1, Fault::DropConnection);
+        write(&*to, &inbox, &ours, None).await.unwrap_err();
+        for _ in 0..copies {
+            let there = message(Some(MID), "s", "b", &[]);
+            setup.fake.append(USER, "INBOX", "", DATE, &there);
+        }
+        let again = write(&*to, &inbox, &ours, Some(&[id(held)])).await;
+        let again = again.unwrap();
+        assert_eq!(
+            matches!(again, Written::AlreadyThere(_)),
+            is_there,
+            "{held} {copies}"
+        );
+    }
+}
+
 /// Two copies are there and one of them is held under its old number: the other one is ours.
 #[tokio::test]
 async fn a_renumbered_copy_hides_only_one_message() {

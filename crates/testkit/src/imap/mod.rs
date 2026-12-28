@@ -66,6 +66,7 @@ struct Inner {
     /// Capabilities that this server does not have, in capitals.
     without: HashSet<String>,
     prefix: String,
+    finds_no_headers: bool,
 }
 
 /// A message as it lies in a folder.
@@ -342,6 +343,11 @@ impl FakeImap {
     /// Every folder except INBOX has this in front of its name, for example `INBOX.`.
     pub fn set_prefix(&self, prefix: &str) {
         prefix.clone_into(&mut self.shared.lock().prefix);
+    }
+
+    /// From now on a search for a header finds nothing, as at a server whose index does not have it (Stalwart 1.3 and `Message-ID`).
+    pub fn find_no_headers(&self) {
+        self.shared.lock().finds_no_headers = true;
     }
 
     pub fn set_uidvalidity(&self, user: &str, folder: &str, value: u32) {
@@ -649,6 +655,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                     users,
                     without,
                     prefix,
+                    finds_no_headers,
                     ..
                 } = &mut *state;
                 let user = self.user.as_ref().and_then(|user| users.get_mut(user));
@@ -677,7 +684,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
                         let folder = self.folder.as_ref().and_then(|name| user.folder(name));
                         let Some(folder) = folder else { return bad() };
                         match argument(1).to_uppercase().as_str() {
-                            "SEARCH" => search(folder, &words[2..]),
+                            "SEARCH" => search(folder, &words[2..], !*finds_no_headers),
                             "FETCH" if words.len() == 4 => fetch(folder, argument(2), argument(3)),
                             _ => bad(),
                         }
@@ -905,7 +912,8 @@ fn examine(user: &User, name: &str) -> (Reply, Option<String>) {
     (reply, Some(folder.name.clone()))
 }
 
-fn search(folder: &Folder, keys: &[String]) -> Reply {
+/// `finds_headers`: else the answer to such a search is always empty.
+fn search(folder: &Folder, keys: &[String], finds_headers: bool) -> Reply {
     let mut found: Vec<&Mail> = folder.mails.iter().collect();
     let mut keys = keys.iter();
     while let Some(key) = keys.next() {
@@ -932,9 +940,8 @@ fn search(folder: &Folder, keys: &[String]) -> Reply {
             // A part of the value is enough, as the standard says.
             found.retain(|mail| {
                 let values = wire::values(&mail.it.mime, name);
-                values
-                    .iter()
-                    .any(|value| value.to_lowercase().contains(&part))
+                let mut values = values.iter().map(|value| value.to_lowercase());
+                finds_headers && values.any(|value| value.contains(&part))
             });
             continue;
         }

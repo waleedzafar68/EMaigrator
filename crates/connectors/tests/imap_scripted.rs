@@ -2050,6 +2050,9 @@ async fn without_a_date_of_the_server_the_message_has_its_own_or_none() {
 
 const MAIL: &[u8] = b"Message-ID: <m1@example.com>\r\n\r\nt1 {3}\r\n";
 
+/// The first write into a folder asks where the next message goes.
+const NEXT: &str = "* STATUS x (UIDNEXT 9 UIDVALIDITY 7)";
+
 /// Answers one command after the other. For each literal of a command it says `go` first, and `seen` gets the command with its
 /// literals in it. An answer that comes before a literal has `!` in front: the client must not send the literal then.
 fn takes_mail(
@@ -2086,9 +2089,10 @@ fn takes_mail(
             let (tag, rest) = command.split_once(' ').unwrap();
             log.lock().unwrap().push(rest.trim_end().to_owned());
             let answer = answer.trim_start_matches('!');
-            let line = match answer.strip_prefix("* BYE") {
-                Some(_) => format!("{answer}\r\n"),
-                None => format!("{tag} {answer}\r\n"),
+            let line = match answer {
+                NEXT => format!("{answer}\r\n{tag} OK done\r\n"),
+                _ if answer.starts_with("* BYE") => format!("{answer}\r\n"),
+                _ => format!("{tag} {answer}\r\n"),
             };
             io.write_all(line.as_bytes()).await.unwrap();
             if answer.starts_with("* BYE") {
@@ -2171,19 +2175,20 @@ async fn a_message_goes_out_after_the_server_has_asked() {
         "+ \r\n",
         "* 3 EXISTS\r\n* OK still here\r\n+ Ready for 41 bytes\r\n",
     ] {
-        let (server, seen) = takes_mail(go, &["OK [APPENDUID 7 9] done"]);
+        let (server, seen) = takes_mail(go, &[NEXT, "OK [APPENDUID 7 9] done"]);
         let done = write(vec![server], "INBOX", 1).await;
         assert_eq!(created(&done[0]), "7:9:INBOX", "{go:?}");
         let mail = String::from_utf8_lossy(MAIL);
         let command = format!("APPEND INBOX {{{}}}\r\n{}", MAIL.len(), mail.trim_end());
-        assert_eq!(seen.lock().unwrap()[1], command);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[1..], ["STATUS INBOX (UIDNEXT UIDVALIDITY)", &command]);
     }
 }
 
 /// Not a byte of it is sent, or the server would read it as commands. The session goes on.
 #[tokio::test(start_paused = true)]
 async fn a_refusal_before_the_message_keeps_it_here() {
-    let answers = ["!NO [TOOBIG] hunter2", "OK [APPENDUID 7 9] done"];
+    let answers = [NEXT, "!NO [TOOBIG] hunter2", "OK [APPENDUID 7 9] done"];
     let (server, seen) = takes_mail("+ go\r\n", &answers);
     let done = write(vec![server], "INBOX", 2).await;
     check(
@@ -2193,8 +2198,8 @@ async fn a_refusal_before_the_message_keeps_it_here() {
     );
     assert_eq!(created(&done[1]), "7:9:INBOX");
     let seen = seen.lock().unwrap();
-    assert_eq!(seen[1], format!("APPEND INBOX {{{}}}", MAIL.len()));
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[2], format!("APPEND INBOX {{{}}}", MAIL.len()));
+    assert_eq!(seen.len(), 4);
 }
 
 /// Nobody knows whether the message arrived, so the runner has to look before it writes again.
@@ -2205,8 +2210,12 @@ async fn a_server_that_leaves_during_an_append_is_asked_again() {
         // It never says a word again.
         ("", "imap:timeout"),
     ] {
-        let answers = [answer];
-        let answers = if answer.is_empty() { &[][..] } else { &answers };
+        let answers = [NEXT, answer];
+        let answers = if answer.is_empty() {
+            &[NEXT][..]
+        } else {
+            &answers
+        };
         let (first, _) = takes_mail("+ go\r\n", answers);
         let (second, seen) = takes_mail("+ go\r\n", &["OK [APPENDUID 7 9] done"]);
         let done = write(vec![first, second], "INBOX", 2).await;
@@ -2220,10 +2229,10 @@ async fn a_server_that_leaves_during_an_append_is_asked_again() {
 /// Old servers send names as they are, in whatever alphabet. No quoted string holds one, so it travels as a literal.
 #[tokio::test(start_paused = true)]
 async fn a_name_with_other_signs_goes_back_as_it_came() {
-    let (server, seen) = takes_mail("+ go\r\n", &["OK [APPENDUID 7 9] done"]);
+    let (server, seen) = takes_mail("+ go\r\n", &[NEXT, "OK [APPENDUID 7 9] done"]);
     let done = write(vec![server], "Grüße", 1).await;
     assert_eq!(created(&done[0]), "7:9:Grüße");
-    let command = &seen.lock().unwrap()[1];
+    let command = &seen.lock().unwrap()[2];
     let start = format!("APPEND {{7}}\r\nGrüße {{{}}}\r\nMessage-ID", MAIL.len());
     assert!(command.starts_with(&start), "{command:?}");
 }

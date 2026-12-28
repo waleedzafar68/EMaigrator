@@ -552,6 +552,11 @@ async fn a_header_search_finds_parts_of_words() {
     let next = client.ok("STATUS INBOX (UIDNEXT UIDVALIDITY)").await;
     let next = &next[0];
     assert!(next.ends_with("(UIDNEXT 104 UIDVALIDITY 1700000001)"));
+    // A server with an index that does not have this header.
+    fake.find_no_headers();
+    let found = client.ok("UID SEARCH HEADER message-id \"A1@example.com\"");
+    assert_eq!(found.await, ["* SEARCH"]);
+    assert_eq!(client.ok("UID SEARCH UID 103").await, ["* SEARCH 103"]);
 }
 
 #[tokio::test]

@@ -2,13 +2,13 @@
 //!
 //! Nothing here deletes, except the test of the connection, and that only the folder it has made.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 
 use async_trait::async_trait;
 use emaigrator_core::{
     Attachments, Attempt, DestEntry, DestId, ErrorClass, Flags, Folder, FolderPath, FolderRole,
-    IdentityKey, ListItem, ListQuery, MailDestination, MailError, Part, SourceRef, WriteJournal,
-    WriteRequest, Written, bracketed_message_id, lower, standard_folder,
+    IdentityKey, ListItem, ListQuery, MailDestination, MailError, MigrationKey, Part, SourceRef,
+    WriteJournal, WriteRequest, Written, bracketed_message_id, lower, standard_folder,
 };
 use futures_core::stream::BoxStream;
 use futures_util::stream;
@@ -46,6 +46,25 @@ pub struct ImapDestination {
     mailbox: Arc<ImapSource>,
     /// `None`: not read yet, or somebody changed the folders.
     names: Mutex<Option<Names>>,
+    numbers: Mutex<Numbers>,
+}
+
+/// What we know of the numbers that the server gives to new messages. Never too high.
+#[derive(Default)]
+struct Numbers {
+    /// By folder.
+    next: HashMap<String, Next>,
+    /// Before the first try of each message that is not there yet, as far as we know. After a lost
+    /// answer all that came since is looked at. A search for the Message-ID is not enough: an index
+    /// can lag behind, and Stalwart 1.3 never finds this header.
+    tried: HashMap<MigrationKey, Next>,
+}
+
+/// The number of the next message in a folder.
+#[derive(Clone, Copy)]
+struct Next {
+    uidvalidity: u32,
+    uid: NonZeroU32,
 }
 
 /// The folders of the server, and how it writes their names. Nothing else knows the separator and
@@ -237,8 +256,12 @@ fn is_old(id: &DestId, uidvalidity: u32, native: &str) -> bool {
     })
 }
 
+fn has_no_number(id: &DestId) -> bool {
+    parts_of(id).is_some_and(|(_, uid, _)| uid == 0)
+}
+
 /// The messages of the open folder with this Message-ID, by number. For a message without one: those
-/// from `from` on that have none either.
+/// that have none either. `from`: only from this number on, and no index has to know them.
 async fn alike(
     session: &mut Session,
     id: Option<&str>,
@@ -246,7 +269,8 @@ async fn alike(
 ) -> Result<Vec<NonZeroU32>, MailError> {
     let wanted = id.and_then(IdentityKey::from_message_id);
     let key = match (id.and_then(bracketed_message_id), from) {
-        (Some(id), _) => {
+        (_, Some(from)) => SearchKey::Uid(SequenceSet::from(from..)),
+        (Some(id), None) => {
             // A server finds a part of a value too, and the brackets can be missing there. So the
             // longest part is asked for that every server can read.
             let plain = id
@@ -263,7 +287,6 @@ async fn alike(
             };
             SearchKey::Header(name, part)
         }
-        (None, Some(from)) => SearchKey::Uid(SequenceSet::from(from..)),
         (None, None) => return Ok(Vec::new()),
     };
     // `5:*` also means the last message when it has a smaller number.
@@ -283,20 +306,33 @@ async fn alike(
     Ok(same)
 }
 
-/// The number that the next message of the folder gets.
-async fn next_uid(session: &mut Session, native: &str) -> Result<Option<NonZeroU32>, MailError> {
+/// `None`: the server does not tell it.
+async fn next_uid(session: &mut Session, native: &str) -> Result<Option<Next>, MailError> {
     let command = CommandBody::Status {
         mailbox: mailbox(native)?,
-        item_names: vec![StatusDataItemName::UidNext].into(),
+        item_names: vec![StatusDataItemName::UidNext, StatusDataItemName::UidValidity].into(),
     };
-    let out = session.exchange(Stage::Count, command).await?;
-    Ok(out.data.iter().find_map(|data| match data {
-        Data::Status { items, .. } => items.iter().find_map(|item| match item {
-            StatusDataItem::UidNext(uid) => Some(*uid),
-            _ => None,
-        }),
+    let out = match session.exchange(Stage::Count, command).await {
+        // The write says what is wrong with the folder.
+        Err(error) if matches!(error.class, ErrorClass::Rejected | ErrorClass::Gone) => {
+            return Ok(None);
+        }
+        out => out?,
+    };
+    let items = out.data.iter().find_map(|data| match data {
+        Data::Status { items, .. } => Some(items.as_ref()),
         _ => None,
-    }))
+    });
+    let (mut next, mut validity) = (None, None);
+    for item in items.unwrap_or_default() {
+        match item {
+            StatusDataItem::UidNext(uid) => next = Some(*uid),
+            StatusDataItem::UidValidity(value) => validity = Some(value.get()),
+            _ => {}
+        }
+    }
+    let next = next.zip(validity);
+    Ok(next.map(|(uid, uidvalidity)| Next { uidvalidity, uid }))
 }
 
 impl ImapDestination {
@@ -304,7 +340,40 @@ impl ImapDestination {
         Self {
             mailbox,
             names: Mutex::default(),
+            numbers: Mutex::default(),
         }
+    }
+
+    /// Where the next message of this folder goes, or a number before that.
+    async fn next(&self, session: &mut Session, native: &str) -> Result<Option<Next>, MailError> {
+        let mut numbers = self.numbers.lock().await;
+        if let Some(next) = numbers.next.get(native) {
+            return Ok(Some(*next));
+        }
+        let next = next_uid(session, native).await?;
+        numbers
+            .next
+            .extend(next.map(|next| (native.to_owned(), next)));
+        Ok(next)
+    }
+
+    /// The message of this key is there, and `uid` is its number.
+    async fn arrived(
+        &self,
+        key: Option<MigrationKey>,
+        native: &str,
+        uidvalidity: u32,
+        uid: Option<NonZeroU32>,
+    ) -> DestId {
+        let mut numbers = self.numbers.lock().await;
+        if let Some(key) = key {
+            numbers.tried.remove(&key);
+        }
+        if let Some(uid) = uid.and_then(|uid| uid.checked_add(1)) {
+            let next = Next { uidvalidity, uid };
+            numbers.next.insert(native.to_owned(), next);
+        }
+        dest_id(uidvalidity, uid.map_or(0, NonZeroU32::get), native)
     }
 
     /// Locked until the end, so that two calls never make one folder twice.
@@ -396,6 +465,7 @@ impl ImapDestination {
     /// Adds the message and gives its id.
     async fn append(
         &self,
+        key: Option<MigrationKey>,
         native: &str,
         message: &[u8],
         message_id: Option<&str>,
@@ -404,13 +474,10 @@ impl ImapDestination {
     ) -> Result<DestId, MailError> {
         let mut slot = self.mailbox.slot().await;
         let session = slot.session().await?;
-        // Without a Message-ID only its number can tell which one it was, on a server that gives none.
-        let has_id = message_id.and_then(bracketed_message_id).is_some();
-        let from = if has_id {
-            None
-        } else {
-            next_uid(session, native).await?
-        };
+        let next = self.next(session, native).await?;
+        if let Some((key, next)) = key.zip(next) {
+            self.numbers.lock().await.tried.entry(key).or_insert(next);
+        }
         let set = [
             (flags.seen, Flag::Seen),
             (flags.flagged, Flag::Flagged),
@@ -433,18 +500,19 @@ impl ImapDestination {
         };
         let out = session.append(command, message).await?;
         if let Some(Code::AppendUid { uid_validity, uid }) = out.tagged.and_then(|t| t.body.code) {
-            return Ok(dest_id(uid_validity.get(), uid.get(), native));
+            return Ok(self
+                .arrived(key, native, uid_validity.get(), Some(uid))
+                .await);
         }
         // The message is there. No error from here on may let the runner write it again.
         let found = async {
             let uidvalidity = examine(session, native).await?.uidvalidity;
-            let uid = alike(session, message_id, from)
-                .await
-                .unwrap_or_default()
-                .pop();
-            Ok::<_, MailError>(dest_id(uidvalidity, uid.map_or(0, NonZeroU32::get), native))
+            let next = next.filter(|next| next.uidvalidity == uidvalidity);
+            let same = alike(session, message_id, next.map(|next| next.uid)).await;
+            Ok::<_, MailError>((uidvalidity, same.unwrap_or_default().pop()))
         };
-        Ok(found.await.unwrap_or_else(|_| dest_id(0, 0, native)))
+        let (uidvalidity, uid) = found.await.unwrap_or_default();
+        Ok(self.arrived(key, native, uidvalidity, uid).await)
     }
 
     /// The copy that an earlier try has left, when its answer was lost.
@@ -453,6 +521,10 @@ impl ImapDestination {
         native: &str,
         request: &WriteRequest<'_>,
     ) -> Result<Option<DestId>, MailError> {
+        let id = request.meta.message_id.as_deref();
+        if id.and_then(IdentityKey::from_message_id).is_none() {
+            return Ok(None);
+        }
         let mut slot = self.mailbox.slot().await;
         let session = slot.session().await?;
         // Opened anew: a folder that is open may not show yet what another session has written.
@@ -461,14 +533,26 @@ impl ImapDestination {
             Err(error) if error.class == ErrorClass::Gone => return Ok(None),
             Err(error) => return Err(error),
         };
-        let hits = alike(session, request.meta.message_id.as_deref(), None).await?;
-        let hits = hits
-            .iter()
-            .map(|uid| dest_id(uidvalidity, uid.get(), native));
-        // The copy of an old id has another number now, and it is older than ours.
-        let old = |id: &&DestId| is_old(id, uidvalidity, native);
+        let tried = self.numbers.lock().await.tried.get(&request.key).copied();
+        let since = tried.filter(|next| next.uidvalidity == uidvalidity);
+        let hits = alike(session, id, since.map(|next| next.uid)).await?;
+        let is_free = |uid: &NonZeroU32| {
+            let id = dest_id(uidvalidity, uid.get(), native);
+            !request.taken.contains(&id)
+        };
+        // The copy of an old id has another number now, and it is older than ours. Of those that came
+        // since our first try only a copy can be one whose number the server never told.
+        let old = |id: &&DestId| match since {
+            Some(_) => is_old(id, uidvalidity, native) && has_no_number(id),
+            None => is_old(id, uidvalidity, native),
+        };
         let old = request.taken.iter().filter(old).count();
-        Ok(hits.filter(|id| !request.taken.contains(id)).nth(old))
+        let Some(uid) = hits.into_iter().filter(is_free).nth(old) else {
+            return Ok(None);
+        };
+        let key = Some(request.key);
+        let there = self.arrived(key, native, uidvalidity, Some(uid)).await;
+        Ok(Some(there))
     }
 
     /// Makes a folder, puts a message into it and takes the folder away again. Never looks into or
@@ -486,7 +570,7 @@ impl ImapDestination {
              A test of the connection. You can delete this message and its folder.\r\n"
         );
         let written = self
-            .append(&folder.native, message.as_bytes(), None, flags, None)
+            .append(None, &folder.native, message.as_bytes(), None, flags, None)
             .await;
         if made {
             let mut slot = self.mailbox.slot().await;
@@ -538,7 +622,14 @@ impl MailDestination for ImapDestination {
         let meta = request.meta;
         let id = meta.message_id.as_deref();
         let done = self
-            .append(&to.native, &request.raw.0, id, meta.flags, meta.received_at)
+            .append(
+                Some(request.key),
+                &to.native,
+                &request.raw.0,
+                id,
+                meta.flags,
+                meta.received_at,
+            )
             .await;
         done.map(Written::Created).map_err(|error| {
             if error.class != ErrorClass::Gone {

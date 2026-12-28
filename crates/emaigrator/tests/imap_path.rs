@@ -307,11 +307,16 @@ fn migrated(count: usize) -> Vec<(String, Option<String>)> {
 
 /// On a server that tells the number of a new message, and on one that does not.
 const BOTH: [bool; 2] = [true, false];
+/// The same, and whether its search finds a header.
+const SERVERS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
 
 #[tokio::test]
 async fn mail_new_9_repeat_after_a_lost_answer_writes_once() {
-    for uidplus in BOTH {
+    for (uidplus, finds_headers) in SERVERS {
         let world = world(uidplus).await;
+        if !finds_headers {
+            world.new.find_no_headers();
+        }
         world.put("INBOX", MID, "one");
         let job = world.job().await;
         world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
@@ -324,8 +329,11 @@ async fn mail_new_9_repeat_after_a_lost_answer_writes_once() {
 
 #[tokio::test]
 async fn mail_new_9_second_copy_of_one_message_id_is_still_written() {
-    for uidplus in BOTH {
+    for (uidplus, finds_headers) in SERVERS {
         let world = world(uidplus).await;
+        if !finds_headers {
+            world.new.find_no_headers();
+        }
         world.put_twins();
         let job = world.job().await;
         // The first one arrives, and the second one is lost on its way.
@@ -385,8 +393,11 @@ async fn mail_new_9_a_refused_first_copy_is_written_in_the_next_run() {
 
 #[tokio::test]
 async fn mail_new_9_a_lost_answer_after_a_refused_twin_writes_once() {
-    for uidplus in BOTH {
+    for (uidplus, finds_headers) in SERVERS {
         let world = world(uidplus).await;
+        if !finds_headers {
+            world.new.find_no_headers();
+        }
         world.put_twins();
         let job = world.job().await;
         world.new.answer("APPEND", 1, TOO_BIG);
@@ -472,8 +483,11 @@ async fn imap_reconcile_after_a_new_uidvalidity_loses_nothing() {
 /// The copy of `one` has a new number, and its row, of the folder whose turn comes later, still has the old one. It counts once.
 #[tokio::test]
 async fn a_lost_answer_beside_a_renumbered_copy_writes_once() {
-    for uidplus in BOTH {
+    for (uidplus, finds_headers) in SERVERS {
         let world = world(uidplus).await;
+        if !finds_headers {
+            world.new.find_no_headers();
+        }
         world.old.add_folder(OLD, "Sent", "");
         world.put("Sent Items", MID, "one");
         let job = world.job().await;
@@ -1131,6 +1145,9 @@ fn trouble(world: &World, dice: &mut Dice) {
 async fn history(seed: u64) -> [usize; 3] {
     let mut dice = Dice(seed);
     let world = world(dice.one_in(2)).await;
+    if dice.one_in(2) {
+        world.new.find_no_headers();
+    }
     for folder in &FOLDERS[1..] {
         world.old.add_folder(OLD, folder, "");
     }
