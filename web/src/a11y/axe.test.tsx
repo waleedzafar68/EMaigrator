@@ -83,7 +83,7 @@ describe("axe a11y", () => {
     ["/register#invite=xyz", "POST /auth/register", "email"],
     ["/reset", "POST /auth/reset-request", "email"],
     ["/reset#code=abc", "POST /auth/reset", "password"],
-    ["/invite", "POST /auth/invites", "email"],
+    ["/people", "POST /auth/invites", "email"],
   ])("%s has no detectable violations, with and without errors", async (address, call, field) => {
     let answer = broken;
     fakeServer({ "GET /auth/me": () => json(200, admin), [call]: () => answer() });
@@ -102,10 +102,24 @@ describe("axe a11y", () => {
   it("an invite link has no detectable violations", async () => {
     const made = { link: "http://localhost:3000/register#invite=xyz", expiresAt: "2027-01-11T09:00:00Z" };
     fakeServer({ "GET /auth/me": () => json(200, admin), "POST /auth/invites": () => json(201, made) });
-    const { container } = await open("/invite");
+    const { container } = await open("/people");
     await userEvent.type(screen.getByLabelText("Email"), "second@example.com{Enter}");
     await userEvent.click(await screen.findByRole("button", { name: "Copy link" }));
     await screen.findByText(/^The link is selected\./);
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each(["light", "dark"])("the page of the people has no detectable violations: %s", async (theme) => {
+    document.documentElement.dataset.theme = theme;
+    const people = [["u1", true], ["u2", false], ["u3", true]].map(([id, isAdmin]) => ({ id, email: `${id}@example.com`, isAdmin, createdAt: "2027-01-04T09:00:00Z" }));
+    fakeServer({ "GET /auth/me": () => json(200, admin), "GET /people": () => json(200, { people }), "DELETE /people/u2": broken });
+    const { container } = await open("/people");
+    await screen.findAllByRole("listitem");
+    expect(await axe(container), "list").toHaveNoViolations();
+    await userEvent.click(screen.getByRole("button", { name: "Remove u2@example.com" }));
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await screen.findByRole("alert");
+    expect(await axe(container), "question and refusal").toHaveNoViolations();
+    delete document.documentElement.dataset.theme;
   });
 });

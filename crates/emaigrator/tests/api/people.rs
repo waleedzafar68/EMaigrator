@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    fmt::Display,
     fs::{self, File},
     path::PathBuf,
     process::Stdio,
@@ -14,7 +15,7 @@ use std::{
 
 use emaigrator_core::{Account, RetentionSettings, Settings};
 use emaigrator_engine::sweep;
-use emaigrator_testkit::database;
+use emaigrator_testkit::{Fault, database};
 use futures_util::future::join_all;
 use reqwest::{Client, Method, RequestBuilder, header::HeaderMap};
 use secrecy::{ExposeSecret, SecretString};
@@ -30,7 +31,8 @@ use uuid::Uuid;
 
 use crate::{
     common::{TEST_KEY, program},
-    support::{ADMIN, PASSWORD, TestApp},
+    control::{Desk, mail},
+    support::{ADMIN, DEST, PASSWORD, TestApp},
 };
 
 const WRONG: &str = "not the right password";
@@ -132,6 +134,25 @@ impl TestApp {
     async fn invite(&self, admin: &Client, email: &str) -> String {
         let made = self.post(admin, "invites", json!({ "email": email })).await;
         code_of(made.is(201).body["link"].as_str().unwrap()).to_owned()
+    }
+
+    async fn people(&self, client: &Client) -> Answer {
+        send(client.get(format!("{}/api/v1/people", self.url))).await
+    }
+
+    async fn set_admin(&self, client: &Client, id: impl Display, is_admin: bool) -> Answer {
+        let request = client.patch(format!("{}/api/v1/people/{id}", self.url));
+        send(request.json(&json!({ "isAdmin": is_admin }))).await
+    }
+
+    async fn remove(&self, client: &Client, id: impl Display) -> Answer {
+        send(client.delete(format!("{}/api/v1/people/{id}", self.url))).await
+    }
+
+    /// Every account, as `email admin` or `email -`.
+    async fn accounts(&self) -> Vec<String> {
+        let all = "select email || case when is_admin then ' admin' else ' -' end from users order by email";
+        sqlx::query_scalar(all).fetch_all(&self.pool).await.unwrap()
     }
 
     async fn reset(&self, code: &str, password: &str) -> Answer {
@@ -525,6 +546,317 @@ async fn a_new_tenant_has_the_name_of_the_organization() {
             .unwrap();
         assert_eq!(found, stored);
     }
+}
+
+// Other people
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_sees_everybody_of_the_tenant() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    app.second_tenant().await;
+    let (_, second) = app.person("second@example.com", true).await;
+    let (_, third) = app.person("a@example.com", false).await;
+    let first = app.me(&admin).await.is(200).body["id"].clone();
+    let shown = app.people(&admin).await.is(200).body;
+    let mut people = shown["people"].as_array().unwrap().clone();
+    assert_eq!(shown.as_object().unwrap().len(), 1);
+    for person in &mut people {
+        let since = person.as_object_mut().unwrap().remove("createdAt");
+        let since = OffsetDateTime::parse(since.unwrap().as_str().unwrap(), &Rfc3339).unwrap();
+        assert!((OffsetDateTime::now_utc() - since).abs() < minutes(5));
+    }
+    let expected = [
+        json!({ "id": first, "email": ADMIN, "isAdmin": true }),
+        json!({ "id": second, "email": "second@example.com", "isAdmin": true }),
+        json!({ "id": third, "email": "a@example.com", "isAdmin": false }),
+    ];
+    assert_eq!(people, expected);
+
+    app.sql(
+        "insert into users (id, tenant_id, email, password_hash, created_at)
+             select gen_random_uuid(), tenant_id, n || '@example.org', '-', now() + n * interval '1 second'
+             from users, generate_series(1, 600) n where email = 'a@example.com'",
+    )
+    .await;
+    let many = app.people(&admin).await.is(200).body;
+    let many = many["people"].as_array().unwrap();
+    assert_eq!(many.len(), 500);
+    assert_eq!(
+        (&many[0]["id"], &many[499]["email"]),
+        (&first, &json!("497@example.org"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_admin_can_invite_until_the_right_is_taken() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let (person, id) = app.person("second@example.com", false).await;
+    let invite = async || {
+        let body = json!({ "email": "third@example.com" });
+        app.post(&person, "invites", body).await
+    };
+    invite().await.refused(403, "FORBIDDEN");
+    for is_admin in [true, false, false, true] {
+        // The session stays, and says it at once.
+        let changed = app.set_admin(&admin, id, is_admin).await.is(200).body;
+        assert_eq!(app.me(&person).await.is(200).body["isAdmin"], is_admin);
+        assert_eq!(changed["isAdmin"], is_admin);
+        let shown = app.people(&admin).await.is(200).body;
+        assert_eq!(changed, shown["people"][1]);
+        if is_admin {
+            invite().await.is(201);
+            app.people(&person).await.is(200);
+        } else {
+            invite().await.refused(403, "FORBIDDEN");
+            app.people(&person).await.refused(403, "FORBIDDEN");
+        }
+    }
+    // The new admin is one like the first.
+    let first = app.me(&admin).await.is(200).body["id"].clone();
+    app.remove(&person, first.as_str().unwrap()).await.is(204);
+    app.me(&admin).await.refused(401, "UNAUTHENTICATED");
+    assert_eq!(app.accounts().await, ["second@example.com admin"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_who_is_no_admin_changes_nobody() {
+    let app = TestApp::start().await;
+    app.admin().await;
+    let (person, own) = app.person("second@example.com", false).await;
+    let (_, other) = app.person("third@example.com", false).await;
+    let before = app.accounts().await;
+    app.people(&person).await.refused(403, "FORBIDDEN");
+    // Whoever it is, and also when nobody has this id: the answer does not tell.
+    for id in [own.to_string(), other.to_string(), made_up()] {
+        app.set_admin(&person, &id, true)
+            .await
+            .refused(403, "FORBIDDEN");
+        app.remove(&person, &id).await.refused(403, "FORBIDDEN");
+    }
+    assert_eq!(app.accounts().await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_of_another_tenant_is_not_there() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let theirs = app.second_tenant().await;
+    let stranger = app.me(&theirs).await.is(200).body["id"].clone();
+    let before = app.accounts().await;
+    let stranger = stranger.as_str().unwrap().to_owned();
+    for id in [
+        stranger,
+        Uuid::now_v7().to_string(),
+        "nope".into(),
+        "%ff".into(),
+    ] {
+        for is_admin in [true, false] {
+            let refused = app.set_admin(&admin, &id, is_admin).await;
+            refused.refused(404, "NOT_FOUND");
+        }
+        app.remove(&admin, &id).await.refused(404, "NOT_FOUND");
+    }
+    assert_eq!(app.accounts().await, before);
+    app.me(&theirs).await.is(200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_changes_their_own_account() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    // Also when somebody else is an admin.
+    let (_, other) = app.person("second@example.com", true).await;
+    let before = app.accounts().await;
+    let own = app.me(&admin).await.is(200).body["id"].clone();
+    let own = own.as_str().unwrap();
+    for is_admin in [false, true] {
+        let refused = app.set_admin(&admin, own, is_admin).await;
+        refused.refused(409, "OWN_ACCOUNT");
+    }
+    app.remove(&admin, own).await.refused(409, "OWN_ACCOUNT");
+    for body in [
+        json!({}),
+        json!({ "isAdmin": null }),
+        json!({ "isAdmin": true, "x": 1 }),
+    ] {
+        let request = admin.patch(format!("{}/api/v1/people/{other}", app.url));
+        let refused = send(request.json(&body)).await;
+        refused.refused(400, "INVALID_JSON");
+    }
+    assert_eq!(app.accounts().await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_person_has_no_way_back_but_a_new_invite() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let email = "second@example.com";
+    let codes = [
+        app.invite(&admin, email).await,
+        app.invite(&admin, email).await,
+    ];
+    let other = app.invite(&admin, "third@example.com").await;
+    let (first, second) = (app.client(), app.client());
+    let body = json!({ "code": codes[0], "email": email, "password": PASSWORD });
+    let joined = app.post(&first, "register", body).await.is(201).body;
+    let body = json!({ "email": email, "password": PASSWORD });
+    app.post(&second, "login", body).await.is(200);
+    let reset = app.state.store.request_reset(&account(email)).await;
+    let (_, reset) = reset.unwrap().unwrap();
+
+    let id = joined["id"].as_str().unwrap();
+    let removed = app.remove(&admin, id).await.is(204);
+    assert_eq!(removed.body, Value::Null);
+    for session in [&first, &second] {
+        app.me(session).await.refused(401, "UNAUTHENTICATED");
+        let list = session.get(format!("{}/api/v1/migrations", app.url));
+        send(list).await.refused(401, "UNAUTHENTICATED");
+    }
+    app.sign_in("", email, PASSWORD)
+        .await
+        .refused(401, "INVALID_CREDENTIALS");
+    app.reset(reset.expose_secret(), NEXT)
+        .await
+        .refused(404, "NOT_FOUND");
+    // The second one was never used.
+    for code in &codes {
+        let late = app.register(code, email, PASSWORD).await;
+        late.refused(403, "REGISTRATION_CLOSED");
+    }
+    app.remove(&admin, id).await.refused(404, "NOT_FOUND");
+    assert_eq!(app.accounts().await, [format!("{ADMIN} admin")]);
+    assert_eq!(app.count("sessions").await, 1);
+
+    app.me(&admin).await.is(200);
+    app.register(&other, "third@example.com", PASSWORD)
+        .await
+        .is(201);
+    let code = app.invite(&admin, email).await;
+    let back = app.register(&code, email, NEXT).await.is(201).body;
+    assert_eq!(back["isAdmin"], false);
+    assert_ne!(back["id"], id);
+}
+
+/// The code was good when the person sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_that_waits_for_a_removal_opens_no_account() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let email = "second@example.com";
+    let code = app.invite(&admin, email).await;
+    let id = Uuid::now_v7();
+    let mut held = app.pool.begin().await.unwrap();
+    let lock = "select pg_advisory_xact_lock(4993763454845285477)";
+    sqlx::query(lock).execute(&mut *held).await.unwrap();
+    let late = async {
+        app.waiting(1).await;
+        app.register(&code, email, PASSWORD).await
+    };
+    let done = async {
+        app.waiting(2).await;
+        let joined = "insert into users (id, tenant_id, email, password_hash) select $1, id, $2, '-' from tenants";
+        let joined = sqlx::query(joined).bind(id).bind(email);
+        joined.execute(&mut *held).await.unwrap();
+        held.commit().await.unwrap();
+    };
+    let (removed, late, ()) = tokio::join!(app.remove(&admin, id), late, done);
+    removed.is(204);
+    late.refused(403, "REGISTRATION_CLOSED");
+    assert_eq!(app.accounts().await, [format!("{ADMIN} admin")]);
+}
+
+/// Each round has two admins and nobody else who could be one.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_admins_who_act_on_each_other_leave_one() {
+    let app = TestApp::start().await;
+    app.admin().await;
+    for round in 0..40 {
+        app.sql("delete from users").await;
+        let (a, a_id) = app.person("a@example.com", true).await;
+        let (b, b_id) = app.person("b@example.com", true).await;
+        let act = async |by: &Client, on: Uuid, removes: bool| {
+            if removes {
+                app.remove(by, on).await
+            } else {
+                app.set_admin(by, on, false).await
+            }
+        };
+        // Half of the rounds: both are past the look at the session, and wait for the same lock.
+        let together = round % 2 == 0;
+        let mut held = app.pool.begin().await.unwrap();
+        if together {
+            let lock = "select pg_advisory_xact_lock(4993763454845285477)";
+            sqlx::query(lock).execute(&mut *held).await.unwrap();
+        }
+        let release = async {
+            if together {
+                app.waiting(2).await;
+            }
+            held.commit().await.unwrap();
+        };
+        let (one, two, ()) = tokio::join!(
+            act(&a, b_id, round % 4 < 2),
+            act(&b, a_id, round % 8 < 4),
+            release
+        );
+        let (good, bad) = if one.status < 300 {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert!([200, 204].contains(&good.status), "{}", good.body);
+        // Without the wait the session can be gone before the request comes.
+        if together || bad.status != 401 {
+            bad.refused(403, "FORBIDDEN");
+        }
+        assert_eq!(app.count("users where is_admin").await, 1, "{round}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_migrations_of_a_removed_person_go_on() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    let (client, id) = app.person("second@example.com", true).await;
+    let app = &app;
+    let draft = app.draft(&client).await;
+    let job = app.job_ready_to_scan(&client).await;
+    let theirs = Desk {
+        app,
+        client,
+        id: job,
+    };
+    mail(app, 1..=8);
+    theirs.scan().await;
+    let slow = Fault::Delay(Duration::from_millis(500));
+    app.graph.fault("POST /messages", 8, slow);
+    theirs.approve(&json!([])).await.is(200);
+    app.remove(&admin, id).await.is(204);
+    theirs.get("").await.refused(401, "UNAUTHENTICATED");
+    let ours = Desk {
+        client: admin,
+        ..theirs
+    };
+    assert_eq!(ours.get("").await.is(200)["status"], "Running");
+    assert!(app.graph.folder(DEST, &["Inbox"]).len() < 8);
+
+    ours.until("Completed").await;
+    assert_eq!(app.graph.folder(DEST, &["Inbox"]).len(), 8);
+    let makers = "select count(*) from jobs where created_by is null";
+    assert_eq!(ours.value(makers).await, "2");
+    let results = ours.get("/results").await.is(200);
+    assert_eq!(results["counts"]["migrated"], 8);
+    for path in ["/audit", "/mailboxes", "/report?format=csv"] {
+        ours.get(path).await.is(200);
+    }
+    let list = ours.client.get(format!("{}/api/v1/migrations", app.url));
+    let list = send(list).await.is(200).body;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    // The other one goes on from where it was.
+    let draft = Desk { id: draft, ..ours };
+    draft.renew("from").await.is(200);
 }
 
 // Sessions
@@ -1538,6 +1870,41 @@ async fn the_setup_link_is_one_line_on_standard_error() {
 
     let third = Server::start(&pool, &env).await;
     assert!(!third.text().contains("Setup link"), "{}", third.text());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_change_of_a_person_is_one_line_with_ids_only() {
+    let mut app = TestApp::start().await;
+    let admin = app.admin().await;
+    let own = app.me(&admin).await.is(200).body["id"].clone();
+    let (_, id) = app.person("second@example.com", false).await;
+    let server = Server::start(&app.pool, &[]).await;
+    app.url.clone_from(&server.url);
+    let sign_in = json!({ "email": ADMIN, "password": PASSWORD });
+    app.post(&admin, "login", sign_in).await.is(200);
+    app.set_admin(&admin, id, true).await.is(200);
+    app.set_admin(&admin, id, false).await.is(200);
+    app.remove(&admin, id).await.is(204);
+    // These change nothing.
+    app.remove(&admin, id).await.refused(404, "NOT_FOUND");
+    let own = own.as_str().unwrap();
+    app.remove(&admin, own).await.refused(409, "OWN_ACCOUNT");
+    let log = server.text();
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains(&id.to_string()))
+        .collect();
+    let expected = [
+        "a person is an admin now",
+        "a person is no longer an admin",
+        "a person was removed",
+    ];
+    assert_eq!(lines.len(), 3, "{log}");
+    for (line, text) in lines.iter().zip(expected) {
+        assert!(line.contains(" INFO ") && line.contains(text), "{line}");
+        assert!(line.contains(&format!("by={own}")), "{line}");
+    }
+    assert!(!log.contains("example.com"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

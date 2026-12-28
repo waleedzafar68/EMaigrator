@@ -896,9 +896,9 @@ describe("Results", () => {
     save({ status: "Running", finishedAt: null });
     status("Running");
     await waitFor(() => expect(screen.queryByRole("button", { name: /^(Run a second pass|Starting…)$/ })).not.toBeInTheDocument());
-    if (isGone) await act(() => router.navigate("/invite"));
+    if (isGone) await act(() => router.navigate("/people"));
     await act(async () => answer());
-    if (isGone) expect(router.state.location.pathname).toBe("/invite");
+    if (isGone) expect(router.state.location.pathname).toBe("/people");
     else await waitFor(() => expect(step()).toBe("run"));
   });
 

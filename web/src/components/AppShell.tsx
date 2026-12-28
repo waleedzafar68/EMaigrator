@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useMatch, useNavigate, useNavigationType } from "react-router-dom";
-import { LayoutDashboard, LogOut, Plus, UserPlus } from "lucide-react";
+import { LayoutDashboard, LogOut, Plus, Users } from "lucide-react";
 import { logout } from "../api/auth";
 import { useAction } from "../lib/useAction";
 import { useMe } from "../lib/useMe";
@@ -16,10 +16,10 @@ const navClass = ({ isActive }: { isActive: boolean }) =>
   }`;
 
 export function AppShell() {
-  const isInvite = useMatch("/invite") !== null;
+  const isPeople = useMatch("/people") !== null;
   // That page has its own next step, and only one button may be filled.
   const isResults = useMatch("/migrations/:id/results") !== null;
-  const title = isInvite ? "Invite a colleague" : "Migrations";
+  const title = isPeople ? "People" : "Migrations";
   const navigate = useNavigate();
   const account = useMe();
   const { me, error } = account;
@@ -44,10 +44,10 @@ export function AppShell() {
         </div>
         <nav className="flex flex-wrap gap-1 md:flex-col">
           {/* Every page but that one is about migrations. */}
-          <Link to="/" aria-current={isInvite ? undefined : "page"} className={navClass({ isActive: !isInvite })}>
+          <Link to="/" aria-current={isPeople ? undefined : "page"} className={navClass({ isActive: !isPeople })}>
             <LayoutDashboard size={16} aria-hidden /> Migrations
           </Link>
-          {me?.isAdmin ? <NavLink to="/invite" className={navClass}><UserPlus size={16} aria-hidden /> Invite</NavLink> : null}
+          {me?.isAdmin ? <NavLink to="/people" className={navClass}><Users size={16} aria-hidden /> People</NavLink> : null}
         </nav>
         <div className="ml-auto flex min-w-0 flex-wrap items-center md:mt-auto md:ml-0 md:flex-col md:items-stretch">
           {me ? <p className="hidden px-3 text-sm break-all md:block">{me.email}</p> : null}

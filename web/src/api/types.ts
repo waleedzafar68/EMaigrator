@@ -25,7 +25,7 @@ export type FolderPath = string[];
 export type ErrorCode =
   | "VALIDATION_FAILED" | "INVALID_JSON" | "INVALID_CSV" | "INVALID_SIDE" | "INVALID_FORMAT"
   | "UNAUTHENTICATED" | "INVALID_CREDENTIALS" | "REGISTRATION_CLOSED" | "FORBIDDEN" | "NOT_FOUND"
-  | "INVALID_STATE" | "DATA_DELETED" | "CONNECTION_NOT_TESTED" | "NO_MAILBOXES" | "PLAN_CHANGED" | "UNRESOLVED_ISSUES" | "EMAIL_TAKEN"
+  | "INVALID_STATE" | "DATA_DELETED" | "CONNECTION_NOT_TESTED" | "NO_MAILBOXES" | "PLAN_CHANGED" | "UNRESOLVED_ISSUES" | "EMAIL_TAKEN" | "OWN_ACCOUNT"
   | "TOO_LARGE" | "RATE_LIMITED" | "INTERNAL";
 export interface ApiErrorBody {
   code: ErrorCode;
@@ -49,6 +49,9 @@ export interface LoginRequest { email: string; password: string }
 export interface Me { id: string; tenantId: string; email: string; isAdmin: boolean }
 export interface InviteRequest { email: string }
 export interface InviteResponse { link: string; expiresAt: string }
+export interface Person { id: string; email: string; isAdmin: boolean; createdAt: string }
+export interface People { people: Person[] }
+export interface SetAdminRequest { isAdmin: boolean }
 export interface ResetRequest { email: string }
 export interface ResetConfirm { code: string; password: string }
 

@@ -102,6 +102,28 @@ pub struct InviteResponse {
     pub expires_at: OffsetDateTime,
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Person {
+    pub id: Uuid,
+    pub email: String,
+    pub is_admin: bool,
+    #[serde(with = "rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// The oldest account first, 500 at most.
+#[derive(Serialize, ToSchema)]
+pub struct People {
+    pub people: Vec<Person>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetAdminRequest {
+    pub is_admin: bool,
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResetRequest {
@@ -817,6 +839,7 @@ mod tests {
         is_strict::<RegisterRequest>(json!({ "code": "c", "email": "e", "password": "p" }));
         is_strict::<LoginRequest>(json!({ "email": "e", "password": "p" }));
         is_strict::<InviteRequest>(json!({ "email": "e" }));
+        is_strict::<SetAdminRequest>(json!({ "isAdmin": true }));
         is_strict::<ResetRequest>(json!({ "email": "e" }));
         is_strict::<ResetConfirm>(json!({ "code": "c", "password": "p" }));
         is_strict::<SetEndpointsRequest>(json!({ "from": "imap", "to": "graph" }));
@@ -837,7 +860,7 @@ mod tests {
             .unwrap();
         let derives = types.split("#[derive(").skip(1);
         let types = derives.filter(|rest| rest.split(")]").next().unwrap().contains("Deserialize"));
-        assert_eq!(types.count(), 14);
+        assert_eq!(types.count(), 15);
     }
 
     /// Follows one name of the document through `$ref` and `allOf`. The required names, and all names.

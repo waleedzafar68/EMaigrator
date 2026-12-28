@@ -23,9 +23,9 @@ use crate::{error::Code, router::api, wire};
         wire::ConnectionTestResult, wire::ConnectionView, wire::Counts, wire::ExplainRequest, wire::Explained, wire::FolderResult,
         wire::InviteRequest, wire::InviteResponse, wire::LedgerStatus, wire::LoginRequest, wire::MailboxPair,
         wire::MailboxProgress, wire::Me, wire::Migration, wire::PageOf<wire::AuditEntry>,
-        wire::PageOf<wire::Migration>, wire::PreflightPlan, wire::Progress, wire::ProviderCapability,
+        wire::PageOf<wire::Migration>, wire::People, wire::Person, wire::PreflightPlan, wire::Progress, wire::ProviderCapability,
         wire::ReconcileProgress, wire::RegisterRequest, wire::ResetConfirm, wire::ResetRequest, wire::Results,
-        wire::ScopeForm, wire::ScopeRequest, wire::SetEndpointsRequest, wire::SetModeRequest, wire::StreamEvents,
+        wire::ScopeForm, wire::ScopeRequest, wire::SetAdminRequest, wire::SetEndpointsRequest, wire::SetModeRequest, wire::StreamEvents,
     ))
 )]
 pub(crate) struct Document;

@@ -593,12 +593,13 @@ async fn another_tenants_id_is_404_on_every_route() {
             )
         })
         .collect();
+    // The id of a person. `a_person_of_another_tenant_is_not_there` asks these two.
+    rows.extend(["delete", "patch"].map(|method| (method.into(), "/api/v1/people/{id}".into())));
     routes.sort();
     rows.sort();
     assert_eq!(rows, routes, "each route with an id needs one row");
 
-    let owner = app.admin().await;
-    let stranger = app.second_tenant().await;
+    let (owner, stranger) = (app.admin().await, app.second_tenant().await);
     let theirs = app.job_ready_to_scan(&owner).await;
     let before = self::rows(&app.pool, theirs).await;
     for (method, path, body, expected) in table {

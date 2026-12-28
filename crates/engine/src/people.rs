@@ -11,7 +11,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use emaigrator_core::{Account, TenantId, hex};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest as _, Sha256};
-use sqlx::PgExecutor;
+use sqlx::{PgExecutor, PgTransaction};
+use time::OffsetDateTime;
 use tokio::{sync::Semaphore, task::spawn_blocking};
 use uuid::Uuid;
 
@@ -47,6 +48,14 @@ pub struct User {
     pub tenant: TenantId,
     pub email: Account,
     pub is_admin: bool,
+}
+
+/// One line of the list of people.
+pub struct Person {
+    pub id: Uuid,
+    pub email: String,
+    pub is_admin: bool,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +362,80 @@ impl Store {
         .await?
         .ok_or(StoreError::NotReady("EMAIL_TAKEN"))?;
         Ok(code)
+    }
+
+    /// The tenant of `by`, the oldest account first, 500 at most.
+    pub async fn people(&self, by: &User) -> R<Vec<Person>> {
+        let people = sqlx::query_as!(
+            Person,
+            "select id, email, is_admin, created_at from users where tenant_id = $1 order by created_at, id limit 500",
+            by.tenant.get()
+        );
+        Ok(people.fetch_all(self.pool()).await?)
+    }
+
+    /// Changes of people happen one after the other. `FORBIDDEN`: `by` has lost the right since the request came.
+    /// `OWN_ACCOUNT`: whoever makes a change stays an admin, so there is always one.
+    async fn change_of(&self, id: Uuid, by: &User) -> R<PgTransaction<'static>> {
+        let mut tx = self.pool().begin().await?;
+        lock_install(&mut tx).await?;
+        let is_admin = sqlx::query_scalar!("select is_admin from users where id = $1", by.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if is_admin != Some(true) {
+            return Err(StoreError::NotReady("FORBIDDEN"));
+        }
+        if id == by.id {
+            return Err(StoreError::NotReady("OWN_ACCOUNT"));
+        }
+        Ok(tx)
+    }
+
+    /// Ends no session: each request reads the right anew. `NotFound`: not in the tenant of `by`.
+    pub async fn set_admin(&self, by: &User, id: Uuid, is_admin: bool) -> R<Person> {
+        let mut tx = self.change_of(id, by).await?;
+        let person = sqlx::query_as!(
+            Person,
+            "update users set is_admin = $3 where id = $1 and tenant_id = $2 returning id, email, is_admin, created_at",
+            id,
+            by.tenant.get(),
+            is_admin
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        tx.commit().await?;
+        let by = by.id;
+        if is_admin {
+            tracing::info!(%by, person = %id, "a person is an admin now");
+        } else {
+            tracing::info!(%by, person = %id, "a person is no longer an admin");
+        }
+        Ok(person)
+    }
+
+    /// With every session, reset code and invite of the person. The jobs stay. `NotFound`: not in the tenant of `by`.
+    pub async fn remove_person(&self, by: &User, id: Uuid) -> R<()> {
+        let mut tx = self.change_of(id, by).await?;
+        let email = sqlx::query_scalar!(
+            "delete from users where id = $1 and tenant_id = $2 returning email",
+            id,
+            by.tenant.get()
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        // A second invite for the same address stays open when the first one is used.
+        sqlx::query!(
+            "delete from one_time_codes where kind = 'invite' and tenant_id = $1 and email = $2",
+            by.tenant.get(),
+            email
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::info!(by = %by.id, person = %id, "a person was removed");
+        Ok(())
     }
 
     /// The stored address and the code, valid for 1 hour. The link goes to that address, never to the typed one.

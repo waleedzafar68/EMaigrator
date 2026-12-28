@@ -19,6 +19,7 @@ EMaigrator is written anew. It is now one program in one image, with PostgreSQL 
 - **Pause, resume, run again.** Reconcile compares with the new mailbox and copies what is missing there.
 - **Results:** the count of both mailboxes, a log of the messages for 90 days, and a report as CSV or PDF that you can save.
 - **Less stored data.** Stored passwords are encrypted. They are deleted when the run ends, or on a later day that you choose, 14 days at most. A button on the results page deletes the folder names, subjects and message ids too.
+- **People:** an admin invites colleagues, makes another admin, and removes a person. Whoever is removed is signed out at once, and their migrations go on.
 - **If you want it:** https with a certificate, the master key in Azure Key Vault, and help with errors from an AI model on your own computer.
 - **Signed files.** The README says how to check the image and the downloads.
 

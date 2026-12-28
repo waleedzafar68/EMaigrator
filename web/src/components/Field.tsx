@@ -162,6 +162,8 @@ export interface FormProps<T> {
   waiting?: string;
   /** The button starts a copy. Enter in a field does not press it, and the form leaves the focus alone when it appears. */
   isStart?: boolean;
+  /** Something else comes first on the page, so the focus does not begin here. */
+  isBelow?: boolean;
   button?: ComponentProps<typeof Button>;
   /** Puts a button "Cancel" beside the other. It does nothing while the form works. */
   onCancel?: () => void;
@@ -174,17 +176,17 @@ const focus = (element: HTMLElement | null) => element?.focus();
 const reveal = (element: Element) => element.closest("details")?.setAttribute("open", "");
 
 /** Sends its fields. The focus begins at the first one that has to be filled in or was wrong before. After a refusal it goes to the first wrong field, else to the message; and to a `notice`. */
-export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, button, onCancel, children }: FormProps<T>) {
+export function Form<T>({ submit, work, done, texts = {}, notice, wayOut, waiting = "Please wait…", isStart, isBelow, button, onCancel, children }: FormProps<T>) {
   const { run, busy, error } = useAction();
   const form = useRef<HTMLFormElement>(null);
   const send = useRef<HTMLButtonElement>(null);
   const [sent, setSent] = useState<string[]>([]);
 
   useEffect(() => {
-    if (isStart) return;
+    if (isStart || isBelow) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);
     (find("[role=status], input:required, textarea:required, [data-wrong]") ?? find("input, textarea"))?.focus();
-  }, [isStart]);
+  }, [isStart, isBelow]);
   useEffect(() => {
     if (!error) return;
     const find = (selector: string) => form.current?.querySelector<HTMLElement>(selector);

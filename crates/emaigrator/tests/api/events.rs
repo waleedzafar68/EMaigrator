@@ -484,6 +484,25 @@ async fn a_new_password_and_signing_out_end_the_streams() {
     assert_eq!(streams[1].next().await, None);
 }
 
+/// By the route, not by SQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_person_ends_their_streams() {
+    let app = TestApp::start().await;
+    let admin = app.admin().await;
+    in_time(6, async |n| {
+        let (person, id) = app.person(&format!("{n}@example.com"), false).await;
+        let mut stream = app.stream(&person, "").await;
+        stream.data("snapshot").await;
+        let request = admin.delete(format!("{}/api/v1/people/{id}", app.url));
+        assert_eq!(request.send().await.unwrap().status(), 204);
+        assert_eq!(stream.data("session-expired").await, json!({}));
+        assert_eq!(stream.next().await, None);
+        let again = app.stream_answer(&person, "").await;
+        assert_eq!(again.status(), 401);
+    })
+    .await;
+}
+
 /// Nobody can tell whether the session is still open. The page opens a new stream, and says so until then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_without_an_answer_ends_the_stream() {

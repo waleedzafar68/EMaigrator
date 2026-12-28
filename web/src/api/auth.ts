@@ -4,9 +4,12 @@ import type {
   InviteResponse,
   LoginRequest,
   Me,
+  People,
+  Person,
   RegisterRequest,
   ResetConfirm,
   ResetRequest,
+  SetAdminRequest,
 } from "./types";
 
 /** Needs a setup or invite code. The answer sets the HttpOnly cookie, so the person is signed in. */
@@ -44,6 +47,14 @@ export function onMe(take: (me: Me) => void): () => void {
 
 export const invite = (body: InviteRequest) =>
   apiFetch<InviteResponse>("/auth/invites", { method: "POST", body: JSON.stringify(body) });
+
+export const listPeople = () => apiFetch<People>("/people");
+
+export const setAdmin = (id: string, body: SetAdminRequest) =>
+  apiFetch<Person>(`/people/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+
+/** Signs the person out and ends every link that was made for them. */
+export const removePerson = (id: string) => apiFetch<void>(`/people/${id}`, { method: "DELETE" });
 
 export const requestReset = (body: ResetRequest) =>
   apiFetch<void>("/auth/reset-request", { method: "POST", body: JSON.stringify(body) });

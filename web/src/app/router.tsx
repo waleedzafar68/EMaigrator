@@ -2,9 +2,9 @@ import { createBrowserRouter } from "react-router-dom";
 import { setUnauthorizedHandler } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { Dashboard } from "../routes/Dashboard";
-import { Invite } from "../routes/Invite";
 import { Login } from "../routes/Login";
 import { NotFound } from "../routes/NotFound";
+import { People } from "../routes/People";
 import { Register } from "../routes/Register";
 import { Reset } from "../routes/Reset";
 import { Results } from "../routes/Results";
@@ -32,7 +32,7 @@ export const router = createBrowserRouter([
         errorElement: <RouteError />,
         children: [
           { index: true, element: <Dashboard /> },
-          { path: "invite", element: <Invite /> },
+          { path: "people", element: <People /> },
           { path: "migrations/new", element: <NewMigrationRedirect /> },
           {
             path: "migrations/:id",

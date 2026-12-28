@@ -12,16 +12,16 @@ const signOut = () => userEvent.click(screen.getByRole("button", { name: /sign o
 describe("AppShell", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("asks once who is signed in, and shows the address and the page for invites", async () => {
+  it("asks once who is signed in, and shows the address and the page of the people", async () => {
     const calls = fakeServer({ "GET /auth/me": () => json(200, admin) });
     await open("/");
     expect(await screen.findByText("admin@example.com")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("link", { name: "Invite" }));
-    expect(await screen.findByRole("heading", { level: 1, name: "Invite a colleague" })).toBeInTheDocument();
-    expect(router.state.location.pathname).toBe("/invite");
-    expect(screen.getByRole("link", { name: "Invite" })).toHaveAttribute("aria-current", "page");
+    await userEvent.click(screen.getByRole("link", { name: "People" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "People" })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/people");
+    expect(screen.getByRole("link", { name: "People" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("link", { name: "Migrations" })).not.toHaveAttribute("aria-current");
-    expect(document.title).toBe("Invite a colleague - EMaigrator");
+    expect(document.title).toBe("People - EMaigrator");
     expect(calls.filter(([call]) => call === "GET /auth/me")).toHaveLength(1);
   });
 
@@ -54,7 +54,7 @@ describe("AppShell", () => {
     who = () => json(200, { ...admin, id: "u2", tenantId: "t2", email: "second@example.org", isAdmin: false });
     await comeBack();
     expect(screen.getByText("second@example.org")).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Invite" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "People" })).not.toBeInTheDocument();
     expect(lists()).toBeGreaterThan(before); // the list of the first person is gone at once
   });
 
@@ -74,7 +74,7 @@ describe("AppShell", () => {
     isSecond = true;
     act(() => streams[0].sendText("session-expired", ""));
     expect(await screen.findByText("second@example.org")).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Invite" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "People" })).not.toBeInTheDocument();
     await waitFor(() => expect(document.getElementById("open-m-second")).toBeInTheDocument());
     expect(document.getElementById("open-m-first")).not.toBeInTheDocument();
     await waitFor(() => expect(streams).toHaveLength(2));
@@ -98,17 +98,17 @@ describe("AppShell", () => {
     expect(screen.getByText("admin@example.com")).toBeInTheDocument();
   });
 
-  it.each(["/invite/", "/Invite"])("has the heading of the page for invites at %s", async (address) => {
+  it.each(["/people/", "/People"])("has the heading of the page of the people at %s", async (address) => {
     fakeServer({});
     await open(address);
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Invite a colleague");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("People");
   });
 
-  it("shows no page for invites to a person who is no admin", async () => {
+  it("shows no page of the people to a person who is no admin", async () => {
     fakeServer({ "GET /auth/me": () => json(200, { ...admin, isAdmin: false }) });
     await open("/");
     await screen.findByText("admin@example.com");
-    expect(screen.queryByRole("link", { name: "Invite" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "People" })).not.toBeInTheDocument();
   });
 
   it("does not look signed out when the server cannot say who is signed in", async () => {

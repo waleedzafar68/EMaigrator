@@ -41,6 +41,13 @@ pub struct TestApp {
     _stop: DropGuard,
 }
 
+fn with_session(token: &str) -> Client {
+    let cookie = format!("emaigrator={token}").parse().unwrap();
+    let headers = header::HeaderMap::from_iter([(header::COOKIE, cookie)]);
+    let client = Client::builder().no_proxy().default_headers(headers);
+    client.build().unwrap()
+}
+
 impl TestApp {
     pub async fn start() -> Self {
         Self::start_with(|_| {}).await
@@ -135,10 +142,21 @@ impl TestApp {
         );
         let made = made.bind(Uuid::now_v7()).bind(token.as_bytes());
         made.execute(&self.pool).await.unwrap();
-        let cookie = format!("emaigrator={token}").parse().unwrap();
-        let headers = header::HeaderMap::from_iter([(header::COOKIE, cookie)]);
-        let client = Client::builder().no_proxy().default_headers(headers);
-        client.build().unwrap()
+        with_session(&token)
+    }
+
+    /// Somebody of the tenant of `admin`, signed in. Made by SQL: an invite takes two password hashes.
+    pub async fn person(&self, email: &str, is_admin: bool) -> (Client, Uuid) {
+        let (id, token) = (Uuid::now_v7(), Uuid::now_v7().to_string());
+        let made = sqlx::query(
+            "with u as (insert into users (id, tenant_id, email, password_hash, is_admin)
+                        select $1, id, $2, '-', $3 from tenants where name <> 'second' returning id)
+             insert into sessions (token_hash, user_id, expires_at) select sha256($4), id, now() + interval '1 hour' from u",
+        );
+        let made = made.bind(id).bind(email).bind(is_admin);
+        let made = made.bind(token.as_bytes()).execute(&self.pool).await;
+        assert_eq!(made.unwrap().rows_affected(), 1);
+        (with_session(&token), id)
     }
 
     /// The body of `PUT connection/from`: the fake IMAP server, with this account.

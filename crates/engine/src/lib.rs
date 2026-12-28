@@ -30,7 +30,7 @@ pub use draft::{NewConnection, Pair, Scope};
 pub use events::{Event, JobProgress};
 pub use jobs::{Counts, Job, Mailbox};
 pub use mail::{Mail, Mailer, NO_ANSWER, smtp_mailer};
-pub use people::{LoginError, SessionToken, User, password_problem};
+pub use people::{LoginError, Person, SessionToken, User, password_problem};
 pub use results::{AuditFilter, AuditRow, FolderResult, Results};
 #[doc(hidden)]
 pub use retention::{keep, sweep};

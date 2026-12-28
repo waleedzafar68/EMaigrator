@@ -22,7 +22,7 @@ use crate::{
     headers::protect,
     health,
     openapi::{Document, document},
-    routes::{auth, control, draft, events, providers, results},
+    routes::{auth, control, draft, events, people, providers, results},
     session::trusted_proxies,
     web,
 };
@@ -47,6 +47,8 @@ pub(crate) fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::logout))
         .routes(routes!(auth::me))
         .routes(routes!(auth::invite))
+        .routes(routes!(people::people))
+        .routes(routes!(people::set_admin, people::remove))
         .routes(routes!(providers::list_providers))
         .routes(routes!(draft::create, draft::list))
         .routes(routes!(draft::show, draft::discard))

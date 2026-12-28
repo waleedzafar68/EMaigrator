@@ -46,6 +46,7 @@ pub enum Code {
     PlanChanged,
     UnresolvedIssues,
     EmailTaken,
+    OwnAccount,
     TooLarge,
     RateLimited,
     Internal,
@@ -68,7 +69,8 @@ impl Code {
             | Self::NoMailboxes
             | Self::PlanChanged
             | Self::UnresolvedIssues
-            | Self::EmailTaken => StatusCode::CONFLICT,
+            | Self::EmailTaken
+            | Self::OwnAccount => StatusCode::CONFLICT,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -112,6 +114,9 @@ impl Code {
             }
             Self::UnresolvedIssues => "Choose an action for every problem first.",
             Self::EmailTaken => "This email address is already in use.",
+            Self::OwnAccount => {
+                "This is your own account. Another admin can remove it or take its admin right."
+            }
             Self::TooLarge => "The request is too large.",
             Self::RateLimited => "Too many tries. Wait a moment, then try again.",
             Self::Internal => {
@@ -570,6 +575,7 @@ mod tests {
             (409, "PLAN_CHANGED"),
             (409, "UNRESOLVED_ISSUES"),
             (409, "EMAIL_TAKEN"),
+            (409, "OWN_ACCOUNT"),
             (413, "TOO_LARGE"),
             (429, "RATE_LIMITED"),
             (500, "INTERNAL"),
@@ -607,6 +613,8 @@ mod tests {
             ("UNRESOLVED_ISSUES", Code::UnresolvedIssues),
             ("VALIDATION_FAILED", Code::ValidationFailed),
             ("EMAIL_TAKEN", Code::EmailTaken),
+            ("FORBIDDEN", Code::Forbidden),
+            ("OWN_ACCOUNT", Code::OwnAccount),
             ("DOTNET_DATABASE", Code::Internal),
             ("SCHEMA_OUT_OF_DATE", Code::Internal),
         ] {
