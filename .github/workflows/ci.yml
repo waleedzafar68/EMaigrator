@@ -244,6 +244,5 @@ jobs:
           docs/CONTRIBUTING.md
           docs/KNOWN-ISSUES.md
           docs/connectors/gmail-testing.md
-          src/EMaigrator.Connectors.Graph/README.md
           LIST
           ! grep -vxFf known.txt now.txt

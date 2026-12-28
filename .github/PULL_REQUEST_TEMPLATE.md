@@ -17,7 +17,7 @@
 
 - [ ] Conventional Commit messages (`fix:` / `feat:` / `docs:` …)
 - [ ] Added/updated tests
-- [ ] `dotnet build src/EMaigrator.sln -c Release` passes (0 warnings — warnings are errors)
+- [ ] `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked` passes (warnings are errors)
 - [ ] Unit tests pass; integration suites run locally with Docker if the data/worker/API paths changed
 - [ ] `npm --prefix web run test -- --run` + `npm --prefix web run build` pass (for web changes)
 - [ ] No message bodies/attachments persisted; no hosted-only concerns added
