@@ -158,7 +158,7 @@ async fn migrated(db: &Db, lease: &Leased, row: i64) {
         .unwrap()
         .unwrap();
     let id = DestId(format!("d{row}"));
-    let outcome = Outcome::Migrated(&id);
+    let outcome = Outcome::Migrated(&id, None);
     assert!(
         ledger::finish_row(&mut tx, row, lease.run_no, outcome)
             .await

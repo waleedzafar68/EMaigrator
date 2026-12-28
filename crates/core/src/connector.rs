@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::{
-    Attachments, DestId, Folder, FolderPath, ItemKind, MailError, MessageMeta, MigrationKey,
-    Opened, Part, RawMessage, SourceRef,
+    Attachments, DestId, ErrorCode, Folder, FolderPath, ItemKind, MailError, MessageMeta,
+    MigrationKey, Opened, Part, RawMessage, SourceRef,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,6 +83,8 @@ pub trait MailSource: Send + Sync {
 #[async_trait]
 pub trait WriteJournal: Send + Sync {
     async fn draft_created(&self, id: &DestId) -> Result<(), MailError>;
+    /// The message arrived, with a change worth knowing. The last call wins. Before `draft_created` it is saved with the id.
+    fn note(&self, _code: ErrorCode) {}
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

@@ -169,7 +169,7 @@ impl TestBox {
             for (row, _) in open {
                 self.write(row).await.unwrap();
                 let id = DestId(format!("dest-{row}"));
-                assert!(self.finish(row, run, Outcome::Migrated(&id)).await);
+                assert!(self.finish(row, run, Outcome::Migrated(&id, None)).await);
             }
         }
     }
@@ -386,7 +386,7 @@ async fn core_new_3_done_row_never_changes() {
     let row = m.open().await[0].0;
     assert_eq!(m.write(row).await, Some(Attempt::First));
     let dest = DestId("dest-1".to_owned());
-    assert!(m.finish(row, 1, Outcome::Migrated(&dest)).await);
+    assert!(m.finish(row, 1, Outcome::Migrated(&dest, None)).await);
 
     let done = ("Migrated".to_owned(), None, Some("dest-1".to_owned()));
     let bad = ErrorCode::new("graph:400:bad");
@@ -400,12 +400,75 @@ async fn core_new_3_done_row_never_changes() {
     assert_eq!(m.row(row).await, ("Pending".to_owned(), None, None));
     assert_eq!(m.write(row).await, Some(Attempt::Repeat { draft: None }));
     let draft = DestId("draft-1".to_owned());
-    ledger::note_draft(&mut m.c, row, &draft).await.unwrap();
+    ledger::note_draft(&mut m.c, row, &draft, None)
+        .await
+        .unwrap();
     ledger::reopen_row(&mut m.c, row, 2).await.unwrap();
     assert_eq!(
         m.write(row).await,
         Some(Attempt::Repeat { draft: Some(draft) })
     );
+}
+
+/// A note is no failure: it changes no count and opens no row.
+#[tokio::test]
+async fn mail_new_16_a_note_stays_with_a_message_that_arrived() {
+    let db = db().await;
+    let mut m = mailbox(&db).await;
+    let ids: Vec<_> = (1..=5).map(|n| format!("<m{n}@example.com>")).collect();
+    let refs: Vec<_> = (1..=5).map(|n| format!("1:{n}")).collect();
+    let all: Vec<Mail> = ids
+        .iter()
+        .zip(&refs)
+        .map(|(id, at)| (&**id, &**at, 10))
+        .collect();
+    m.list(1, 1000, &all).await;
+    let rows: Vec<i64> = m.open().await.into_iter().map(|(id, _)| id).collect();
+    let (draft, dest) = (DestId("draft".to_owned()), DestId("dest".to_owned()));
+    let (date, label) = (
+        ErrorCode::new("gmail:date-from-header"),
+        ErrorCode::new("gmail:label-replaced"),
+    );
+    let done = |code: Option<&ErrorCode>| {
+        let code = code.map(|code| code.as_str().to_owned());
+        ("Migrated".to_owned(), code, Some("dest".to_owned()))
+    };
+    for &row in &rows {
+        assert_eq!(m.write(row).await, Some(Attempt::First));
+        ledger::note_draft(&mut m.c, row, &draft, Some(&date))
+            .await
+            .unwrap();
+        // The next try knows the draft and leaves the note.
+        let draft = Some(draft.clone());
+        assert_eq!(m.write(row).await, Some(Attempt::Repeat { draft }));
+        assert_eq!(m.row(row).await.1.as_deref(), Some(date.as_str()));
+    }
+
+    // The note of the draft, a later one, a draft without one, a refusal, and a copy that the next run finds.
+    assert!(m.finish(rows[0], 1, Outcome::Migrated(&dest, None)).await);
+    assert!(
+        m.finish(rows[1], 1, Outcome::Migrated(&dest, Some(&label)))
+            .await
+    );
+    ledger::note_draft(&mut m.c, rows[2], &draft, None)
+        .await
+        .unwrap();
+    assert!(m.finish(rows[2], 1, Outcome::Migrated(&dest, None)).await);
+    let refused = ErrorCode::new("gmail:400:invalidArgument");
+    assert!(m.finish(rows[3], 1, Outcome::Failed(&refused)).await);
+    assert_eq!(m.row(rows[3]).await.1.as_deref(), Some(refused.as_str()));
+    assert_eq!(m.counts(1).await, counts(5, 3, 0, 1));
+
+    m.list(2, 1000, &all).await;
+    let open: Vec<i64> = m.open().await.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(open, rows[3..]);
+    let found = [(rows[3], dest.clone()), (rows[4], dest.clone())];
+    ledger::adopt(&mut m.c, m.folder, 2, &found).await.unwrap();
+    let codes = [Some(&date), Some(&label), None, None, Some(&date)];
+    for (row, code) in rows.into_iter().zip(codes) {
+        assert_eq!(m.row(row).await, done(code));
+    }
+    assert_eq!(m.counts(2).await, counts(5, 1, 4, 0));
 }
 
 #[tokio::test]
@@ -747,10 +810,12 @@ async fn a_refused_folder_fails_only_its_open_rows() {
     let ids: Vec<i64> = m.open().await.into_iter().map(|(id, _)| id).collect();
     m.write(ids[0]).await.unwrap();
     let dest = DestId("dest-1".to_owned());
-    assert!(m.finish(ids[0], 1, Outcome::Migrated(&dest)).await);
+    assert!(m.finish(ids[0], 1, Outcome::Migrated(&dest, None)).await);
     m.write(ids[1]).await.unwrap();
     let draft = DestId("draft-2".to_owned());
-    ledger::note_draft(&mut m.c, ids[1], &draft).await.unwrap();
+    ledger::note_draft(&mut m.c, ids[1], &draft, None)
+        .await
+        .unwrap();
 
     let code = ErrorCode::new("imap:command-no");
     ledger::folder_refused(&mut m.c, m.folder, 2, &code)
@@ -896,7 +961,7 @@ async fn ids_are_held_per_destination_folder() {
                 let too_big = ErrorCode::new("imap:too-big");
                 let end = match &*id.0 {
                     "" => Outcome::Failed(&too_big),
-                    _ => Outcome::Migrated(&id),
+                    _ => Outcome::Migrated(&id, None),
                 };
                 assert!(this.finish(*row, 1, end).await);
             }

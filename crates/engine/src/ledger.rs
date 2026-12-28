@@ -96,7 +96,8 @@ macro_rules! open_row {
 pub(crate) use open_row;
 
 pub enum Outcome<'a> {
-    Migrated(&'a DestId),
+    /// The copy, and what is worth knowing about it. `None`: the note that came with the draft stays.
+    Migrated(&'a DestId, Option<&'a ErrorCode>),
     Skipped(&'a ErrorCode),
     Failed(&'a ErrorCode),
 }
@@ -576,8 +577,15 @@ pub async fn write_refused(c: &mut PgConnection, row: i64) -> sqlx::Result<()> {
     Ok(())
 }
 
-pub async fn note_draft(c: &mut PgConnection, row: i64, id: &DestId) -> sqlx::Result<()> {
-    sqlx::query_file!("src/sql/note_draft.sql", row, id.0)
+/// `note`: what the message will be told of when it has arrived. The next run can find the copy without another write.
+pub async fn note_draft(
+    c: &mut PgConnection,
+    row: i64,
+    id: &DestId,
+    note: Option<&ErrorCode>,
+) -> sqlx::Result<()> {
+    let note = note.map(ErrorCode::as_str);
+    sqlx::query_file!("src/sql/note_draft.sql", row, id.0, note)
         .execute(c)
         .await?;
     Ok(())
@@ -591,7 +599,10 @@ pub async fn finish_row(
     outcome: Outcome<'_>,
 ) -> sqlx::Result<bool> {
     let (status, id, code) = match outcome {
-        Outcome::Migrated(id) => ("Migrated", Some(id.0.as_str()), None),
+        Outcome::Migrated(id, note) => {
+            let note = note.map(ErrorCode::as_str);
+            ("Migrated", Some(id.0.as_str()), note)
+        }
         Outcome::Skipped(code) => ("Skipped", None, Some(code.as_str())),
         Outcome::Failed(code) => ("Failed", None, Some(code.as_str())),
     };

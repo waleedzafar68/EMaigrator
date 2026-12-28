@@ -817,6 +817,55 @@ async fn the_four_counts_after_each_kind_of_run() {
     assert_eq!(again(job).await, (Completed, Some(true), [4, 1, 3, 0]));
 }
 
+/// They are no failures, and they go with the records of the job.
+#[tokio::test]
+async fn mail_new_16_notes_are_counted_and_change_nothing_else() {
+    const DATE: Option<&str> = Some("gmail:date-from-header");
+    const LABEL: Option<&str> = Some("gmail:label-replaced");
+    let db = db().await;
+    let of = |messages: Vec<Message>| Dir {
+        verified: Some(1),
+        numbers: Some([4, 4, 0]),
+        messages,
+        ..Dir::default()
+    };
+    let arrived = vec![
+        ("Migrated", 1, LABEL),
+        ("Migrated", 1, DATE),
+        ("Migrated", 1, None),
+        ("Migrated", 0, DATE),
+    ];
+    let open = vec![("Writing", 1, DATE), ("Failed", 1, MISSING)];
+    let mut later = ended("Pending", None, of(arrived.clone()));
+    later.started = false;
+    let cases = [
+        job("Completed", vec![ended("Completed", None, of(arrived))]),
+        job("Running", vec![ended("Running", None, of(open)), later]),
+    ];
+    let jobs = insert(&db, &cases).await;
+    let (_, _, found) = results(&db, jobs[0]).await;
+    let all = |found: &[(ErrorCode, i64)]| -> Vec<(String, i64)> {
+        let all = found.iter().map(|(code, n)| (code.to_string(), *n));
+        all.collect()
+    };
+    let notes = [("gmail:date-from-header", 2), ("gmail:label-replaced", 1)];
+    let notes = notes.map(|(code, n)| (code.to_owned(), n));
+    assert_eq!(
+        (all(&found.notes), all(&found.failures)),
+        (notes.to_vec(), vec![])
+    );
+    assert_eq!(
+        (found.matched, found.counts),
+        (Some(true), counts([4, 3, 1, 0]))
+    );
+    let (_, _, running) = results(&db, jobs[1]).await;
+    assert_eq!((running.notes.len(), running.failures.len()), (0, 1));
+
+    db.store.delete_data(db.me, jobs[0]).await.unwrap();
+    let (_, _, gone) = results(&db, jobs[0]).await;
+    assert_eq!((gone.notes.len(), gone.counts), (0, found.counts));
+}
+
 /// One mailbox at a time. The second run is cancelled while the first mailbox is copied, and never sees the second.
 #[tokio::test]
 async fn a_cancelled_run_tells_only_of_the_mailbox_that_it_started() {

@@ -179,6 +179,7 @@ create table ledger (
 );
 create index ledger_open   on ledger (mailbox_id, id) where status in ('Pending','Writing');
 create index ledger_failed on ledger (mailbox_id, id) where status = 'Failed';
+create index ledger_notes  on ledger (mailbox_id, error_code) where status = 'Migrated' and error_code is not null;   -- few or none, and the results count them
 create index ledger_page   on ledger (mailbox_id, id);
 create index ledger_source on ledger (mailbox_id, source_ref);
 create index ledger_moved  on ledger (moved_to) where moved_to is not null;

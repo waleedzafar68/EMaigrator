@@ -35,6 +35,8 @@ pub struct Results {
     /// The oldest `folders.verified_at` of this run.
     pub checked_at: Option<OffsetDateTime>,
     pub failures: Vec<(ErrorCode, i64)>,
+    /// Arrived, with a change worth knowing.
+    pub notes: Vec<(ErrorCode, i64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,6 +85,9 @@ impl Store {
         let failures = sqlx::query_file!("src/sql/results_failures.sql", job)
             .fetch_all(&mut *tx)
             .await?;
+        let notes = sqlx::query_file!("src/sql/notes.sql", job)
+            .fetch_all(&mut *tx)
+            .await?;
         tx.commit().await?;
 
         let counts = mailboxes
@@ -114,12 +119,16 @@ impl Store {
         let failures = failures
             .into_iter()
             .map(|row| (ErrorCode::new(&row.error_code), row.n));
+        let notes = notes
+            .into_iter()
+            .map(|row| (ErrorCode::new(&row.error_code), row.n));
         let results = Results {
             counts,
             folders: folders.collect::<Result<_, sqlx::Error>>()?,
             matched: check.as_ref().and_then(|row| row.matched),
             checked_at: check.and_then(|row| row.checked_at),
             failures: failures.collect(),
+            notes: notes.collect(),
         };
         Ok((found, mailboxes, results))
     }

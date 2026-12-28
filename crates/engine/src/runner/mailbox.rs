@@ -474,7 +474,7 @@ impl Hold {
     async fn finish_row(&self, row: i64, outcome: Outcome<'_>) -> R<()> {
         let mut added = Counts::default();
         match outcome {
-            Outcome::Migrated(_) => added.migrated = 1,
+            Outcome::Migrated(..) => added.migrated = 1,
             // It vanished before its copy, so it is in no count.
             Outcome::Skipped(_) => added.total = -1,
             Outcome::Failed(_) => added.failed = 1,
@@ -1246,7 +1246,10 @@ pub(super) async fn copy_row(unit: &Unit<'_>, route: &Route, row: &OpenRow) -> R
             memory = Some(hold.memory(row.size).await?);
         }
         let error = match try_row(unit, route, row, &mut opened).await {
-            Ok(Some(id)) => return hold.finish_row(row.id, Outcome::Migrated(&id)).await,
+            Ok(Some((id, note))) => {
+                let outcome = Outcome::Migrated(&id, note.as_ref());
+                return hold.finish_row(row.id, outcome).await;
+            }
             Ok(None) => return Ok(()),
             Err(error) => error,
         };
@@ -1277,7 +1280,7 @@ async fn try_row(
     route: &Route,
     row: &OpenRow,
     opened: &mut Option<Opened>,
-) -> R<Option<DestId>> {
+) -> R<Option<(DestId, Option<ErrorCode>)>> {
     let hold = unit.hold;
     let message = if let Some(message) = opened {
         message
@@ -1304,6 +1307,11 @@ async fn try_row(
     if matches!(attempt, Attempt::Repeat { draft: None }) && row.message_id.is_none() {
         crate::metrics::possible_duplicate();
     }
+    let journal = Journal {
+        hold,
+        row: row.id,
+        note: Mutex::default(),
+    };
     let write = async {
         let meta = MessageMeta {
             at: row.at.clone(),
@@ -1324,7 +1332,6 @@ async fn try_row(
             attempt,
             taken: &taken,
         };
-        let journal = Journal { hold, row: row.id };
         let done = unit.to.write(&route.dest, request, &journal).await;
         let is_refused = |error: &MailError| error.class == ErrorClass::Rejected;
         if done.as_ref().is_err_and(is_refused) && !unit.to.stores_key() {
@@ -1336,7 +1343,7 @@ async fn try_row(
         done
     };
     match caught(row.id, write).await? {
-        Written::Created(id) | Written::AlreadyThere(id) => Ok(Some(id)),
+        Written::Created(id) | Written::AlreadyThere(id) => Ok(Some((id, journal.noted()))),
     }
 }
 
@@ -1356,6 +1363,13 @@ pub(super) async fn caught<T>(row: i64, work: impl Future<Output = R<T>>) -> R<T
 struct Journal<'a> {
     hold: &'a Hold,
     row: i64,
+    note: Mutex<Option<ErrorCode>>,
+}
+
+impl Journal<'_> {
+    fn noted(&self) -> Option<ErrorCode> {
+        lock(&self.note).clone()
+    }
 }
 
 #[async_trait]
@@ -1363,8 +1377,17 @@ impl WriteJournal for Journal<'_> {
     async fn draft_created(&self, id: &DestId) -> Result<(), MailError> {
         let mut tx = self.hold.fenced().await?;
         self.hold
-            .db(ledger::note_draft(&mut tx, self.row, id))
+            .db(ledger::note_draft(
+                &mut tx,
+                self.row,
+                id,
+                self.noted().as_ref(),
+            ))
             .await?;
         self.hold.db(tx.commit()).await
+    }
+
+    fn note(&self, code: ErrorCode) {
+        *lock(&self.note) = Some(code);
     }
 }

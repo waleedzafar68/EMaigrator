@@ -7,7 +7,7 @@
 mod common;
 
 use common::{Db, approved, db, store, tenant};
-use emaigrator_core::Access;
+use emaigrator_core::{Access, ErrorCode};
 use emaigrator_engine::{AuditFilter, AuditRow, LEASE, Page, StoreError, queue};
 use uuid::Uuid;
 
@@ -34,7 +34,7 @@ async fn folder(db: &Db, job: Uuid, path: &[&str], rows: &[(&str, Option<&str>, 
         sqlx::query(
             "insert into ledger (mailbox_id, folder_id, identity_key, source_ref, message_id, subject, status, run_no,
                                  error_code, size_bytes)
-             select mailbox_id, id, $2, $2, $2, $3, $4, 1, case when $4 = 'Failed' then 'graph:gone' end, 7
+             select mailbox_id, id, $2, $2, $2, $3, $4, 1, case when $4 = 'Failed' then 'graph:gone' when $4 in ('Migrated','Writing') then 'gmail:label-replaced' end, 7
              from folders where id = $1",
         )
         .bind(folder)
@@ -98,6 +98,14 @@ async fn audit_pages_and_searches() {
     assert_eq!(search("lunch ON").await, ["<1@x>"]);
     assert_eq!(search("<3@X>").await, ["<3@x>"]);
     assert_eq!(search("").await.len(), 6);
+    // A message that is still on its way has not arrived with a change.
+    let all = audit(AuditFilter::default(), Page::default()).await;
+    let codes = all
+        .iter()
+        .map(|row| row.error_code.as_ref().map(ErrorCode::as_str));
+    let note = Some("gmail:label-replaced");
+    let codes: Vec<_> = codes.collect();
+    assert_eq!(codes, [note, None, Some("graph:gone"), None, None, note]);
 
     let failures_only = AuditFilter {
         failures_only: true,

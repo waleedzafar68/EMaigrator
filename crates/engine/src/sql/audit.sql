@@ -2,6 +2,7 @@
 -- $1 job, $2 after this id, $3 limit, $4 search text (or null), $5 only the failed rows, $6 only this mailbox (or null). `strpos`, not `like`: a `%` is only a `%`.
 -- A subject that the job hides can not be found either. Each mailbox gives its first rows through its own index: a page costs the same beside a million rows of
 -- other jobs. `(select lower($4))` folds a long text once, not once for each row.
+-- What is worth knowing about a message counts once it has arrived, so a row in `Writing` shows no code.
 -- The folders of a copied message are those of its copy, also when the message has moved since. Of any other one they are those where the message is now.
 with found as materialized (
     select f.id from folders f join mailboxes m on m.id = f.mailbox_id
@@ -19,6 +20,6 @@ with found as materialized (
     order by l.id limit $3
 )
 select l.id, l.mailbox_id, case when j.store_subjects then l.subject end as subject, l.message_id, l.message_date, f.source_path, f.dest_path,
-       l.status, l.error_code, l.size_bytes
+       l.status, case when l.status <> 'Writing' then l.error_code end as error_code, l.size_bytes
 from page join ledger l using (id) join folders f on f.id = coalesce(case when l.status = 'Migrated' then l.copied_to else l.moved_to end, l.folder_id) join mailboxes m on m.id = l.mailbox_id join jobs j on j.id = m.job_id
 order by l.id

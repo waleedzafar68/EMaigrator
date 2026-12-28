@@ -329,6 +329,7 @@ pub(crate) mod sample {
                 matched,
                 checked_at: compared.then_some(datetime!(2026-12-27 05:05 UTC)),
                 failures: vec![],
+                notes: vec![],
             },
             duration: Some(time::Duration::minutes(12)),
             records_go_at: None,

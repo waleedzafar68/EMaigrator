@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare finish_row(bigint, text, text, text, int)\n-- $1 ledger id, $2 status, $3 destination id, $4 error code, $5 run. A done row never changes. A message that arrived keeps the note of its draft.\nupdate ledger set status = $2, dest_id = coalesce($3, dest_id), error_code = coalesce($4, case when status = 'Writing' then error_code end), run_no = $5, updated_at = now()\nwhere id = $1 and status not in ('Migrated','Skipped')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ed313bfa5f793227aeac5c7302b8da983adac8fbfd9719dfb4fe84de2f9a01d1"
+}

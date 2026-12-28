@@ -90,12 +90,12 @@ select pg_temp.ok((select count(*) = 3 from ledger), 'two messages with one Mess
 select min(id) as l1, min(id)+1 as l2, max(id) as l3 from ledger \gset
 execute begin_write(:l1) \gset w_
 select pg_temp.ok(:w_attempts = 1, 'first write is not a repeat');
-execute note_draft(:l1, 'draft-1');
+execute note_draft(:l1, 'draft-1', 'gmail:label-replaced');
 execute begin_write(:l1) \gset w_
 select pg_temp.ok(:w_attempts = 2 and :'w_dest_id' = 'draft-1', 'a row left in Writing is a repeat and knows its draft');
 execute finish_row(:l1, 'Migrated', 'dest-1', null, 1);
 execute finish_row(:l1, 'Failed', null, 'x', 1);
-select pg_temp.ok((select status = 'Migrated' and dest_id = 'dest-1' from ledger where id = :l1), 'a done row never changes');
+select pg_temp.ok((select status = 'Migrated' and dest_id = 'dest-1' and error_code = 'gmail:label-replaced' from ledger where id = :l1), 'a done row never changes, and it keeps the note of its draft');
 execute finish_row(:l2, 'Failed', null, 'graph:413', 1);
 execute counts(:'d_mailbox_id', 1) \gset n_
 select pg_temp.ok(:n_total = 3 and :n_migrated = 1 and :n_failed = 1, 'counts of run 1');
@@ -181,7 +181,7 @@ select pg_temp.ok((select count(*) = 1 and min(source_ref) = '9:6' from ledger w
 
 -- reopen: only a row that is not open
 select id as o1 from ledger where folder_id = :tid and status = 'Pending' \gset
-execute begin_write(:o1); execute note_draft(:o1, 'draft-9'); execute reopen_row(:o1, 2);
+execute begin_write(:o1); execute note_draft(:o1, 'draft-9', null); execute reopen_row(:o1, 2);
 select pg_temp.ok((select status = 'Writing' and dest_id = 'draft-9' from ledger where id = :o1), 'reopening an open row does not forget its draft');
 select id as o2 from ledger where folder_id = :tid and occurrence = 2 \gset
 execute reopen_row(:o2, 2);
