@@ -121,3 +121,20 @@ it run standalone. Going live (Wave F) requires deciding same-origin (reverse-pr
 the .NET API) vs cross-origin (then widen the `index.html` CSP `connect-src`, confirm cookie `SameSite`,
 and revisit the hub's no-`accessTokenFactory` stance), plus the tracked items: usage-data wiring,
 API-authoritative `canBatch`, cross-origin WS, per-row dashboard live updates.
+
+## IMAP and Gmail destinations: the server cannot store which copy is ours
+
+A copy in such a mailbox shows only its Message-ID, so the program knows less there than at a Microsoft 365 destination.
+
+- A new migration of the same mailbox copies again mail that you moved to another folder in the new mailbox, mail without a Message-ID,
+  and at a Gmail destination archived mail that brought labels.
+- Two messages with one Message-ID in one folder are told apart by the second in which they came. When one of them failed and both came in
+  one second, a new migration copies neither of them and reports both with `engine:same-message-id`. Use Run again on the first migration:
+  it knows which one is missing.
+- At an IMAP destination, a later run also reports moved mail as missing, and a check and repair copies it again.
+- Do not move mail in the new mailbox before the migration has ended Completed: when a message with the same Message-ID, which
+  came in the same second, still has to arrive in the folder you move it to, a later run takes the moved mail for it.
+
+## IMAP destinations: folder names that differ only in upper and lower case
+
+The check before the run says that `Foo` and `foo` become one folder. Many IMAP servers keep both, and then you get both.
