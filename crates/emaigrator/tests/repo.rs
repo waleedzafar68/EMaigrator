@@ -223,8 +223,19 @@ fn the_licences_name_the_holders() {
         "NHN Corporation",
         "The licence file of aws-lc-rs",
         "Anton Korzunov <",
+        "Pyfisch",
     ];
     for text in texts {
         assert!(licences.contains(text), "{text} is not in the file");
+    }
+    // cargo-about puts crates with the same text into one block: another holder's crate must not get this line.
+    let line = "Copyright (c) Microsoft Corporation. All rights reserved.";
+    let block = licences.split(&"-".repeat(78)).find(|b| b.contains(line));
+    let block = block.unwrap().trim_start().lines().skip(2);
+    let crates: Vec<_> = block.take_while(|l| !l.is_empty()).collect();
+    assert!(crates.iter().any(|name| name.starts_with("azure_core ")));
+    for name in crates {
+        let ours = name.starts_with("azure_") || name.starts_with("typespec");
+        assert!(ours, "{name} is listed with the line of Microsoft");
     }
 }
