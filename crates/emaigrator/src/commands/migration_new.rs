@@ -54,8 +54,13 @@ pub fn command(
             format!("Could not write profile: {error}")
         })
     })?;
+    let rights = if cfg!(unix) {
+        " (owner-only permissions)."
+    } else {
+        ". On Windows the file has the rights of its folder."
+    };
     console.note(&format!(
-        "Created starter profile at '{shown}' (owner-only permissions). Pass secrets at run time via \
+        "Created starter profile at '{shown}'{rights} Pass secrets at run time via \
          EMAIGRATOR_SECRET_FROM/_TO or the prompt."
     ));
     Ok(Exit::Success)
