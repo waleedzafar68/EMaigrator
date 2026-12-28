@@ -33,12 +33,10 @@ type Props = Omit<RunAgainProps, "action" | "label" | "describedBy"> & {
   lead: string;
   /** What a new run is for now. */
   purpose: string;
-  /** Messages that a person has to save or to compare fail in each pass. */
-  isByHand: boolean;
 };
 
 /** How a person moves the mail for good: the steps around the switch, the button, and what a second pass does not do. */
-export function SecondPass({ lead, purpose, isByHand, ...button }: Props) {
+export function SecondPass({ lead, purpose, ...button }: Props) {
   const { job } = button;
   const id = useId();
   const [now] = useState(Date.now);
@@ -82,8 +80,8 @@ export function SecondPass({ lead, purpose, isByHand, ...button }: Props) {
           </li>
         ) : (
           <li>
-            Press “Run a second pass”. Repeat it until the page shows 0 under Copied and {isByHand ? "names no new problem" : "0 under Failed"}. Messages that people deleted on purpose in the
-            new {boxes} show as missing. That is all right.
+            Press “Run a second pass”. Repeat it until the page shows 0 under Copied and no failed message that you have not copied by hand or left out. Messages that people deleted on purpose in
+            the new {boxes} show as missing. That is all right.
           </li>
         )}
         <li>Do what the top of {isOutside ? "that" : "this"} page says. Only then delete the old {boxes}.</li>

@@ -75,7 +75,11 @@ const ANEW = "If new mail has arrived there since, start a new migration for it.
 const REST = "Look at the rest of its mail in your mail program, and save what you need. This page says nothing about that mail.";
 const SAVE = "Save its contacts, calendars and mail rules. Only mail was copied.";
 const PROOF = "Download the report as your proof, before 27 March 2099.";
-const LARGE = "Save the messages that were too large to copy. See which ones";
+const STAYS = "The page cannot see this, so its warning stays.";
+/** When a message that no other run can copy is done with. */
+const HANDLED = (them: string) => `When you have copied ${them} by hand or left ${them} out, this point is done. ${STAYS}`;
+const ONE_LARGE = `Save the message that was too large to copy. See which one. When you have saved it or left it out, this point is done. ${STAYS}`;
+const LARGE = `Save the messages that were too large to copy. See which ones. When you have saved them or left them out, this point is done. ${STAYS}`;
 const section = (heading: string) => screen.getByRole("heading", { name: heading }).closest("section")!;
 const isFilled = (element: HTMLElement) => element.classList.contains("bg-primary");
 const newJob = (within_: HTMLElement) => within(within_).getByRole("link", { name: "Start a new migration" });
@@ -1513,7 +1517,7 @@ describe("Results", () => {
     it("stand apart from those that failed", async () => {
       await openResults({ job: partial, results: some(2, 1) });
       expect(says("Not complete: 1 message was too large to copy. 2 messages to compare by hand.")).toBe(true);
-      expect(steps()!.slice(0, 2)).toEqual(["Save the message that was too large to copy. See which one", `Compare the 2 messages by hand. ${HOW("them")}`]);
+      expect(steps()!.slice(0, 2)).toEqual([ONE_LARGE, `Compare the 2 messages by hand. ${HOW("them")}`]);
       cleanup();
       await openResults({ job: { ...batch, ...partial }, results: some(2, 0, 4), boxes: [{ ...done, failed: 6 }, other] });
       expect(says("Not complete: 4 messages could not be copied. 2 messages to compare by hand.")).toBe(true);
@@ -1548,6 +1552,23 @@ describe("Results", () => {
     });
   });
 
+  it("says when a message that no other run can copy is done with", async () => {
+    const virus = anExplained({ code: "GRAPH_VIRUS_FOUND", detail: "graph:400:ErrorVirusDetected", diagnosis: "It has a virus.", suggestion: "Leave the message out." });
+    const results = (n: number, ...failures: Results["failures"]): Partial<Results> => ({ matched: false, counts: { total: 10, migrated: 10 - n, skipped: 0, failed: n }, failures });
+    const reasons = () => within(section("Why messages failed")).getAllByRole("listitem").map((entry) => entry.textContent?.includes(HANDLED("it")) ? "it" : entry.textContent?.includes(HANDLED("them")) ? "them" : null);
+    await openResults({ job: { status: "Partial" }, results: results(2, { error: virus, count: 2 }) });
+    expect(points()).toEqual([`The section Why messages failed says what to do about the 2 messages that could not be copied. ${HANDLED("them")}`]);
+    expect(reasons()).toEqual(["them"]);
+    cleanup();
+    await openResults({ job: { status: "Partial" }, results: results(1, { error: virus, count: 1 }) });
+    expect(points()).toEqual([`The section Why messages failed says what to do about the message that could not be copied. ${HANDLED("it")}`]);
+    cleanup();
+    // Another run can copy the other one, so only the entry can say it.
+    await openResults({ job: { status: "Partial" }, results: results(3, { error: virus, count: 1 }, { error: refused, count: 1 }, tooLarge(1)) });
+    expect(points()).toEqual(["The section Why messages failed says what to do about the 3 messages that could not be copied."]);
+    expect(reasons()).toEqual(["it", null, "it"]);
+  });
+
   it("tells when the only open points are messages that are too large", async () => {
     const NEVER = "Another run does not help here.";
     const RAISED = "Another run does not help here, unless the size limit of the new mailbox was raised.";
@@ -1571,8 +1592,7 @@ describe("Results", () => {
     expect(screen.getByRole("checkbox", { name: "Only failed messages" })).toBeChecked();
     cleanup();
     await openResults({ job: { status: "Partial", before: "2026-07-01T00:00:00Z" }, results: failed(1, { failures: [tooLarge(1)] }) });
-    const ONE = "Save the message that was too large to copy. See which one";
-    expect(steps()).toEqual([ONE, REST, DOMAIN, SAVE, PROOF]);
+    expect(steps()).toEqual([ONE_LARGE, REST, DOMAIN, SAVE, PROOF]);
     expect(points()).toEqual(["Only mail before 1 July 2026"]);
     cleanup();
     // Something else is open too, or the reasons do not cover every failure.
@@ -1589,12 +1609,12 @@ describe("Results", () => {
       expect(filled()).toHaveLength(1);
       expect(page()).toContain(NEVER);
       expect(steps()).toBeNull();
-      expect(points().includes("The messages that could not be copied are too large. The section Why messages failed says what to do about them.")).toBe(results.counts!.failed === 4);
+      expect(points().includes(`The messages that could not be copied are too large. The section Why messages failed says what to do about them. ${HANDLED("them")}`)).toBe(results.counts!.failed === 4);
       cleanup();
     }
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes: [{ ...done, failed: 1 }, other], results: failed(1, { failures: [tooLarge(1)] }) });
     expect(screen.getByText("Keep the old mailboxes until you have done these steps:")).toBeInTheDocument();
-    expect(steps()).toEqual([ONE.replace("See", "It is from a@old.com. See"), DOMAINS, AGAIN, "Save their contacts, calendars and mail rules. Only mail was copied.", PROOF]);
+    expect(steps()).toEqual([ONE_LARGE.replace("See", "It is from a@old.com. See"), DOMAINS, AGAIN, "Save their contacts, calendars and mail rules. Only mail was copied.", PROOF]);
     expect(says(RAISED)).toBe(true);
     expect(section("Why messages failed")).toHaveTextContent(tooLarge(1).error.suggestion);
     expect(isFilled(screen.getByRole("button", { name: "Run a second pass" }))).toBe(false);

@@ -118,6 +118,22 @@ fn refused_at(mailbox: &Mailbox) -> Option<&FolderPath> {
     folder.filter(|_| mailbox.status == MailboxStatus::Failed)
 }
 
+fn is_too_large(code: &str) -> bool {
+    code.ends_with("MESSAGE_TOO_LARGE")
+}
+
+/// Only a person can bring such a message over or decide to leave it. The page has the same codes.
+fn is_for_hand(code: &str) -> bool {
+    const OTHERS: [&str; 5] = [
+        "GRAPH_MESSAGE_UNREADABLE",
+        "GRAPH_VIRUS_FOUND",
+        "GRAPH_RECIPIENT_INVALID",
+        "GRAPH_DETAIL_REFUSED",
+        "GRAPH_REQUEST_NOT_UNDERSTOOD",
+    ];
+    is_too_large(code) || OTHERS.contains(&code)
+}
+
 /// Which mailboxes the report is about.
 pub(super) fn whose(run: &RunResult, name: impl Fn(&str) -> String) -> String {
     let [one] = run.mailboxes.as_slice() else {
@@ -249,17 +265,22 @@ impl RunResult {
         self.results.matched == Some(true) && self.shared().is_empty()
     }
 
+    /// Whether each message that could not be copied has a code of this kind.
+    fn failed_are_all(&self, are: fn(&str) -> bool) -> bool {
+        let failures = self.results.failures.iter();
+        let of = failures.filter(|(code, _)| are(&explained(code).code));
+        of.map(|(_, count)| count).sum::<i64>() == self.not_copied()
+    }
+
     /// Nothing is open but what a person has to save or to compare: a new run ends the same way. The rule of the page.
     fn is_by_hand(&self) -> bool {
         let results = &self.results;
         if results.matched == Some(true) {
             return !self.is_safe();
         }
-        let is_large = |code: &ErrorCode| explained(code).code.ends_with("MESSAGE_TOO_LARGE");
-        let large = results.failures.iter().filter(|(code, _)| is_large(code));
         results.matched == Some(false)
             && results.counts.failed > 0
-            && large.map(|(_, count)| count).sum::<i64>() == self.not_copied()
+            && self.failed_are_all(is_too_large)
             && self.missing() == 0
             && self.mailboxes.iter().all(|row| row.error_code.is_none())
     }
@@ -548,7 +569,12 @@ impl RunResult {
             said.push(text.trim_start().to_owned());
         }
         // Else the advice to keep the mailbox says it.
-        if compare > 0 && !self.is_by_hand() {
+        let is_by_hand = self.is_by_hand();
+        if failed > 0 && !is_by_hand && self.failed_are_all(is_for_hand) {
+            let them = if failed == 1 { "it" } else { "them" };
+            said.push(format!("When you have copied {them} by hand or left {them} out, this point is done. The results page cannot see this, so its warning stays."));
+        }
+        if compare > 0 && !is_by_hand {
             let it = if compare == 1 { "it" } else { "them" };
             said.push(format!(
                 "When you have compared {it} and nothing is missing, this point is done."
@@ -683,7 +709,7 @@ impl RunResult {
 
 #[cfg(test)]
 mod tests {
-    use emaigrator_core::ErrorCode;
+    use emaigrator_core::{ERROR_RULES, ErrorCode, RemediationAction};
     use time::macros::datetime;
     use uuid::Uuid;
 
@@ -999,6 +1025,56 @@ mod tests {
                 .iter()
                 .any(|text| text.starts_with("This migration covers"))
         );
+    }
+
+    /// Each new run fails on them, and the result says so for ever. A person has to know when to stop.
+    #[test]
+    fn messages_that_no_other_run_can_copy_have_an_end() {
+        let mut job = partial();
+        job.results.failures = vec![
+            (ErrorCode::new("graph:400:ErrorVirusDetected"), 2),
+            (ErrorCode::new("graph:500:ErrorCorruptData"), 1),
+        ];
+        let answer = "Not complete: 3 messages could not be copied.";
+        let rows = "The failed messages are in row 1.";
+        let done = "When you have copied them by hand or left them out, this point is done. The results page cannot see this, so its warning stays.";
+        let checked = checked("old mailbox");
+        assert_eq!(said(&job), [answer, KEEP, NEXT, rows, done, &checked]);
+        // Beside something else that is open, the ones that are too large have it too.
+        let mut large = partial();
+        large.results.failures = vec![(ErrorCode::new("graph:413"), 3)];
+        large.results.folders[1].dest_missing = Some(1);
+        assert!(said(&large).contains(&done.to_owned()));
+        // Another run can copy one of them.
+        job.results.failures[1].0 = ErrorCode::new("graph:400:Unknown");
+        assert_eq!(said(&job), [answer, KEEP, NEXT, rows, &checked]);
+        job.results.failures.remove(1);
+        job.results.counts.failed = 1;
+        job.results.folders[0].counts.failed = 1;
+        job.results.failures[0].1 = 1;
+        let done = "When you have copied it by hand or left it out, this point is done. The results page cannot see this, so its warning stays.";
+        assert_eq!(said(&job)[4], done);
+    }
+
+    /// The codes are those whose advice names no other run. The three to compare have an end of their own.
+    #[test]
+    fn a_message_for_a_person_is_one_whose_advice_names_no_run() {
+        let compare = [
+            "ATTACHMENT_UNREADABLE",
+            "ATTACHMENTS_DIFFER",
+            "SAME_MESSAGE_ID",
+        ];
+        for rule in ERROR_RULES {
+            let is_one = rule.action == RemediationAction::SkipMessage
+                && !rule.suggestion.contains("Run again")
+                && !compare.contains(&rule.public_code);
+            assert_eq!(
+                is_for_hand(rule.public_code),
+                is_one,
+                "{}",
+                rule.public_code
+            );
+        }
     }
 
     /// Their copies are at the destination, so nobody reads that they could not be copied.

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Migration, Results } from "../api/types";
 import { json } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
-import { aMailbox, anExplained, someResults } from "../test/fixtures";
+import { aMailbox, someResults } from "../test/fixtures";
 import { openStep, ready } from "../test/wizard";
 
 const START = "2027-01-01T09:00:00Z";
@@ -47,7 +47,7 @@ describe("SecondPass", () => {
         "In Microsoft 365, create every alias, group and shared mailbox. After the switch, mail to an address that does not exist there is refused.",
         "Change the MX record to the value that Microsoft 365 gives you for your domain. New mail now starts to arrive in the new mailbox.",
         "From now on, work only in the new mailbox. Wait at least 72 hours. Then check that no new mail arrives in the old mailbox any more.",
-        "Press “Run a second pass”. Repeat it until the page shows 0 under Copied and 0 under Failed. Messages that people deleted on purpose in the new mailbox show as missing. That is all right.",
+        "Press “Run a second pass”. Repeat it until the page shows 0 under Copied and no failed message that you have not copied by hand or left out. Messages that people deleted on purpose in the new mailbox show as missing. That is all right.",
         "Do what the top of this page says. Only then delete the old mailbox.",
       ]);
       expect(points()).toEqual([
@@ -117,12 +117,6 @@ describe("SecondPass", () => {
     // Also when nobody knows whether the first pass was complete.
     await open({ status: "Partial", before: "2026-07-01T00:00:00Z" }, { matched: null });
     expect(button("Run a second pass")).toHaveAccessibleDescription(/^Recommended now\. A second pass .* Mail from 1 July 2026 on is outside this migration\.$/);
-  });
-
-  it("does not wait for the end of failures that only a person can end", async () => {
-    const large = anExplained({ code: "GRAPH_MESSAGE_TOO_LARGE", detail: "graph:413" });
-    await open({ status: "Partial" }, { matched: false, counts: { total: 2, migrated: 1, skipped: 0, failed: 1 }, failures: [{ error: large, count: 1 }] });
-    expect(steps()[5]).toBe("Press “Run a second pass”. Repeat it until the page shows 0 under Copied and names no new problem. Messages that people deleted on purpose in the new mailbox show as missing. That is all right.");
   });
 
   it("has its button above the steps when it is recommended now, and else below them", async () => {

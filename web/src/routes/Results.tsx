@@ -21,7 +21,7 @@ import { hasLimits, scopeLines } from "../wizard/ScopeLines";
 import { headingOf } from "../wizard/StepRun";
 import { useRun } from "../wizard/useRun";
 import { MessageLog } from "./AuditTable";
-import { FailureList, isToCompare, isTooLarge } from "./FailureList";
+import { FailureList, handledText, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
 import { againLabel, canPassAgain, outsideText, SecondPass, SWITCH, switchTitle } from "./SecondPass";
@@ -256,7 +256,8 @@ function withAdvice(outcome: Outcome): Outcome {
 const compareOf = ({ folders }: Pick<ResultsData, "folders">) => folders.reduce((sum, { toCompare }) => sum + toCompare, 0);
 /** The other failed ones. */
 const uncopiedOf = (results: ResultsData) => results.counts.failed - compareOf(results);
-const tooLargeOf = ({ failures }: ResultsData) => failures.filter(isTooLarge).reduce((sum, { count: messages }) => sum + messages, 0);
+const sumOf = (failures: ResultsData["failures"]) => failures.reduce((sum, { count: messages }) => sum + messages, 0);
+const tooLargeOf = ({ failures }: ResultsData) => sumOf(failures.filter(isTooLarge));
 /** Nothing is open but what a person has to save or to compare: a new run ends the same way. */
 const isByHand = (outcome: Outcome) => {
   const { mailboxes, results } = outcome;
@@ -369,6 +370,7 @@ function failedText(results: ResultsData, owners: string | null) {
   if (results.failures.length) {
     const all = failed === 1 ? messages : count(failed, "message");
     said.push(`The section Why messages failed says what to do about ${said.length ? them : `the ${all} that could not be copied`}.`);
+    if (sumOf(results.failures.filter(isForHand)) === failed) said.push(handledText(failed));
   }
   return said.join(" ");
 }
@@ -385,9 +387,6 @@ function dueOf(time: string | null, now: number): string | null {
   if (!time || Date.parse(time) <= now) return null;
   return localDay(time) === localDay(new Date(now).toISOString()) ? "today" : `before ${localDay(time)}`;
 }
-
-/** After a step that only a person can do. */
-const STAYS = "The page cannot see this, so its warning stays.";
 
 type Sources = { sources: Map<string, string> | null };
 
@@ -486,7 +485,8 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
                 <li>
                   Save the {uncopied === 1 ? "message that was" : "messages that were"} too large to copy.
                   {failing ? ` ${uncopied === 1 ? "It is" : "They are"} from ${failing}.` : ""}
-                  <span className="print:hidden">{" "}<button type="button" onClick={onShowFailed} className="text-accent-hover underline">See which {uncopied === 1 ? "one" : "ones"}</button></span>
+                  <span className="print:hidden">{" "}<button type="button" onClick={onShowFailed} className="text-accent-hover underline">See which {uncopied === 1 ? "one" : "ones"}</button>.</span>{" "}
+                  When you have saved {uncopied === 1 ? "it or left it" : "them or left them"} out, this point is done. {STAYS}
                 </li>
               ) : null}
               {isHand && toCompare ? (
@@ -562,7 +562,7 @@ function Details({ sources, onRefused, onStarted, onShowFailed, ...outcome }: Ou
       <FolderTable folders={folders} sources={sources} hasNewMail={mailboxes.some(({ error }) => isSource(error))} hasDates={Boolean(job.since || job.before)} />
       {job.dataDeletedAt ? null : <FailureList failures={failures} total={isDone ? counts.failed : null} onShow={onShowFailed} />}
       {staysEmpty(outcome) ? null : (
-        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} isHand={isByHand(outcome)} lead={leadOf(outcome, now)} purpose={purposeOf(outcome, now)} onRefused={onRefused} onStarted={onStarted} />
+        <Again job={job} mailboxes={mailboxes} isRepair={missing > 0} needsRun={!isSafe(outcome) && !isByHand(outcome)} lead={leadOf(outcome, now)} purpose={purposeOf(outcome, now)} onRefused={onRefused} onStarted={onStarted} />
       )}
     </>
   );
@@ -592,9 +592,9 @@ function purposeOf(outcome: Outcome, now: number): string {
 
 /**
  * `isRepair`: copies are missing, and only a check and repair brings them back. `needsRun`: a new run can bring mail that is not known to be there.
- * `isHand`: only a person can do the rest. `lead` and `purpose`: of a new run.
+ * `lead` and `purpose`: of a new run.
  */
-function Again({ job, mailboxes, isRepair, needsRun, isHand, lead, purpose, onRefused, onStarted }: { isRepair: boolean; needsRun: boolean; isHand: boolean; lead: string; purpose: string } & Pick<RunAgainProps, "job" | "mailboxes" | "onRefused" | "onStarted">) {
+function Again({ job, mailboxes, isRepair, needsRun, lead, purpose, onRefused, onStarted }: { isRepair: boolean; needsRun: boolean; lead: string; purpose: string } & Pick<RunAgainProps, "job" | "mailboxes" | "onRefused" | "onStarted">) {
   /** From an answer to one of the buttons, so that the other does not ask for a secret that the server has taken. */
   const [answered, setAnswered] = useState<Migration | null>(null);
   const now = answered ?? job;
@@ -613,7 +613,7 @@ function Again({ job, mailboxes, isRepair, needsRun, isHand, lead, purpose, onRe
   const goesOn = job.mode === "reconcile" && job.status !== "Completed"; // the rule of the server
   const hasSteps = canPassAgain(job);
   const choices = [
-    hasSteps ? <SecondPass key="rerun" {...both} isMain={!isRepair && needsRun} lead={lead} purpose={purpose} isByHand={isHand} /> : <Choice
+    hasSteps ? <SecondPass key="rerun" {...both} isMain={!isRepair && needsRun} lead={lead} purpose={purpose} /> : <Choice
       key="rerun" {...both} action="rerun" label="Run again" isMain={!isRepair && needsRun} lead={lead}
       text={`${purpose}${goesOn ? " It goes on with the check and repair." : ""}`}
     />,

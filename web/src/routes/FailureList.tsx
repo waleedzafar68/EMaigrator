@@ -7,6 +7,20 @@ export const isTooLarge = ({ error }: Results["failures"][number]) => error.code
 /** The admin of the new mailbox can raise this limit, and none of the others. */
 const isRaisable = ({ error }: Results["failures"][number]) => error.code === "GRAPH_MESSAGE_TOO_LARGE" && error.detail !== "graph:too-large";
 
+/**
+ * Only a person can bring such a message over or decide to leave it, in the words of the catalog. Not one that a new run can copy. The reports have the same codes.
+ */
+export const isForHand = (failure: Results["failures"][number]) =>
+  isTooLarge(failure) || ["GRAPH_MESSAGE_UNREADABLE", "GRAPH_VIRUS_FOUND", "GRAPH_RECIPIENT_INVALID", "GRAPH_DETAIL_REFUSED", "GRAPH_REQUEST_NOT_UNDERSTOOD"].includes(failure.error.code);
+
+/** After a step that only a person can do. */
+export const STAYS = "The page cannot see this, so its warning stays.";
+/** When `messages` that are for a person are done with. */
+export const handledText = (messages: number) => {
+  const them = messages === 1 ? "it" : "them";
+  return `When you have copied ${them} by hand or left ${them} out, this point is done. ${STAYS}`;
+};
+
 /** Its copy is at the destination, and only a person can tell whether something of it is missing. The codes that the server counts in `toCompare`. */
 export const isToCompare = ({ error }: { error: Explained | null }) => ["SAME_MESSAGE_ID", "ATTACHMENTS_DIFFER", "ATTACHMENT_UNREADABLE"].includes(error?.code ?? "");
 
@@ -38,8 +52,13 @@ export function FailureList({ failures, total, onShow }: Props) {
 
 /** What the page itself adds to the advice of the server. */
 function adviceFor(failure: Results["failures"][number]) {
-  if (!isTooLarge(failure)) return null;
-  return <p>Another run does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p>;
+  if (!isForHand(failure)) return null;
+  return (
+    <>
+      {isTooLarge(failure) ? <p>Another run does not help here{isRaisable(failure) ? ", unless the size limit of the new mailbox was raised" : ""}.</p> : null}
+      <p>{handledText(failure.count)}</p>
+    </>
+  );
 }
 
 function Reasons({ id, heading, show, onShow, failures, help }: { id: string; heading: string; show: string; help?: string } & Pick<Props, "failures" | "onShow">) {
