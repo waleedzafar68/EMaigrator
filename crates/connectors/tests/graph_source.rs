@@ -1655,6 +1655,8 @@ async fn an_answer_that_is_no_mail_is_never_a_message() {
         ("\r\n{ a note", false),
         ("Fromage is served", false),
         ("Access denied : x", false),
+        // A header has its colon in its first line.
+        ("Denied\r\n: x", false),
         ("\r\nFrom: a@b.example\r\n\r\nx", true),
         // Old mail has blanks there (RFC 5322, 4.5).
         ("Subject : x\r\n\r\nx", true),

@@ -822,6 +822,35 @@ async fn a_check_that_goes_on_does_not_miss_the_copy_of_a_sent_draft() {
     }
 }
 
+/// Another tool copied both, and the repair fills in nothing. One copy is lost later, so the folder is read once more, and
+/// the message of the other copy moves away at that moment. It keeps its row, or the next run would copy it again.
+#[tokio::test]
+async fn the_copy_of_another_tool_is_known_after_its_message_moved() {
+    let (db, fake) = (db().await, Fake::new());
+    fake.keep_ids();
+    let own = |n| msg(n).with("a.pdf", PDF, b"abc");
+    fake.put(OLD, &["Inbox"], vec![own(1), own(2)]);
+    fake.put(OLD, &["B"], vec![own(3)]);
+    fake.put(NEW, &["Inbox"], vec![own(1), own(2)]);
+    let job = approved(&db, &[PAIR]).await;
+    let world = World { db, fake, job };
+    world.sql("update jobs set mode = 'reconcile'").await;
+    assert_eq!(world.end().await, COMPLETED);
+    world.fake.remove(NEW, &["Inbox"], 2);
+    let listing = world.fake.block("list_messages Inbox");
+    let person = async {
+        listing.reached().await;
+        let repair = world.fake.block("list_messages Inbox");
+        drop(listing);
+        repair.reached().await;
+        world.move_it("Inbox", 1, "B");
+    };
+    let (end, ()) = tokio::join!(world.again(), person);
+    assert_eq!(end, COMPLETED);
+    assert_eq!(world.again().await, COMPLETED);
+    assert_eq!(world.there(), ["B 3", "Inbox 1", "Inbox 2"]);
+}
+
 /// The person drags a copied message into another folder, and its copy is lost. It is no draft, wherever it lies: when it
 /// moves on before the check, it is missing.
 #[tokio::test]

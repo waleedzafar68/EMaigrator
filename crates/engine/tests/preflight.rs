@@ -1209,11 +1209,15 @@ async fn hidden_folders_are_named_when_the_job_takes_them() {
         (&["Inbox"], &[], &[]),
         (&[], &["Files"], &[]),
         (&["Inbox", "Files"], &[], &[IssueType::HiddenFolders]),
+        // It holds no mail, but it is there: its name is no typing error.
+        (&["Inbox", "Sync"], &[], &[]),
     ] {
         let (db, fake) = (db().await, Fake::new());
         fake.put(A.0, &["Inbox"], vec![msg(1)]);
         fake.put(A.0, &["Files"], vec![msg(2), msg(3)]);
         fake.hide(A.0, &["Files"]);
+        fake.put(A.0, &["Sync"], vec![]);
+        fake.hide(A.0, &["Sync"]);
         let job = ready(&db, &[A]).await;
         let list = |names: &[&str]| names.iter().map(|&name| path(&[name])).collect();
         let lists = Scope {

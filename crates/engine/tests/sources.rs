@@ -848,14 +848,23 @@ async fn is_given_up(world: &World, job: Uuid) {
 /// lasts longer than the hour of `FAST`.
 #[tokio::test]
 async fn a_new_mailbox_that_is_away_ends_the_job_after_a_day() {
-    for from in [ProviderId::Graph, ProviderId::Gmail] {
+    // Also when the job leaves a folder out.
+    for (from, left_out) in [
+        (ProviderId::Graph, "[]"),
+        (ProviderId::Gmail, "[]"),
+        (ProviderId::Graph, r#"[["Old"]]"#),
+    ] {
         let world = world().await;
+        world.put(&["Old"], &mail(9), AT);
         for n in 0..3 {
             world.put(&["Inbox"], &mail(n), AT);
             let at = MS + i64::try_from(n).unwrap();
             world.google.add_message(&["INBOX"], at, &mail(n));
         }
         let job = world.job(from, &[(OLD, NEW)]).await;
+        let leave_out = "update jobs set exclude_folders = $2::text::jsonb where id = $1";
+        let leave_out = sqlx::query(leave_out).bind(job).bind(left_out);
+        leave_out.execute(&world.db.pool).await.unwrap();
         world.approved(job).await;
         assert_eq!(world.end(job).await, (JobStatus::Completed, None));
         world.db.store.rerun(world.db.me, job).await.unwrap();

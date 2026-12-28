@@ -361,13 +361,6 @@ async fn a_scan_names_the_pair_whose_new_mailbox_does_not_exist() {
 /// Two mailboxes with the same folder give the same text twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warning_names_its_mailbox_when_there_are_several() {
-    let names = ["a", "b", "c"];
-    let fakes = batch(&names.map(|name| (name, 1))).await;
-    for name in ["b", "c"] {
-        fakes
-            .imap
-            .add_folder(&format!("{name}@old.example.com"), "x:y", "");
-    }
     let said = |output: &str| {
         let texts = output
             .lines()
@@ -375,11 +368,21 @@ async fn a_warning_names_its_mailbox_when_there_are_several() {
         let of = texts.map(|(_, text)| text.split_once(": ").unwrap().0.to_owned());
         of.collect::<Vec<_>>()
     };
-    let both = ["b@old.example.com", "c@old.example.com"];
-    let checked = with(&fakes, &["preflight"], &names).exits(0);
-    assert_eq!(said(&checked.out), both, "{checked:?}");
-    let ran = with(&fakes, &["run", "--accept-fixes"], &names).exits(0);
-    assert_eq!(said(&ran.err), both, "{ran:?}");
+    for names in [&["a", "b", "c"][..], &["a", "b"]] {
+        let mailboxes: Vec<_> = names.iter().map(|&name| (name, 1)).collect();
+        let fakes = batch(&mailboxes).await;
+        // All but the first one have such a folder.
+        let mut addresses = Vec::new();
+        for name in &names[1..] {
+            let address = format!("{name}@old.example.com");
+            fakes.imap.add_folder(&address, "x:y", "");
+            addresses.push(address);
+        }
+        let checked = with(&fakes, &["preflight"], names).exits(0);
+        assert_eq!(said(&checked.out), addresses, "{checked:?}");
+        let ran = with(&fakes, &["run", "--accept-fixes"], names).exits(0);
+        assert_eq!(said(&ran.err), addresses, "{ran:?}");
+    }
 }
 
 /// Allowed, and said before the run. The addresses stay out of the log.

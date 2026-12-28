@@ -1448,6 +1448,26 @@ mod tests {
                 &[("x.png", PNG, 63 * KB), ("x.png", PNG, 63 * KB)],
                 Unclear,
             ),
+            // One of them was cut off.
+            (
+                &[
+                    ("x.png", PNG, 60 * KB),
+                    ("x.png", PNG, 9),
+                    ("x.png", PNG, 61 * KB),
+                ],
+                &[
+                    ("y.png", PNG, 9),
+                    ("x.png", PNG, 63 * KB),
+                    ("x.png", PNG, 40 * KB),
+                ],
+                Unclear,
+            ),
+            // No name is not one name.
+            (
+                &[("", PNG, 60 * KB), ("", PNG, 61 * KB)],
+                &[("", PNG, 63 * KB), ("", PNG, 63 * KB)],
+                Unclear,
+            ),
             // The two of 50 kB have the same bytes, see below.
             (
                 &[("x.png", PNG, 50 * KB), ("x.png", PNG, 50 * KB)],
