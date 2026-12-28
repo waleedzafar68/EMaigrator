@@ -651,6 +651,55 @@ async fn bad_files_do_not_stop_check_and_repair() {
     assert_eq!(world.graph.folder(NEW, &["Inbox"]).len(), 6);
 }
 
+/// Another tool made both copies, one of them without its file. When nobody can say what they lack, nobody may say that all
+/// is there. A copy that was compared once, and got its file then, counts like our own.
+#[tokio::test]
+async fn a_copy_of_another_tool_that_nobody_can_check_is_named() {
+    for was_checked in [false, true] {
+        let world = world().await;
+        let whole = |n: usize| {
+            let (id, subject) = (format!("<m{n}@x.example>"), format!("s{n}"));
+            message(Some(&id), &subject, "text", &[("a.pdf", 400)])
+        };
+        let mut ids = Vec::new();
+        for (n, copy) in [(1, mail(1)), (2, whole(2))] {
+            ids.push(world.put(&["Inbox"], &whole(n), AT));
+            world.graph.add_message(NEW, &["Inbox"], &copy, AT, 9);
+        }
+        for n in 3..20 {
+            world.put(&["Work"], &mail(n), AT);
+        }
+        let job = world.job(ProviderId::Graph, &[(OLD, NEW)]).await;
+        world.approved(job).await;
+        let repair = "update jobs set mode = 'reconcile' where id = $1";
+        let repair = sqlx::query(repair).bind(job).execute(&world.db.pool);
+        repair.await.unwrap();
+        if was_checked {
+            assert_eq!(world.end(job).await, (JobStatus::Completed, None));
+            world.db.store.reconcile(world.db.me, job).await.unwrap();
+        }
+        for id in &ids {
+            let files = format!("GET /messages/{id}/attachments");
+            world.graph.fault(&files, ALWAYS, Fault::Status(500));
+        }
+        for run in 0..2 {
+            let what = format!("checked before: {was_checked}, run {run}");
+            let (status, named) = if was_checked {
+                (JobStatus::Completed, vec![])
+            } else {
+                let code = "graph:500:InternalServerError".to_owned();
+                (JobStatus::Partial, vec![(code, 2)])
+            };
+            assert_eq!(world.end(job).await, (status, None), "{what}");
+            assert_eq!(world.failures(job).await, named, "{what}");
+            let (_, _, results) = world.db.store.results(world.db.me, job).await.unwrap();
+            assert_eq!(results.matched, Some(was_checked), "{what}");
+            assert_eq!(world.mail_of(NEW).len(), 19, "{what}");
+            world.db.store.reconcile(world.db.me, job).await.unwrap();
+        }
+    }
+}
+
 /// Two short failures with a day of good work between them, in which nothing new arrives.
 /// `good`: how long each of the good lists of messages takes.
 async fn short_failures(

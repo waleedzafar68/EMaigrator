@@ -58,6 +58,8 @@ const GOOD_WORK: u32 = 12;
 /// That hour counts for so many claims in a row without a new copy. A mailbox that is read for an hour each time, and then
 /// always fails at the same place, went on for weeks otherwise. So it ends after three days or more: 48 claims of an hour
 /// and the waits of 5 minutes between them take 52 hours, and then comes the day. With claims of 6 hours it is 13 days.
+///
+/// Known limit: claims are counted and not days. With claims of 24 hours it is 49 days.
 const HOURS: i32 = 48;
 /// Counted for a message whose size nobody knows.
 const UNKNOWN_SIZE: u64 = 35 * 1024 * 1024;
