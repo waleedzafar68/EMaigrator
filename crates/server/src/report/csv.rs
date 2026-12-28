@@ -346,7 +346,7 @@ mod tests {
                  (the new mailbox).\"",
                 "Result,Not complete: 3 messages could not be copied.",
                 ",Keep the old mailbox for now.",
-                ",\"The results page in the program names the next step. Do it, then make a new report.\"",
+                ",\"The results page in the program names the next step. After the next run, make a new report.\"",
                 ",The failed messages are in row 1.",
                 ",Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.",
                 "Dates,all",
@@ -393,7 +393,7 @@ mod tests {
             "Result,Not complete: 1 folder could not be read at the source and 3 messages could not be copied.",
             ",Shared (row 3)",
             ",Keep the old mailbox for now.",
-            ",\"The results page in the program names the next step. Do it, then make a new report.\"",
+            ",\"The results page in the program names the next step. After the next run, make a new report.\"",
             ",The failed messages are in row 1.",
         ];
         assert_eq!(head[4..9], result);

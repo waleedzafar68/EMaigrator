@@ -100,7 +100,7 @@ async fn api_new_18_report_and_results_agree() {
         "To,Microsoft 365",
         "Result,Not complete: 1 message could not be copied and 1 is missing at the destination.",
         ",Keep the old mailboxes for now.",
-        ",\"The results page in the program names the next step. Do it, then make a new report.\"",
+        ",\"The results page in the program names the next step. After the next run, make a new report.\"",
         ",The missing message is in row 2.",
         ",1 of 2 mailboxes needs a look:",
         ",\"b@old.example.com: 1 message could not be copied, 1 message is missing at the destination\"",

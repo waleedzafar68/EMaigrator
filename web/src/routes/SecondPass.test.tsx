@@ -1,7 +1,7 @@
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Migration, Results } from "../api/types";
+import type { MailboxProgress, Migration, Results } from "../api/types";
 import { json } from "../test/app";
 import { fakeEventSource } from "../test/fakeEventSource";
 import { aMailbox, someResults } from "../test/fixtures";
@@ -47,8 +47,8 @@ describe("SecondPass", () => {
         "In Microsoft 365, create every alias, group and shared mailbox. After the switch, mail to an address that does not exist there is refused.",
         "Change the MX record to the value that Microsoft 365 gives you for your domain. New mail now starts to arrive in the new mailbox.",
         "From now on, work only in the new mailbox. Wait at least 72 hours. Then check that no new mail arrives in the old mailbox any more.",
-        "Press “Run a second pass”. Repeat it until the page shows 0 under Copied and no failed message that you have not copied by hand or left out. Messages that people deleted on purpose in the new mailbox show as missing. That is all right.",
-        "Do what the top of this page says. Only then delete the old mailbox.",
+        "Press “Run a second pass”. Repeat it until the page shows 0 under Copied. If Failed is not 0 then, do what Why messages failed says. Messages that people deleted on purpose in the new mailbox show as missing. That is all right.",
+        "Do what the top of this page says. Save the contacts, calendars and mail rules of the old mailbox: only mail was copied. Only then delete the old mailbox.",
       ]);
       expect(points()).toEqual([
         "It does not repeat what you do in the old mailbox after the first run, such as reading or deleting a message.",
@@ -96,6 +96,21 @@ describe("SecondPass", () => {
     }
   });
 
+  it("does not call the first run done while a mailbox did not end well", async () => {
+    const KEPT = "The passwords are deleted by themselves on 10 January 2027. After that, a second pass asks for them again.";
+    const of = (...states: MailboxProgress["status"][]) => states.map((status, i) => aMailbox({ id: `m${i}`, source: `m${i}@example.com`, dest: `m${i}@example.org`, status, hasSecret: true }));
+    const batch = { isBatch: true, mailboxCount: 2 };
+    for (const [job, boxes, text] of [
+      [{}, of("Failed"), "This is not done yet: use “Run a second pass” before you go on."],
+      [batch, of("Completed", "Cancelled"), "This is not done for every mailbox yet: use “Run a second pass” for it before you go on."],
+      [batch, of("Completed", "Partial"), "You have done this."],
+    ] as const) {
+      await open({ ...job, status: "Partial" }, { matched: null }, boxes);
+      expect(steps()[1]).toBe(`Run the migration once. ${text} ${KEPT}`);
+      cleanup();
+    }
+  });
+
   it("says that new mail is left out when the migration has an end date", async () => {
     await open({ before: "2026-07-01T00:00:00Z" });
     const NOTE = "This migration copies only mail from before 1 July 2026. A second pass does not copy newer mail.";
@@ -105,7 +120,7 @@ describe("SecondPass", () => {
     // The last steps would else be over before the newest mail is copied.
     expect(steps().slice(5)).toEqual([
       "Do not use “Run a second pass” for the new mail. Start a new migration for the same mailbox and leave Only mail before empty. Mail that is already there is found and not copied twice. Then go on with the results page of that migration.",
-      "Do what the top of that page says. Only then delete the old mailbox.",
+      "Do what the top of that page says. Save the contacts, calendars and mail rules of the old mailbox: only mail was copied. Only then delete the old mailbox.",
     ]);
     expect(within(card()).getByRole("link", { name: "Start a new migration" })).toHaveAttribute("href", "/migrations/new");
     cleanup();
@@ -116,7 +131,7 @@ describe("SecondPass", () => {
     cleanup();
     // Also when nobody knows whether the first pass was complete.
     await open({ status: "Partial", before: "2026-07-01T00:00:00Z" }, { matched: null });
-    expect(button("Run a second pass")).toHaveAccessibleDescription(/^Recommended now\. A second pass .* Mail from 1 July 2026 on is outside this migration\.$/);
+    expect(button("Run a second pass")).toHaveAccessibleDescription(/^Recommended now\. A second pass copies the mail from before 1 July 2026 .* once more\.$/);
   });
 
   it("has its button above the steps when it is recommended now, and else below them", async () => {
@@ -135,7 +150,7 @@ describe("SecondPass", () => {
     expect(screen.getByRole("heading", { name: "How to switch to the new mailboxes" })).toBeInTheDocument();
     expect(steps()[2]).toMatch(/^At the new provider, create/);
     expect(steps()[3]).toBe("Change the MX record to the value that the new provider gives you for your domain. New mail now starts to arrive in the new mailboxes.");
-    expect(steps()[6]).toBe("Do what the top of this page says. Only then delete the old mailboxes.");
+    expect(steps()[6]).toBe("Do what the top of this page says. Save the contacts, calendars and mail rules of the old mailboxes: only mail was copied. Only then delete the old mailboxes.");
   });
 
   it("stands only after a copy that has ended", async () => {

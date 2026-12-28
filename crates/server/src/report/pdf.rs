@@ -1463,7 +1463,7 @@ mod tests {
             "Mailbox: a@example.com, the same address at the source (the old mailbox) and the destination (the new mailbox).",
             "Not complete: 3 messages could not be copied.",
             "Keep the old mailbox for now.",
-            "The results page in the program names the next step. Do it, then make a new report.",
+            "The results page in the program names the next step. After the next run, make a new report.",
             "The failed messages are in row 1. The message log in the program lists them until the next run, at most until \
              27 March 2027.",
             "Checked on 27 December 2026 at 05:05 UTC. Mail that reached the old mailbox later is not in this result.",

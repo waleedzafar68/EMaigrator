@@ -64,16 +64,16 @@ const steps = () => {
   const list = box().querySelector("ol");
   return list && [...list.querySelectorAll("li")].map((item) => item.textContent);
 };
-const DOMAIN = "If new mail for your domain still goes to the old mailbox, switch the domain first. The steps are under How to switch to the new mailbox.";
+const ONLY_DOMAIN = "If new mail for your domain still goes to the old mailbox, switch the domain first. Keep the old mailbox for at least 72 hours after the switch.";
+/** With the card with the steps, which stands only after a copy that has ended. */
+const DOMAIN = `${ONLY_DOMAIN} The steps are under How to switch to the new mailbox.`;
 /** After the advice to use Check and repair. */
-const ON_PURPOSE = " If somebody deleted them for good in the new mailbox on purpose, do not use it: it brings them back. Then this point is done.";
+const ON_PURPOSE = " If somebody deleted them for good in the new mailbox on purpose, do not use it: it brings them back. Then this point is done. The page cannot see this, so its warning stays.";
 const DOMAINS = DOMAIN.replaceAll("mailbox", "mailboxes");
-/** Without the card with the steps, which stands only after a copy that has ended. */
-const ONLY_DOMAIN = "If new mail for your domain still goes to the old mailbox, switch the domain first.";
-const AGAIN = "If new mail has arrived there since, choose Run a second pass.";
-const ANEW = "If new mail has arrived there since, start a new migration for it.";
+const AGAIN = "If new mail has arrived in the old mailbox since this run, choose Run a second pass.";
+const ANEW = "If new mail has arrived in the old mailbox since the last run, start a new migration for it.";
 const REST = "Look at the rest of its mail in your mail program, and save what you need. This page says nothing about that mail.";
-const SAVE = "Save its contacts, calendars and mail rules. Only mail was copied.";
+const SAVE = "Save the contacts, calendars and mail rules of the old mailbox. Only mail was copied.";
 const PROOF = "Download the report as your proof, before 27 March 2099.";
 const STAYS = "The page cannot see this, so its warning stays.";
 /** In the list: when a message that no other run can copy is done with. The advice stands before it. */
@@ -1286,6 +1286,9 @@ describe("Results", () => {
   it("says what Run again is for in each state", async () => {
     const day = { before: "2026-07-01T00:00:00Z" };
     const OUTSIDE = "Mail from 1 July 2026 on is outside this migration.";
+    // Over by now, and not yet when the run began.
+    const later = { before: ended.finishedAt };
+    const NEW = "A second pass copies what is new from before 27 December 2026";
     const partial = { status: "Partial" as const };
     const large: Partial<Results> = { matched: false, counts: { total: 10, migrated: 9, skipped: 0, failed: 1 }, failures: [tooLarge(1)] };
     const BOTH = "A second pass copies new mail and tries failed messages once more.";
@@ -1294,16 +1297,21 @@ describe("Results", () => {
       [BOTH, {}],
       [`Recommended now, and again in step 6. ${REST_OF_IT}`, { job: partial, results: { matched: null } }],
       // The steps say what copies the newer mail, and it is not this button.
-      [`Recommended now. ${REST_OF_IT} ${OUTSIDE}`, { job: { ...partial, ...day }, results: { matched: null } }],
+      ["Recommended now. A second pass copies the mail from before 1 July 2026 that was not copied yet and tries failed messages once more.", { job: { ...partial, ...day }, results: { matched: null } }],
       ["A second pass copies new mail.", { job: partial, results: large }],
-      [OUTSIDE, { job: { ...partial, ...day }, results: large }],
-      [`There is nothing more to copy now. ${OUTSIDE}`, { job: day }],
-      [`Recommended now. A second pass tries failed messages once more. ${OUTSIDE}`, { job: { ...partial, ...day }, results: { matched: false } }],
-      [`Recommended now. ${BOTH} ${OUTSIDE}`, { job: { ...partial, ...day }, boxes: [{ ...done, status: "Partial", error: changed }], results: { matched: false } }],
+      ["A second pass copies what is new from before 1 July 2026.", { job: { ...partial, ...day }, results: large }],
+      [`${NEW}.`, { job: { ...partial, ...later }, results: large }],
+      [`${NEW} and tries failed messages once more.`, { job: later }],
+      ["There is nothing more to copy now.", { job: day }],
+      ["Recommended now. A second pass tries failed messages once more.", { job: { ...partial, ...day }, results: { matched: false } }],
+      ["Recommended now. A second pass copies what is new from before 1 July 2026 and tries failed messages once more.", { job: { ...partial, ...day }, boxes: [{ ...done, status: "Partial", error: changed }], results: { matched: false } }],
+      // Without the card nothing else names the newer mail.
+      [`Run again copies what is new from before 27 December 2026 and tries failed messages once more. Mail from 27 December 2026 on is outside this migration.`, { job: { ...later, mode: "reconcile" } }],
+      [`There is nothing more to copy now. ${OUTSIDE}`, { job: { ...day, mode: "reconcile" } }],
     ];
     for (const [text, state] of ways) {
       await openResults(state);
-      expect(screen.getByRole("button", { name: "Run a second pass" }), JSON.stringify(state)).toHaveAccessibleDescription(text);
+      expect(screen.getByRole("button", { name: /^(Run a second pass|Run again)$/ }), JSON.stringify(state)).toHaveAccessibleDescription(text);
       cleanup();
     }
   });
@@ -1481,14 +1489,14 @@ describe("Results", () => {
   });
 
   it("says what to do before the old mailbox goes, one step for each line", async () => {
-    const THEIRS = "Save their contacts, calendars and mail rules. Only mail was copied.";
+    const [AGAINS, THEIRS] = [AGAIN, SAVE].map((text) => text.replace("mailbox", "mailboxes"));
     await openResults();
     expect(says("Before you delete the old mailbox:")).toBe(true);
     expect(steps()).toEqual([DOMAIN, AGAIN, SAVE, PROOF]);
     // On paper nobody can press.
     const onPaper = [...box().querySelectorAll("ol > li")].filter((item) => !item.matches(".print\\:hidden")).map((item) => item.textContent);
     expect(onPaper).toEqual([DOMAIN, SAVE]);
-    expect(within(box()).getByRole("link", { name: "How to switch to the new mailbox" }).closest(".print\\:hidden")).not.toBeNull();
+    expect(within(box()).getByRole("link", { name: "How to switch to the new mailbox" }).closest(".print\\:hidden")).toHaveTextContent(/^The steps are under How to switch to the new mailbox\.$/);
     await userEvent.click(within(box()).getByRole("link", { name: "How to switch to the new mailbox" }));
     expect(screen.getByRole("heading", { name: "How to switch to the new mailbox" })).toHaveFocus();
     await userEvent.click(within(box()).getByRole("link", { name: "Download the report" }));
@@ -1496,13 +1504,13 @@ describe("Results", () => {
     cleanup();
     await openResults({ job: batch, boxes: [done, other] });
     expect(says("Before you delete the old mailboxes:")).toBe(true);
-    expect(steps()).toEqual([DOMAINS, AGAIN, THEIRS, PROOF]);
+    expect(steps()).toEqual([DOMAINS, AGAINS, THEIRS, PROOF]);
     cleanup();
     await openResults({ job: { ...batch, connections: noSecret }, boxes: [done, other] });
-    expect(steps()).toEqual([DOMAINS, AGAIN, THEIRS, PROOF]);
+    expect(steps()).toEqual([DOMAINS, AGAINS, THEIRS, PROOF]);
     cleanup();
     await openResults({ job: { ...batch, since: "2024-01-01T00:00:00Z" }, boxes: [done, other] });
-    expect(steps()).toEqual([REST.replace("its", "their"), DOMAINS, AGAIN, THEIRS, PROOF]);
+    expect(steps()).toEqual([REST.replace("its", "their"), DOMAINS, AGAINS, THEIRS, PROOF]);
     cleanup();
     // New mail is not older than the limit, so no run copies it.
     await openResults({ job: { before: "2026-07-01T00:00:00Z" } });
@@ -1531,12 +1539,11 @@ describe("Results", () => {
     ];
     for (const [before, isOver] of ways) {
       await openResults({ job: { before }, results: { checkedAt } });
-      const outside = before === LAST ? "" : ` Mail from ${before === ways[4][0] ? "1 July" : "27 December"} 2026 on is outside this migration.`; // over by now
-      const anew = outside ? `${ANEW} This one copies only mail from before 27 December 2026.` : AGAIN;
+      const anew = before === LAST ? AGAIN : "If the old mailbox has mail from 27 December 2026 on, start a new migration for it. This one copies only mail from before that day.";
       expect(steps(), before).toEqual(isOver ? [REST, DOMAIN, SAVE, PROOF] : [REST, DOMAIN, anew, SAVE, PROOF]);
       expect(screen.getByText(/Mail that reached the old mailbox later/).matches(".hidden"), before).toBe(!isOver);
       expect(page().includes("There is nothing more to copy now."), before).toBe(isOver);
-      expect(page().includes("on is outside this migration."), before).toBe(outside !== "");
+      expect(page(), before).not.toContain("on is outside this migration."); // the note in the card says it
       cleanup();
     }
   });
@@ -1545,7 +1552,7 @@ describe("Results", () => {
     const same = anExplained({ code: "SAME_MESSAGE_ID", detail: "engine:same-message-id", diagnosis: "Nobody can tell.", suggestion: "Compare the messages." });
     /** In the step, once: the page cannot see that somebody did it. */
     const HOW = (them: string) => `How to compare ${them}. If nothing is missing, this point is done. The page cannot see this, so its warning stays.`;
-    const DONE = (them: string) => `When you have compared ${them} and nothing is missing, this point is done.`;
+    const DONE = (them: string) => `When you have compared ${them} and nothing is missing, this point is done. ${STAYS}`;
     /** `n` to compare, `large` too large and `more` that failed for another reason, all in one folder. */
     const some = (n: number, large = 0, more = 0, change?: Partial<Results>): Partial<Results> => {
       const failed = n + large + more;
@@ -1712,7 +1719,7 @@ describe("Results", () => {
     }
     await openResults({ job: { ...batch, status: "Partial", connections: noSecret }, boxes: [{ ...done, failed: 1 }, other], results: failed(1, { failures: [tooLarge(1)] }) });
     expect(screen.getByText("Keep the old mailboxes until you have done these steps:")).toBeInTheDocument();
-    expect(steps()).toEqual([ONE_LARGE.replace("See", "It is from a@old.com. See"), DOMAINS, AGAIN, "Save their contacts, calendars and mail rules. Only mail was copied.", PROOF]);
+    expect(steps()).toEqual([ONE_LARGE.replace("See", "It is from a@old.com. See"), DOMAINS, AGAIN.replace("mailbox", "mailboxes"), SAVE.replace("mailbox", "mailboxes"), PROOF]);
     expect(says(RAISED)).toBe(true);
     expect(section("Why messages failed")).toHaveTextContent(tooLarge(1).error.suggestion);
     expect(isFilled(screen.getByRole("button", { name: "Run a second pass" }))).toBe(false);

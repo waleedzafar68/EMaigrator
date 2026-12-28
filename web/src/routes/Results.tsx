@@ -24,7 +24,7 @@ import { MessageLog } from "./AuditTable";
 import { FailureList, isForHand, isToCompare, isTooLarge, STAYS } from "./FailureList";
 import { FolderTable, pathText } from "./FolderTable";
 import { REFUSED_BY, refusedSides, RunAgain, type RunAgainProps, SECRETS } from "./RunAgain";
-import { againLabel, canPassAgain, outsideText, SecondPass, SWITCH, switchTitle } from "./SecondPass";
+import { againLabel, canPassAgain, hasEnded, outsideText, SecondPass, SWITCH, switchTitle } from "./SecondPass";
 
 const focusOn = (...ids: string[]) => ids.map((id) => document.getElementById(id)).find((heading) => heading)?.focus();
 
@@ -226,7 +226,6 @@ function Page({ first }: { first: Migration }) {
 }
 
 const isUnread = ({ error }: { error: Explained | null }) => error?.code === "NOT_CHECKED";
-const hasEnded = ({ status }: MailboxProgress) => status === "Completed" || status === "Partial";
 const isSource = (error: Explained | null) => error?.code === "SOURCE_CHANGED";
 const hasFolderLists = ({ includeFolders, excludeFolders }: Migration) => includeFolders.length + excludeFolders.length > 0;
 /** The filters of the job fit no folder. */
@@ -360,7 +359,7 @@ function sharedText(shared: MailboxProgress[][]) {
 function lostText(missing: number, owners: string | null) {
   const [messages, them] = missing === 1 ? ["message", "it"] : ["messages", "them"];
   const again = owners ? `The missing ${messages} ${missing === 1 ? "is" : "are"} from ${owners}. Check and repair copies ${them} again.` : `Check and repair copies the missing ${messages} again.`;
-  return `${again} If somebody deleted ${them} for good in the new mailbox on purpose, do not use it: it brings ${them} back. Then this point is done.`;
+  return `${again} If somebody deleted ${them} for good in the new mailbox on purpose, do not use it: it brings ${them} back. Then this point is done. ${STAYS}`;
 }
 
 /** When a person is done with `messages` that no other run can copy. */
@@ -388,7 +387,7 @@ function failedText(results: ResultsData, owners: string | null) {
 function compareText(toCompare: number, owners: string | null) {
   const [messages, are, them] = toCompare === 1 ? ["message", "is", "it"] : ["messages", "are", "them"];
   return `${owners ? `The ${messages} to compare by hand ${are} from ${owners}. ` : ""}The section Messages to compare by hand says how to compare ${
-    owners ? them : `the ${messages}`}. When you have compared ${them} and nothing is missing, this point is done.`;
+    owners ? them : `the ${messages}`}. When you have compared ${them} and nothing is missing, this point is done. ${STAYS}`;
 }
 
 /** The day on which the records go: "today", "before 27 March 2027". `null` when it is over or unknown. */
@@ -515,15 +514,17 @@ function Verdict({ sources, onShowFailed, ...outcome }: Outcome & Sources & { on
               {isDeleted ? <li>If this migration was {hasLimits(job) ? "also " : ""}set to copy only some folders, check the rest of {its} mail. This page no longer knows it.</li> : null}
               {/* Else new mail goes on to a mailbox that is about to go. */}
               <li>
-                If new mail for your domain still goes to the {old}, switch the domain first.
+                If new mail for your domain still goes to the {old}, switch the domain first. Keep the {old} for at least 72 hours after the switch.
                 {canPassAgain(job) ? <span className="print:hidden"> The steps are under <JumpLink to={[SWITCH]}>{switchTitle(job)}</JumpLink>.</span> : null}
               </li>
               {hasNewMailStep ? (
                 <li className={isDeleted ? undefined : "print:hidden"}>
-                  If new mail has arrived there since, {!isDeleted && !outside ? `choose ${againLabel(job)}.` : `start a new migration for it.${isDeleted ? "" : ` This one copies only mail from before ${day(job.before!)}.`}`}
+                  {isDeleted ? `If new mail has arrived in the ${old} since the last run, start a new migration for it.`
+                    : outside ? `If the ${old} ${sources ? "have" : "has"} mail from ${day(job.before!)} on, start a new migration for it. This one copies only mail from before that day.`
+                    : `If new mail has arrived in the ${old} since this run, choose ${againLabel(job)}.`}
                 </li>
               ) : null}
-              <li>Save {its} contacts, calendars and mail rules. Only mail was copied.</li>
+              <li>Save the contacts, calendars and mail rules of the {old}. Only mail was copied.</li>
               {isDeleted ? null : <li className="print:hidden"><JumpLink to={["download"]}>Download the report</JumpLink>{shared.length ? "" : " as your proof"}{due ? `, ${due}` : ""}.</li>}
             </ol>
           </div>
@@ -595,13 +596,16 @@ function leadOf(outcome: Outcome, now: number): string {
 function purposeOf(outcome: Outcome, now: number): string {
   const { job, mailboxes, results: { matched } } = outcome;
   const outside = outsideText(job, now);
-  const say = (text: string) => `${text} ${outside}`.trim();
-  const it = canPassAgain(job) ? "A second pass" : "Run again";
-  if (matched === null) return say(`${it} copies the mail that was not copied yet and tries failed messages once more.`);
-  if (isByHand(outcome)) return isClosed(job) ? outside : say(`${it} copies new mail.`); // the limit for large messages can have been raised
+  const hasSteps = canPassAgain(job); // a note above them names the mail that is outside
+  const say = (text: string) => (outside && !hasSteps ? `${text} ${outside}` : text);
+  const it = hasSteps ? "A second pass" : "Run again";
+  const last = outside ? `from before ${day(job.before!)}` : "";
+  const news = last ? `what is new ${last}` : "new mail";
+  if (matched === null) return say(`${it} copies the mail ${last ? `${last} ` : ""}that was not copied yet and tries failed messages once more.`);
+  if (isByHand(outcome)) return say(`${it} copies ${news}.`); // the limit for large messages can have been raised
   if (isClosed(job) && matched) return say("There is nothing more to copy now.");
   if (isClosed(job) && !mailboxes.some(({ error }) => isSource(error))) return say(`${it} tries failed messages once more.`);
-  return say(`${it} copies new mail and tries failed messages once more.`);
+  return say(`${it} copies ${news} and tries failed messages once more.`);
 }
 
 /**

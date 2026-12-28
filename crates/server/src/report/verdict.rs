@@ -412,7 +412,9 @@ impl RunResult {
                 );
             }
             let look = if may_go {
-                format!(" Look for new mail there before you delete {them}.")
+                format!(
+                    " Before you delete {them}, make sure that new mail for your domain no longer goes there, and look for new mail in {them}."
+                )
             } else {
                 String::new()
             };
@@ -434,7 +436,7 @@ impl RunResult {
             },
             next: if !may_go {
                 Some(
-                    "The results page in the program names the next step. Do it, then make a new report.",
+                    "The results page in the program names the next step. After the next run, make a new report.",
                 )
             } else if self.to_compare() > 0 {
                 Some("The results page in the program says how to compare.")
@@ -574,8 +576,11 @@ impl RunResult {
                 "When you have done what the results page says about {it}, this point is done. The results page cannot see this, so its warning stays."
             )
         };
-        let compared: fn(&str) -> String =
-            |it| format!("When you have compared {it} and nothing is missing, this point is done.");
+        let compared: fn(&str) -> String = |it| {
+            format!(
+                "When you have compared {it} and nothing is missing, this point is done. The results page cannot see this, so its warning stays."
+            )
+        };
         let has_end = needs_end && self.failed_are_all(is_for_hand);
         for (count, text, end) in [
             (failed, failing, has_end.then_some(copied)),
@@ -744,8 +749,7 @@ mod tests {
     const EARLIER: &str = "The numbers in the table can also include messages of an earlier run that this run did not look at.";
     const KEEP: &str = "Keep the old mailbox for now.";
     const KEEP_ALL: &str = "Keep the old mailboxes for now.";
-    const NEXT: &str =
-        "The results page in the program names the next step. Do it, then make a new report.";
+    const NEXT: &str = "The results page in the program names the next step. After the next run, make a new report.";
     const CHANGED: &str = "The old mailbox changed after this run had read its list of messages: for example, new mail arrived, or mail or a folder was moved. Some of its mail may not be in the new mailbox yet.";
     const UNREAD: &str = "A folder of the new mailbox could not be read, so nobody knows whether every copy is there.";
     const NUMBERS: &str = r#"The folders with a number under "In source" were compared on 27 December 2026 at 05:05 UTC or later."#;
@@ -793,7 +797,7 @@ mod tests {
         let numbers =
             "In source: 1. Found at destination: 1. Failed: 0. Missing at destination: 0.";
         let look = format!(
-            "{} Look for new mail there before you delete it.",
+            "{} Before you delete it, make sure that new mail for your domain no longer goes there, and look for new mail in it.",
             checked("old mailbox")
         );
         let yes = || run(JobStatus::Completed, Some(true), vec![full()]);
@@ -820,7 +824,7 @@ mod tests {
     #[test]
     fn a_good_batch_says_which_mailboxes_have_to_stay() {
         let look = format!(
-            "{} Look for new mail there before you delete them.",
+            "{} Before you delete them, make sure that new mail for your domain no longer goes there, and look for new mail in them.",
             checked("old mailboxes")
         );
         let mut batch = run(JobStatus::Completed, Some(true), vec![full()]);
@@ -964,7 +968,7 @@ mod tests {
     #[test]
     fn messages_that_are_too_large_have_to_be_saved_by_hand() {
         let look = format!(
-            "{} Look for new mail there before you delete it.",
+            "{} Before you delete it, make sure that new mail for your domain no longer goes there, and look for new mail in it.",
             checked("old mailbox")
         );
         let mut large = partial();
@@ -1054,7 +1058,9 @@ mod tests {
         let answer = "Not complete: 3 messages could not be copied.";
         let rows = "The failed messages are in row 1.";
         let checked = checked("old mailbox");
-        let look = format!("{checked} Look for new mail there before you delete it.");
+        let look = format!(
+            "{checked} Before you delete it, make sure that new mail for your domain no longer goes there, and look for new mail in it."
+        );
         let keep = "Keep the old mailbox until you have done what the results page says about the 3 messages that could not be copied.";
         assert_eq!(said(&job), [answer, keep, rows, &look]);
         let mut batch = job.clone();
@@ -1089,7 +1095,7 @@ mod tests {
         let keep = "Keep the old mailbox until you have done what the results page says about the 2 messages that could not be copied, and until you have compared the message by hand and nothing is missing.";
         assert_eq!(said(&both)[1], keep);
         let row = "The message to compare by hand is in row 1.";
-        let compared = "When you have compared it and nothing is missing, this point is done.";
+        let compared = "When you have compared it and nothing is missing, this point is done. The results page cannot see this, so its warning stays.";
         both.results.folders[1].dest_missing = Some(1);
         assert_eq!(said(&both)[3..7], [rows, done, row, compared]);
         // Another run can copy one of them.
@@ -1131,7 +1137,7 @@ mod tests {
     #[test]
     fn messages_to_compare_by_hand_are_no_failed_copies() {
         let look = format!(
-            "{} Look for new mail there before you delete it.",
+            "{} Before you delete it, make sure that new mail for your domain no longer goes there, and look for new mail in it.",
             checked("old mailbox")
         );
         let mut job = partial();
@@ -1171,7 +1177,7 @@ mod tests {
         both.results.failures[1].0 = ErrorCode::new("graph:500");
         both.results.folders[1].dest_missing = Some(1);
         let answer = "Not complete: 1 message could not be copied and 1 is missing at the destination. 2 messages to compare by hand.";
-        let done = "When you have compared them and nothing is missing, this point is done.";
+        let done = "When you have compared them and nothing is missing, this point is done. The results page cannot see this, so its warning stays.";
         let missing = "The missing message is in row 2.";
         let checked = checked("old mailbox");
         assert_eq!(
@@ -1211,7 +1217,7 @@ mod tests {
         let step = "More than one old mailbox went into team@new.com (from a@old.com, b@old.com). A message that was in more than one of them can be missing there, or be without its attachments, and this report cannot always see it. In the old mailboxes, look for mail that was sent to more than one of these addresses, or from one of them to another. Find each message in the new mailbox and compare the attachments. Copy by hand what is missing.";
         let line = "went into the same new mailbox as another one";
         let look = format!(
-            "{} Look for new mail there before you delete them.",
+            "{} Before you delete them, make sure that new mail for your domain no longer goes there, and look for new mail in them.",
             checked("old mailboxes")
         );
         assert_eq!(

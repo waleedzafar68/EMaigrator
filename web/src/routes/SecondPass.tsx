@@ -1,11 +1,14 @@
 import { useId, useState } from "react";
 import { Link } from "react-router-dom";
-import type { Migration } from "../api/types";
+import type { MailboxProgress, Migration } from "../api/types";
 import { day } from "../wizard/format";
 import { hasEverySecret, RunAgain, type RunAgainProps } from "./RunAgain";
 
 /** A copy that has ended can be the first pass of a switch. A check and repair is not, and neither is a run that stopped. */
 export const canPassAgain = ({ mode, status, dataDeletedAt }: Migration) => mode === "migrate" && (status === "Completed" || status === "Partial") && !dataDeletedAt;
+
+/** It came to its end, with or without failed messages. */
+export const hasEnded = ({ status }: MailboxProgress) => status === "Completed" || status === "Partial";
 
 /** The button that starts a new run. Every sentence that leads to it has these words. */
 export const againLabel = (job: Migration) => (canPassAgain(job) ? "Run a second pass" : "Run again");
@@ -43,6 +46,7 @@ export function SecondPass({ lead, purpose, ...button }: Props) {
   const boxes = job.mailboxCount > 1 ? "mailboxes" : "mailbox";
   const before = job.before && day(job.before);
   const isOutside = outsideText(job, now) !== "";
+  const isDone = button.mailboxes.every(hasEnded);
   const place = job.to === "graph" ? "Microsoft 365" : "the new provider";
   const start = (
     <div className="space-y-3">
@@ -69,7 +73,11 @@ export function SecondPass({ lead, purpose, ...button }: Props) {
           Some days before the switch, open the DNS settings of your domain at the company that manages it. Find the MX record: it says where new mail goes. Set its TTL to 3,600 seconds or
           less. The TTL says how long other mail servers remember the old record.
         </li>
-        <li>Run the migration once. You have done this. {passwordText(job, button.mailboxes, now)}</li>
+        <li>
+          Run the migration once.{" "}
+          {isDone ? "You have done this." : `This is not done ${job.mailboxCount > 1 ? "for every mailbox yet: use “Run a second pass” for it" : "yet: use “Run a second pass”"} before you go on.`}{" "}
+          {passwordText(job, button.mailboxes, now)}
+        </li>
         <li>{job.to === "graph" ? "In" : "At"} {place}, create every alias, group and shared mailbox. After the switch, mail to an address that does not exist there is refused.</li>
         <li>Change the MX record to the value that {place} gives you for your domain. New mail now starts to arrive in the new {boxes}.</li>
         <li>From now on, work only in the new {boxes}. Wait at least 72 hours. Then check that no new mail arrives in the old {boxes} any more.</li>
@@ -80,11 +88,11 @@ export function SecondPass({ lead, purpose, ...button }: Props) {
           </li>
         ) : (
           <li>
-            Press “Run a second pass”. Repeat it until the page shows 0 under Copied and no failed message that you have not copied by hand or left out. Messages that people deleted on purpose in
-            the new {boxes} show as missing. That is all right.
+            Press “Run a second pass”. Repeat it until the page shows 0 under Copied. If Failed is not 0 then, do what Why messages failed says. Messages that people deleted on purpose in the
+            new {boxes} show as missing. That is all right.
           </li>
         )}
-        <li>Do what the top of {isOutside ? "that" : "this"} page says. Only then delete the old {boxes}.</li>
+        <li>Do what the top of {isOutside ? "that" : "this"} page says. Save the contacts, calendars and mail rules of the old {boxes}: only mail was copied. Only then delete the old {boxes}.</li>
       </ol>
       {button.isMain ? null : start}
       <div className="max-w-prose space-y-1">
