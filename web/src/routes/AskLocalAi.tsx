@@ -58,6 +58,7 @@ export const AskLocalAi = ({ ask, error }: { ask: AskAi | null; error: Explained
 function Ask({ ask, code, hasAdvice }: { ask: AskAi; code: string; hasAdvice: boolean }) {
   const { run, busy, error } = useAction();
   const [answer, setAnswer] = useState<AiExplanation | null>(null);
+  const [answers, setAnswers] = useState(0);
   const [isUnusable, setIsUnusable] = useState(false);
   return (
     // Not on paper: a printed page is kept as a proof, and this is a guess.
@@ -67,7 +68,11 @@ function Ask({ ask, code, hasAdvice }: { ask: AskAi; code: string; hasAdvice: bo
         onClick={() => {
           if (busy) return;
           setIsUnusable(false);
-          void run(() => ask(code, answer !== null), (next) => (next.ok ? setAnswer(next) : setIsUnusable(true)));
+          void run(() => ask(code, answer !== null), (next) => {
+            if (!next.ok) return setIsUnusable(true);
+            setAnswer(next);
+            setAnswers((count) => count + 1);
+          });
         }}
       >
         {busy ? "Asking the local AI…" : answer ? "Ask again" : "Ask the local AI"}
@@ -89,7 +94,8 @@ function Ask({ ask, code, hasAdvice }: { ask: AskAi; code: string; hasAdvice: bo
       </div>
       <div aria-live="polite" aria-atomic="true" className={REGION}>
         {answer ? (
-          <div className="space-y-1 border-l-2 border-input pl-3">
+          // The key puts the box in anew, so a screen reader also reads an answer that says the same again.
+          <div key={answers} className="space-y-1 border-l-2 border-input pl-3">
             <p className="font-semibold">This is a guess by an AI model. It can be wrong.</p>
             <p>Do not delete, move or change mail because of it.{hasAdvice ? " If it differs from the advice above, follow the advice above." : ""}</p>
             <p className="pt-2 font-medium">What the error code {code} could mean:</p>

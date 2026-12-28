@@ -134,6 +134,7 @@ describe("AskLocalAi", () => {
     await waitFor(() => expect(said(part)).toEqual(["", guess("graph:unknown")]));
     expect(regions(part).map((region, i) => region === before[i])).toEqual([true, true]);
     expect(button).toHaveTextContent(AGAIN);
+    const first = regions(part)[1]!.firstChild;
 
     next = () => new Promise((resolve) => { end = resolve; });
     await userEvent.click(button);
@@ -145,6 +146,14 @@ describe("AskLocalAi", () => {
     await userEvent.click(button);
     expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong on the server.");
     expect(said(part)).toEqual(["", guess("graph:unknown")]);
+    expect(regions(part)[1]!.firstChild === first).toBe(true); // nothing new to read
+
+    // A model often says the same again. A screen reader reads it only when something in the region changes.
+    next = answer;
+    await userEvent.click(button);
+    await waitFor(() => expect(regions(part)[1]!.firstChild === first).toBe(false));
+    expect(said(part)).toEqual(["", guess("graph:unknown")]);
+    expect(regions(part)[1] === before[1]).toBe(true);
 
     next = () => answer({ cause: "It is too old." });
     await userEvent.click(button);
