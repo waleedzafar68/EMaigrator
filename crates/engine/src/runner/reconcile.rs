@@ -18,9 +18,9 @@
 //!
 //! A destination that stores no key (`MailDestination::stores_key`) shows only the Message-ID of a copy, so there the rules above are for all
 //! copies, our own too, and mode `Migrate` uses them as well, without the files. The rows look in turns (`TURNS`), and no row takes an
-//! entry that another one holds, may hold or waits for. In mode `Migrate` a message that was never written takes only an entry with its
-//! second, so what is said below about lost dates is for mode `Reconcile` there. No id survives a move at an IMAP server, so a copy that
-//! the person moved is lost there. At Gmail each one does.
+//! entry that another one holds, may hold or waits for. A message whose write was cut off takes only an entry with its second, and in mode
+//! `Migrate` so does one that was never written. So what is said below about lost dates is for the other ones of mode `Reconcile` there. No
+//! id survives a move at an IMAP server, so a copy that the person moved is lost there. At Gmail each one does.
 //!
 //! Known limits, by what the person sees in the end. "The other message" has the same Message-ID.
 //!
@@ -769,6 +769,8 @@ impl<'a> Found<'a> {
         // A copy that we made, or began to make, is whole. So its files say nothing, and those of the messages in other folders are not known.
         let is_ours = turn.is_some_and(|turn| turn < Turn::New);
         let needs = match self.names {
+            // Nobody knows whether this one arrived. When it did, it has the second that we sent.
+            _ if turn == Some(Turn::Begun) => Needs::Second,
             _ if is_ours => Needs::Nothing,
             None => Needs::Second,
             Some(_) => Needs::Files,

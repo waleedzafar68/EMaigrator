@@ -869,6 +869,56 @@ async fn mail_of_another_second_in_the_new_mailbox_is_no_copy() {
     }
 }
 
+/// The same when the write of ours was cut off: the next claim does not know whether it has arrived. It does not take the other mail for it,
+/// and finds ours when it is there.
+#[tokio::test]
+async fn a_write_that_was_cut_off_takes_no_mail_of_another_second() {
+    for (uidplus, finds_headers) in SERVERS {
+        for cut in ["refused", "arrived", "stopped", "checked"] {
+            let what = format!("{cut} {uidplus} {finds_headers}");
+            let world = world(uidplus).await;
+            if !finds_headers {
+                world.new.find_no_headers();
+            }
+            world.put("INBOX", MID, "one");
+            let of_list = mail(MID, "of the list");
+            world.new.append(NEW, "INBOX", "", LATER, &of_list);
+            let job = world.job().await;
+            match cut {
+                "refused" => world.new.answer("APPEND", 1, "NO [UNAVAILABLE] later"),
+                "arrived" => {
+                    world.new.fault("APPEND", 1, Fault::ApplyThenDrop);
+                    // No look for it gets an answer in this claim.
+                    world.new.answer("EXAMINE", 1, "NO [UNAVAILABLE] later");
+                }
+                _ => {
+                    world.new.fault("APPEND", 1, Fault::Delay(ms(60_000)));
+                    let (stop, run) = world.start();
+                    while world.writes("INBOX") == 0 {
+                        sleep(ms(5)).await;
+                    }
+                    stop.cancel();
+                    run.await.unwrap();
+                    assert_eq!(world.rows().await, [("Writing".into(), None)], "{what}");
+                }
+            }
+            let status = if cut == "checked" {
+                world.db.store.cancel(world.db.me, job).await.unwrap();
+                world.until_not(job, JobStatus::Running).await;
+                world.reconcile(job).await
+            } else {
+                world.end(job).await
+            };
+            assert_eq!(status, JobStatus::Completed, "{what}");
+            let writes = if cut == "arrived" { 1 } else { 2 };
+            assert_eq!(world.writes("INBOX"), writes, "{what}");
+            assert_eq!(world.there("INBOX"), ["of the list", "one"], "{what}");
+            assert_eq!(world.rerun(job).await, JobStatus::Completed, "{what}");
+            assert_eq!(world.there("INBOX"), ["of the list", "one"], "{what}");
+        }
+    }
+}
+
 /// Both got the mail, each in its own second and with its own text.
 #[tokio::test]
 async fn two_old_mailboxes_with_one_message_id_both_arrive() {
