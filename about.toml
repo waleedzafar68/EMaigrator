@@ -7,7 +7,8 @@
 # - the tag of the musl that Rust links: strings $(rustc --print target-libdir)/self-contained/libc.a in the build image
 #
 # cargo about generate -c about.toml -m crates/emaigrator/Cargo.toml about.hbs |
-#   sed '/^aws-lc-/,/^Copyright/s/^Copyright .*<owner>.*/The holders stand in the licence file of the crate, below./' > THIRD-PARTY-LICENSES
+#   sed -e '/^aws-lc-/,/^Copyright/s/^Copyright .*<owner>.*/The holders stand in the licence file of the crate, below./' \
+#     -e '/^azure_core /,/^Copyright/s/^Copyright .*<copyright holders>.*/Copyright (c) Microsoft Corporation. All rights reserved./' > THIRD-PARTY-LICENSES
 # cargo metadata --format-version 1 --locked | node -e '
 #   for (const c of JSON.parse(fs.readFileSync(0)).packages.filter((c) => c.name.startsWith("aws-lc-")))
 #     console.log(`\n${"-".repeat(78)}\nThe licence file of ${c.name} ${c.version}\n\n${fs.readFileSync(c.manifest_path.replace("Cargo.toml", "LICENSE"), "utf8")}`);

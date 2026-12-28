@@ -1,8 +1,8 @@
 Licences of the software inside EMaigrator
 ==========================================
 
-Apache License 2.0 (Apache-2.0): 242
-MIT License (MIT): 67
+Apache License 2.0 (Apache-2.0): 250
+MIT License (MIT): 74
 Unicode License v3 (Unicode-3.0): 21
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause): 6
 ISC License (ISC): 6
@@ -3207,6 +3207,7 @@ futures-macro 0.3.34 (https://github.com/rust-lang/futures-rs)
 futures-sink 0.3.34 (https://github.com/rust-lang/futures-rs)
 futures-task 0.3.34 (https://github.com/rust-lang/futures-rs)
 futures-util 0.3.34 (https://github.com/rust-lang/futures-rs)
+futures 0.3.34 (https://github.com/rust-lang/futures-rs)
 
                               Apache License
                         Version 2.0, January 2004
@@ -5703,6 +5704,7 @@ limitations under the License.
 Apache License 2.0
 
 arrayvec 0.7.9 (https://github.com/bluss/arrayvec)
+async-lock 3.5.0 (https://github.com/smol-rs/async-lock)
 atomic-waker 1.1.2 (https://github.com/smol-rs/atomic-waker)
 base64 0.22.1 (https://github.com/marshallpierce/rust-base64)
 base64 0.23.1 (https://github.com/marshallpierce/rust-base64)
@@ -5716,6 +5718,7 @@ either 1.19.0 (https://github.com/rayon-rs/either)
 encodify 1.0.3 (https://github.com/stalwartlabs/encodify)
 equivalent 1.0.3 (https://github.com/indexmap-rs/equivalent)
 errno 0.3.15 (https://github.com/lambda-fairy/rust-errno)
+event-listener-strategy 0.5.4 (https://github.com/smol-rs/event-listener-strategy)
 event-listener 5.4.2 (https://github.com/smol-rs/event-listener)
 evmap 11.0.0 (https://github.com/jonhoo/evmap.git)
 fastrand 2.5.0 (https://github.com/smol-rs/fastrand)
@@ -5752,6 +5755,7 @@ prost 0.14.6 (https://github.com/tokio-rs/prost)
 regex-automata 0.4.19 (https://github.com/rust-lang/regex)
 regex-syntax 0.8.12 (https://github.com/rust-lang/regex)
 regex 1.13.2 (https://github.com/rust-lang/regex)
+rustc_version 0.4.1 (https://github.com/djc/rustc-version-rs)
 rustls-native-certs 0.8.5 (https://github.com/rustls/rustls-native-certs)
 rustls 0.23.49 (https://github.com/rustls/rustls)
 scopeguard 1.2.0 (https://github.com/bluss/scopeguard)
@@ -8301,6 +8305,7 @@ async-trait 0.1.92 (https://github.com/dtolnay/async-trait)
 aws-lc-sys 0.48.0 (https://github.com/aws/aws-lc-rs)
 bounded-static-derive 0.8.0
 bounded-static 0.8.0 (https://github.com/fujiapple852/bounded-static)
+dyn-clone 1.0.20 (https://github.com/dtolnay/dyn-clone)
 imap-codec 2.0.0-alpha.10 (https://github.com/duesee/imap-codec)
 imap-types 2.0.0-alpha.8 (https://github.com/duesee/imap-codec)
 itoa 1.0.19 (https://github.com/dtolnay/itoa)
@@ -8315,7 +8320,9 @@ opentelemetry 0.33.1 (https://github.com/open-telemetry/opentelemetry-rust/tree/
 opentelemetry_sdk 0.33.1 (https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk)
 pastey 0.2.3 (https://github.com/as1100k/pastey)
 pdf-writer 0.15.0 (https://github.com/typst/pdf-writer)
+pin-project-internal 1.2.0 (https://github.com/taiki-e/pin-project)
 pin-project-lite 0.2.19 (https://github.com/taiki-e/pin-project-lite)
+pin-project 1.2.0 (https://github.com/taiki-e/pin-project)
 proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
 quote 1.0.47 (https://github.com/dtolnay/quote)
 rand 0.10.5 (https://github.com/rust-random/rand)
@@ -8327,6 +8334,7 @@ rtoolbox 0.0.7 (https://github.com/conradkleinespel/rtoolbox)
 rustc-hash 2.1.5 (https://github.com/rust-lang/rustc-hash)
 rustversion 1.0.23 (https://github.com/dtolnay/rustversion)
 ryu 1.0.23 (https://github.com/dtolnay/ryu)
+semver 1.0.28 (https://github.com/dtolnay/semver)
 serde 1.0.230 (https://github.com/serde-rs/serde)
 serde_core 1.0.230 (https://github.com/serde-rs/serde)
 serde_derive 1.0.230 (https://github.com/serde-rs/serde)
@@ -9895,6 +9903,37 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+------------------------------------------------------------------------------
+MIT License
+
+azure_core 1.1.0 (https://github.com/azure/azure-sdk-for-rust)
+azure_core_macros 1.0.1 (https://github.com/azure/azure-sdk-for-rust)
+azure_identity 1.0.0 (https://github.com/azure/azure-sdk-for-rust)
+azure_security_keyvault_keys 1.0.1 (https://github.com/azure/azure-sdk-for-rust)
+typespec 1.1.0 (https://github.com/azure/azure-sdk-for-rust)
+typespec_client_core 1.1.0 (https://github.com/azure/azure-sdk-for-rust)
+typespec_macros 1.0.0 (https://github.com/azure/azure-sdk-for-rust)
+
+MIT License
+
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 ------------------------------------------------------------------------------
