@@ -93,10 +93,10 @@ impl Engine {
         let shared = facts.shared.unwrap_or_default();
         // The words of the page. The run went well, and something is open all the same.
         let end: JobStatus = word(facts.status)?;
-        let has_copied = facts.no_folder != Some(true)
+        let has_copied = facts.is_empty != Some(true)
             && matches!(end, JobStatus::Completed | JobStatus::Partial);
         let (status, end) = match end {
-            JobStatus::Completed if facts.no_folder == Some(true) => {
+            JobStatus::Completed if facts.is_empty == Some(true) => {
                 ("Nothing was copied", "copied nothing")
             }
             JobStatus::Completed if !changed && !shared => ("Complete", "is complete"),

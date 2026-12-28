@@ -448,9 +448,12 @@ async fn a_run_without_any_folder_copied_nothing() {
     let complete = "Your IMAP → Microsoft 365 migration is complete";
     let mut mails = 0;
     desk.hold_mails().await;
-    for (change, status, expected, word) in [
+    let deleted = "delete from folders; update jobs set data_deleted_at = now()";
+    // `copied`: how many messages the second of the two mailboxes holds.
+    for (change, copied, status, expected, word) in [
         (
             "delete from folders",
+            0,
             "Completed",
             nothing,
             "Nothing was copied",
@@ -458,30 +461,28 @@ async fn a_run_without_any_folder_copied_nothing() {
         // One mailbox of two has a folder.
         (
             "delete from folders where mailbox_id in (select id from mailboxes where position = 1)",
+            0,
             "Completed",
             complete,
             "Complete",
         ),
-        // Its folders are gone, and nobody knows any more.
-        (
-            "delete from folders; update jobs set data_deleted_at = now()",
-            "Completed",
-            complete,
-            "Complete",
-        ),
+        // Deleted before the mail went out: only the numbers can still tell.
+        (deleted, 0, "Completed", nothing, "Nothing was copied"),
+        (deleted, 2, "Completed", complete, "Complete"),
         (
             "delete from folders",
+            0,
             "Failed",
             "Your IMAP → Microsoft 365 migration failed",
             "Failed",
         ),
     ] {
-        let job = desk.over(status, &[[0; 3], [0; 3]]).await;
+        let job = desk.over(status, &[[0; 3], [copied, 0, 0]]).await;
         desk.sql(change).await;
         desk.let_go().await;
         desk.mail_is_over(job).await;
-        assert_eq!(subject(mails), expected);
-        let text = desk.text(job, "IMAP", "Microsoft 365", word, [0; 3]);
+        assert_eq!(subject(mails), expected, "{change} {copied}");
+        let text = desk.text(job, "IMAP", "Microsoft 365", word, [copied, 0, 0]);
         assert_eq!(read(&server.mails()[mails]).2, text);
         mails += 1;
     }
