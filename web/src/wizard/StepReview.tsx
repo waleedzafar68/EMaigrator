@@ -9,6 +9,7 @@ import { Field, Form, SelectField } from "../components/Field";
 import { errorAlertProps } from "../components/states/fromApiError";
 import { Skeleton } from "../components/states/Skeleton";
 import { Button } from "../components/ui/button";
+import { sideOf } from "../lib/passwords";
 import { useAction } from "../lib/useAction";
 import { count, formatBytes, formatDuration, some } from "./format";
 import { Address } from "./MailboxTable";
@@ -259,10 +260,14 @@ function Unopened({ id, error, scanAgain }: { id: string; error: Explained; scan
   useEffect(() => { void run(() => getMailboxes(id), setAll); }, [run, id]);
   if (!all && !unread) return <Skeleton label="Loading the mailboxes" />;
   const failed = (all ?? []).flatMap((box) => (box.error ? [{ ...box, error: box.error }] : []));
-  const isLater = (failed.length ? failed.map((box) => box.error) : [error]).every(isPassing);
+  const errors = failed.length ? failed.map((box) => box.error) : [error];
+  const isLater = errors.every(isPassing);
+  // Every pair goes into the one account of an IMAP destination, so the list of mailboxes has nothing to correct.
+  const isOfDest = errors.every((one) => one.detail.startsWith("imap:") && sideOf(one) === "to");
   const correct = (
     <Button key="correct" asChild variant={isLater ? "outline" : "default"} className="h-auto min-h-9 text-center whitespace-normal">
-      <Link to={`/migrations/${id}/scope`}>Correct the mailboxes or their passwords</Link>
+      {isOfDest ? <Link to={`/migrations/${id}/connect/to`}>Correct the destination connection</Link>
+        : <Link to={`/migrations/${id}/scope`}>Correct the mailboxes or their passwords</Link>}
     </Button>
   );
   const buttons = <div className="flex flex-wrap gap-3 py-1">{isLater ? [scanAgain("default"), correct] : [correct, scanAgain("outline")]}</div>;

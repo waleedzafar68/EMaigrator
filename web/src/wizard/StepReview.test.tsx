@@ -413,6 +413,20 @@ const CREATE = "Check the address. When it is right, create the mailbox first, t
     expect(screen.getByRole("link", { name: correct }).dataset.variant).toBe("default");
   });
 
+  it("leads to the destination connection when only the new mailbox refuses", async () => {
+    const refused = (side: string): Explained => ({ ...authFailed, detail: `imap:auth-failed:${side}` });
+    const [ofOld, ofNew] = [refused("old-mailbox"), refused("new-mailbox")];
+    // The list of mailboxes has the address of a mailbox at Microsoft 365, not the account of a mail server.
+    const notFound: Explained = { ...authFailed, code: "GRAPH_NOT_FOUND", detail: "graph:404:ErrorNonExistentMailbox:new-mailbox" };
+    for (const [errors, step] of [[[ofNew, ofNew], "connect/to"], [[null, ofNew], "connect/to"], [[ofOld, ofNew], "scope"], [[notFound], "scope"]] as const) {
+      const page = await notScanned([...errors]);
+      const link = await screen.findByRole("link", { name: step === "scope" ? correct : "Correct the destination connection" });
+      expect(link).toHaveAttribute("href", expect.stringMatching(new RegExp(`/${step}$`)));
+      expect(link.dataset.variant).toBe("default");
+      page.unmount();
+    }
+  });
+
   it("says after a scan that nothing tries again by itself", async () => {
     const cases = [
       ["IMAP_UNAVAILABLE", `${WAIT} If it fails again, check the host name, the port and the firewall.`],
