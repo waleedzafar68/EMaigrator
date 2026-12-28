@@ -341,6 +341,48 @@ async fn a_refused_password_of_the_one_new_account_is_sent_once_in_each_run() {
     running.stop().await;
 }
 
+/// An account that has opened in this run has a good password, so what the server says to a later sign-in is not about that.
+#[tokio::test]
+async fn an_account_that_has_opened_is_asked_again_after_a_refusal() {
+    let (db, fake) = (db().await, Fake::new());
+    // One account in two spellings: the server refuses the second one.
+    let other = "X@new.example.com";
+    let pairs = [
+        (OLD, NEW),
+        ("b@old.example.com", other),
+        ("c@old.example.com", NEW),
+    ];
+    let refused = error(ErrorClass::Fatal, "imap:auth-failed");
+    fake.fail(&format!("destination {other}"), FOREVER, refused);
+    let job = ready_imap(&db, &pairs).await;
+    awaiting(&db, job, vec![]).await;
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Partial);
+    let mailboxes = mailboxes(&db, job).await;
+    let codes: Vec<_> = mailboxes.iter().map(code).collect();
+    assert_eq!(codes, [None, Some("imap:auth-failed:new-mailbox"), None]);
+}
+
+/// Another job into the same account can have another password.
+#[tokio::test]
+async fn the_refusal_of_one_job_is_not_that_of_another() {
+    let (db, fake) = (db().await, Fake::new());
+    let refused = error(ErrorClass::Fatal, "imap:auth-failed");
+    fake.fail(&format!("destination {NEW}"), 1, refused);
+    let mut jobs = Vec::new();
+    for _ in 0..2 {
+        let job = ready_imap(&db, &[A]).await;
+        awaiting(&db, job, vec![]).await;
+        db.store.approve(db.me, job, 1, vec![]).await.unwrap();
+        jobs.push(job);
+    }
+    let running = start(engine(&db, &fake));
+    let mut ends = [finished(&db, jobs[0]).await, finished(&db, jobs[1]).await];
+    running.stop().await;
+    ends.sort_by_key(|end| *end != JobStatus::Failed);
+    assert_eq!(ends, [JobStatus::Failed, JobStatus::Completed]);
+}
+
 /// Two servers of one kind refuse with the same codes. The page asks for the password of the mailbox that the code names.
 #[tokio::test]
 async fn a_refusal_of_two_servers_of_one_kind_names_the_mailbox_in_a_run_too() {

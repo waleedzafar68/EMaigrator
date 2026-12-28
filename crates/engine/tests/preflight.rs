@@ -1342,6 +1342,43 @@ async fn a_refused_password_of_the_one_new_account_is_sent_once() {
     }
 }
 
+/// Only the first refusal is remembered, also when it does not come at once. A fault that passes says nothing about the password, and an
+/// account that has opened has a good one.
+#[tokio::test]
+async fn a_scan_remembers_nothing_but_a_refused_password() {
+    let wrong = failing(ErrorClass::Fatal, "imap:auth-failed");
+    let away = failing(ErrorClass::Unavailable, "imap:unavailable");
+    let refused = Some("imap:auth-failed:new-mailbox");
+    let unavailable = Some("imap:unavailable:new-mailbox");
+    // One account in two spellings, and what the server says to each. The scan of a server that is away begins three times.
+    let (small, large) = ("x@new.example.com", "X@new.example.com");
+    let pairs = [(A.0, small), (B.0, large), (C.0, small)];
+    for (faults, ends, asked) in [
+        (
+            [Some(&away), Some(&wrong)],
+            [unavailable, refused, refused],
+            [3, 1],
+        ),
+        ([None, Some(&wrong)], [None, refused, None], [2, 1]),
+        ([None, Some(&away)], [None, unavailable, None], [6, 3]),
+    ] {
+        let (db, fake) = (db().await, Fake::new());
+        for (account, fault) in [small, large].iter().zip(faults) {
+            if let Some(fault) = fault {
+                fake.fail(&format!("destination {account}"), 1000, fault.clone());
+            }
+        }
+        let job = ready_imap(&db, &pairs).await;
+        scan_in_turn(&db, &fake, job).await;
+        assert_eq!(
+            errors(&db, job).await,
+            ends.map(|code| code.map(str::to_owned))
+        );
+        let calls = [small, large].map(|account| called(&fake, &format!("destination {account}")));
+        assert_eq!(calls, asked);
+    }
+}
+
 /// A mailbox that is left out says nothing about the server, neither good nor bad.
 #[tokio::test]
 async fn refused_mailboxes_between_dead_ones_do_not_keep_a_scan_going() {

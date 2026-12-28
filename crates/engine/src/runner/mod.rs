@@ -67,8 +67,8 @@ pub struct Engine {
     /// `memory_budget_mb` in KiB, for every mailbox together.
     memory: Semaphore,
     memory_kib: u32,
-    /// By job and new account: the run whose sign-in was refused for good, and the refusal.
-    refused: Mutex<HashMap<(Uuid, String), (i32, MailError)>>,
+    /// By job and new account, with the run.
+    sign_ins: Mutex<HashMap<(Uuid, String), (i32, SignIn)>>,
 }
 
 impl Engine {
@@ -110,7 +110,7 @@ impl Engine {
             owner: format!("{host}:{}", std::process::id()),
             memory: Semaphore::new(memory_kib as usize),
             memory_kib,
-            refused: Mutex::default(),
+            sign_ins: Mutex::default(),
         })
     }
 
@@ -424,6 +424,19 @@ pub(super) fn retry_wait(
             Ok(retry_after.unwrap_or_default().clamp(wait, LONGEST_WAIT))
         }
         _ => Err(error),
+    }
+}
+
+/// What a new account has said about its password. All pairs of an IMAP destination go into one account, and some servers lock it
+/// after a few wrong passwords: what it has refused is not sent again in this scan or run. Once it has opened, the password is good.
+type SignIn = Result<(), MailError>;
+
+/// `None`: a fault that passes says nothing.
+fn sign_in<T>(opened: &Result<T, MailError>) -> Option<SignIn> {
+    match opened {
+        Ok(_) => Some(Ok(())),
+        Err(error) if matches!(error.class, ErrorClass::Fatal) => Some(Err(error.clone())),
+        Err(_) => None,
     }
 }
 

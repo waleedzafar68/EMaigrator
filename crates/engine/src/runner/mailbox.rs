@@ -34,7 +34,7 @@ use uuid::Uuid;
 use super::{
     Engine, LeaseGuard, Rate, Timing,
     reconcile::{Merged, copy_by_message_id, merged, note_copies, reconcile_folder},
-    retry_wait, server_away, sql_state,
+    retry_wait, server_away, sign_in, sql_state,
     verify::verify_mailbox,
 };
 use crate::{
@@ -324,20 +324,20 @@ impl Hold {
         }
     }
 
-    /// Opens the new mailbox. All pairs of an IMAP destination go into one account, and some servers
-    /// lock it after a few wrong passwords: what it has refused is not sent again in this run.
+    /// Opens the new mailbox, unless its password was refused in this run (`SignIn`).
     pub(super) async fn destination(&self, at: &Endpoint) -> R<Box<dyn MailDestination>> {
         let engine = &self.engine;
         let key = (self.lease.job, at.mailbox.as_str().to_ascii_lowercase());
-        let refused = lock(&engine.refused).get(&key).cloned();
-        if let Some((_, error)) = refused.filter(|(run_no, _)| *run_no == self.run_no()) {
-            return Err(error);
+        let known = lock(&engine.sign_ins).get(&key).cloned();
+        let known = known.filter(|(run_no, _)| *run_no == self.run_no());
+        if let Some((_, Err(refused))) = known {
+            return Err(refused);
         }
         let opened = self.call(|| engine.connectors.destination(at)).await;
-        if let Err(error) = &opened
-            && matches!(error.class, ErrorClass::Fatal)
+        if known.is_none()
+            && let Some(said) = sign_in(&opened)
         {
-            lock(&engine.refused).insert(key, (self.run_no(), error.clone()));
+            lock(&engine.sign_ins).insert(key, (self.run_no(), said));
         }
         opened
     }

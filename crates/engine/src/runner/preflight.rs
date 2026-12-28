@@ -13,16 +13,16 @@ use emaigrator_core::{
 };
 use futures_util::{StreamExt, stream};
 use tokio::{
-    sync::OnceCell,
+    sync::Mutex,
     time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Engine, LeaseGuard, R, Timing,
+    Engine, LeaseGuard, R, SignIn, Timing,
     mailbox::{endpoint, failure, of, wanted},
-    retry_wait, server_away, sql_state,
+    retry_wait, server_away, sign_in, sql_state,
 };
 use crate::{
     Job, Mailbox, StoreError,
@@ -40,11 +40,6 @@ const AWAY: usize = 5;
 
 /// The limit of one mailbox. It comes at once and says nothing about the server.
 const LIMIT: &str = "imap:limit";
-
-/// What the first sign-in to a new account said, when it was refused for good. All pairs of an IMAP
-/// destination go into one account, and some servers lock it after a few wrong passwords: so the
-/// others wait for the first one, and nothing that was refused is sent again.
-type SignIn = OnceCell<Option<MailError>>;
 
 fn lowercase(account: &Account) -> String {
     account.as_str().to_ascii_lowercase()
@@ -238,15 +233,15 @@ async fn scan_pairs(engine: &Engine, lease: &Leased) -> Result<Scanned, MailErro
     let mut errors: Vec<_> = mailboxes.iter().map(|one| (one.id, noted(one))).collect();
     let sign_ins = mailboxes
         .iter()
-        .map(|one| (lowercase(&one.dest), SignIn::new()));
+        .map(|one| (lowercase(&one.dest), Mutex::new(None)));
     let sign_ins: &HashMap<_, _> = &sign_ins.collect();
     let pairs = (0..).zip(mailboxes).map(|(at, mailbox)| async move {
         let noted = noted(&mailbox);
         let is_noted = noted.is_some();
-        let sign_in = &sign_ins[&lowercase(&mailbox.dest)];
+        let known = &sign_ins[&lowercase(&mailbox.dest)];
         let found = match noted {
             Some(error) => Err(error),
-            None => scan_mailbox(engine, job, limits, mailbox, sign_in).await,
+            None => scan_mailbox(engine, job, limits, mailbox, known).await,
         };
         (at, is_noted, found)
     });
@@ -323,7 +318,7 @@ async fn scan_mailbox(
     job: &Job,
     limits: &Limits,
     mailbox: Mailbox,
-    sign_in: &SignIn,
+    known: &Mutex<Option<SignIn>>,
 ) -> Result<ScannedMailbox, MailError> {
     let at = async |side, account| {
         let pair = (mailbox.id, account);
@@ -340,17 +335,20 @@ async fn scan_mailbox(
     let source = again(timing, || engine.connectors.source(&from)).await;
     let source = source.map_err(of_old)?;
     let open = || again(timing, || engine.connectors.destination(&to));
-    let mut first = None;
-    let refused = sign_in.get_or_init(async || {
-        let refused = first.insert(open().await).as_ref().err();
-        let refused = refused.filter(|error| matches!(error.class, ErrorClass::Fatal));
-        refused.cloned()
-    });
-    let refused = refused.await.clone();
-    let dest = match (first, refused) {
-        (Some(opened), _) => opened,
-        (None, Some(refused)) => Err(refused),
-        (None, None) => open().await,
+    // Until it is known, one pair asks and the others wait.
+    let mut said = known.lock().await;
+    let dest = match said.clone() {
+        Some(Err(refused)) => Err(refused),
+        Some(Ok(())) => {
+            drop(said);
+            open().await
+        }
+        None => {
+            let opened = open().await;
+            *said = sign_in(&opened);
+            drop(said);
+            opened
+        }
     };
     let dest = dest.map_err(of_new)?;
     let listed = again(timing, || source.list_folders()).await;
