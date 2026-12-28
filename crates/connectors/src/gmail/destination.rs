@@ -510,7 +510,8 @@ impl GmailDestination {
         start: Option<Start>,
         taken: &[DestId],
     ) -> Result<Left, MailError> {
-        // A place is saved before each import. Without one nothing was sent, or Google refused the last try.
+        // A place is saved before each import. Without one nothing was sent, Google refused the last try, or a check and repair has just
+        // found that the copy is gone.
         let Some(start) = start.filter(|start| !start.history.is_empty()) else {
             return Ok(Left::Nothing(None));
         };
