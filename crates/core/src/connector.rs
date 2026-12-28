@@ -97,7 +97,8 @@ pub enum Attempt {
 }
 
 /// `meta` is built from the ledger row and `Opened`. `meta.subject` is `None` when the job stores no subjects: read it from `raw`.
-/// The runner never has two writes with one identity key open in one mailbox, so what a `Repeat` finds can only be ours, or one of `taken`.
+/// The runner never has two writes with one identity key open in one mailbox, so what a `Repeat` finds can only be ours, or one of `taken`,
+/// or where no key is stored the copy of a message that failed after it was sent.
 #[derive(Debug)]
 pub struct WriteRequest<'a> {
     pub meta: &'a MessageMeta,
@@ -105,7 +106,7 @@ pub struct WriteRequest<'a> {
     pub key: MigrationKey,
     pub attempt: Attempt,
     /// Copies with this identity that are not of this row: other done rows hold them, or they were there before the first write.
-    /// Never answer `AlreadyThere` with one of them. Filled only for a `Repeat` at a destination that stores no key.
+    /// Never answer with one of them. Filled only at a destination that stores no key.
     pub taken: &'a [DestId],
 }
 

@@ -529,6 +529,21 @@ async fn gmail_two_messages_that_failed_do_not_share_a_copy() {
     }
 }
 
+/// Google answers the import of the second one with the id of the first one, whose copy an earlier run wrote. Only one of the two is there.
+#[tokio::test]
+async fn an_import_that_google_merges_with_a_copy_of_an_earlier_run_is_told() {
+    let world = world().await;
+    world.new.merge_imports();
+    world.put("INBOX", MID, "one");
+    let job = world.job().await;
+    assert_eq!(world.end(job).await, JobStatus::Completed);
+    world.put("Sent", MID, "two");
+    assert_eq!(world.rerun(job).await, JobStatus::Partial);
+    assert_eq!(world.subjects(), ["one"]);
+    let unclear = said("engine:same-message-id", 1);
+    assert_eq!(world.results(job).await.2, unclear);
+}
+
 /// It came after our first try, but nothing of ours is there after a refusal.
 #[tokio::test]
 async fn mail_of_somebody_else_does_not_answer_for_a_refused_message() {

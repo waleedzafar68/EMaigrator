@@ -1294,7 +1294,7 @@ async fn try_row(
     let mut tx = hold.fenced().await?;
     let attempt = hold.db(ledger::begin_write(&mut tx, row.id)).await?;
     let mut taken = HashSet::new();
-    if matches!(attempt, Some(Attempt::Repeat { .. })) && !unit.to.stores_key() {
+    if attempt.is_some() && !unit.to.stores_key() {
         // The copies that were there before, and those that this claim has written since.
         let Seen { entries, held } = &route.seen;
         taken.extend(entries.get(&row.identity).into_iter().flatten().cloned());
