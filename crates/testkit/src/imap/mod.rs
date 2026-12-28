@@ -153,8 +153,10 @@ fn matches(pattern: &str, line: &str) -> bool {
             && matches!(line.as_bytes().get(pattern.len()), None | Some(b' '))
 }
 
-/// The file of a test authority and a certificate of it for `localhost`, made anew for each server.
-pub(crate) fn certificate() -> Result<(PathBuf, ServerConfig), Box<dyn std::error::Error>> {
+/// The file of a test authority and a certificate of it for `host`, made anew for each server.
+pub(crate) fn certificate(
+    host: &str,
+) -> Result<(PathBuf, ServerConfig), Box<dyn std::error::Error>> {
     // Short, because macOS refuses a certificate that is valid for years.
     let valid = |mut params: CertificateParams, name: &str| {
         params.not_before = OffsetDateTime::now_utc() - Duration::days(1);
@@ -167,8 +169,8 @@ pub(crate) fn certificate() -> Result<(PathBuf, ServerConfig), Box<dyn std::erro
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
 
-    let names = vec!["localhost".to_owned()];
-    let mut leaf = valid(CertificateParams::new(names)?, "localhost");
+    let names = vec![host.to_owned()];
+    let mut leaf = valid(CertificateParams::new(names)?, host);
     leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     leaf.use_authority_key_identifier_extension = true;
@@ -198,9 +200,17 @@ pub(crate) async fn listen() -> (TcpListener, u16) {
 impl FakeImap {
     /// # Panics
     /// When it cannot write the certificate, for example on a full disk.
-    #[expect(clippy::expect_used, reason = "a test helper")]
     pub async fn start(separator: char) -> Self {
-        let (ca_file, config) = certificate().expect("FakeImap: no certificate");
+        Self::start_as("localhost", separator).await
+    }
+
+    /// With a certificate for this host. It listens on `localhost` all the same.
+    ///
+    /// # Panics
+    /// As [`FakeImap::start`].
+    #[expect(clippy::expect_used, reason = "a test helper")]
+    pub async fn start_as(host: &str, separator: char) -> Self {
+        let (ca_file, config) = certificate(host).expect("FakeImap: no certificate");
         let shared = Arc::new(Shared {
             separator,
             state: Mutex::default(),

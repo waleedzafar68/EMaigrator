@@ -18,7 +18,7 @@ use emaigrator_core::{
 use emaigrator_engine::{
     Engine, LEASE, Page, Scope, StoreError,
     control::{self, End},
-    queue, sweep,
+    keep, queue, sweep,
 };
 use sqlx::AssertSqlSafe;
 use tokio::time::{sleep, timeout};
@@ -799,4 +799,51 @@ async fn each_run_queues_one_finish_mail() {
     assert_eq!(run_to_end(&db, &fake, failed).await, JobStatus::Failed);
     assert_eq!(secrets(&db, failed).await, "0");
     assert_eq!(mails(&db, failed).await, ("1 Failed".into(), "1".into()));
+}
+
+/// CORE-65: the sweeps go on by themselves, also after one that failed.
+#[tokio::test]
+async fn a_sweep_that_fails_is_logged_and_the_next_one_comes() {
+    let (db, fake) = (db().await, mail(&[A.0]));
+    let job = approved(&db, &[A]).await;
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+    refuse(&db, "delete on credentials for each row").await;
+    due(&db, job).await;
+
+    let log = Log::default();
+    let guard = log.catch();
+    let stop = CancellationToken::new();
+    let (short, never) = (Duration::from_millis(20), Duration::from_hours(1));
+    let settings = RetentionSettings::default();
+    let gone = async || {
+        while secrets(&db, job).await != "0" {
+            sleep(short).await;
+        }
+    };
+    let look = async {
+        while !log.text().contains("old records or secrets stay for now") {
+            sleep(short).await;
+        }
+        assert_ne!(secrets(&db, job).await, "0");
+        allow(&db, "credentials").await;
+        // `never` after a success: the sweep that comes now is the one after the failure.
+        gone().await;
+        stop.cancel();
+    };
+    let sweeps = Box::pin(keep(&db.store, settings, (never, short), &stop));
+    let both = Box::pin(async { tokio::join!(sweeps, look) });
+    timeout(Duration::from_secs(20), both).await.unwrap();
+    drop(guard);
+
+    let stop = CancellationToken::new();
+    let look = async {
+        for _ in 0..3 {
+            due(&db, job).await;
+            gone().await;
+        }
+        stop.cancel();
+    };
+    let sweeps = Box::pin(keep(&db.store, settings, (short, never), &stop));
+    let both = Box::pin(async { tokio::join!(sweeps, look) });
+    timeout(Duration::from_secs(20), both).await.unwrap();
 }

@@ -1058,3 +1058,29 @@ async fn stop_returns_in_time_and_frees_the_lease() {
     assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
     assert_eq!(fake.mail_in(NEW, INBOX), ids(1..=3));
 }
+
+/// CORE-46, CORE-47: the worker that began it is gone, and the next one ends it.
+#[tokio::test]
+async fn a_second_claim_keeps_the_start_and_every_end_has_its_time() {
+    for (fault, wanted) in [
+        (None, MailboxStatus::Completed),
+        (Some("write 2"), MailboxStatus::Partial),
+    ] {
+        let (db, fake, job) = one_job(1..=2).await;
+        let begun = "update mailboxes set status = 'Running', started_at = '2026-01-01T00:00:00Z'
+                     where job_id = $1 returning started_at";
+        let begun: OffsetDateTime = sqlx::query_scalar(begun)
+            .bind(job)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        if let Some(call) = fault {
+            fake.fail(call, 1, error(ErrorClass::Rejected, "graph:400:bad"));
+        }
+        run_to_end(&db, &fake, job).await;
+        let mailbox = first(&db, job).await;
+        assert_eq!(mailbox.status, wanted);
+        assert_eq!(mailbox.started_at, Some(begun), "{wanted:?}");
+        assert!(mailbox.finished_at > Some(begun), "{wanted:?}");
+    }
+}

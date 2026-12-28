@@ -33,7 +33,7 @@ pub use mail::{Mail, Mailer, NO_ANSWER, smtp_mailer};
 pub use people::{LoginError, SessionToken, User, password_problem};
 pub use results::{AuditFilter, AuditRow, FolderResult, Results};
 #[doc(hidden)]
-pub use retention::sweep;
+pub use retention::{keep, sweep};
 pub use runner::{Engine, sql_state};
 #[doc(hidden)]
 pub use runner::{LeaseGuard, Rate, Timing, elapsed};

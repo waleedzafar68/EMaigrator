@@ -17,22 +17,29 @@ use crate::{
 type R<T> = Result<T, StoreError>;
 
 /// The time between two sweeps, and the longest that one may take.
-const HOUR: Duration = Duration::from_hours(1);
+pub(crate) const HOUR: Duration = Duration::from_hours(1);
 /// The time to the next sweep after one that failed.
-const SOON: Duration = Duration::from_mins(10);
+pub(crate) const SOON: Duration = Duration::from_mins(10);
 /// More days than this are for ever, and PostgreSQL has no date so far back.
 const FOR_EVER: u32 = 365_000;
 
-/// The loop of `Engine::run`. Returns when `stop` fires, also within a sweep.
-pub(crate) async fn keep(store: &Store, settings: RetentionSettings, stop: &CancellationToken) {
+/// The loop of `Engine::run`: the next sweep comes after `every`, or after `soon` when one failed. Returns when
+/// `stop` fires, also within a sweep.
+#[doc(hidden)]
+pub async fn keep(
+    store: &Store,
+    settings: RetentionSettings,
+    (every, soon): (Duration, Duration),
+    stop: &CancellationToken,
+) {
     let sweeps = async {
         loop {
             // A connection that went silent would end the retention for good.
-            let mut next = HOUR;
+            let mut next = every;
             if let Err(error) = within(HOUR, sweep(store, settings)).await {
                 let code = sql_state(&error);
                 tracing::error!(code, "old records or secrets stay for now: {error}");
-                next = SOON;
+                next = soon;
             }
             sleep(next).await;
         }

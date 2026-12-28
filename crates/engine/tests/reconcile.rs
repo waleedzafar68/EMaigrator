@@ -14,7 +14,7 @@ use std::{
 
 use common::{
     Block, Copy, Db, Fake, Log, Msg, approved, db, engine, engine_with, finished, msg, ready,
-    run_to_end, run_to_end_with,
+    run_to_end, run_to_end_with, scope,
 };
 use emaigrator_core::{
     EngineSettings, ErrorClass, ErrorCode, JobStatus, MailError, MailboxStatus, Mode, RawMessage,
@@ -4550,4 +4550,31 @@ async fn random_twins_against_the_truth_4() {
 #[tokio::test]
 async fn random_twins_meet_the_named_limits_with_the_switch() {
     assert_ne!(random_twins(0, true).await, [""; 0]);
+}
+
+/// WRK-27: the start of the window is inside, its end is not.
+#[tokio::test]
+async fn a_repair_copies_only_what_is_inside_the_window() {
+    let (db, fake, job) = pair(&[(INBOX, msgs(1..=4))], &[]).await;
+    let mut window = scope(&[A]);
+    (window.since, window.before) = (Some(msg(2).received), Some(msg(4).received));
+    db.store.set_scope(db.me, job, window).await.unwrap();
+    assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+    assert_eq!(at_new(&fake, INBOX), ids(2..=3));
+    assert_eq!(counts(&db, job).await, [2, 2, 0, 0]);
+}
+
+/// CORE-8: both ends clean a Message-ID in the same way.
+#[tokio::test]
+async fn an_id_in_other_letters_at_the_destination_is_the_same_message() {
+    let id = "<M1@EXAMPLE.COM>";
+    let there = Msg {
+        message_id: Some(id.to_owned()),
+        ..msg(1)
+    };
+    let (db, fake, job) = pair(&[(INBOX, msgs([1]))], &[(INBOX, vec![there])]).await;
+    assert_eq!(reconcile(&db, &fake, job).await, COMPLETED);
+    assert_eq!(at_new(&fake, INBOX), [id]);
+    assert_eq!(changes(&fake), [""; 0]);
+    assert_eq!(counts(&db, job).await, [1, 0, 1, 0]);
 }

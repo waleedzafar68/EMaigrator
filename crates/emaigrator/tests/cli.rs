@@ -189,6 +189,9 @@ fn g73_wrong_usage_exits_2() {
         &["connect", "test", "--side", "sideways"],
         &["connect", "test", "--side", "FROM"],
         &["resume"],
+        &["reconcile"],
+        &["status"],
+        &["report"],
         &["status", "--id", "x"],
         &[],
         &["reconcile", "--id", &id, "--match", "hash"],
@@ -198,6 +201,9 @@ fn g73_wrong_usage_exits_2() {
         assert!(!refused.err.is_empty(), "{args:?}");
         assert_eq!(refused.out, "", "{args:?}");
     }
+    let all = Cli::command();
+    let preflight = all.find_subcommand("preflight").unwrap();
+    assert_eq!(preflight.get_arguments().count(), 0, "OPS-6");
 }
 
 /// The text of every `.rs` file under a folder, by file name.
@@ -691,6 +697,12 @@ fn ops_new_24_the_starter_profile_is_the_lead_path() {
             .contains("migration new requires --profile <path>"),
         "{nowhere:?}"
     );
+    let no_folder = ["migration", "new", "--profile", "none/p.json"];
+    let failed = program(&folder, &no_folder, &env).exits(7);
+    assert!(
+        failed.err.contains("Could not write profile: "),
+        "{failed:?}"
+    );
     fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -766,6 +778,7 @@ async fn profile_vectors() {
     for key in [
         "password",
         "Secret",
+        "accessToken",
         "apiKey",
         "clientCredential",
         "accountKeyboard",
@@ -784,6 +797,8 @@ async fn profile_vectors() {
     for auth in ["imapBasic", "IMAPBASIC"] {
         check(&profile_with(|p| p["from"]["auth"] = json!(auth))).unwrap();
     }
+    let plain = check(&profile_with(|_| {})).unwrap();
+    assert!(!plain.store_subjects);
     let shouted = profile_with(|p| p["storeSubjects"] = json!(true));
     let shouted = [
         "from",
@@ -1706,4 +1721,28 @@ async fn a_run_whose_only_message_vanished_is_completed_with_0_of_0() {
     assert_eq!(fakes.sql(code).await, "");
     let row = "select status || ' ' || error_code from ledger";
     assert_eq!(fakes.sql(row).await, "Skipped engine:source-gone");
+}
+
+/// One Ctrl+C is enough when the end does not come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_does_not_stop_is_ended() {
+    let fakes = fakes().await;
+    fakes.mail(1..=3);
+    let slow = Fault::Delay(Duration::from_secs(5));
+    fakes.graph.fault("POST /messages", 1, slow);
+    let running = start(&fakes, &["run"], &[("CLI_CHILD_WAIT_MS", "300")]);
+    until(async || {
+        let asked = fakes.graph.requests();
+        asked
+            .iter()
+            .any(|line| line.starts_with("POST") && line.ends_with("/messages"))
+    })
+    .await;
+    running.interrupt();
+    let ended = running.end().exits(130);
+    let last = ended.err.lines().last().unwrap();
+    assert!(
+        last.starts_with("Stopped at once, nothing was cleaned up."),
+        "{ended:?}"
+    );
 }

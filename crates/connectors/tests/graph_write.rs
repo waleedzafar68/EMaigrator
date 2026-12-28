@@ -1892,3 +1892,24 @@ async fn an_endless_list_ends() {
     assert_error(entries.try_next().await, "graph:connection-lost", TRANSIENT);
     assert_eq!(seen.lock().unwrap().len(), 10_000);
 }
+
+#[tokio::test]
+async fn one_import_takes_2_990_000_bytes_and_not_one_more() {
+    // Text that cannot be cut, so that one byte more cannot go another way.
+    let mail = |size: usize| {
+        let mut raw = format!("Message-ID: {MID}\r\n\r\n").into_bytes();
+        raw.resize(size, b'A');
+        Mail::new(raw, Some(MID))
+    };
+    let setup = Setup::new().await;
+    let before = setup.mark();
+    created(setup.first(&mail(2_990_000)).await);
+    let expected = ["POST messages", "PATCH *", "POST move"];
+    assert_eq!(calls(&setup.requests(before)), expected);
+    assert_eq!(setup.target()[0].mime.len(), 2_990_000);
+
+    let before = setup.mark();
+    let done = setup.first(&mail(2_990_001)).await;
+    assert_error(done, "graph:too-large", ErrorClass::Rejected);
+    assert_eq!(setup.mark(), before);
+}

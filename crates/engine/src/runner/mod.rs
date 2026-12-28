@@ -114,7 +114,12 @@ impl Engine {
         // Both loops in a box, because every caller would else hold a copy of their size.
         let mut work = Box::pin(self.in_time(&stop, self.work(None, &stop)));
         // Only here: a command for one job deletes no old record (OPS-NEW-15).
-        let old = Box::pin(retention::keep(&self.store, self.retention, &stop));
+        let old = Box::pin(retention::keep(
+            &self.store,
+            self.retention,
+            (retention::HOUR, retention::SOON),
+            &stop,
+        ));
         // The sweeps end with `stop`, and never keep a claim loop that has ended from returning.
         let ended = tokio::select! {
             ended = &mut work => ended,

@@ -333,6 +333,29 @@ mod tests {
         );
     }
 
+    /// WRK-20: the refill follows the factor, not only the numbers of `assert_factor`.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_throttle_half_as_many_are_granted_in_the_same_time() {
+        let grants = async |throttled: bool| {
+            let pacer = Pacer::new(TEN_A_SECOND);
+            drop(pacer.acquire(20, 0).await);
+            if throttled {
+                pacer.throttled(Some(Duration::ZERO));
+            }
+            let (start, mut grants) = (Instant::now(), 0);
+            loop {
+                drop(pacer.acquire(1, 0).await);
+                if start.elapsed() > Duration::from_millis(1050) {
+                    return grants;
+                }
+                grants += 1;
+            }
+        };
+        assert_eq!(grants(false).await, 10);
+        // Each grant brings the rate up a little: five in 0.93 s, the sixth would come after 1.09 s.
+        assert_eq!(grants(true).await, 5);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn core_new_12_one_clock_and_no_wait_for_ever() {
         let pacer = Pacer::new(TEN_A_SECOND);

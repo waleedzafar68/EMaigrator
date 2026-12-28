@@ -254,6 +254,19 @@ mod tests {
     }
 
     #[test]
+    fn workmail_is_reached_with_tls_from_the_first_byte_in_every_region() {
+        for region in ["us-east-1", "us-west-2", "eu-west-1"] {
+            let spec = ConnectionSpec::WorkMail {
+                region: region.into(),
+                account: None,
+            };
+            let server = crate::imap::server(&spec).unwrap();
+            assert_eq!(server.host, format!("imap.mail.{region}.awsapps.com"));
+            assert_eq!((server.port, server.tls), (993, ImapTls::Implicit));
+        }
+    }
+
+    #[test]
     fn a_pacer_belongs_to_one_mailbox_at_one_server() {
         let user = "user@example.com";
         let workmail = ConnectionSpec::WorkMail {

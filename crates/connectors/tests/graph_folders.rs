@@ -1187,3 +1187,41 @@ async fn the_log_names_status_and_code_and_nothing_else() {
         assert!(!text.contains(hidden), "{hidden}: {text}");
     }
 }
+
+/// Exchange lets a user make a folder with the name of a standard one. The mail of the standard
+/// folder does not go there.
+#[tokio::test]
+async fn the_standard_folder_wins_over_a_folder_with_its_name() {
+    let (fake, client) = start().await;
+    let own = fake.add_folder(USER, &["Sent"]);
+    let mailbox = client.open();
+    let folders = mailbox.list_folders().await.unwrap();
+    let sent = folders.iter().find(|f| f.role == FolderRole::Sent).unwrap();
+    assert_ne!(sent.native, own);
+    for name in ["Sent", "sent", "Sent Items"] {
+        assert_eq!(id(&mailbox, &[name]).await, sent.native, "{name}");
+    }
+    assert_eq!(posts(&fake), 0);
+}
+
+#[tokio::test]
+async fn a_name_that_is_taken_is_found_whatever_the_status_is() {
+    for status in [400, 409, 422] {
+        // Somebody else makes the folder between our list and our request.
+        let made = Mutex::new(false);
+        let server = scripted(move |ask| {
+            let mut made = made.lock().unwrap();
+            if is_top_list(ask) && *made {
+                let item = json!({"id": "theirs", "displayName": "Neu"});
+                return Some((200, json!({"value": [item]})));
+            }
+            ask.body["displayName"].as_str()?;
+            *made = true;
+            Some((status, json!({"error": {"code": "ErrorFolderExists"}})))
+        })
+        .await;
+        let mailbox = server.client().open();
+        assert_eq!(id(&mailbox, &["Neu"]).await, "theirs", "{status}");
+        assert_eq!(count(&server.requests(), "POST "), 1, "{status}");
+    }
+}

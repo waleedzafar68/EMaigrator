@@ -1,12 +1,8 @@
 import { execSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-const webRoot = fileURLToPath(new URL("..", import.meta.url));
-execSync("npm run build", { cwd: webRoot, stdio: "inherit" });
-
-const assetsDir = join(webRoot, "dist", "assets");
 const patterns = [
   /SigningKey/,
   /client_secret/i,
@@ -15,18 +11,26 @@ const patterns = [
   /password\s*=\s*['"][^'"]+['"]/i,
 ];
 
-let found = false;
-for (const f of readdirSync(assetsDir).filter((n) => n.endsWith(".js"))) {
-  const text = readFileSync(join(assetsDir, f), "utf8");
-  for (const p of patterns) {
-    if (p.test(text)) {
+export const secretsIn = (text) => patterns.filter((p) => p.test(text));
+
+function scan() {
+  const webRoot = fileURLToPath(new URL("..", import.meta.url));
+  execSync("npm run build", { cwd: webRoot, stdio: "inherit" });
+
+  const assetsDir = join(webRoot, "dist", "assets");
+  let found = false;
+  for (const f of readdirSync(assetsDir).filter((n) => n.endsWith(".js"))) {
+    for (const p of secretsIn(readFileSync(join(assetsDir, f), "utf8"))) {
       console.error(`Secret-shaped pattern ${p} found in dist/assets/${f}`);
       found = true;
     }
   }
+  if (found) {
+    console.error("bundle-scan FAILED — secret-shaped content in the bundle.");
+    process.exit(1);
+  }
+  console.log("bundle-scan OK");
 }
-if (found) {
-  console.error("bundle-scan FAILED — secret-shaped content in the bundle.");
-  process.exit(1);
-}
-console.log("bundle-scan OK");
+
+// Not when the test imports it. A link in the path must not make the scan do nothing.
+if (realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) scan();

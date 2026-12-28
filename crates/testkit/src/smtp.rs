@@ -56,7 +56,7 @@ impl FakeSmtp {
     /// When this computer has no free port.
     #[expect(clippy::expect_used, reason = "a test helper")]
     pub async fn start_with(replies: &[u16], tls: FakeTls) -> Self {
-        let (ca_file, config) = certificate().expect("a certificate");
+        let (ca_file, config) = certificate("localhost").expect("a certificate");
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let (listener, port) = listen().await;
         let shared = Arc::new(Mutex::new(Inner {

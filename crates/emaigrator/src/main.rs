@@ -9,7 +9,7 @@ use log as _;
 
 #[tokio::main]
 async fn main() {
-    let stop = cli::stop_on_signal();
+    let stop = cli::stop_on_signal(cli::LAST_WAIT);
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     let args = std::env::args_os().collect();
     let code = cli::run(args, BaseUrls::default(), &mut out, &mut err, stop).await;

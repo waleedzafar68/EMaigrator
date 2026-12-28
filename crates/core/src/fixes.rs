@@ -598,6 +598,11 @@ mod tests {
             resolved(&graph(), &["A", "A/Sub"], &[rename("A", "B")]),
             Ok(paths(&["B", "B/Sub"]))
         );
+        // The answer is about the folder with exactly this name.
+        assert_eq!(
+            resolved(&graph(), &["A"], &[rename("a", "B")]),
+            Ok(paths(&["A"]))
+        );
     }
 
     #[test]
@@ -1968,5 +1973,19 @@ mod tests {
             }
         }
         assert_eq!(cases, 2_730);
+    }
+
+    #[test]
+    fn a_folder_with_three_faults_has_them_in_one_order() {
+        use ProviderId::{Graph, Imap};
+
+        let worst = named(&["A/B/C/DDDDDDDD:"]);
+        let issues = analyze_with(&small(), Imap, Graph, &[worst]).issues;
+        let order = [
+            IssueType::FolderTooDeep,
+            IssueType::IllegalFolderName,
+            IssueType::FolderPathTooLong,
+        ];
+        assert_eq!(types(&issues), order);
     }
 }

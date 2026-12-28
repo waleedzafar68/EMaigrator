@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Step, scripted};
 use emaigrator_connectors::{
     ConnectionSpec, Credential, Endpoint, ImapTls, Pacer, Rates,
@@ -29,8 +30,9 @@ use emaigrator_testkit::FakeImap;
 use futures_util::StreamExt as _;
 use log::Log;
 use secrecy::SecretString;
+use time::macros::datetime;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::{AsyncBufReadExt as _, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
     net::TcpListener,
     time::Instant,
 };
@@ -1729,18 +1731,20 @@ async fn a_folder_list_is_whole_or_an_error() {
     let status = |want| cmd(want, "* STATUS x (MESSAGES 1)\r\n{tag} OK done\r\n");
     // A name in broken UTF-7 is shown and sent as it is. A second INBOX and a repeated name go.
     let lines = "* LIST () \"/\" \"R&D\"\r\n* LIST () \"/\" INBOX\r\n* LIST () \"/\" inbox\r\n\
-                 * LIST () \"/\" \"R&D\"\r\n* LIST () \"/\" \"a//b\"\r\n";
+                 * LIST () \"/\" \"R&D\"\r\n* LIST () \"/\" \"a//b\"\r\n* LIST () \"/\" \"b/ /c\"\r\n";
     let steps = signed_in([
         answer(lines),
         status("STATUS INBOX "),
         status("STATUS R&D "),
         status("STATUS a//b "),
+        status("STATUS \"b/ /c\" "),
         cmd("EXAMINE R&D\r", "{tag} NO [NOPERM] x\r\n"),
     ]);
     let source = Servers::new(vec![steps]).open().await.unwrap();
     let folders = source.list_folders().await.unwrap();
     let paths: Vec<_> = folders.iter().map(|f| f.path.0.join("|")).collect();
-    assert_eq!(paths, ["INBOX", "R&D", "a|b"]);
+    // A name of blanks is a name (MAIL-S5).
+    assert_eq!(paths, ["INBOX", "R&D", "a|b", "b| |c"]);
     let found: Vec<_> = source.list_messages(&folders[1], LIST).collect().await;
     check(
         found[0].as_ref().unwrap_err(),
@@ -1959,4 +1963,84 @@ async fn a_long_path_is_cut_and_its_folder_stays_readable() {
     assert_eq!(good.native, format!("{long}1"));
     let found: Vec<_> = source.list_messages(good, LIST).collect().await;
     assert_eq!(meta(&found[0]).at, at(5));
+}
+
+/// The authority is trusted here, only the name in the certificate is another one.
+#[tokio::test]
+async fn a_certificate_for_another_name_is_refused_before_the_sign_in() {
+    for (host, trusted) in [("localhost", true), ("other.example.com", false)] {
+        let fake = FakeImap::start_as(host, '/').await;
+        fake.add_user("user@old.example.com", "x");
+        for (port, tls) in [
+            (fake.port(), ImapTls::Implicit),
+            (fake.starttls_port(), ImapTls::StartTls),
+        ] {
+            let settings = ImapSettings {
+                extra_ca_file: Some(fake.ca_file()),
+                ..settings(port)
+            };
+            let opened = imap::open(&endpoint(port, tls), &settings, pacer()).await;
+            assert_eq!(opened.is_ok(), trusted, "{tls:?}");
+            if let Err(error) = opened {
+                check(&error, "imap:tls-handshake-failed", ErrorClass::Fatal);
+            }
+        }
+        if !trusted {
+            assert_eq!(fake.commands(), ["STARTTLS"]);
+        }
+    }
+}
+
+/// Without `SASL-IR` the server has not said that it reads more than the name of the method.
+#[tokio::test(start_paused = true)]
+async fn without_sasl_ir_the_password_waits_for_the_server() {
+    let (client, server) = tokio::io::duplex(1024);
+    let server = tokio::spawn(async move {
+        let mut io = BufReader::new(server);
+        io.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n")
+            .await
+            .unwrap();
+        let (mut first, mut second) = (String::new(), String::new());
+        io.read_line(&mut first).await.unwrap();
+        let more = tokio::time::timeout(Duration::from_secs(60), io.read_line(&mut second)).await;
+        assert!(more.is_err(), "nobody asked for {second:?}");
+        io.write_all(b"+ \r\n").await.unwrap();
+        io.read_line(&mut second).await.unwrap();
+        let (tag, command) = first.split_once(' ').unwrap();
+        io.write_all(format!("{tag} OK done\r\n").as_bytes())
+            .await
+            .unwrap();
+        (command.to_owned(), second)
+    });
+    Servers::over([client].into()).open().await.unwrap();
+    let (command, answer) = server.await.unwrap();
+    assert_eq!(command, "AUTHENTICATE PLAIN\r\n");
+    let words = STANDARD.decode(answer.trim_end()).unwrap();
+    assert_eq!(words, b"\0user@old.example.com\0Sup3rSecretAppPassw0rd!");
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_date_of_the_server_the_message_has_its_own_or_none() {
+    let line = |seq: u32, uid: u32, date: &str| {
+        line(seq, uid)
+            .replace("INTERNALDATE \"05-Jan-2026 10:00:00 +0000\" ", "")
+            .replace("(NIL \"s\"", &format!("({date} \"s\""))
+    };
+    let lines = [
+        line(1, 5, "\"Fri, 2 Jan 2026 09:30:00 +0100\""),
+        line(2, 6, "NIL"),
+        line(3, 9, "\"no date\""),
+    ];
+    let steps = signed_in([
+        examine(3),
+        search(" 5 6 9"),
+        cmd("UID FETCH 5:6,9 ", &(lines.concat() + "{tag} OK done\r\n")),
+    ]);
+    let source = Servers::new(vec![steps]).open().await.unwrap();
+    let dates: Vec<_> = list(&*source)
+        .await
+        .iter()
+        .map(|item| meta(item).received_at)
+        .collect();
+    assert_eq!(dates, [Some(datetime!(2026-01-02 08:30 UTC)), None, None]);
 }

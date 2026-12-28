@@ -330,6 +330,9 @@ mod tests {
         };
         assert_eq!(exit(&ended(0)), Exit::Success);
         assert_eq!(exit(&ended(1)), Exit::Partial);
+        // Cancelled in the web app, and not with Ctrl+C.
+        let status = JobStatus::Cancelled;
+        assert_eq!(exit(&Numbers { status, ..ended(0) }), Exit::Failed);
     }
 
     /// No scan makes a blocker without an answer today, so no other test can see this rule.

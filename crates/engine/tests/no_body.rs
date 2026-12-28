@@ -58,3 +58,38 @@ async fn no_column_holds_a_message_body() {
     let (found, _) = columns_holding(&db.pool, "subject-canary-7").await;
     assert_eq!(found, ["ledger.subject"]);
 }
+
+/// A repair opens messages too: one for the file that its copy lacks, one that is not there at all.
+#[tokio::test]
+async fn no_column_holds_a_message_body_after_a_repair() {
+    let (db, fake) = (db().await, Fake::new());
+    let mail = |n| {
+        let mut msg = msg(n);
+        msg.subject = format!("subject-canary-{n}");
+        let id = format!("<m{n}@example.com>");
+        msg.raw = message(Some(&id), &msg.subject, BODY, &[]);
+        msg
+    };
+    let whole = mail(1).with("a.txt", "text/plain", BODY.as_bytes());
+    fake.put(OLD, &["Inbox"], vec![whole, mail(2)]);
+    fake.put(NEW, &["Inbox"], vec![mail(1)]);
+
+    let job = ready(&db, &[(OLD, NEW)]).await;
+    let stored = Scope {
+        store_subjects: true,
+        ..scope(&[(OLD, NEW)])
+    };
+    db.store.set_scope(db.me, job, stored).await.unwrap();
+    db.store.reconcile(db.me, job).await.unwrap();
+    assert_eq!(run_to_end(&db, &fake, job).await, JobStatus::Completed);
+    let file = (1, Some("a.txt".to_owned()), BODY.as_bytes().to_vec());
+    assert_eq!(fake.added(), [file]);
+    assert_eq!(fake.mail_in(NEW, &["Inbox"]).len(), 2);
+
+    let (found, read) = columns_holding(&db.pool, BODY).await;
+    assert_eq!(found, Vec::<String>::new());
+    assert!(read >= 50, "{read} columns");
+    // The control: what is stored is found.
+    let (found, _) = columns_holding(&db.pool, "subject-canary-1").await;
+    assert_eq!(found, ["ledger.subject"]);
+}

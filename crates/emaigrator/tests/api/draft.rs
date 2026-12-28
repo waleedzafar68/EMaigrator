@@ -270,6 +270,11 @@ async fn g64_a_changed_connection_loses_its_test_result() {
     assert_eq!(tested["error"]["code"], "IMAP_AUTH_FAILED", "{tested}");
     let help = "https://emaigrator.com/docs/connectors/workmail-imap/";
     assert_eq!(tested["error"]["helpUrl"], help);
+    // Nobody counted anything, so no number of messages is shown (MAIL-S6).
+    assert_eq!(
+        (&tested["folderCount"], &tested["messageCount"]),
+        (&json!(0), &json!(null))
+    );
     let from = desk.shown().await["connections"]["from"].clone();
     assert_eq!(
         (&from["testOk"], &from["testError"]),
@@ -1628,4 +1633,21 @@ async fn a_job_and_its_mailbox_are_shown_with_every_field() {
     expected["dataDeletedAt"] = day(11);
     expected["progress"]["reconcile"] = json!(null);
     assert_eq!(shown, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_is_one_of_two_words_in_small_letters() {
+    let app = TestApp::start().await;
+    let desk = draft(&app).await;
+    let set = async |mode: &str| {
+        let body = json!({ "mode": mode });
+        send(desk.at(Method::PATCH, "/mode").json(&body)).await
+    };
+    for saved in ["reconcile", "migrate"] {
+        assert_eq!(set(saved).await.is(200)["mode"], saved);
+        for wrong in ["Migrate", "Reconcile", "copy", ""] {
+            set(wrong).await.is(400);
+            assert_eq!(desk.shown().await["mode"], saved, "{wrong}");
+        }
+    }
 }

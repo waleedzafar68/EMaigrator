@@ -323,6 +323,8 @@ fn wrk_new_14_one_name_with_a_slash_is_not_two_folders() {
     let two = path(&["A", "B"]);
     let identity = IdentityKey::stored("mid:x".into());
     assert_ne!(one, two);
+    // Two letter cases are two folders at the source.
+    assert_ne!(path(&["A"]), path(&["a"]));
     assert_ne!(
         MigrationKey::new(&identity, &one, 1),
         MigrationKey::new(&identity, &two, 1)

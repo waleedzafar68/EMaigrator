@@ -302,6 +302,8 @@ fn unknown_or_missing_keys_are_named() {
         AuthMethod::GraphAppOAuth,
         &map(&[("port", "x")]),
     );
+    let text = "The sign-in method GraphAppOAuth is not supported here.";
+    assert_eq!(both.as_ref().unwrap_err()["auth"], [text]);
     assert_eq!(wrong(both), ["auth", "host", "port"]);
     assert_eq!(wrong(imap_spec(&[])), ["host"]);
     assert!(imap_spec(&[("host", "[2606:4700:4700::1111]")]).is_ok());
