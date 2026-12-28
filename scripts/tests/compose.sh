@@ -173,8 +173,7 @@ the_stack_keeps_its_data_and_its_limits() {
       "health check of postgres, over TCP": (.postgres.healthcheck.test[0:4] == ["CMD", "pg_isready", "-h", "127.0.0.1"]),
       "health check of emaigrator": (.emaigrator.healthcheck.test == ["CMD", "/emaigrator", "health"]),
       "no more rights for emaigrator": (.emaigrator | .privileged != true and .cap_add == null and .volumes == null),
-      "health check of caddy, over its network": (.caddy.healthcheck.test ==
-        ["CMD", "wget", "-q", "--spider", "http://emaigrator:8080/health/live"])
+      "health check of caddy, over its network": (.caddy.healthcheck.test == ["CMD", "nc", "-z", "emaigrator", "8080"])
     } | to_entries[] | select(.value | not).key' ../config.json)
   [ -z "$wrong" ] || { echo "not as it must be: $wrong"; return 1; }
 }

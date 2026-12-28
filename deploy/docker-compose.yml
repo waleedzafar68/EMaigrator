@@ -55,7 +55,7 @@ services:
     ports: ["80:80", "443:443"]
     volumes: [caddy:/data]
     healthcheck:                       # after a port conflict Docker can start the container without a network
-      test: ["CMD", "wget", "-q", "--spider", "http://emaigrator:8080/health/live"]
+      test: ["CMD", "nc", "-z", "emaigrator", "8080"]
       interval: 5s
       timeout: 3s
       retries: 6
