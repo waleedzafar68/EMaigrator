@@ -1,7 +1,7 @@
 import type { Explained, Results } from "../api/types";
 import { ExplainedAlert } from "../components/ErrorAlert";
 import { count } from "../wizard/format";
-import { AskLocalAi } from "./AskLocalAi";
+import { type AskAi, AskLocalAi } from "./AskLocalAi";
 
 /** A new run tries such a message again, and it is still too large. */
 export const isTooLarge = ({ error }: Results["failures"][number]) => error.code.endsWith("MESSAGE_TOO_LARGE");
@@ -28,22 +28,21 @@ interface Props {
   failures: Results["failures"];
   /** How many the log shows. `null` when it can also hold some of an earlier run. */
   total: number | null;
-  /** The job, when a local model can be asked about its errors. */
-  aiJob: string | null;
+  askAi: AskAi | null;
   /** Shows them in the message log. */
   onShow: () => void;
 }
 
 /** Why messages failed, one entry for each reason, and apart from them those that a person has to compare. */
-export function FailureList({ failures, total, aiJob, onShow }: Props) {
+export function FailureList({ failures, total, askAi, onShow }: Props) {
   const toCompare = failures.filter(isToCompare);
   const failed = failures.filter((failure) => !isToCompare(failure));
   return (
     <>
       {failed.length ? (
-        <Reasons id="why-failed" heading="Why messages failed" show={total === null || toCompare.length ? "Show the failed messages" : `Show the ${count(total, "failed message")}`} aiJob={aiJob} onShow={onShow} failures={failed} />
+        <Reasons id="why-failed" heading="Why messages failed" show={total === null || toCompare.length ? "Show the failed messages" : `Show the ${count(total, "failed message")}`} askAi={askAi} onShow={onShow} failures={failed} />
       ) : null}
-      {toCompare.length ? <Reasons id="to-compare" heading="Messages to compare by hand" show="Show them in the message log" aiJob={aiJob} onShow={onShow} failures={toCompare} help={HOW} /> : null}
+      {toCompare.length ? <Reasons id="to-compare" heading="Messages to compare by hand" show="Show them in the message log" askAi={askAi} onShow={onShow} failures={toCompare} help={HOW} /> : null}
     </>
   );
 }
@@ -59,7 +58,7 @@ function adviceFor(failure: Results["failures"][number]) {
   );
 }
 
-function Reasons({ id, heading, show, aiJob, onShow, failures, help }: { id: string; heading: string; show: string; help?: string } & Pick<Props, "failures" | "aiJob" | "onShow">) {
+function Reasons({ id, heading, show, askAi, onShow, failures, help }: { id: string; heading: string; show: string; help?: string } & Pick<Props, "failures" | "askAi" | "onShow">) {
   return (
     <section className="space-y-3">
       <div>
@@ -74,7 +73,7 @@ function Reasons({ id, heading, show, aiJob, onShow, failures, help }: { id: str
               error={{ ...failure.error, diagnosis: `${count(failure.count, "message")} with this problem: ${failure.error.diagnosis}` }} isQuiet
               advice={adviceFor(failure)}
             >
-              <AskLocalAi jobId={aiJob} error={failure.error} />
+              <AskLocalAi ask={askAi} error={failure.error} />
             </ExplainedAlert>
           </li>
         ))}

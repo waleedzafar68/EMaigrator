@@ -16,7 +16,7 @@ use crate::{report::pdf::turns_text, router::ANSWER_TIME};
 pub(crate) const LIMIT: Duration = Duration::from_secs(50);
 const _: () = assert!(LIMIT.as_secs() < ANSWER_TIME.as_secs());
 const MOST_READ: usize = 64 * 1024;
-/// Their rules fit any refusal and tell nothing about the cause.
+/// Their rules fit any refusal and tell nothing about the cause. `AskLocalAi.tsx` has the same list, for the button.
 const GENERAL: [&str; 3] = [
     "GRAPH_REQUEST_REFUSED",
     "GMAIL_REQUEST_REFUSED",
@@ -142,4 +142,51 @@ fn clean(text: &str, most: usize) -> Option<String> {
     let parts: Vec<_> = parts.filter(|part| !part.is_empty()).collect();
     let line = parts.join(" ");
     (1..=most).contains(&line.chars().count()).then_some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use emaigrator_core::ERROR_RULES;
+
+    use super::*;
+
+    /// The public codes whose text says what is wrong. A model would only guess at what the program knows.
+    const TELLS_THE_CAUSE: &str = "
+        IMAP_AUTH_FAILED IMAP_TLS_FAILED IMAP_HOST_BLOCKED IMAP_SETTINGS_INVALID IMAP_THROTTLED IMAP_LIMIT_REACHED
+        IMAP_MAILBOX_FULL IMAP_MESSAGE_TOO_LARGE IMAP_FOLDER_NOT_FOUND IMAP_FOLDER_LIST_UNREADABLE
+        IMAP_FOLDER_LIST_TOO_BIG IMAP_FOLDER_RENUMBERED IMAP_UNAVAILABLE IMAP_COMMAND_NOT_UNDERSTOOD GRAPH_THROTTLED
+        GRAPH_MAILBOX_FULL GRAPH_MESSAGE_UNREADABLE GRAPH_VIRUS_FOUND GRAPH_MESSAGE_TOO_LARGE
+        GRAPH_RECIPIENT_INVALID GRAPH_DETAIL_REFUSED GRAPH_CHANGED_MEANWHILE GRAPH_FOLDER_NAME_TAKEN
+        GRAPH_FOLDER_NOT_CREATED GRAPH_FOLDER_GONE GRAPH_MAILBOX_NOT_OPEN GRAPH_MAILBOX_MOVING
+        GRAPH_REQUEST_NOT_UNDERSTOOD GRAPH_TEMPORARY_FAULT GRAPH_SIGN_IN_REFUSED GRAPH_WRITE_CHECK_FAILED
+        GRAPH_ACCESS_DENIED GRAPH_ATTACHMENT_FAILED GRAPH_SIGNED_MESSAGE_TOO_LARGE GRAPH_NOT_FOUND
+        GRAPH_NOT_A_MESSAGE GRAPH_SETTINGS_INVALID GRAPH_ADDRESS_REFUSED GMAIL_DAILY_LIMIT GMAIL_THROTTLED
+        GMAIL_TEMPORARY_FAULT GMAIL_ADDRESS_OR_KEY_REFUSED GMAIL_ACCESS_NOT_GRANTED GMAIL_SWITCHED_OFF
+        GMAIL_ACCESS_DENIED GMAIL_NOT_FOUND GMAIL_MESSAGE_TOO_LARGE GMAIL_SETTINGS_INVALID SOURCE_MESSAGE_GONE
+        MISSING_AT_DESTINATION SOURCE_CHANGED NOT_CHECKED MAILBOX_GAVE_UP SERVER_UNREACHABLE FOLDER_PLAN_FAILED
+        SECRET_UNREADABLE KEY_SERVICE_FAILED MESSAGE_CRASHED ATTACHMENT_UNREADABLE ATTACHMENTS_DIFFER
+        SAME_MESSAGE_ID MAIL_NOT_SENT
+    ";
+
+    #[test]
+    fn each_general_refusal_is_in_both_lists() {
+        let general = BTreeSet::from(GENERAL);
+        let known: BTreeSet<_> = TELLS_THE_CAUSE.split_whitespace().collect();
+        let all: BTreeSet<_> = ERROR_RULES.iter().map(|rule| rule.public_code).collect();
+        assert!(general.is_disjoint(&known));
+        assert_eq!(
+            all,
+            &general | &known,
+            "does the text of the new code tell the cause? Then add it to TELLS_THE_CAUSE, else to both lists GENERAL"
+        );
+
+        let page = include_str!("../../../web/src/routes/AskLocalAi.tsx");
+        let list = page.split("const GENERAL = [").nth(1).unwrap();
+        let list = list.split(']').next().unwrap().split(',');
+        let on_the_page: BTreeSet<_> = list.map(|code| code.trim().trim_matches('"')).collect();
+        let unknown = BTreeSet::from(["UNKNOWN_ERROR"]);
+        assert_eq!(on_the_page, &general | &unknown);
+    }
 }

@@ -129,6 +129,32 @@ async fn f20_explains_a_code_without_its_own_rule() {
     assert_eq!(asked(&server).await, codes.len());
 }
 
+/// The page shows only the codes of the mailboxes then.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_deletion_only_the_code_of_a_mailbox_can_be_asked() {
+    let server = model(both(CAUSE, ADVICE)).await;
+    let app = with_model(&server).await;
+    let desk = failed(&app).await;
+    // As the start of a run leaves it.
+    desk.sql("update jobs set error_code = null where id = $job")
+        .await;
+    let gone = desk.ask(Method::DELETE, "/data", &json!(null)).await;
+    gone.is(204);
+    let shown = desk.get("/results").await.is(200);
+    assert_eq!(
+        (&shown["failures"], &shown["folders"]),
+        (&json!([]), &json!([]))
+    );
+    let boxes = desk.get("/mailboxes").await.is(200);
+    let code = "gmail:400:invalidArgument";
+    assert_eq!(boxes[0]["error"]["detail"], code);
+    assert_eq!(desk.explain(code).await.is(200)["ok"], true);
+    for code in [NOT_SAVED, "imap:command-no", "graph:unknown"] {
+        desk.explain(code).await.is(404);
+    }
+    assert_eq!(asked(&server).await, 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn f20_is_off_by_default() {
     let empty = ["URL", "MODEL", "API_KEY"];
