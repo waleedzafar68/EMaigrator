@@ -1009,6 +1009,28 @@ async fn good_messages_behind_bad_ones_are_found() {
         .await;
 }
 
+/// As after a day on which something was broken: the newest messages of every folder are bad.
+#[tokio::test(start_paused = true)]
+async fn good_messages_behind_the_newest_ones_are_found() {
+    tick(50);
+    let fake = start().await;
+    let ids = fill(&fake, &INBOX, 1);
+    let mut bad = ids.clone();
+    for name in ["A", "B"] {
+        // Of 8 o'clock, and the bad ones of 9 o'clock.
+        fill_without_id(&fake, &[name], 30);
+        bad.extend(fill(&fake, &[name], 30));
+    }
+    for id in bad {
+        let files = format!("GET /messages/{id}/attachments");
+        fake.fault(&files, 1_000_000, Fault::Status(500));
+    }
+    let source = open(fake.urls()).await;
+    let inbox = folder(&*source, &INBOX).await;
+    let shown = pattern(&*source, &inbox, WITH_FILES).await;
+    assert_eq!(signs(&ids, &shown), "u");
+}
+
 /// Only the files are away, and all the other messages of the mailbox are outside the dates.
 #[tokio::test(start_paused = true)]
 async fn a_message_outside_the_dates_can_be_asked_too() {

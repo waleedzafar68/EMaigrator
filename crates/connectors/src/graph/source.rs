@@ -46,7 +46,7 @@ const SIZE: &str = "singleValueExtendedProperties($filter=id eq 'Integer 0x0E08'
 /// A longer throttle is worth a line in the log.
 const LONG: Duration = Duration::from_mins(1);
 /// So many messages of each folder can be asked whether somebody is there. Some of them are the ones that failed.
-const NEWEST: usize = 2 * OTHERS;
+const FROM_EACH: usize = 2 * OTHERS;
 /// A folder that changes all the time is looked at so many times more.
 const LOOKS: usize = 5;
 /// A folder holds at most 1,000,000 messages, and a page can hold fewer than were asked for.
@@ -279,21 +279,22 @@ impl GraphMailbox {
         .await
     }
 
-    /// Some of the newest messages of this folder and of others, one of each before the next ones. Each folder gives one
-    /// from another place, because bad messages can lie at the same one everywhere.
+    /// Some of the newest messages of this folder and of others, one of each before the next ones. Every second folder
+    /// gives its oldest ones, and each folder begins at another place: bad messages can lie at the same one everywhere.
     async fn elsewhere(&self, here: &str) -> Vec<String> {
         let folders = self.listings().folders.clone();
         let others = folders.iter().filter(|id| *id != here).take(OTHERS);
         let mut found = Vec::new();
         for (n, folder) in iter::once(here).chain(others.map(|id| &**id)).enumerate() {
+            let order = if n % 2 == 0 { "desc" } else { "asc" };
             let path = format!(
-                "{}?$select=id&$orderby=receivedDateTime%20desc&$top={NEWEST}",
+                "{}?$select=id&$orderby=receivedDateTime%20{order}&$top={FROM_EACH}",
                 messages_of(folder)
             );
             // A folder that does not answer has no message to ask for.
             if let Ok(page) = patient(&[], || self.get::<Page<Named>>(&path)).await {
                 let ids = page.value.into_iter().enumerate();
-                found.extend(ids.map(|(place, named)| ((place + n) % NEWEST, named)));
+                found.extend(ids.map(|(place, named)| ((place + n) % FROM_EACH, named)));
             }
         }
         found.sort_by_key(|(turn, _)| *turn);

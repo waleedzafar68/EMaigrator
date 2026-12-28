@@ -1963,6 +1963,20 @@ async fn good_messages_behind_the_first_of_each_label_are_found() {
     assert_eq!(pattern(&*source, &stored("INBOX")).await, "u");
 }
 
+/// The middle one of the label and those at both of its ends are bad.
+#[tokio::test(start_paused = true)]
+async fn good_messages_between_bad_ones_of_another_label_are_found() {
+    let _guard = skip_waits();
+    let google = FakeGmail::start(USER).await;
+    let mut bad = put(&google, "INBOX", 1);
+    google.add_label("Label_1", "Work");
+    let work = put(&google, "Label_1", 40);
+    bad.extend(work[..12].iter().chain(&work[16..]).cloned());
+    always_fail(&google, &bad);
+    let source = open(&google).await;
+    assert_eq!(pattern(&*source, &stored("INBOX")).await, "u");
+}
+
 /// Only whole messages are away, and all the other messages of the mailbox are outside the dates.
 #[tokio::test(start_paused = true)]
 async fn a_message_outside_the_dates_can_be_asked_too() {

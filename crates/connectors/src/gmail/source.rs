@@ -906,11 +906,11 @@ impl<'a> Listing<'a> {
             let middle = folders.values().map(|all| all[all.len() / 2]);
             let last = known.given.iter().map(|given| given.id.clone());
             // Bad messages can lie side by side.
-            let apart = |many: usize| here.len().div_ceil(many).max(1);
-            let others = (here.iter().step_by(apart(HERE)))
+            let apart = |all: &[usize], many: usize| all.len().div_ceil(many).max(1);
+            let others = (here.iter().step_by(apart(&here, HERE)))
                 .chain(middle.take(OTHERS))
-                .chain(elsewhere.iter().take(OTHERS))
-                .chain(here.iter().rev().step_by(apart(OTHERS)))
+                .chain(elsewhere.iter().step_by(apart(&elsewhere, OTHERS)))
+                .chain(here.iter().rev().step_by(apart(&here, OTHERS)))
                 .chain(here.iter().take(OTHERS));
             let others = last.filter(|id| !is_held(id)).chain(others.map(id_of));
             (known.given.clone(), others.collect::<Vec<_>>())
