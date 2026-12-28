@@ -778,6 +778,19 @@ async fn a_hidden_folder_never_takes_the_mail_of_one_that_people_see() {
     }
 }
 
+/// Else a server that always says so would get folders without end.
+#[tokio::test]
+async fn a_new_folder_that_the_server_calls_hidden_is_taken() {
+    let server = scripted(|ask| {
+        let made = json!({"id": "n", "displayName": ask.body["displayName"], "isHidden": true});
+        ask.line.ends_with("/mailFolders").then_some((201, made))
+    });
+    let mailbox = server.await.client().open();
+    let folder = tokio::time::timeout(Duration::from_secs(10), ensure(&mailbox, &["Files"])).await;
+    let folder = folder.unwrap();
+    assert_eq!((folder.path, folder.hidden), (path(&["Files"]), false));
+}
+
 /// The database refuses U+0000. The name as the program shows it finds the folder again.
 #[tokio::test]
 async fn a_name_with_a_zero_character_is_shown_and_found_without_it() {
