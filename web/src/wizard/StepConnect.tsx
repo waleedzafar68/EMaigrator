@@ -84,7 +84,7 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
       </h2>
       <AppGuide provider={provider} />
       {side === "from" && isOpen(migration) ? (
-        <p>More than one mailbox? Enter one of them here. You add the others in step 5, by hand or as a CSV file.</p>
+        <p>More than one mailbox? Enter one of them here. In step 5 you list all of them, this one too, by hand or as a CSV file.</p>
       ) : null}
       <p>
         <HelpLink href={HELP[provider]}>

@@ -66,8 +66,8 @@ also takes the code after `#setup=`.
 Then connect the mailboxes. For Microsoft 365 you register an app of your own first:
 [how to connect Microsoft 365](docs/connectors/microsoft-365.md).
 
-More than one mailbox? Connect one of them first. On the page you add the others in step 5, by hand or as a CSV file with the
-columns `source_mailbox`, `destination_mailbox` and `source_password`.
+More than one mailbox? Connect one of them first. In step 5 on the page you list all of them, also the first one, by hand or
+as a CSV file. The file has the columns `source_mailbox`, `destination_mailbox` and `source_password`.
 
 **To let other people in,** or to make a second admin: [People](docs/PEOPLE.md).
 

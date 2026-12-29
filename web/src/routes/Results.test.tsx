@@ -406,7 +406,7 @@ describe("Results", () => {
 
   it("says below the table what else a number means", async () => {
     const DATES = "In source counts only mail inside the dates that this migration covers.";
-    const HIGHER = "Found at destination can be higher than In source: mail that is no longer in the source folder, or that the old server has numbered anew, is still counted.";
+    const HIGHER = "Found at destination can be higher than In source. Mail that has left the source folder, or that the old mail server has numbered anew, is still counted.";
     const without = aFolder({ sourceCount: null, destFound: null, destMissing: null });
     const ways: [Partial<Migration>, FolderResult, boolean, boolean][] = [
       [{}, aFolder(), false, false],

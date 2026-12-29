@@ -571,7 +571,7 @@ impl RunResult {
             ];
             if let [Some(at_source), Some(found)] = live {
                 let more = if found > at_source {
-                    " Found is higher because mail that is no longer in the source folder, or that the old server has numbered anew, is still counted."
+                    " Found is higher because mail that has left the source folder, or that the old mail server has numbered anew, is still counted."
                 } else {
                     ""
                 };
@@ -826,7 +826,7 @@ mod tests {
         assert_eq!(again(&yes()), format!("Result: {GOOD}"));
         let mut deleted = yes();
         deleted.results.folders[0].dest_found = Some(2);
-        let more = "In source: 1. Found at destination: 2. Failed: 0. Missing at destination: 0. Found is higher because mail that is no longer in the source folder, or that the old server has numbered anew, is still counted.";
+        let more = "In source: 1. Found at destination: 2. Failed: 0. Missing at destination: 0. Found is higher because mail that has left the source folder, or that the old mail server has numbered anew, is still counted.";
         assert_eq!(said(&deleted), [GOOD, more, &look]);
         // Nobody deletes the old mailbox because a part of it was copied.
         let part = "Only a part of the mail is covered. Check the rest yourself before you delete the old mailbox.";

@@ -61,12 +61,12 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
     });
     let Some((mut rows, separator, [source, dest], password, open, is_unclear)) = found else {
         return refused(
-            "CSV header must contain 'source_mailbox' and 'destination_mailbox'. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.",
+            "CSV header must contain 'source_mailbox' and 'destination_mailbox'. Each column name must stand in a cell of its own. The names and the rows must use the same separator, for example a comma.",
         );
     };
     if is_unclear {
         return refused(
-            "CSV header must name the column of the passwords 'source_password', and only once. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.",
+            "CSV header must name the column of the passwords 'source_password', and only once. Each column name must stand in a cell of its own. The names and the rows must use the same separator, for example a comma.",
         );
     }
     let text = |row| format!("Row {row} opens a quote that does not end in the same line.");
@@ -302,7 +302,7 @@ mod tests {
         refused(
             "a@old.com,a@new.com\n",
             &[
-                "CSV header must contain 'source_mailbox' and 'destination_mailbox'. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.",
+                "CSV header must contain 'source_mailbox' and 'destination_mailbox'. Each column name must stand in a cell of its own. The names and the rows must use the same separator, for example a comma.",
             ],
         );
         refused(
@@ -487,7 +487,7 @@ mod tests {
     /// Else the passwords of a whole file would be left out without a word.
     #[test]
     fn a_password_column_with_another_name_is_refused() {
-        let text = "CSV header must name the column of the passwords 'source_password', and only once. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.";
+        let text = "CSV header must name the column of the passwords 'source_password', and only once. Each column name must stand in a cell of its own. The names and the rows must use the same separator, for example a comma.";
         // The template of the page, after a spreadsheet program that separates with `;`.
         refused(
             format!("{H},source_password;;\na@o.c;a@n.c;hunter2\n"),

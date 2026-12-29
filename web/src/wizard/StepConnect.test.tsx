@@ -124,7 +124,7 @@ describe("StepConnect", () => {
   });
 
   it("says before the list of mailboxes that one is enough for now, only at the old mailbox", async () => {
-    const more = "More than one mailbox? Enter one of them here. You add the others in step 5, by hand or as a CSV file.";
+    const more = "More than one mailbox? Enter one of them here. In step 5 you list all of them, this one too, by hand or as a CSV file.";
     for (const [step, job, isThere] of [["connect/from", ready, true], ["connect/to", ready, false], ["connect/from", { ...ready, status: "Partial" as const }, false]] as const) {
       await openStep(step, job);
       expect(screen.queryAllByText(more), step).toHaveLength(isThere ? 1 : 0);
