@@ -114,6 +114,8 @@ command, then do the steps of this section.
 0.2.0 is a new program with a new database. It takes nothing over: no accounts, no migrations, no stored passwords, no
 results. The old database stays on your computer as it is, so you can go back.
 
+Until you upgrade, stop v0.1.0, or let no other computer reach its ports. It gets no security fixes.
+
 0.2.0 needs Docker Compose 2.24 or later. `docker compose version` shows yours. Update it before you stop the old version.
 
 First let running migrations end, or cancel them. Then save the old database, before you check out the new version. If you
@@ -197,13 +199,15 @@ Then begin again with the backup at the top of this section.
 - **v0.1.0 never deleted stored passwords.** When you no longer need it, delete its three volumes:
   `docker volume rm emaigrator_pgdata emaigrator_rabbitdata emaigrator_redisdata`. Delete `emaigrator-v0.1.0.dump` and
   `deploy/.env.v0.1.0` too. With a `COMPOSE_PROJECT_NAME` of your own, the names of the volumes begin with that.
-- **Did v0.1.0 run with its default keys?** That is so when it had no `deploy/.env`, or none with a `SECRET_MASTER_KEY`
-  of your own. Then change the passwords of the mailboxes. For the Microsoft 365 app, make a new client secret and delete
-  the old one under Certificates & secrets: the old one works until you delete it or it expires.
+- **Did v0.1.0 run with a default key or password?** That is so when it had no `deploy/.env`, or when
+  `SECRET_MASTER_KEY`, `JWT_SIGNING_KEY` or `POSTGRES_PASSWORD` was missing there or still began with `change-me`. If other
+  computers could reach it, somebody may have read or changed your migrations and used the stored passwords. Then change
+  the passwords of the mailboxes. For the Microsoft 365 app, make a new client secret and delete the old one under
+  Certificates & secrets: the old one works until you delete it or it expires.
 
 ### Back to v0.1.0
 
-Your migrations of 0.2.0 stay in its own volume.
+Your migrations of 0.2.0 stay in its own volume. v0.1.0 gets no security fixes: let no other computer reach its ports.
 
 ```sh
 git checkout v0.1.0 &&
