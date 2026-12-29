@@ -43,7 +43,7 @@ ledger_days = 90
 # [smtp]
 # host = "smtp.example.com"
 # port = 587
-# tls = "starttls"           # implicit, none. none sends the password and the links in plain text
+# tls = "starttls"           # for port 587. implicit for port 465, or none, which sends the password and the links in plain text
 # username = ""
 # password = ""
 # from = "EMaigrator <noreply@example.com>"

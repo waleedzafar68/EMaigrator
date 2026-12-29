@@ -8,14 +8,15 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
 | What you see | Points |
 |---|---|
 | A message is there twice | 9, 11, 12, 17 |
-| A message or a folder is missing | 4, 5, 16, 17, 22, 23 |
-| The mail of a folder is not in the folder of that name | 5 |
+| A message or a folder is missing | 4, 5, 13, 16, 17, 22, 23 |
+| A folder in the new mailbox has `_` at the end of its name, for example `Calendar_` | 5, at its end |
 | Mail of other people was copied too | 5 |
 | A message that you deleted is back | 14 |
 | The count at the end does not fit | 13, 15 |
 | Copied messages look like drafts, or have a wrong date | 7, 8 |
 | An incomplete message is in Drafts | 10 |
-| The Answered mark is missing | 3 |
+| The Answered mark, colour labels or keywords are missing | 3 |
+| A part of a message is missing | [The text after point 17](#when-a-message-can-arrive-twice-or-be-missing) |
 | Your own mail server is refused | 2 |
 | The copy, or the check before it, takes very long | 18 |
 | An old migration cannot run again | 27 |
@@ -59,7 +60,8 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
 
    **A folder can get another name.** The new mailbox can use the name of a folder for something else, for example
    `Calendar`, or it can hide its own folder of that name. Then the mail goes into a folder with `_` at the end of its
-   name, here `Calendar_`. The results show the name without it.
+   name, here `Calendar_`. The results show the name without it. If the old mailbox has a folder `Calendar_` too, the
+   mail of both is in this one folder.
 
 ## What nobody has measured yet
 
@@ -91,8 +93,8 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
 13. **Mail that you move in the old mailbox while a run ends** can be missed by the count at the end. Leave the old mailbox
     alone until the results are there.
 
-    **A new message that shows late:** the check at the end lists the new mailbox once. If Microsoft 365 shows a new message
-    late, the results call it missing. Wait some minutes and use Run again before you use Check and repair.
+    **A new message that shows late:** the check at the end does not wait. If Microsoft 365 shows a new message late, the
+    results call it missing. Wait some minutes and use Run again before you use Check and repair.
 14. **Mail that you deleted in the new mailbox** is copied again by a new migration or by "Check and repair".
 15. **Two old mailboxes into one new mailbox:** a message that both hold in the same folder arrives once. The results of the
     second one count it as already there.
@@ -107,7 +109,9 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
     message is missing or there twice.
 
 **When the old mail server is damaged:** the program copies what the old server gives. When a damaged server gives only a
-part of a message, the program does not notice.
+part of a message, the program does not notice. A message that the old server gives with 0 bytes counts as failed in every
+run, with the text that the mail server did not answer correctly. There is nothing in it to copy. Delete it in the old
+mailbox, or leave it.
 
 ## Large migrations
 
