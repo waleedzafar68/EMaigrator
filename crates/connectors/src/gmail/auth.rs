@@ -24,7 +24,7 @@ use tokio_rustls::rustls::pki_types::{PrivateKeyDer, pem::PemObject as _};
 use super::{config, mail_error};
 use crate::{BaseUrls, Endpoint, Pacer, Rates, http::Http};
 
-/// The token server of Google. The program knows it, the key file is not asked (MAIL-NEW-6).
+/// The token server of Google. The program knows it.
 const AUDIENCE: &str = "https://oauth2.googleapis.com/token";
 /// Bytes of the PEM text. A key of 8,192 bits fits.
 const LARGEST_KEY: usize = 8 * 1024;

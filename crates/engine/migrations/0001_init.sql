@@ -121,7 +121,7 @@ create table credentials (
     job_id     uuid not null references jobs on delete cascade,
     side       text not null check (side in ('from','to')),
     mailbox_id uuid references mailboxes on delete cascade,    -- null: used for every mailbox of the job
-    sealed     bytea not null,                         -- envelope v1, see CONTRACTS section 7
+    sealed     bytea not null,                         -- envelope v1: version, key id, wrapped data key, nonce, AES-256-GCM ciphertext with its tag
     created_at timestamptz not null default now(),
     unique nulls not distinct (job_id, side, mailbox_id)
 );
@@ -188,7 +188,7 @@ create index ledger_copied on ledger (copied_to) where copied_to is not null;   
 create table work (
     id           uuid primary key,
     kind         text not null check (kind in ('mailbox','preflight','email')),
-    lane         text not null,                        -- one leased item per lane, see CONTRACTS section 5
+    lane         text not null,                        -- one leased item per lane. All mailboxes that copy into one destination account share a lane
     job_id       uuid not null references jobs on delete cascade,
     mailbox_id   uuid references mailboxes on delete cascade,
     run_no       int  not null,

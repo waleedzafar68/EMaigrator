@@ -128,7 +128,7 @@ impl Key {
             .and_then(|decoded| <[u8; 32]>::try_from(decoded.as_slice()).ok())
             .map(Zeroizing::new)
             .ok_or_else(|| refuse("must be the base64 of exactly 32 bytes"))?;
-        // The default of v0.1.0, which everybody can read.
+        // An example key that everybody can read.
         if *bytes == [0; 32] {
             return Err(refuse("is the public example key, make a new one"));
         }

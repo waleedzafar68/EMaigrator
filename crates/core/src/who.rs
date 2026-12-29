@@ -8,7 +8,7 @@ use uuid::{NonNilUuid, Uuid};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TenantId(NonNilUuid);
 impl TenantId {
-    /// `None` for the nil UUID. There is no other way to build one (G-80).
+    /// `None` for the nil UUID. There is no other way to build one.
     pub fn new(id: Uuid) -> Option<Self> {
         NonNilUuid::new(id).map(Self)
     }

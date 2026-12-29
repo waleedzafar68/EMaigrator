@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compares the tests in the code with scripts/findings.tsv: finding, task, and the first 10 digits of the
 # SHA-256 of the test name (printf %s <name> | shasum -a 256), or "check", or "closed 2027-03-01" for a finding
-# that the owner decided not to build. Hashed, because the list is public before the fixes are.
+# that the owner decided not to build. Hashed, so that a name that is not built yet is not in the list.
 # Prints "open" for a test of a task that is not begun. Fails when a task is half done or a test carries an
 # unknown finding id. With phase numbers ("02 03") their open tests are failures too.
 # A name counts only where a test starts: "fn name" under a test attribute, test("name or it("name at the start of
