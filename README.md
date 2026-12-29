@@ -1,5 +1,11 @@
 # EMaigrator
 
+<!-- Out with the release of 0.2.0. -->
+**Version 0.2.0 is not released yet.** This page describes it, and the commands of the quickstart work from the day of its
+release on. To try it before that, [build it from source](#build-it-from-source). The last release,
+[v0.1.0](https://github.com/waleedzafar68/EMaigrator/tree/v0.1.0), gets no fixes any more: if you run it, read
+[From v0.1.0](docs/UPGRADING.md#from-v010).
+
 **EMaigrator copies mailboxes to Microsoft 365**, from Amazon WorkMail or from any other server with IMAP. You run it
 on your own computer or server, in the browser or on the command line. The old mailbox is only read, never changed.
 
