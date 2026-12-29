@@ -8,7 +8,7 @@ helping keep the project and its users safe.
 The project is before version 1.0. Only the newest release gets security fixes, as a new release. Please check that
 the problem is still there in the newest one before you report it.
 
-0.1.0 gets no fixes any more. [Upgrading](docs/UPGRADING.md#from-v010) says what its users have to do.
+0.1.0 is withdrawn and gets no fixes. [Upgrading](docs/UPGRADING.md#from-v010) says what its users have to do.
 
 ## Reporting a vulnerability
 

@@ -208,7 +208,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # upgrade.sh begins with the tag v0.1.0.
+          # upgrade.sh begins with the commit of v0.1.0.
           fetch-depth: 0
           persist-credentials: false
       - uses: docker/setup-buildx-action@v4
