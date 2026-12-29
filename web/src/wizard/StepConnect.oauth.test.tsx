@@ -20,7 +20,7 @@ describe("StepConnect (OAuth providers)", () => {
     expect([...page.container.querySelectorAll("main ol:not([aria-label]) li")].map((step) => step.textContent)).toEqual([
       "Register an app in the Microsoft Entra admin center.",
       "Copy its Application (client) ID and Directory (tenant) ID from the Overview page.",
-      "Add the application permission Mail.ReadWrite, then grant admin consent.",
+      "Add the application permission Mail.ReadWrite, then grant admin consent. To limit the app to some mailboxes, do not grant it: the guide below says how.",
       "Create a client secret. Copy its Value, not its Secret ID.",
     ]);
     expect(screen.getByLabelText("Mailbox address")).toHaveAccessibleDescription("The mailbox that receives the mail, not your admin account.");

@@ -22,7 +22,7 @@ function AppGuide({ provider }: { provider: ProviderId }) {
         <>
           <li>Register an app in the Microsoft Entra admin center.</li>
           <li>Copy its Application (client) ID and Directory (tenant) ID from the Overview page.</li>
-          <li>Add the application permission <span className="mono">Mail.ReadWrite</span>, then grant admin consent.</li>
+          <li>Add the application permission <span className="mono">Mail.ReadWrite</span>, then grant admin consent. To limit the app to some mailboxes, do not grant it: the guide below says how.</li>
           <li>Create a client secret. Copy its Value, not its Secret ID.</li>
         </>
       ) : (
