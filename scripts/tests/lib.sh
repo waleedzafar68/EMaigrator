@@ -1,6 +1,10 @@
 # shellcheck shell=sh
 # For the scripts beside this file, which read it with ".".
 
+# In a git hook they name the repository of the hook, and the "git init", "commit" and "tag" of a test would go there.
+# shellcheck disable=SC2046 # a list of names
+unset $(git rev-parse --local-env-vars)
+
 # run_tests name...: runs each function in a shell of its own and prints "ok   name" or "FAIL name", then the
 # count. ONLY=name runs one. Fails when a test failed or none ran. Never call it inside "if" or before "||":
 # there the shell ignores "set -e", and no test could fail.

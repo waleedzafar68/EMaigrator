@@ -22,10 +22,12 @@ clean_at_end "$work" "$COMPOSE_PROJECT_NAME"
 unset POSTGRES_USER POSTGRES_DB POSTGRES_PASSWORD SECRET_MASTER_KEY EMAIGRATOR_VERSION WEB_BIND WEB_PORT WEB_ORIGIN \
   TRUSTED_PROXIES DOMAIN COMPOSE_PROFILES COMPOSE_FILE COMPOSE_ENV_FILES
 export EMAIGRATOR_IMAGE="${IMAGE%:*}"
-# For v0.1.0: the database image that 0.2.0 has too, and a port that is free.
+# For v0.1.0: the database image that 0.2.0 has too, a port that is free, and what is left of a run that was killed
+# must not come back with Docker.
 POSTGRES_IMAGE=$(sed -n 's/^ *image: \(postgres:.*\)/\1/p' deploy/docker-compose.yml)
 POSTGRES_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-export POSTGRES_IMAGE POSTGRES_PORT
+RESTART_POLICY=no
+export POSTGRES_IMAGE POSTGRES_PORT RESTART_POLICY
 
 # The place that the reader's clone comes from: v0.1.0 as it is, and the files on this disk as v0.2.0.
 # Without the clean-up that git starts by itself in the background: it moves files away under a clone that is running.
@@ -41,14 +43,16 @@ git init -q "$work/origin"
   git fetch -q --no-tags "$top" refs/tags/v0.1.0:refs/tags/v0.1.0
 )
 
-# In front of each block. Everything goes to the real docker, with two exceptions:
-# - "pull": the image under test is in no registry.
+# In front of each block. Everything goes to the real docker, with three exceptions:
+# - "pull": the image under test is in no registry, so only an image that is missing here is pulled.
 # - A plain "up -d", which only v0.1.0 has: starts its database alone. Its other images are not tested here, and their
 #   ports can be in use.
+# - "pg_dump" with CUT set: gives a backup that is cut off, and no error.
 # shellcheck disable=SC2016 # for the shell of the block
 docker='docker() {
   case $* in
-    *" pull") ;;
+    *" pull") command docker "$@" --policy missing ;;
+    *" pg_dump "*) if [ -n "${CUT:-}" ]; then command docker "$@" | head -c 1000; else command docker "$@"; fi ;;
     *" up -d") command docker "$@" --wait postgres ;;
     *) command docker "$@" ;;
   esac
@@ -200,7 +204,13 @@ g105_upgrade_from_v0_1_0_works_as_written() {
   pasted 1 'From v0.1.0' 1
   twice 'From v0.1.0' 5
   old_row_is_there
+  # The clone of the reader is older than 0.2.0.
+  git tag -d v0.2.0 >/dev/null
 
+  export CUT=yes
+  pasted 1 'From v0.1.0' 1
+  unset CUT
+  [ ! -e emaigrator-v0.1.0.dump ] || { echo "a backup that is cut off has the name of a whole one"; return 1; }
   pasted 0 'From v0.1.0' 1
   compose exec -T postgres pg_restore -f - <emaigrator-v0.1.0.dump | grep 20260101000000_Old >/dev/null ||
     { echo "the backup does not hold the row"; return 1; }
@@ -212,6 +222,15 @@ g105_upgrade_from_v0_1_0_works_as_written() {
   there
   docker volume inspect "${COMPOSE_PROJECT_NAME}_pgdata" >/dev/null
   new_key=$(key_of deploy/.env)
+  # Both files of 0.2.0 are there: the one in use stays.
+  printf '%s\n' SECRET_MASTER_KEY=of-another-installation EMAIGRATOR_VERSION=0.2.0 >deploy/.env.v0.2.0
+  pasted 0 'From v0.1.0' 3
+  [ "$(key_of deploy/.env)" = "$new_key" ] || { echo "the block that gets 0.2.0 replaced deploy/.env"; return 1; }
+  mv deploy/.env.v0.2.0 ../other.env
+  # The stop block once more, when 0.2.0 is there already: its file keeps its name.
+  pasted 0 'From v0.1.0' 2
+  [ "$(key_of deploy/.env)" = "$new_key" ] || { echo "the stop block moved the settings of 0.2.0 away"; return 1; }
+  pasted 0 'From v0.1.0' 4
   first_admin
   pasted 0 'Back up' 1
   backups=$(cksum emaigrator-v0.1.0.dump emaigrator.dump)
@@ -245,6 +264,9 @@ g105_backup_and_restore_works_as_written() {
 
   pasted 0 'Back up' 1
   first=$(cksum <emaigrator.dump)
+  export CUT=yes
+  pasted 1 'Back up' 1
+  unset CUT
   pasted 0 'Back up' 1
   second=$(cksum <emaigrator.dump)
 
@@ -278,7 +300,7 @@ g105_backup_and_restore_works_as_written() {
 }
 
 # A new block of the page needs its place in a test.
-blocks=$(grep -cx '```sh' "$page") || true
+blocks=$(grep -cE '^ *```[a-z]' "$page") || true
 [ "$blocks" = 13 ] || { echo "the page has $blocks blocks, and this script knows 13" >&2; exit 1; }
 
 run_tests \

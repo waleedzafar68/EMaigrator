@@ -42,6 +42,7 @@ g105_upgrading_page_has_every_step() {
     block=$(awk -v want="$n" '/^```sh$/ { n++; on = n == want; next } /^```$/ { on = 0 } on' "$page")
     [ -n "$block" ] || { echo "block $n is empty"; return 1; }
     printf '%s\n' "$block" | sh -n || { echo "block $n does not parse"; return 1; }
+    ! printf '%s\n' "$block" | sed '$d' | grep -v '&&$' || { echo "block $n goes on after a line that failed"; return 1; }
   done
 }
 
