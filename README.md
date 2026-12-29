@@ -174,7 +174,13 @@ npm --prefix web run build
 cargo build --release --locked -p emaigrator
 ```
 
-The program is `target/release/emaigrator`. To work on the code, read [CONTRIBUTING](docs/CONTRIBUTING.md).
+The program is `target/release/emaigrator`. To start it you need a PostgreSQL 16 or later of your own, with an empty
+database. Put its address, for example `postgres://user:password@localhost/emaigrator`, into `EMAIGRATOR_DATABASE__URL`,
+and the output of `openssl rand -base64 32` into `EMAIGRATOR_SECRETS__MASTER_KEY`. Keep that key: without it nobody can
+open the stored passwords. Then run `target/release/emaigrator serve`. It writes the `Setup link:` for the first account,
+and the web page is at `http://localhost:8080`.
+
+To work on the code, read [CONTRIBUTING](docs/CONTRIBUTING.md).
 
 ## What is free and what is hosted
 
