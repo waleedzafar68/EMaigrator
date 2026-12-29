@@ -216,12 +216,19 @@ jobs:
       - run: shellcheck scripts/*.sh scripts/tests/*.sh
       # In somebody's clone this file holds the only copy of the master key. No test may touch it.
       - run: echo untouched > deploy/.env
+      # Each of these runs even when one before it failed, so that one run shows all that is wrong.
       - run: IMAGE=emaigrator:dev sh scripts/tests/image.sh
+        if: ${{ !cancelled() }}
       - run: sh scripts/tests/setup.sh
+        if: ${{ !cancelled() }}
       - run: sh scripts/tests/release.sh
+        if: ${{ !cancelled() }}
       - run: IMAGE=emaigrator:dev sh scripts/tests/compose.sh
+        if: ${{ !cancelled() }}
       - run: IMAGE=emaigrator:dev sh scripts/tests/upgrade.sh
+        if: ${{ !cancelled() }}
       - run: test "$(cat deploy/.env)" = untouched
+        if: ${{ !cancelled() }}
 
   docs-words:
     runs-on: ubuntu-24.04

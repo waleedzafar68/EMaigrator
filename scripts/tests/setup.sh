@@ -217,8 +217,9 @@ For an update"
   [ "$(printf '%s\n' "$said" | grep -c 'has no value')" -eq 1 ] || { echo "$kind: names another one too"; echo "$said"; return 1; }
 }
 
-# Each write fails as on a full disk. Without the trap, the system ends the shell.
-on_a_full_disk() { (trap '' XFSZ; ulimit -f 0; "$@"); }
+# Each write fails as on a full disk. Without the trap, the system ends the shell. On Linux the runtime of pwsh does not
+# start below such a limit unless W^X is off: https://github.com/dotnet/runtime/issues/134524
+on_a_full_disk() { (trap '' XFSZ; ulimit -f 0; export DOTNET_EnableWriteXorExecute=0; "$@"); }
 
 a_file_that_cannot_be_written_is_no_success() {
   for kind in $kinds; do
