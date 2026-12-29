@@ -83,6 +83,9 @@ export function StepConnect({ side }: { side: ConnectionSide }) {
         Connect the {side === "from" ? "source" : "destination"}: {providerName(provider)}
       </h2>
       <AppGuide provider={provider} />
+      {side === "from" && isOpen(migration) ? (
+        <p>More than one mailbox? Enter one of them here. You add the others in step 5, by hand or as a CSV file.</p>
+      ) : null}
       <p>
         <HelpLink href={HELP[provider]}>
           {provider === "imap" ? "How to find the region, the server and the password" : "How to set this up, step by step"}

@@ -123,6 +123,15 @@ describe("StepConnect", () => {
     expect(screen.getByText(/never stores/)).toHaveTextContent(/The password is deleted when the run ends/);
   });
 
+  it("says before the list of mailboxes that one is enough for now, only at the old mailbox", async () => {
+    const more = "More than one mailbox? Enter one of them here. You add the others in step 5, by hand or as a CSV file.";
+    for (const [step, job, isThere] of [["connect/from", ready, true], ["connect/to", ready, false], ["connect/from", { ...ready, status: "Partial" as const }, false]] as const) {
+      await openStep(step, job);
+      expect(screen.queryAllByText(more), step).toHaveLength(isThere ? 1 : 0);
+      cleanup();
+    }
+  });
+
   it("asks again for a password that the server has deleted or cannot open", async () => {
     await openStep("connect/from", { ...ready, connections: { from: { ...workmail, hasSecret: false }, to: m365 } });
     expect(screen.getByLabelText("Password")).toHaveAccessibleDescription("Type it again: the stored one is gone or cannot be used.");

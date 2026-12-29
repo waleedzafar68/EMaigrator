@@ -115,7 +115,7 @@ export function FolderTable({ folders, sources, hasNewMail, hasDates, askAi }: P
       ) : null}
       {hasDates && isCounted ? <p className="text-sm text-fg-muted">In source counts only mail inside the dates that this migration covers.</p> : null}
       {folders.some(({ sourceCount, destFound }) => sourceCount !== null && destFound !== null && destFound > sourceCount) ? (
-        <p className="text-sm text-fg-muted">Found at destination can be higher than In source: mail that is no longer in the source folder is still counted.</p>
+        <p className="text-sm text-fg-muted">Found at destination can be higher than In source: mail that is no longer in the source folder, or that the old server has numbered anew, is still counted.</p>
       ) : null}
       {hasNewMail && isCounted ? (
         <p className="text-sm text-fg-muted">
