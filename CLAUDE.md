@@ -20,6 +20,7 @@ live in a separate layer and must **not** land here (convention 8).
 | `ARCHITECTURE.md` | How a mailbox is copied: queue, leases, steps, limits, errors |
 | `FRONTEND-DESIGN.md` | The look of the web page |
 | `docs/CONTRIBUTING.md` | Set up, commands, the strict build, what CI runs |
+| `docs/PEOPLE.md` | Invite and remove people, and the rights of an admin |
 | `docs/UPGRADING.md` | Back up, upgrade, go back, from v0.1.0. Its commands are tested |
 | `docs/KNOWN-ISSUES.md` | What the current version does not do, or not well |
 | `docs/connectors/authoring-a-connector.md` | How to add a provider |

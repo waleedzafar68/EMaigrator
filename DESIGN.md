@@ -161,8 +161,8 @@ while nobody is there.
 their own. EMaigrator has no shared app, so no third party gets access to the mail.
 
 **Access to EMaigrator.** Accounts with a password (argon2id) and a session in a cookie. The database holds only hashes of
-session tokens and codes. The first account needs the setup link from the log. Sign-in has limits for each address and
-each account.
+session tokens and codes. The first account needs the setup link from the log, and it is an admin. Everybody else needs
+an invite link from an admin, see [People](docs/PEOPLE.md). Sign-in has limits for each address and each account.
 
 **The network.** The compose file opens the web page on this computer only. A public address (`public_url`) with `http` and
 any other host name is refused, unless `allow_insecure_http` is on. A mail server that a user names must have a public address, unless

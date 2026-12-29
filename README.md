@@ -58,6 +58,8 @@ also takes the code after `#setup=`.
 Then connect the mailboxes. For Microsoft 365 you register an app of your own first:
 [how to connect Microsoft 365](docs/connectors/microsoft-365.md).
 
+**To let other people in,** or to make a second admin: [People](docs/PEOPLE.md).
+
 **A port is in use?** Put another one into `deploy/.env`, for example `WEB_PORT=3001`. Run
 `docker compose -f deploy/docker-compose.yml down`, then `docker compose -f deploy/docker-compose.yml up -d --wait`.
 
@@ -88,6 +90,7 @@ addresses from which it reaches EMaigrator. [`deploy/.env.example`](deploy/.env.
 | Document | What is in it |
 |---|---|
 | [Connect Microsoft 365](docs/connectors/microsoft-365.md) | The app that you register, and its settings |
+| [People](docs/PEOPLE.md) | Invite a person, make a second admin, remove a person |
 | [Upgrading](docs/UPGRADING.md) | Back up, upgrade, go back, and the way from v0.1.0 |
 | [Known limits](docs/KNOWN-ISSUES.md) | What 0.2.0 does not do, or not well |
 | [Changelog](CHANGELOG.md) | What is new in each version |

@@ -112,7 +112,8 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
 24. **A locked account.** Someone who controls ten or more networks can keep an account locked for sign-in. People who are
     signed in stay signed in.
 25. **The mail at the end of a run** can come twice when the program stops at that moment. When the mail server refuses it
-    for about 90 minutes, it does not come. The results are always on the page.
+    for about 90 minutes, it does not come. Nor does it when an admin has removed the person who made the migration. The
+    results are always on the page.
 26. **Search in the log.** With a PostgreSQL of your own whose locale is `C`, letters such as Ä are found only in the same
     case. Choose a UTF-8 locale when you create the database.
 27. **After 90 days.** The program deletes its records of the messages 90 days after the last run. Then you cannot run this
