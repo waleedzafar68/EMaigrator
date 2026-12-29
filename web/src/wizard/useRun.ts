@@ -92,10 +92,10 @@ export function useRun(first: Migration): {
         tellJob([[id, byStatus(status)]]);
         if (isLive({ status })) return;
         renewJob(); // it can be the end of a run whose begin this page has not seen
-        readMailboxesSoon();
+        void readMailboxes(); // now, or the table shows mailboxes as copying beside "Copy finished"
       },
     }),
-    [id, lookSoon, tellJob, tellMailbox, renewJob, readMailboxesSoon, reached],
+    [id, lookSoon, tellJob, tellMailbox, renewJob, readMailboxes, readMailboxesSoon, reached],
   );
 
   const act = useCallback(

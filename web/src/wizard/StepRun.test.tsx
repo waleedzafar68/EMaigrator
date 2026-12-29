@@ -878,10 +878,12 @@ describe("StepRun", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let boxes = [a];
     const page = await openRun(running, { "GET /mailboxes": () => json(200, boxes) });
+    page.progress(aProgress()); // a read just now, and the next one would wait 5 s
+    await act(() => vi.advanceTimersByTimeAsync(0));
     boxes = [{ ...a, status: "Failed", error: authFailed }];
     page.save({ status: "Failed" });
     await page.status("Failed");
-    await act(() => vi.advanceTimersByTimeAsync(5000));
+    await act(() => vi.advanceTimersByTimeAsync(100));
     expect(screen.getAllByText(authFailed.diagnosis).length).toBeGreaterThan(0);
   });
 
