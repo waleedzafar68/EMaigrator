@@ -1255,6 +1255,9 @@ async fn an_answer_that_cannot_be_read_is_never_gone() {
         // A NUL byte where the length is no use.
         "* 1 FETCH (UID 5 FLAGS () BODY[] {2}\r\na\0b)",
         "* 1 FETCH (UID 5 FLAGS () BODY[] \"a\0b\")",
+        // No message has 0 bytes.
+        "* 1 FETCH (UID 5 FLAGS () BODY[] {0}\r\n)",
+        "* 1 FETCH (UID 5 FLAGS () BODY[] \"\")",
     ] {
         let error = fetch(&format!("{line}\r\n{{tag}} OK done\r\n")).await;
         check(&error, "imap:protocol-error", TRANSIENT);

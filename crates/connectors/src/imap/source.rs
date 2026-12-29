@@ -227,7 +227,9 @@ async fn read(session: &mut Session, uid: NonZeroU32) -> Result<(Flags, Bytes), 
     let items = vec![Uid, Flags, body(None)];
     let record = fetch_one(session, Stage::Body, uid, items).await?;
     let flags = record.flags.ok_or_else(incomplete)?;
-    let bytes = record.body.ok_or_else(incomplete)?;
+    // No message has 0 bytes, and nothing is counted as copied that did not come.
+    let body = record.body.filter(|bytes| !bytes.is_empty());
+    let bytes = body.ok_or_else(incomplete)?;
     Ok((flags, bytes))
 }
 
