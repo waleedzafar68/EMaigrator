@@ -74,7 +74,7 @@ o26_minimal_image_has_all_the_program_needs() {
 g07_binary_prints_the_workspace_version() {
   exits 0 docker run --rm --name "$app-version" "$IMAGE" --version
   version=$(sed -n '/^\[workspace.package]$/,/^$/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-  [ -n "$version" ] && [ "$said" = "emaigrator $version" ] || { echo "not version $version: $said"; return 1; }
+  { [ -n "$version" ] && [ "$said" = "emaigrator $version" ]; } || { echo "not version $version: $said"; return 1; }
 }
 
 command_line() {

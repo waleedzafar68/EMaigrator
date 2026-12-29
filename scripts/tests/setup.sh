@@ -308,8 +308,9 @@ an_exported_cdpath_changes_nothing() {
   copy_to "$clone"
   mkdir -p "$work/other/scripts" "$work/other/deploy"
   cp Cargo.toml "$work/other"
+  # shellcheck disable=SC2016 # the inner sh expands it
   exits 0 env "CDPATH=$work/other" sh -c 'cd "$1" && sh scripts/setup.sh' - "$clone"
-  [ -e "$clone/deploy/.env" ] && [ ! -e "$work/other/deploy/.env" ] || { echo "the secrets are in another folder"; return 1; }
+  { [ -e "$clone/deploy/.env" ] && [ ! -e "$work/other/deploy/.env" ]; } || { echo "the secrets are in another folder"; return 1; }
 }
 
 a_trace_shows_no_secret() {

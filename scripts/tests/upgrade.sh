@@ -134,7 +134,7 @@ first_admin() {
 admin_and_draft() {
   api /auth/login -d "{$account}" >/dev/null || { echo "the admin cannot sign in"; return 1; }
   found=$(api "/migrations/$draft" | jq -r .id)
-  [ "${#draft}" = 36 ] && [ "$found" = "$draft" ] || { echo "the draft was \"$draft\" and is \"$found\""; return 1; }
+  { [ "${#draft}" = 36 ] && [ "$found" = "$draft" ]; } || { echo "the draft was \"$draft\" and is \"$found\""; return 1; }
 }
 
 # runs <services>: these and no others of this project.
@@ -294,7 +294,7 @@ g105_backup_and_restore_works_as_written() {
   twice 'Go back' 3
   new_version_answers
   admin_and_draft
-  [ "$(cksum <emaigrator.dump)" = "$second" ] && [ "$(cksum <"$(echo emaigrator-2*.dump)")" = "$first" ] ||
+  { [ "$(cksum <emaigrator.dump)" = "$second" ] && [ "$(cksum <"$(echo emaigrator-2*.dump)")" = "$first" ]; } ||
     { echo "a backup has changed: $(ls emaigrator*)"; return 1; }
   [ "$(key_of deploy/.env)" = "$key" ] || { echo "the master key has changed"; return 1; }
 }

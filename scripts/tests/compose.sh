@@ -226,7 +226,7 @@ ops_new_21_checks_run_with_an_env_file_and_cover_every_service() {
   exits 0 stack --profile https up -d --wait
   running=$(stack ps --services --status running | sort | tr '\n' ' ')
   all=$(stack --profile https config --services | sort | tr '\n' ' ')
-  [ "$running" = 'caddy emaigrator postgres ' ] && [ "$running" = "$all" ] || { echo "$running, and not $all"; return 1; }
+  { [ "$running" = 'caddy emaigrator postgres ' ] && [ "$running" = "$all" ]; } || { echo "$running, and not $all"; return 1; }
 }
 
 core_new_5_no_key_is_shipped_and_no_public_key_is_accepted() {
