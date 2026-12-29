@@ -28,13 +28,15 @@ EMaigrator is written anew. It is now one program in one image, with PostgreSQL 
 ### What is gone
 
 - **Gmail and Microsoft 365 as the old mailbox.** This version copies only from Amazon WorkMail or another IMAP server, and only to Microsoft 365.
-- **The three images.** The tags `api-*`, `workers-*` and `web-*` stay as they are and get no new version.
+- **The three images.** Version 0.1.0 is withdrawn. Do not use its images any more: the tags `api-*`, `workers-*` and `web-*`.
 - **The message queue and the cache server.** PostgreSQL is the only other service. With https, Caddy runs beside it.
 - **The hub for live progress.** Programs read the event stream `/api/v1/events` in its place.
 - **API tokens.** Every sign-in is a session with a cookie.
 - **The old names of the settings.** Move your old `deploy/.env` away and keep it. Then `scripts/setup.sh` or `scripts/setup.ps1` writes a new one.
 
-## [0.1.0] - 2026-07-02
+## [0.1.0] - 2026-07-02, withdrawn
+
+**Withdrawn on 2026-12-29.** Do not start it any more. If you run it, read [Upgrading](https://github.com/waleedzafar68/EMaigrator/blob/v0.2.0/docs/UPGRADING.md#from-v010).
 
 - The first public version, as three images with a message queue, a cache server and PostgreSQL.
 - It copied from WorkMail and other IMAP servers to Microsoft 365, and had a connector for Gmail.

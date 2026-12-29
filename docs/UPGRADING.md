@@ -114,10 +114,10 @@ command, then do the steps of this section.
 0.2.0 is a new program with a new database. It takes nothing over: no accounts, no migrations, no stored passwords, no
 results. The old database stays on your computer as it is, so you can go back.
 
-**Until you upgrade, stop v0.1.0, or let no other computer reach its ports.** It gets no security fixes, and it opens its
-web page, its database and its other services to every computer that can reach yours. A firewall such as ufw on the same
-computer does not close the ports that Docker opens. Read today, not after the upgrade, whether you have to change passwords:
-[What to do with the old mailboxes and passwords](#what-to-do-with-the-old-mailboxes-and-passwords).
+**v0.1.0 is withdrawn. Until you upgrade, stop it, or let no other computer reach its ports.** It gets no fixes, and it
+opens its web page, its database and its other services to every computer that can reach yours. A firewall such as ufw
+on the same computer does not close the ports that Docker opens. Read today, not after the upgrade, whether you have to
+change passwords: [What to do with the old mailboxes and passwords](#what-to-do-with-the-old-mailboxes-and-passwords).
 
 The backup below needs the old database. If you stopped v0.1.0, first start only that one:
 `docker compose -f deploy/docker-compose.yml up -d --wait postgres`. This opens the port of the
@@ -216,7 +216,9 @@ Then begin again with the backup at the top of this section.
 
 ### Back to v0.1.0
 
-Your migrations of 0.2.0 stay in its own volume. v0.1.0 gets no security fixes: let no other computer reach its ports.
+Only for a short time, for example to read an old result. v0.1.0 is withdrawn and gets no fixes: let no other computer
+reach its ports. Your migrations of 0.2.0 stay in their own volume. When this computer has no images of v0.1.0 any more,
+Docker builds them from the old files, which takes some minutes.
 
 ```sh
 git checkout v0.1.0 &&

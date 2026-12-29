@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the commands of docs/UPGRADING.md with real Docker, as a reader pastes them: block by block, taken from the page.
 # All in a clone of its own, with containers of its own. IMAGE=<tag> takes that image, without it the script builds
-# emaigrator:dev first. ONLY=<test> runs one test. Needs the tag v0.1.0 and the port 3000.
+# emaigrator:dev first. ONLY=<test> runs one test. Needs the whole history and the port 3000.
 set -eu
 cd "$(dirname "$0")/../.."
 . scripts/tests/lib.sh
@@ -40,7 +40,8 @@ git init -q "$work/origin"
   git add -Af
   git commit -qm v0.2.0
   git update-ref refs/tags/v0.2.0 HEAD
-  git fetch -q --no-tags "$top" refs/tags/v0.1.0:refs/tags/v0.1.0
+  # The commit of v0.1.0. Its tag is withdrawn, but a reader who has that version has the tag too.
+  git fetch -q --no-tags "$top" 2cb30137735d4a931bdb7928a7f6463ae4b79629:refs/tags/v0.1.0
 )
 
 # In front of each block. Everything goes to the real docker, with three exceptions:
