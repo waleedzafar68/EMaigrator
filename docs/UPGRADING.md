@@ -142,10 +142,10 @@ Then stop the old version. This stops nothing as long as there is no backup:
 ```
 
 It worked when Docker lists the old containers as removed, and an old `deploy/.env` is now `deploy/.env.v0.1.0`. If it
-prints nothing, look for `emaigrator-v0.1.0.dump`: when it is missing or empty, make the backup first. The blocks of this
-page never replace a settings file that is there. Are the containers gone, but `deploy/.env` still has its old name and no
-line `EMAIGRATOR_VERSION`? Then the name `deploy/.env.v0.1.0` is taken: give that file another name, keep it, and paste the
-block again.
+prints nothing, look for `emaigrator-v0.1.0.dump`: when it is missing or empty, make the backup first. When it is there,
+no container was left to stop. The blocks of this page never replace a settings file that is there. Are the containers
+gone, but `deploy/.env` still has its old name and no line `EMAIGRATOR_VERSION`? Then the name `deploy/.env.v0.1.0` is
+taken: give that file another name, keep it, and paste the block again.
 
 Then get the new version. `setup.sh` writes a new `deploy/.env`. If you used 0.2.0 here before, its old file comes back:
 
@@ -226,9 +226,12 @@ docker compose -f deploy/docker-compose.yml down &&
   docker compose -f deploy/docker-compose.yml up -d --wait
 ```
 
-Nothing starts after one of these two blocks, and no message says why? Then a name is taken. If `deploy/.env` has a line
-`EMAIGRATOR_VERSION`, give `deploy/.env.v0.2.0` another name, else `deploy/.env.v0.1.0`. Keep that file, and paste the block
-again.
+Did one of the two blocks above start nothing, and no message says why? Then a name is taken. If `deploy/.env` has a line
+`EMAIGRATOR_VERSION`, give `deploy/.env.v0.2.0` another name, else `deploy/.env.v0.1.0`. Keep that file, and paste the
+same block again.
+
+Does 0.2.0 then not start, and its log says `password authentication failed`? Then the file that you renamed is the right
+one. Give `deploy/.env` another name, rename the other file to `deploy/.env`, and paste the block again. Keep both files.
 
 ### What is different
 
