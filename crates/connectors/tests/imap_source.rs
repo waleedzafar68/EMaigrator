@@ -661,8 +661,9 @@ async fn folders_of_others_are_hidden() {
         let (log, _guard) = Log::start();
         let folders = mailbox.open().await.list_folders().await.unwrap();
         let log = log.text();
-        let told = r##"prefixes=["user/", "#shared/", "#public/"] folders=4"##;
+        let told = "folders of others are left out folders=4";
         assert_eq!(log.contains(told), has_namespace, "{log}");
+        assert!(!log.contains("#shared"), "{log}");
         let seen = folders.iter().map(|f| (&*f.native, f.role, f.hidden));
         let seen: Vec<_> = seen.collect();
         let sent = |is_ours| {

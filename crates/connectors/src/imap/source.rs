@@ -798,13 +798,7 @@ impl MailSource for ImapSource {
         let mut out = list(slot.session().await?).await?;
         let theirs = spaces.take_others(&mut out, true);
         if !theirs.is_empty() {
-            let prefixes = spaces.of_others.iter();
-            let prefixes: Vec<_> = prefixes.map(|it| String::from_utf8_lossy(it)).collect();
-            tracing::info!(
-                ?prefixes,
-                folders = theirs.len(),
-                "folders of others are left out"
-            );
+            tracing::info!(folders = theirs.len(), "folders of others are left out");
         }
         let unreadable = || error(ErrorClass::Fatal, "imap:folder-list-unreadable");
         let mut folders = parse::folders(&out).ok_or_else(unreadable)?;
