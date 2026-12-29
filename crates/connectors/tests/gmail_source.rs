@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{Router, body::Body};
+use axum::{Router, body::Body, serve::ListenerExt as _};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use emaigrator_connectors::{
     BaseUrls, ConnectionSpec, ConnectorFactory as _, Connectors, Credential, Endpoint, ImapTls,
@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use time::macros::datetime;
 use tokio::{
     net::TcpListener,
+    task::spawn_blocking,
     time::{Instant, sleep},
 };
 
@@ -56,7 +57,12 @@ fn fast() -> LimitSettings {
 fn tick(ms: u64) {
     tokio::spawn(async move {
         loop {
-            sleep(Duration::from_millis(ms)).await;
+            for _ in 0..1000 / ms {
+                sleep(Duration::from_millis(ms)).await;
+            }
+            // It stands still while this runs, so a minute takes at least 60 ms of real time.
+            let held = spawn_blocking(|| std::thread::sleep(Duration::from_millis(1)));
+            held.await.unwrap();
         }
     });
 }
@@ -2738,6 +2744,8 @@ async fn slow_google(id: &str, pieces: u32, ends: bool) -> String {
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
+    // Else a small piece waits in real time until the one before it is acknowledged.
+    let listener = listener.tap_io(|tcp| tcp.set_nodelay(true).unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
     address
 }

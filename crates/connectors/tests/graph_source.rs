@@ -19,6 +19,7 @@ use axum::{
     Router,
     body::Body,
     http::{Method, StatusCode, Uri},
+    serve::ListenerExt as _,
 };
 use emaigrator_connectors::{
     BaseUrls, ConnectionSpec, ConnectorFactory as _, Connectors, Credential, Endpoint, ImapTls,
@@ -35,6 +36,7 @@ use serde_json::{Value, json};
 use time::macros::datetime;
 use tokio::{
     net::TcpListener,
+    task::spawn_blocking,
     time::{Instant, sleep},
 };
 
@@ -52,7 +54,12 @@ const TRANSIENT: ErrorClass = ErrorClass::Transient { retry_after: None };
 fn tick(ms: u64) {
     tokio::spawn(async move {
         loop {
-            sleep(Duration::from_millis(ms)).await;
+            for _ in 0..1000 / ms {
+                sleep(Duration::from_millis(ms)).await;
+            }
+            // It stands still while this runs, so a minute takes at least 60 ms of real time.
+            let held = spawn_blocking(|| std::thread::sleep(Duration::from_millis(1)));
+            held.await.unwrap();
         }
     });
 }
@@ -1933,6 +1940,8 @@ where
         (StatusCode::from_u16(status).unwrap(), body.into())
     });
     let base = format!("http://{}", listener.local_addr().unwrap());
+    // Else a small piece waits in real time until the one before it is acknowledged.
+    let listener = listener.tap_io(|tcp| tcp.set_nodelay(true).unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
     BaseUrls {
         graph: base.clone(),
