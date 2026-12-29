@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare lock_job(uuid)\n-- always the FIRST lock in a transaction that also touches work or mailboxes: finish, pause, resume, cancel\nselect status, desired_state, run_no from jobs where id = $1 for update\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "desired_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "desired_state"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a08fc313e3ff1880be77f7714d14c0061870afca92be57c5df5e5b5f136988e2"
+}

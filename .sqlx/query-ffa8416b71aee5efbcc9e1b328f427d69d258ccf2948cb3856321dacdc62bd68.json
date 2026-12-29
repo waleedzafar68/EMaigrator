@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare refused_folder(uuid, jsonb)\n-- $1 mailbox, $2 the folder that the new mailbox refused. After finish_mailbox, in the same transaction.\nupdate mailboxes set current_folder = $2 where id = $1 and status = 'Failed'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ffa8416b71aee5efbcc9e1b328f427d69d258ccf2948cb3856321dacdc62bd68"
+}

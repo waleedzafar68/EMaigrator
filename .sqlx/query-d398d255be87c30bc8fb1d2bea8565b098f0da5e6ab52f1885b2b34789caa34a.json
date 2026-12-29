@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare close_gone(bigint, int)\n-- $1 folder, $2 run. After a folder is fully listed: open or failed rows of messages that were in it, and that the source no longer has there.\nupdate ledger set status = 'Skipped', error_code = 'engine:source-gone', run_no = $2, updated_at = now()\nwhere (folder_id = $1 and moved_to is null or moved_to = $1) and run_no < $2 and status in ('Pending','Writing','Failed')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d398d255be87c30bc8fb1d2bea8565b098f0da5e6ab52f1885b2b34789caa34a"
+}

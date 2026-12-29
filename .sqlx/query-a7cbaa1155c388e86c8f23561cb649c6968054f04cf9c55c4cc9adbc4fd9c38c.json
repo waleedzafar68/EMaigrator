@@ -1,0 +1,115 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare claim_small(uuid, text, double precision, boolean)\n-- $1 token, $2 owner, $3 lease seconds, $4 also mail. Scans and mail only, so they never wait behind long mailboxes. Scans first: a person waits for them, and many mails can wait for one mail server.\nwith next as materialized (\n    select w.id from work w\n    where ((w.state = 'ready' and w.run_at <= now()) or (w.state = 'leased' and w.lease_until < now()))\n      and w.attempt < w.max_attempts and w.kind <> 'mailbox' and (w.kind <> 'email' or $4)\n      and not exists (select 1 from work b where b.lane = w.lane and b.state = 'leased' and b.id <> w.id)\n    order by w.kind = 'email', w.priority, w.run_at\n    for update skip locked limit 1\n)\nupdate work w\nset state = 'leased', lease_token = $1, lease_owner = $2,\n    lease_until = now() + make_interval(secs => $3), attempt = w.attempt + 1\nfrom next where w.id = next.id\nreturning w.id, w.kind, w.lane, w.job_id, w.mailbox_id, w.run_no, w.attempt, w.lease_token\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lane",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "lane"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "mailbox_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "run_no"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "lease_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "lease_token"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Float8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "a7cbaa1155c388e86c8f23561cb649c6968054f04cf9c55c4cc9adbc4fd9c38c"
+}

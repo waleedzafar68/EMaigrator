@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare new_user(uuid, uuid, text, text, boolean)\n-- No row when the email address is taken.\ninsert into users (id, tenant_id, email, password_hash, is_admin) values ($1, $2, $3, $4, $5)\non conflict (email) do nothing\nreturning id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ffb4526c3d664dc100eab251c5b3e52599245658001443806a60596afcc1aa88"
+}

@@ -2,7 +2,7 @@
 
 > **Status:** Locked. Owns *visual identity* — color, type, spacing, components, motion, theming.
 > **Audience:** Claude / agents using the `frontend-design` skill, and frontend engineers.
-> **Pairs with:** `DESIGN.md §13` (Vite + React + TS + SignalR).
+> **Pairs with:** [`DESIGN.md`](DESIGN.md#the-web-page-and-the-command-line), which lists the steps of the page.
 > **Direction (chosen):** **Modern technical · teal/emerald accent · light + dark.**
 
 ---
@@ -16,19 +16,19 @@
 - **Single-mailbox happy path** (the "old man") → the *same* design system rendered at **low density**: larger type, more whitespace, one primary action per screen, plain language, reassurance visible. It must **never look like a monitoring dashboard.**
 - **Batch / admin / logs** (the MSP) → **full data density**: compact tables, monospace numerics, dense grids, more on screen.
 
-The density toggles (dashboard cards⇄list, run-view light⇄dense) are the runtime expression of this. **Default low-density; let power users opt into density.** This is how a technical look stays non-intimidating.
+The density toggle of the dashboard (cards⇄list) is the runtime expression of this. The run view has none yet. **Default low-density; let power users opt into density.** This is how a technical look stays non-intimidating.
 
 ---
 
 ## 2. Foundation: Library & Tooling
 
 ### Runtime context (shapes every design choice)
-- **This is a client-rendered SPA: Vite + React 19 + TypeScript.** It is a **pure client** of a separate **ASP.NET Core REST API** (C# backend) — **no Next.js, no SSR, no server components.**
+- **This is a client-rendered SPA: Vite + React 19 + TypeScript.** It is a **pure client** of the **REST API of the same Rust program** — **no Next.js, no SSR, no server components.**
 - **Implications for design:**
   - **All data is fetched client-side** → every data surface needs a **loading/skeleton state**; there is no server-rendered first paint.
-  - **Live data (progress, status) arrives over SignalR** (WebSocket) → design for streaming updates + a **"reconnecting…"** state, not request/response refreshes.
+  - **Live data (progress, status) arrives as server-sent events** (`/api/v1/events`) → design for streaming updates + a **"reconnecting…"** state, not request/response refreshes.
   - **Client-side routing** (e.g., React Router) for the dashboard ↔ wizard navigation.
-  - Served as **static assets** (the API or a tiny container serves the bundle) → keep bundle size reasonable; lazy-load heavy/dense views.
+  - Served as **static assets** (the program holds the bundle inside its file and serves it) → keep bundle size reasonable; lazy-load heavy/dense views.
 
 ### Stack
 - **Tailwind CSS** — utility styling + design tokens (CSS variables for theming).
@@ -47,8 +47,8 @@ Accent is **teal/emerald**; everything else is a **neutral slate** scale so data
 ### Brand / accent (teal)
 | Token | Light | Dark |
 |---|---|---|
-| `--accent` (primary) | `#0d9488` (teal-600) | `#2dd4bf` (teal-400) |
-| `--accent-hover` | `#0f766e` (teal-700) | `#5eead4` (teal-300) |
+| `--accent` (primary) | `#0f766e` (teal-700) | `#2dd4bf` (teal-400) |
+| `--accent-hover` | `#115e59` (teal-800) | `#5eead4` (teal-300) |
 | `--accent-fg` (on accent) | `#ffffff` | `#042f2e` |
 | `--accent-subtle` (bg) | `#f0fdfa` (teal-50) | `#134e4a` (teal-900) |
 
@@ -66,10 +66,10 @@ Use a full slate ramp (`50→950`). Surfaces:
 Accent is teal, so **success uses a distinct green** to avoid teal/green confusion — and **status is never color-alone** (always icon + label, per WCAG):
 | Status | Color (light / dark) | Icon |
 |---|---|---|
-| Success / migrated / done | `#16a34a` / `#4ade80` | ✓ check |
+| Success / migrated / done | `#15803d` / `#4ade80` | ✓ check |
 | Running | `--accent` (teal) | ▸ / spinner |
-| Throttled | `#d97706` / `#fbbf24` (amber) | ⟳ slow |
-| Warning / needs-decision | `#ca8a04` / `#facc15` | ⚠ |
+| Throttled | `#b45309` / `#fbbf24` (amber) | ⟳ slow |
+| Warning / needs-decision | `#a16207` / `#facc15` | ⚠ |
 | Error / failed | `#dc2626` / `#f87171` (red) | ✕ |
 | Queued / idle | `--fg-muted` (slate) | ○ |
 
@@ -110,42 +110,40 @@ A modern-technical pairing: a clean geometric sans for UI, a monospace for **all
 
 | EMaigrator element | shadcn / pattern | Notes |
 |---|---|---|
-| Wizard stepper | custom + `Progress` | Gated, back-allowed |
-| Migration card / row | `Card` / `Table` | Card⇄list density toggle |
-| Status chip | `Badge` | **Icon + label**, semantic color |
-| Connect forms | `Form` + `Input` + `Select` | Provider/region selects; inline guide |
-| Test-connection result | `Alert` (success/error) | Concrete success; expandable error (§7) |
-| Review issues | `Accordion` (grouped) + `Select` (bulk resolution) | Per-item under "[details]" |
-| Run progress | `Progress` + `Recharts` | + `throttled` chip |
-| Batch list | `Table` + filter/search | Density toggle → compact rows |
-| Results / audit log | `Table` + `Tabs` | Export menu (`DropdownMenu`) |
-| Errors | `Alert` + `Collapsible` | Plain + "Technical details" (§7) |
-| Notifications surface | `Toast` (in-app) | + email out-of-band |
-| Theme toggle | `DropdownMenu` | Light / Dark / System |
+| Wizard stepper | `Stepper` (own) | Gated, back-allowed |
+| Migration card / row | own, on the dashboard | Card⇄list density toggle |
+| Status chip | `StatusChip` (own) | **Icon + label**, semantic color |
+| Connect forms | `Field` (own, around `Input` or a plain select) | Provider/region selects; inline guide |
+| Test-connection result | `ErrorAlert` (own) for an error | Concrete success; expandable error (§7) |
+| Review issues | One group for each mailbox (`<details>` in a long plan) | A choice for each note; one button takes every recommended choice |
+| Run progress | `ProgressBar` (own) + `Recharts` | + `throttled` chip |
+| Mailbox list, results and log | Plain tables | Search in the mailboxes and in the log; the report is a PDF or CSV file |
+| Errors | `ErrorAlert` (own) | Plain + "Technical details" (§7) |
+| Theme toggle | a group of three buttons | Light / Dark / System |
 
 ---
 
 ## 7. Key Visual Patterns
 
-**Error pattern:** plain-language `Alert` (semantic color + icon + "what to do" link), with a `Collapsible` **"Technical details"** revealing **mono-formatted** raw error + trace ID.
+**Error pattern:** plain-language `Alert` (semantic color + icon + "what to do" link), with a `Collapsible` **"Technical details"** revealing the error code and the trace ID in mono, never the text of the mail server.
 
 ```
 ⚠  We couldn't sign in to WorkMail.            ← Alert, amber, body sans
    WorkMail needs an app password.  → How to     ← link in --accent
    ▸ Technical details                            ← Collapsible trigger
-       IMAP NO [AUTHENTICATIONFAILED] …           ← Geist Mono, --surface bg
+       IMAP_AUTH_FAILED imap:auth-failed          ← Geist Mono, --surface bg
        trace: 4f9c-21a8                           ← Geist Mono, --fg-muted
 ```
 
 **Numerics are always mono + tabular-nums** so progress counts don't jitter as they update (`2,310 / 3,201`, `412 msg/min`).
 
-**Throttling chip:** amber `Badge` with `⟳` + "Slowing to respect limits" — visually distinct from error red, never a silent slow bar.
+**Waiting for a mail server:** a clock and the word "Waiting" at the mailbox, and a line with `⟳` in amber that says when the program tries again. Never the red of an error, and never a silent slow bar.
 
 ---
 
 ## 8. Motion
 
-- **Purposeful, subtle.** Progress bars animate smoothly; step transitions slide; toasts fade. ~150–250ms, ease-out.
+- **Purposeful, subtle.** Progress bars animate smoothly; step transitions slide. ~150–250ms, ease-out.
 - **No decorative motion.** This is a technical tool; movement signals *state change*, not delight.
 - **Respect `prefers-reduced-motion`** — disable non-essential transitions.
 
@@ -154,7 +152,7 @@ A modern-technical pairing: a clean geometric sans for UI, a monospace for **all
 ## 9. Theming & Accessibility
 
 - **Light + dark** via CSS-variable token swap; default to **system preference**, with a manual toggle (persisted per user).
-- **WCAG AA:** all text/icon pairs meet contrast in *both* themes (verify teal accent on both `--bg`s — `teal-600` on white and `teal-400` on slate-950 both pass AA for UI text/large text).
+- **WCAG AA:** all text/icon pairs meet contrast in *both* themes. `web/src/styles/tokens.test.ts` checks the values of `web/src/styles/tokens.css`.
 - **Status never by color alone** — icon + label always (color-blind safe).
 - **Full keyboard nav + focus-visible rings** (shadcn/Radix default; keep them).
 - **Generous hit targets** (≥40px) on the low-density individual path — aging-eyes/shaky-hands friendly.

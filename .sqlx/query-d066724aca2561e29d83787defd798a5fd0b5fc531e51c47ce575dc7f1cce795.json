@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare add_backfilled(bigint)\nupdate folders set backfilled = backfilled + 1 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d066724aca2561e29d83787defd798a5fd0b5fc531e51c47ce575dc7f1cce795"
+}

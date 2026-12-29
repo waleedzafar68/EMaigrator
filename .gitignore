@@ -1,14 +1,5 @@
-# ---- .NET ----
-bin/
-obj/
-*.user
-*.suo
-.vs/
-[Dd]ebug/
-[Rr]elease/
-artifacts/
-*.nupkg
-project.lock.json
+# ---- Rust ----
+target/
 
 # ---- Node / Vite / React (web) ----
 node_modules/
@@ -24,8 +15,11 @@ coverage/
 .env.*
 !.env.example
 *.pem
-appsettings.*.local.json
 secrets.json
+
+# ---- Backups of the database (docs/UPGRADING.md); they hold addresses ----
+*.dump
+*.part
 
 # ---- Tooling / OS / IDE ----
 .idea/
@@ -35,8 +29,6 @@ Thumbs.db
 *.log
 
 # ---- Test / build output ----
-TestResults/
-*.trx
 playwright-report/
 
 # ---- Claude Code local settings (machine-local; not shared) ----
@@ -50,8 +42,11 @@ deploy/docker-compose.local.yml
 
 .superpowers/
 
+# ---- Local planning notes (not shared) ----
+plans/
+
 # ---- Brand-source kit (not shipped in the repo) ----
 logo_kit/
 
-# ---- Local tool cache (e.g. the gitleaks binary fetched by scripts/scan-secrets.ps1) ----
+# ---- Local tool cache (machine-local; e.g. a gitleaks binary) ----
 .tools/

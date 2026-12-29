@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare add_fix(uuid, jsonb, text, text)\ninsert into folder_fixes (mailbox_id, source_path, action, new_name) values ($1, $2, $3, $4)\non conflict (mailbox_id, source_path, action) do nothing\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e99e4f406e2b423285ca81edf6b507bf256d23916d86fe120b18ab72fee93f5b"
+}

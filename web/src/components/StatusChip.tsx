@@ -1,36 +1,43 @@
-import { AlertTriangle, Check, Circle, Play, RotateCcw, X } from "lucide-react";
-import type { JSX } from "react";
+import { AlertTriangle, Ban, Check, Circle, Clock, type LucideIcon, Pause, Pencil, Play, Search, X } from "lucide-react";
+import type { JobStatus, MailboxStatus, MigrationMode } from "../api/types";
 
-export type ChipStatus = "done" | "running" | "throttled" | "warning" | "error" | "queued";
+type Status = JobStatus | MailboxStatus;
 
-const MAP: Record<ChipStatus, { label: string; icon: JSX.Element; cls: string }> = {
-  done: { label: "Migrated", icon: <Check size={14} aria-hidden />, cls: "text-success" },
-  running: { label: "Running", icon: <Play size={14} aria-hidden />, cls: "text-accent" },
-  throttled: { label: "Slowing to respect limits", icon: <RotateCcw size={14} aria-hidden />, cls: "text-throttled" },
-  warning: { label: "Needs decision", icon: <AlertTriangle size={14} aria-hidden />, cls: "text-warning" },
-  error: { label: "Failed", icon: <X size={14} aria-hidden />, cls: "text-error" },
-  queued: { label: "Queued", icon: <Circle size={14} aria-hidden />, cls: "text-idle" },
+/** `bar`: the edge of its card on the dashboard. */
+const MAP: Record<Status, { text: string; Icon: LucideIcon; cls: string; bar: string }> = {
+  Draft: { text: "Draft", Icon: Pencil, cls: "text-idle", bar: "bg-idle" },
+  PreFlight: { text: "Scanning", Icon: Search, cls: "text-accent", bar: "bg-accent" },
+  AwaitingApproval: { text: "Needs your approval", Icon: AlertTriangle, cls: "text-warning", bar: "bg-warning" },
+  Pending: { text: "Not started", Icon: Circle, cls: "text-idle", bar: "bg-idle" },
+  Running: { text: "Copying", Icon: Play, cls: "text-accent", bar: "bg-accent" },
+  Paused: { text: "Paused", Icon: Pause, cls: "text-idle", bar: "bg-idle" },
+  // Such a run can have left something open. Only the results page knows, and only it says "complete".
+  Completed: { text: "Finished", Icon: Check, cls: "text-success", bar: "bg-success" },
+  Partial: { text: "Needs your attention", Icon: AlertTriangle, cls: "text-warning", bar: "bg-warning" },
+  Failed: { text: "Failed", Icon: X, cls: "text-error", bar: "bg-error" },
+  Cancelled: { text: "Cancelled", Icon: Ban, cls: "text-idle", bar: "bg-idle" },
 };
 
-export function StatusChip({ status }: { status: ChipStatus }) {
-  const { label, icon, cls } = MAP[status];
+/** `waiting`: for the next try. */
+interface Shown { status: Status; mode?: MigrationMode; cancelling?: boolean; waiting?: boolean }
+
+/** A server that is newer than this page can have a status that the page does not know. */
+const lookFor = (status: Status) => MAP[status] ?? { ...MAP.Pending, text: status };
+
+export const statusText = ({ status, mode, cancelling, waiting }: Shown) =>
+  cancelling ? "Cancelling" : waiting ? "Waiting" : status === "Running" && mode === "reconcile" ? "Checking" : lookFor(status).text;
+
+/** The look of what it is, or of what it will be. */
+const lookOf = ({ status, cancelling, waiting }: Shown) => (waiting && !cancelling ? { ...MAP.Pending, Icon: Clock } : lookFor(cancelling ? "Cancelled" : status));
+
+export const statusBar = (shown: Shown) => lookOf(shown).bar;
+
+export function StatusChip(shown: Shown) {
+  const { Icon, cls } = lookOf(shown);
   return (
-    <span role="status" aria-label={label}
-      className={`inline-flex items-center gap-1.5 rounded-[4px] px-2 py-0.5 text-sm ${cls}`}>
-      {icon}
-      <span>{label}</span>
+    <span className={`inline-flex items-center gap-1.5 text-sm whitespace-nowrap ${cls}`}>
+      <Icon size={14} aria-hidden />
+      <span>{statusText(shown)}</span>
     </span>
   );
-}
-
-export function jobStatusToChip(status: string): ChipStatus {
-  switch (status) {
-    case "Completed": return "done";
-    case "Running": case "PreFlight": return "running";
-    case "Paused": case "Queued": case "AwaitingApproval": case "Draft": return "queued";
-    case "Partial": return "warning";
-    case "Failed": return "error";
-    case "Cancelled": return "error";
-    default: return "queued";
-  }
 }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare hold(uuid)\nupdate work set state = 'held' where job_id = $1 and state = 'ready' and kind = 'mailbox'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f1a23054aec11229534e1d90b1c82e74eecc9803a4097f60024df41c97fe75c"
+}

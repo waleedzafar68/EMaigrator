@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare account_failure(text, int)\n-- $2 the failures that lock the key. A lock and a window last 15 minutes.\ninsert into auth_attempts as a (key, failures) values ($1, 1)\non conflict (key) do update set\n  failures     = case when coalesce(a.locked_until, a.window_start + interval '15 minutes') <= now() then 1 else a.failures + 1 end,\n  window_start = case when coalesce(a.locked_until, a.window_start + interval '15 minutes') <= now() then now() else a.window_start end,\n  locked_until = case when coalesce(a.locked_until, a.window_start + interval '15 minutes') <= now() then null\n                      when a.locked_until is null and a.failures + 1 >= $2 then now() + interval '15 minutes'\n                      else a.locked_until end\nreturning failures\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "auth_attempts",
+            "name": "failures"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7f09b1aed78f449d2e6bfeeb5bb57f7b313afcbe5bc3d70586a47c3c3f48a7f2"
+}

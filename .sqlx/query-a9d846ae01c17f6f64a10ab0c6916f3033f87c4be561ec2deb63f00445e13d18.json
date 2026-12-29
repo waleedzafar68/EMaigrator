@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare cancel_unstarted(uuid)\n-- $1 job. After a cancel from PreFlight or AwaitingApproval: its mailboxes have no work item.\nupdate mailboxes set status = 'Cancelled', finished_at = now() where job_id = $1 and status = 'Pending'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9d846ae01c17f6f64a10ab0c6916f3033f87c4be561ec2deb63f00445e13d18"
+}

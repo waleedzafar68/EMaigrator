@@ -10,12 +10,11 @@ dist-ssr
 
 # TypeScript incremental / project-reference build artifacts
 *.tsbuildinfo
-vite.config.js
-vite.config.d.ts
 
 # Playwright artifacts
 test-results/
 playwright-report/
+e2e/.state/
 
 # Editor / OS
 .DS_Store

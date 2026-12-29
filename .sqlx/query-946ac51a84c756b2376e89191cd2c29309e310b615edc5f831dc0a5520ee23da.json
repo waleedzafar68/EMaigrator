@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare save_reconciled(bigint, int)\nupdate folders set reconciled_run = $2 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "946ac51a84c756b2376e89191cd2c29309e310b615edc5f831dc0a5520ee23da"
+}

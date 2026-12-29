@@ -4,17 +4,17 @@ version: 2
 # CodeQL) suite. Now: monthly cadence, everything grouped into at most two PRs per ecosystem
 # (safe minor/patch vs. reviewed majors), low open-PR caps. One grouped PR = one CI run.
 updates:
-  # .NET (NuGet) — central package management lives in src/Directory.Packages.props
-  - package-ecosystem: nuget
-    directory: /src
+  # Rust (the Cargo workspace at the repository root)
+  - package-ecosystem: cargo
+    directory: /
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
     groups:
-      nuget-minor-patch:
+      cargo-minor-patch:
         patterns: ["*"]
         update-types: [minor, patch]
-      nuget-major:
+      cargo-major:
         patterns: ["*"]
         update-types: [major]
 
@@ -31,6 +31,31 @@ updates:
       npm-major:
         patterns: ["*"]
         update-types: [major]
+
+  # The images that deploy/Dockerfile builds from
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      docker-all:
+        patterns: ["*"]
+
+  # The images of the compose stack. After an update of PostgreSQL, put the same string into every
+  # "image: postgres:" line of .github/workflows/ci.yml: until then the test o20_images_are_pinned_and_match_ci fails.
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      docker-compose-all:
+        patterns: ["*"]
+    ignore:
+      # A new major version of PostgreSQL does not start on the data of the old one.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
 
   # GitHub Actions used by the workflows
   - package-ecosystem: github-actions

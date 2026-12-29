@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare resume(uuid)\n-- $1 job, after lock_job. 0 rows: 409. Cancel wins, so not after a cancel. Then unhold.\nupdate jobs set status = 'Running', desired_state = 'run', version = version + 1 where id = $1 and status = 'Paused' and desired_state <> 'cancel' returning run_no\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7e6913ff16517e58b20025f33610f80fb2dc7020ee179ba5caa21c297c60e13c"
+}

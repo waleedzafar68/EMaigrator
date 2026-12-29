@@ -1,0 +1,45 @@
+[package]
+name = "emaigrator-connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emaigrator-core.workspace = true
+async-trait = "0.1.92"
+aws-lc-rs = "1.20.0"
+base64 = "0.23.1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures-core = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+http-body = "1"
+httpdate = "1.0.4"
+io-imap = { version = "=0.12.0", default-features = false, features = ["std"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+mail-parser = "1.0.6"
+percent-encoding = "2"
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls"] }
+rustls-platform-verifier = "0.7.1"
+secrecy = "0.10.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+time = { version = "0.3.55", features = ["parsing"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+tracing = "0.1.45"
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+emaigrator-testkit.workspace = true
+time = { version = "0.3.55", features = ["macros"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }

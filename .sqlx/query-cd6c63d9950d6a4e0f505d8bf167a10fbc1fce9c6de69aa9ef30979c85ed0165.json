@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare finish_mailbox(uuid, text, text)\n-- $1 mailbox, $2 status, $3 error code\nupdate mailboxes set status = $2, error_code = $3, finished_at = now(), current_folder = null, msgs_per_min = 0, throttled_until = null\nwhere id = $1 and status in ('Pending','Running')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd6c63d9950d6a4e0f505d8bf167a10fbc1fce9c6de69aa9ef30979c85ed0165"
+}

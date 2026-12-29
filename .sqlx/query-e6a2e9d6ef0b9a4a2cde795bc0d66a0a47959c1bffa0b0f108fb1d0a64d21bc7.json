@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare seed_failed(uuid, bigint, int, text, text, text)\ninsert into ledger (mailbox_id, folder_id, run_no, identity_key, source_ref, status, error_code)\nselect $1, $2, $3, $4, $5, 'Failed', $6\nwhere not exists (select 1 from ledger d where d.folder_id = $2 and d.source_ref = $5\n    and (d.status = 'Migrated' or (d.run_no = $3 and d.error_code is distinct from 'engine:source-gone')))\non conflict (folder_id, identity_key, occurrence) do update\nset source_ref = excluded.source_ref, status = 'Failed', error_code = excluded.error_code, run_no = excluded.run_no, updated_at = now()\nwhere ledger.status not in ('Migrated','Skipped') or ledger.error_code = 'engine:source-gone'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int4",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6a2e9d6ef0b9a4a2cde795bc0d66a0a47959c1bffa0b0f108fb1d0a64d21bc7"
+}

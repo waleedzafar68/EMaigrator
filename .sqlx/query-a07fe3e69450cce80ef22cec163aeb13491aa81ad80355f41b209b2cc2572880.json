@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update auth_attempts set failures = greatest(failures - 1, 0) where key = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a07fe3e69450cce80ef22cec163aeb13491aa81ad80355f41b209b2cc2572880"
+}

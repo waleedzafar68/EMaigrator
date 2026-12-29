@@ -1,69 +1,79 @@
 import { apiFetch } from "./client";
 import type {
+  AiExplanation,
   ApproveRequest,
-  AuditEntryDto,
+  AuditEntry,
   ConnectionRequest,
   ConnectionSide,
   ConnectionTestResult,
-  MigrationDto,
+  ExplainRequest,
+  JobStatus,
+  MailboxProgress,
+  Migration,
   MigrationMode,
-  PreflightPlanDto,
-  ResultsDto,
+  PageOf,
+  PreflightPlan,
+  Results,
   ScopeRequest,
   SetEndpointsRequest,
 } from "./types";
 
+// An id comes from the address bar. Encoded, it cannot lead to another route.
+const at = (id: string) => `/migrations/${encodeURIComponent(id)}`;
+
+function query(values: Record<string, string | number | boolean | undefined> = {}): string {
+  const set = Object.entries(values).filter(([, value]) => value);
+  return set.length ? `?${new URLSearchParams(set.map(([name, value]) => [name, String(value)]))}` : "";
+}
+
 export const createMigration = () =>
-  apiFetch<MigrationDto>("/migrations", { method: "POST", body: "{}" });
+  apiFetch<Migration>("/migrations", { method: "POST" });
 
-export const listMigrations = (q?: { status?: string; q?: string }) => {
-  const params = new URLSearchParams();
-  if (q?.status) params.set("status", q.status);
-  if (q?.q) params.set("q", q.q);
-  const qs = params.toString();
-  return apiFetch<MigrationDto[]>(`/migrations${qs ? `?${qs}` : ""}`);
-};
+export const listMigrations = (q?: { status?: JobStatus; q?: string; after?: string; limit?: number }) =>
+  apiFetch<PageOf<Migration>>(`/migrations${query(q)}`);
 
-export const getMigration = (id: string) => apiFetch<MigrationDto>(`/migrations/${id}`);
-export const deleteMigration = (id: string) =>
-  apiFetch<void>(`/migrations/${id}`, { method: "DELETE" });
+export const getMigration = (id: string, signal?: AbortSignal) => apiFetch<Migration>(at(id), { signal });
+export const deleteMigration = (id: string) => apiFetch<void>(at(id), { method: "DELETE" });
 
 export const setEndpoints = (id: string, body: SetEndpointsRequest) =>
-  apiFetch<MigrationDto>(`/migrations/${id}/endpoints`, { method: "PATCH", body: JSON.stringify(body) });
+  apiFetch<Migration>(`${at(id)}/endpoints`, { method: "PATCH", body: JSON.stringify(body) });
 
 export const setMode = (id: string, mode: MigrationMode) =>
-  apiFetch<MigrationDto>(`/migrations/${id}/mode`, { method: "PATCH", body: JSON.stringify({ mode }) });
+  apiFetch<Migration>(`${at(id)}/mode`, { method: "PATCH", body: JSON.stringify({ mode }) });
 
 export const putConnection = (id: string, side: ConnectionSide, body: ConnectionRequest) =>
-  apiFetch<MigrationDto>(`/migrations/${id}/connection/${side}`, { method: "PUT", body: JSON.stringify(body) });
+  apiFetch<Migration>(`${at(id)}/connection/${side}`, { method: "PUT", body: JSON.stringify(body) });
 
 export const testConnection = (id: string, side: ConnectionSide) =>
-  apiFetch<ConnectionTestResult>(`/migrations/${id}/connection/${side}/test`, { method: "POST" });
+  apiFetch<ConnectionTestResult>(`${at(id)}/connection/${side}/test`, { method: "POST" });
 
-export const putScope = (id: string, body: ScopeRequest) =>
-  apiFetch<MigrationDto>(`/migrations/${id}/scope`, { method: "PUT", body: JSON.stringify(body) });
+/** A form has the part `file` (CSV) and may have the part `scope` (a `ScopeRequest` as JSON). */
+export const putScope = (id: string, body: ScopeRequest | FormData) =>
+  apiFetch<Migration>(`${at(id)}/scope`, {
+    method: "PUT",
+    body: body instanceof FormData ? body : JSON.stringify(body),
+  });
 
-export const startPreflight = (id: string) =>
-  apiFetch<void>(`/migrations/${id}/preflight`, { method: "POST" });
-export const getPreflight = (id: string) => apiFetch<PreflightPlanDto>(`/migrations/${id}/preflight`);
+export const startPreflight = (id: string) => apiFetch<void>(`${at(id)}/preflight`, { method: "POST" });
+export const getPreflight = (id: string) => apiFetch<PreflightPlan>(`${at(id)}/preflight`);
 
 export const approve = (id: string, body: ApproveRequest) =>
-  apiFetch<MigrationDto>(`/migrations/${id}/approve`, { method: "POST", body: JSON.stringify(body) });
+  apiFetch<Migration>(`${at(id)}/approve`, { method: "POST", body: JSON.stringify(body) });
 
-export const pause = (id: string) => apiFetch<MigrationDto>(`/migrations/${id}/pause`, { method: "POST" });
-export const resume = (id: string) => apiFetch<MigrationDto>(`/migrations/${id}/resume`, { method: "POST" });
-export const cancel = (id: string) => apiFetch<MigrationDto>(`/migrations/${id}/cancel`, { method: "POST" });
+export const pause = (id: string) => apiFetch<Migration>(`${at(id)}/pause`, { method: "POST" });
+export const resume = (id: string) => apiFetch<Migration>(`${at(id)}/resume`, { method: "POST" });
+export const cancel = (id: string) => apiFetch<Migration>(`${at(id)}/cancel`, { method: "POST" });
+export const rerun = (id: string) => apiFetch<Migration>(`${at(id)}/rerun`, { method: "POST" });
+export const reconcile = (id: string) => apiFetch<Migration>(`${at(id)}/reconcile`, { method: "POST" });
 
-export const getResults = (id: string) => apiFetch<ResultsDto>(`/migrations/${id}/results`);
-export const getAudit = (id: string, q?: { q?: string; failuresOnly?: boolean }) => {
-  const params = new URLSearchParams();
-  if (q?.q) params.set("q", q.q);
-  if (q?.failuresOnly) params.set("failuresOnly", "true");
-  const qs = params.toString();
-  return apiFetch<AuditEntryDto[]>(`/migrations/${id}/audit${qs ? `?${qs}` : ""}`);
-};
-export const rerun = (id: string) => apiFetch<MigrationDto>(`/migrations/${id}/rerun`, { method: "POST" });
-export const reconcile = (id: string) =>
-  apiFetch<MigrationDto>(`/migrations/${id}/reconcile`, { method: "POST" });
-export const reportUrl = (id: string, format: "csv" | "pdf") =>
-  `/api/v1/migrations/${id}/report?format=${format}`;
+export const getMailboxes = (id: string) => apiFetch<MailboxProgress[]>(`${at(id)}/mailboxes`);
+export const getResults = (id: string) => apiFetch<Results>(`${at(id)}/results`);
+export const explain = (id: string, body: ExplainRequest) =>
+  apiFetch<AiExplanation>(`${at(id)}/explain`, { method: "POST", body: JSON.stringify(body) });
+export const getAudit = (
+  id: string,
+  q?: { q?: string; failuresOnly?: boolean; mailboxId?: string; after?: string; limit?: number },
+  signal?: AbortSignal,
+) => apiFetch<PageOf<AuditEntry>>(`${at(id)}/audit${query(q)}`, { signal });
+export const reportUrl = (id: string, format: "csv" | "pdf") => `/api/v1${at(id)}/report?format=${format}`;
+export const deleteData = (id: string) => apiFetch<void>(`${at(id)}/data`, { method: "DELETE" });

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare email_sent(uuid, int)\n-- $1 job, $2 run. Same transaction as complete, after the mail server took the mail.\nupdate job_emails set sent_at = now() where job_id = $1 and run_no = $2 and sent_at is null\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9200cf32d3981f9f9dd3dda276bb4bc645d987a312fd604f03e8f997e48717a8"
+}

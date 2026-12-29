@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare set_mode(uuid, text)\nupdate jobs set mode = $2 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "14e473db83e86caab1876a6a8da223c5f60d91d4deca9f50a1daf9b569ec7905"
+}

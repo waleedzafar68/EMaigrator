@@ -1,0 +1,32 @@
+[package]
+name = "emaigrator-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emaigrator-connectors.workspace = true
+emaigrator-core.workspace = true
+aws-lc-rs = "1.20.0"
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "query", "tokio"] }
+base64 = "0.23.1"
+http-body = "1"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+mail-parser = "1.0.6"
+percent-encoding = "2"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+serde_json = "1"
+sqlx.workspace = true
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+uuid = { version = "1.30.0", features = ["v7"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

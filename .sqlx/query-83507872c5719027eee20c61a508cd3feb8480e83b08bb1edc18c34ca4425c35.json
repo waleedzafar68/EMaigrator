@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare free_lane(uuid)\n-- $1 job. Before each claim for one job: nobody else may be there to claim the expired item of another job in the same lane.\nwith gone as materialized (\n    select b.id from work b\n    where b.job_id <> $1 and b.state = 'leased' and b.lease_until < now() and b.attempt < b.max_attempts\n      and exists (select 1 from work w where w.job_id = $1 and w.lane = b.lane and w.state = 'ready')\n    for update skip locked)\nupdate work b set state = case when j.desired_state = 'pause' then 'held' else 'ready' end,\n    lease_token = null, lease_owner = null\nfrom jobs j, gone where b.id = gone.id and j.id = b.job_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "83507872c5719027eee20c61a508cd3feb8480e83b08bb1edc18c34ca4425c35"
+}

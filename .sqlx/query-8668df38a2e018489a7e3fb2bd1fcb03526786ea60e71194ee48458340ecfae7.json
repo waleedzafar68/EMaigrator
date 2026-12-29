@@ -1,0 +1,244 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare mailboxes_of(uuid[])\n-- `waits_for` and `waits_until`: why an open mailbox is back in the queue, and when its next try is. What a crash and an error of the database leave there is no reason to show.\nwith waits as (\n    select distinct on (mailbox_id) mailbox_id, last_error, run_at from work\n    where job_id = any($1) and kind = 'mailbox' and state = 'ready' and run_at > now() and last_error not in ('engine:worker-gave-up', 'engine:unreachable')\n    order by mailbox_id, run_at)\nselect m.*, w.last_error as \"waits_for?\", w.run_at as \"waits_until?\"\nfrom mailboxes m left join waits w on w.mailbox_id = m.id and m.status in ('Pending','Running')\nwhere m.job_id = any($1) order by m.job_id, m.position\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "position",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "source_account",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "source_account"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "dest_account",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "dest_account"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "enumerated_run",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "enumerated_run"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "total",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "total"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "migrated",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "migrated"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "skipped",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "skipped"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "failed",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "failed"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "msgs_per_min",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "msgs_per_min"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "current_folder",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "current_folder"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "throttled_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "throttled_until"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "waits_for?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "last_error"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "waits_until?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work",
+            "name": "run_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "8668df38a2e018489a7e3fb2bd1fcb03526786ea60e71194ee48458340ecfae7"
+}

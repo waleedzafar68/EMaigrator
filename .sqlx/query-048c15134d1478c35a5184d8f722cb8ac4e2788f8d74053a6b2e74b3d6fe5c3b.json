@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare reset_mailboxes(uuid)\n-- $1 job. Same transaction as start_run.\nupdate mailboxes set status = 'Pending', total = 0, migrated = 0, skipped = 0, failed = 0, msgs_per_min = 0, current_folder = null, throttled_until = null, error_code = null, started_at = null, finished_at = null\nwhere job_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "048c15134d1478c35a5184d8f722cb8ac4e2788f8d74053a6b2e74b3d6fe5c3b"
+}

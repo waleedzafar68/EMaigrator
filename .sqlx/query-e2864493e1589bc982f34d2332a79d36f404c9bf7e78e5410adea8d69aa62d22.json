@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare drop_own_secret(uuid)\n-- the password that the list of pairs has for the own account of the source connection: the one typed last wins\ndelete from credentials k using connections c, mailboxes m\nwhere k.job_id = $1 and k.side = 'from' and c.job_id = k.job_id and c.side = k.side and m.id = k.mailbox_id\n  and lower(m.source_account collate \"C\") = lower(c.settings->>'account' collate \"C\")\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e2864493e1589bc982f34d2332a79d36f404c9bf7e78e5410adea8d69aa62d22"
+}

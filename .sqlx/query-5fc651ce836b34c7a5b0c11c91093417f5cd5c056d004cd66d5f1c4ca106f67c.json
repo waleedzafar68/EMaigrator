@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare finish_email(uuid, int, text)\n-- $1 job, $2 run, $3 status. Same transaction as finish_job. The key stops a second mail for one run.\nwith e as (insert into job_emails (job_id, run_no, status) values ($1, $2, $3) on conflict do nothing returning job_id, run_no)\ninsert into work (id, kind, lane, job_id, run_no, max_attempts, priority)\nselect gen_random_uuid(), 'email', 'email:' || job_id || ':' || run_no, job_id, run_no, 20, -10 from e\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5fc651ce836b34c7a5b0c11c91093417f5cd5c056d004cd66d5f1c4ca106f67c"
+}

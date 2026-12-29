@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "delete from auth_attempts where starts_with(key, $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d1e41cb88f470f9025c59ebba4432d30f44becad2bb1b0d7dc85b5009c6399c7"
+}

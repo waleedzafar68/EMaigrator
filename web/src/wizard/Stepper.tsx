@@ -8,8 +8,8 @@ export function canAdvanceTo(target: number, maxReached: number): boolean {
 }
 
 const MODE_LABEL: Record<MigrationMode, string> = {
-  migrate: "Full migration",
-  reconcile: "Reconcile / repair",
+  migrate: "Copy",
+  reconcile: "Check and repair",
 };
 
 export function Stepper({
@@ -26,9 +26,9 @@ export function Stepper({
   mode?: MigrationMode;
 }) {
   return (
-    <div className="mb-10">
-      {mode ? (
-        <p className="mb-3 text-xs font-medium uppercase tracking-wide text-fg-subtle">{MODE_LABEL[mode]}</p>
+    <div className="isolate mb-10">
+      {mode && current > 0 ? (
+        <p className="mb-3 text-xs font-medium uppercase tracking-wide text-fg-muted">{MODE_LABEL[mode]}</p>
       ) : null}
       <ol className="flex" aria-label="Migration steps">
       {steps.map((s, i) => {
@@ -40,25 +40,25 @@ export function Stepper({
           <span
             aria-hidden
             className={[
-              "flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-xs font-medium transition-colors",
+              "flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-xs font-medium transition-colors max-sm:size-5 max-sm:text-[0.6875rem]",
               done
                 ? "border-accent bg-accent text-accent-fg"
                 : isCurrent
-                  ? "border-2 border-accent bg-accent-subtle text-accent"
+                  ? "border-2 border-accent bg-accent-subtle text-accent-hover"
                   : reachable
                     ? "border-border bg-surface text-fg-muted"
                     : "border-border bg-surface text-fg-subtle",
             ].join(" ")}
           >
-            {done ? <Check size={14} /> : i + 1}
+            {done ? <Check size={14} className="max-sm:size-3" /> : i + 1}
           </span>
         );
 
         const label = (
           <span
             className={[
-              "text-center text-[11px] leading-tight transition-colors",
-              isCurrent ? "font-medium text-fg" : done || reachable ? "text-fg-muted" : "text-fg-subtle",
+              "text-center text-xs leading-tight transition-colors max-sm:sr-only",
+              isCurrent ? "font-medium text-fg" : "text-fg-muted",
             ].join(" ")}
           >
             {s.label}
@@ -77,13 +77,13 @@ export function Stepper({
             {i > 0 ? (
               <span
                 aria-hidden
-                className={`absolute top-[13px] right-[50%] left-[-50%] h-0.5 ${i <= current ? "bg-accent" : "bg-border"}`}
+                className={`absolute top-[13px] right-[50%] max-sm:top-[11px] left-[-50%] h-0.5 ${i <= current ? "bg-accent" : "bg-border"}`}
               />
             ) : null}
             {reachable && !isCurrent ? (
               <Link
                 to={`/migrations/${migrationId}/${s.path}`}
-                className="relative z-10 flex flex-col items-center gap-2 rounded-md px-1 hover:opacity-80"
+                className="relative z-10 flex flex-col items-center gap-2 rounded-md px-1 hover:underline max-sm:py-0.5"
               >
                 {inner}
               </Link>
@@ -91,7 +91,7 @@ export function Stepper({
               <div
                 aria-current={isCurrent ? "step" : undefined}
                 aria-disabled={!reachable ? "true" : undefined}
-                className="relative z-10 flex flex-col items-center gap-2 px-1"
+                className="relative z-10 flex flex-col items-center gap-2 px-1 max-sm:py-0.5"
               >
                 {inner}
               </div>
@@ -100,6 +100,9 @@ export function Stepper({
         );
       })}
       </ol>
+      <p aria-hidden className="mt-2 text-center text-xs font-medium sm:hidden">
+        Step {current + 1} of {steps.length}: {steps[current].label}
+      </p>
     </div>
   );
 }

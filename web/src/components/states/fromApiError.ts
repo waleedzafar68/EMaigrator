@@ -5,7 +5,8 @@ export function errorAlertProps(error: unknown): ErrorAlertProps {
   if (error instanceof ApiError) {
     return {
       message: error.message,
-      technicalDetail: [error.code, error.technicalDetail].filter(Boolean).join(" ") || null,
+      fields: error.fields,
+      technicalDetail: error.code,
       traceId: error.traceId,
     };
   }

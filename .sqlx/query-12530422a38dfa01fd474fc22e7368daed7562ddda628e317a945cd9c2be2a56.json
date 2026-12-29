@@ -1,0 +1,126 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare open_rows(uuid, bigint, bigint)\n-- The messages that the source has in the folder $2. `first_path`: the folder that the key is made with.\nselect l.id, l.identity_key, l.occurrence, l.source_ref, l.message_id, l.size_bytes, l.message_date, l.subject, f.source_path as first_path\nfrom ledger l join folders f on f.id = l.folder_id\nwhere l.mailbox_id = $1 and (l.folder_id = $2 and l.moved_to is null or l.moved_to = $2) and l.status in ('Pending','Writing') and l.id > $3 order by l.id limit 1000\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "identity_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "identity_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "occurrence",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "occurrence"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "source_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "source_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "message_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "message_date",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "message_date"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "subject"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "first_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "source_path"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "12530422a38dfa01fd474fc22e7368daed7562ddda628e317a945cd9c2be2a56"
+}

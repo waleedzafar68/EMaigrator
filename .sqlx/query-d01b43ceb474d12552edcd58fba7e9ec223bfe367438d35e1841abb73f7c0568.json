@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "delete from one_time_codes where code_hash = $1 and kind = 'reset'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d01b43ceb474d12552edcd58fba7e9ec223bfe367438d35e1841abb73f7c0568"
+}

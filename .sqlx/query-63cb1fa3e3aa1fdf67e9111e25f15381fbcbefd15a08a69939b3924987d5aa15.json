@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare finish_preflight(uuid, int, jsonb)\n-- $1 job, $2 preflight_no, $3 plan. 0 rows: the scan is out of date, drop it.\nupdate jobs set status = 'AwaitingApproval', plan = $3, wizard_step = greatest(wizard_step, 4), error_code = null, version = version + 1\nwhere id = $1 and status = 'PreFlight' and preflight_no = $2 returning version\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "63cb1fa3e3aa1fdf67e9111e25f15381fbcbefd15a08a69939b3924987d5aa15"
+}

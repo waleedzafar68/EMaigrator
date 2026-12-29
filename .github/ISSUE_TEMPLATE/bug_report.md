@@ -26,8 +26,8 @@ A clear, concise description of the bug.
 
 - EMaigrator version / commit:
 - Deployment: [ ] docker compose  [ ] CLI  [ ] from source
-- Source → destination providers (e.g. IMAP/WorkMail → Microsoft Graph):
-- OS / .NET / Node versions (if building from source):
+- From and to (for example WorkMail to Microsoft 365):
+- Operating system, and the versions of Rust and Node (if you build from source):
 
 ## Logs / evidence
 

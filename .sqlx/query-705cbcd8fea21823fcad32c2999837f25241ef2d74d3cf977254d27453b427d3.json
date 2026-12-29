@@ -1,0 +1,39 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare moved_here(uuid, bigint, int, text[], text[])\n-- $1 mailbox, $2 folder, $3 run, then arrays of what it lists: source_ref, identity (null: unreadable). Only for a source that keeps the id of a message that moves.\n-- One message has one row that counts. A row that nobody ever wrote ends as gone, and `seed` makes a new one in this folder: no copy has its key. It stays because a tool can have\n-- made a copy there: then nobody knows whose copy that is.\n-- Any other row stays in its first folder and gets the mark; the rest changes as in `seed`. A draft gets none: at Microsoft 365 it keeps its id when it is sent.\nwith listed as (\n    select * from unnest($4::text[], $5::text[]) as u(source_ref, identity_key)\n), never_written as (\n    update ledger l\n    set status = 'Skipped', error_code = 'engine:source-gone', run_no = $3, moved_to = null, updated_at = now()\n    from listed u\n    where l.mailbox_id = $1 and l.source_ref = u.source_ref and l.folder_id <> $2 and l.attempts = 0 and l.dest_id is null\n      and l.error_code is distinct from 'engine:source-gone'\n)\nupdate ledger l\nset moved_to   = nullif($2, l.folder_id),\n    status     = case when l.status = 'Failed' or l.error_code = 'engine:source-gone' then 'Pending' else l.status end,\n    error_code = case when l.status = 'Failed' or l.error_code = 'engine:source-gone' then null else l.error_code end,\n    run_no     = case when l.status in ('Migrated','Skipped') and l.error_code is distinct from 'engine:source-gone' then l.run_no else $3 end\nfrom listed u, folders f\nwhere l.mailbox_id = $1 and l.source_ref = u.source_ref and l.identity_key = coalesce(u.identity_key, l.identity_key)\n  and (l.folder_id = $2 and l.moved_to is not null or l.folder_id <> $2 and (l.attempts > 0 or l.dest_id is not null))\n  and f.id = l.folder_id and f.role <> 'drafts'\nreturning l.source_ref, l.folder_id <> $2 as is_elsewhere\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "source_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "is_elsewhere",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int4",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "705cbcd8fea21823fcad32c2999837f25241ef2d74d3cf977254d27453b427d3"
+}

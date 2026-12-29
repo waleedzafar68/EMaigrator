@@ -1,0 +1,64 @@
+# FROZEN keys. Every key except database.url and secrets.master_key has a default, shown here. An optional key is a comment.
+# Environment: EMAIGRATOR_ + path with __ , for example EMAIGRATOR_DATABASE__URL. The environment wins.
+listen = "127.0.0.1:8080"
+public_url = "http://localhost:8080"
+allow_insecure_http = false
+trusted_proxies = []
+
+[database]
+url = "postgres://emaigrator@localhost/emaigrator"
+# password = ""              # wins over a password inside url; any character is allowed
+max_connections = 10
+
+[secrets]
+mode = "LocalKey"            # or AzureKeyVault with key_url
+# key_url = "https://<vault>.vault.azure.net/keys/<name>"
+master_key = ""              # base64 of 32 random bytes; empty stops the start
+previous_keys = []
+
+[engine]
+max_mailboxes = 8
+copies_per_mailbox = 1       # raise only after the measured live run
+memory_budget_mb = 512       # one message takes about three times its size
+
+[limits]
+graph_requests_per_10_min = 10000
+graph_open_requests = 4
+graph_upload_mb_per_5_min = 150
+gmail_imports_per_second = 4 # also sets the pace of reading: 25 units for each, 6000 a minute at most
+imap_connections = 2
+
+[imap]
+allowed_private_hosts = []
+allowed_ports = []           # besides 993 and 143
+# extra_ca_file = "/etc/emaigrator/ca.pem"   # one more trusted certificate authority, PEM
+
+[graph]
+import_mode = "standard"     # the only value in 0.2.0
+
+[retention]
+log_days = 30
+ledger_days = 90
+
+# [smtp]
+# host = "smtp.example.com"
+# port = 587
+# tls = "starttls"           # for port 587. implicit for port 465, or none, which sends the password and the links in plain text
+# username = ""
+# password = ""
+# from = "EMaigrator <noreply@example.com>"
+# extra_ca_file = "/etc/emaigrator/ca.pem"   # one more trusted certificate authority, PEM
+
+[telemetry]
+json_logs = false
+# otlp_endpoint = "http://localhost:4318"   # traces only, OTLP over HTTP. The program adds /v1/traces
+# metrics_listen = "127.0.0.1:9464"
+
+# Optional: a model guesses what an unknown error code could mean. Its answers can be wrong. Of ten codes:
+#   granite4.2:8b  about 6 GB of memory, 6 or 7 right, 1 or 2 wrong
+#   granite4.2:3b  about 3 GB of memory, 3 or 4 right, 2 wrong
+# The others were useless. The memory is with OLLAMA_CONTEXT_LENGTH=4096; without it Ollama can take several times as much.
+# [ai]
+# url = "http://localhost:11434/v1"   # a server that answers POST /chat/completions; leave that path out here
+# model = "granite4.2:8b"
+# api_key = ""                        # only with an https url, or for a server at localhost

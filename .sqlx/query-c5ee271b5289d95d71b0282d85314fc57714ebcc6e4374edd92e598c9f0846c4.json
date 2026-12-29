@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare open_code(bytea, text[])\n-- Whether a code would work, before the slow work of a password hash. use_code decides. taken: the invited address has an account by now.\nselect email, user_id, exists (select from users u where u.email = one_time_codes.email) as \"taken!\" from one_time_codes\nwhere code_hash = $1 and kind = any($2) and used_at is null and expires_at > now()\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "one_time_codes",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "one_time_codes",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "taken!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "c5ee271b5289d95d71b0282d85314fc57714ebcc6e4374edd92e598c9f0846c4"
+}

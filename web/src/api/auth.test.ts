@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setUnauthorizedHandler } from "./client";
-import { login, logout, register } from "./auth";
+import { getMe, invite, login, logout, register, requestReset, resetPassword } from "./auth";
 
 describe("auth api", () => {
   afterEach(() => {
@@ -10,7 +10,7 @@ describe("auth api", () => {
 
   it("login POSTs credentials to /auth/login and returns the result", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ accessToken: "t", expiresAt: "2099-01-01T00:00:00Z" }), {
+      new Response(JSON.stringify({ id: "u1", tenantId: "t1", email: "a@b.com", isAdmin: true }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),
@@ -19,7 +19,7 @@ describe("auth api", () => {
 
     const out = await login({ email: "a@b.com", password: "secret-passw0rd" });
 
-    expect(out.accessToken).toBe("t");
+    expect(out.isAdmin).toBe(true);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/v1/auth/login");
     expect(init.method).toBe("POST");
@@ -32,18 +32,19 @@ describe("auth api", () => {
 
   it("register POSTs to /auth/register with the org name", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ id: "u1", tenantId: "t1" }), {
+      new Response(JSON.stringify({ id: "u1", tenantId: "t1", email: "a@b.com", isAdmin: true }), {
         status: 201,
         headers: { "Content-Type": "application/json" },
       }),
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await register({ email: "a@b.com", password: "passwordpassword", organizationName: "Acme" });
+    await register({ code: "abc123", email: "a@b.com", password: "passwordpassword", organizationName: "Acme" });
 
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/v1/auth/register");
     expect(JSON.parse(init.body as string)).toEqual({
+      code: "abc123",
       email: "a@b.com",
       password: "passwordpassword",
       organizationName: "Acme",
@@ -60,6 +61,21 @@ describe("auth api", () => {
     expect(url).toBe("/api/v1/auth/logout");
     expect(init.method).toBe("POST");
     expect(init.credentials).toBe("include");
+  });
+
+  it("has every other route of the contract", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(null, { status: 202 })));
+    vi.stubGlobal("fetch", fetchMock);
+    await getMe();
+    await invite({ email: "a@b.com" });
+    await requestReset({ email: "a@b.com" });
+    await resetPassword({ code: "abc", password: "passwordpassword" });
+    expect(fetchMock.mock.calls.map(([url, init]) => [init.method ?? "GET", url, init.body])).toEqual([
+      ["GET", "/api/v1/auth/me", undefined],
+      ["POST", "/api/v1/auth/invites", '{"email":"a@b.com"}'],
+      ["POST", "/api/v1/auth/reset-request", '{"email":"a@b.com"}'],
+      ["POST", "/api/v1/auth/reset", '{"code":"abc","password":"passwordpassword"}'],
+    ]);
   });
 
   it("fires the unauthorized handler on a 401 and still rejects", async () => {

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare is_leased(uuid)\n-- $1 job. A run of one job returns only when nobody works on it any more and its mail had a first try.\nselect exists (select 1 from work where job_id = $1 and (state = 'leased' or (kind = 'email' and state = 'ready' and run_at <= now())))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "23ff1bd39d52958988d0c2e58a9d0a0ab6177b635d947f14c2b6f5eb1a183a63"
+}

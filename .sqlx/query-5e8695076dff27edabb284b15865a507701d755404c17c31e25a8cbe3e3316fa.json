@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare drop_side(uuid, text)\nwith c as (delete from connections where job_id = $1 and side = $2)\ndelete from credentials where job_id = $1 and side = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e8695076dff27edabb284b15865a507701d755404c17c31e25a8cbe3e3316fa"
+}

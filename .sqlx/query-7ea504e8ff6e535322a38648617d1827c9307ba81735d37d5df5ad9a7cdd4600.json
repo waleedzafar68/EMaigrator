@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare clear_folder_errors(uuid)\nupdate folders set error_code = null where mailbox_id = $1 and error_code is not null\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ea504e8ff6e535322a38648617d1827c9307ba81735d37d5df5ad9a7cdd4600"
+}

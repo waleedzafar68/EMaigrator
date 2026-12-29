@@ -1,0 +1,369 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare job_view(uuid[])\n-- Without the plan: it holds the folder names of whole mailboxes, and no view shows it. Mailboxes and folders are summed apart: one join\n-- would count a mailbox once for each of its folders. A folder keeps its \"backfilled\" of an earlier run until this run lists it.\n-- While a mailbox of the run is not counted, the total is at least what the scan found: else a batch looks almost done when it begins.\nwith boxes as (\n    select m.job_id, count(*) as mailboxes, sum(total) as total, sum(migrated) as migrated, sum(skipped) as skipped, sum(failed) as failed,\n           sum(msgs_per_min) as msgs_per_min, bool_or(throttled_until > now()) as throttled,\n           bool_or(m.status in ('Pending', 'Running') and m.enumerated_run is distinct from j.run_no) as uncounted\n    from mailboxes m join jobs j on j.id = m.job_id where j.id = any($1) group by m.job_id\n), dirs as (\n    select j.id as job_id, count(*) as folders, count(*) filter (where f.reconciled_run = j.run_no) as done,\n           sum(f.backfilled) filter (where f.enumerated_run = j.run_no) as backfilled\n    from folders f join mailboxes m on m.id = f.mailbox_id join jobs j on j.id = m.job_id\n    where j.id = any($1) group by j.id\n)\nselect j.id, j.tenant_id, j.status, j.desired_state, j.mode as job_mode, j.run_no, j.preflight_no, j.version, j.from_provider, j.to_provider, j.is_batch, j.wizard_step,\n       j.include_folders, j.exclude_folders, j.since, j.before, j.store_subjects, j.keep_secrets_until, j.error_code,\n       j.created_at, j.started_at, j.finished_at, j.data_deleted_at,\n       coalesce(b.mailboxes, 0) as \"mailboxes!\", coalesce(b.msgs_per_min, 0) as \"msgs_per_min!\", coalesce(b.throttled, false) as \"throttled!\",\n       least(greatest(coalesce(b.total, 0), case when b.uncounted and j.status in ('Running', 'Paused')\n           then (j.plan->'estimate'->>'messageCount')::numeric end), 2147483647)::int as \"total!\", least(coalesce(b.migrated, 0), 2147483647)::int as \"migrated!\",\n       least(coalesce(b.skipped, 0), 2147483647)::int as \"skipped!\", least(coalesce(b.failed, 0), 2147483647)::int as \"failed!\",\n       coalesce(d.folders, 0) as \"folders!\", coalesce(d.done, 0) as \"folders_done!\", coalesce(d.backfilled, 0) as \"backfilled!\",\n       (select jsonb_agg(jsonb_build_object('side', c.side, 'auth', c.auth, 'spec', c.settings, 'has_secret', exists (\n                    select 1 from credentials k where k.job_id = c.job_id and k.side = c.side and k.mailbox_id is null),\n                'tested_at', c.tested_at, 'test_ok', c.test_ok, 'test_code', c.test_code) order by c.side)\n        from connections c where c.job_id = j.id) as connections\nfrom jobs j left join boxes b on b.job_id = j.id left join dirs d on d.job_id = j.id\nwhere j.id = any($1) order by j.id desc\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "desired_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "desired_state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "job_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "preflight_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "preflight_no"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "from_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "from_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "to_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "to_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "is_batch",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "is_batch"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "wizard_step",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "wizard_step"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "include_folders",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "include_folders"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "exclude_folders",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "exclude_folders"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "since"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "before",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "store_subjects",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "store_subjects"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "keep_secrets_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "keep_secrets_until"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "data_deleted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "data_deleted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "mailboxes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "msgs_per_min!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "throttled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 26,
+        "name": "total!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "migrated!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 28,
+        "name": "skipped!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 29,
+        "name": "failed!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 30,
+        "name": "folders!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 31,
+        "name": "folders_done!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 32,
+        "name": "backfilled!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 33,
+        "name": "connections",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "24ed587a4a3c1ab2d5f89a37c51be4b53889c6112ee14c68f178a1c2d967482e"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "delete from one_time_codes where user_id = $1 and kind = 'reset' and used_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "821c422e83b7979933c9b2b51eb180cb9bf68ce37bd09866d01593e334762bb8"
+}

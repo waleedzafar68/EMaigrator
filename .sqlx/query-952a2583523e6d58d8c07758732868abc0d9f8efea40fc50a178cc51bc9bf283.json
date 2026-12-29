@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare note_mailbox_errors(uuid, uuid[], text[], int)\n-- $4 preflight_no. After lock_job and before the end of the scan. 0 rows: the scan is out of date\nupdate mailboxes m set error_code = e.code\nfrom unnest($2::uuid[], $3::text[]) as e (id, code), jobs j\nwhere m.id = e.id and m.job_id = $1 and j.id = $1 and j.status = 'PreFlight' and j.preflight_no = $4\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TextArray",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "952a2583523e6d58d8c07758732868abc0d9f8efea40fc50a178cc51bc9bf283"
+}

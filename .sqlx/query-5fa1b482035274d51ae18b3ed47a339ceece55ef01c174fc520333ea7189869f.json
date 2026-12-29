@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare forget_errors(uuid)\n-- $1 job. What the last scan said about its mailboxes: before the next one, and after a change of a connection\nupdate mailboxes set error_code = null where job_id = $1 and error_code is not null\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5fa1b482035274d51ae18b3ed47a339ceece55ef01c174fc520333ea7189869f"
+}

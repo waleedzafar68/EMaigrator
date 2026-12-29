@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare wish(uuid, uuid)\n-- $1 id, $2 token. 0 rows: lease lost.\nselect j.desired_state from work w join jobs j on j.id = w.job_id where w.id = $1 and w.lease_token = $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "desired_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "desired_state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9a68a60b6ec79928f3cbae33a0df4ed833bb1b45e45869e22092e232d5536668"
+}

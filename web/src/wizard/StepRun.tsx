@@ -1,303 +1,317 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useOutletContext } from "react-router-dom";
-import { AlertTriangle, CheckCheck, Copy, Folder, Gauge, Loader2, Paperclip, Pause, Play, ShieldCheck, Timer, X } from "lucide-react";
-import type { MigrationDto, MigrationProgressDto } from "../api/types";
+import { Component, lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Link, Navigate } from "react-router-dom";
+import { AlertTriangle, Pause, Play, RotateCcw, X } from "lucide-react";
 import { cancel, pause, resume } from "../api/migrations";
-import { useMigrationStream } from "../api/useMigrationStream";
+import type { Explained, MailboxProgress, Migration } from "../api/types";
+import { Announcer } from "../components/Announcer";
+import { ErrorAlert, ExplainedAlert } from "../components/ErrorAlert";
 import { ProgressBar } from "../components/ProgressBar";
 import { ProviderRoute } from "../components/ProviderRoute";
-import { StatusChip } from "../components/StatusChip";
-import { Button } from "../components/ui/button";
+import { errorAlertProps } from "../components/states/fromApiError";
+import { ReconnectingIndicator } from "../components/states/ReconnectingIndicator";
+import { StatusChip, statusText } from "../components/StatusChip";
+import { buttonVariants, Button } from "../components/ui/button";
+import { useKeepFocus } from "../lib/useKeepFocus";
+import { useTitle } from "../lib/useTitle";
+import { count, doneOf, howFar, nameOf, repaired, timeLeft } from "./format";
+import { MailboxTable, RowLink, Waiting } from "./MailboxTable";
+import { isLive, stepFor } from "./ResumeStep";
+import { useRun } from "./useRun";
+import { useWizard } from "./useWizard";
 
 const ThroughputChart = lazy(() => import("./ThroughputChart"));
 
-function formatEta(seconds: number): string {
-  const mins = Math.round(seconds / 60);
-  if (mins < 1) return "<1m left";
-  if (mins < 60) return `~${mins}m left`;
-  const h = Math.floor(mins / 60);
-  return `~${h}h ${mins % 60}m left`;
+const CANCELLING = "Messages being copied now are finished first. Then the run stops.";
+
+/** The server refuses another run then. */
+export const NO_DATA = "The records of this migration were deleted, so it cannot run again. Create a new migration to copy the rest.";
+
+/** Without the advice, which is mostly to run it again: a job with deleted records never does. */
+export const bare = <T extends { error: Explained | null }>(row: T): T => (row.error ? { ...row, error: { ...row.error, suggestion: "" } } : row);
+
+/** How a run ended, and what to do next. */
+function endOf({ status, startedAt, progress, dataDeletedAt }: Migration): [heading: string, next: string] | null {
+  const next = (text: string) => (dataDeletedAt ? NO_DATA : text);
+  switch (status) {
+    case "Completed": return ["finished", dataDeletedAt
+      ? "The records of this migration were deleted, so the results no longer show the numbers of each folder."
+      : "Open the results and compare the number of messages in each folder before you stop using the old mailbox."];
+    case "Partial": return ["ended: some mail may be missing", `Keep the old mailbox for now. ${next("The results show what is missing and why. There you can run it again.")}`];
+    // "In this run": the page does not know whether an earlier one has copied something.
+    case "Failed": return ["failed", progress?.migrated || progress?.skipped || progress?.reconcile?.backfilled
+      ? `The mail that was copied stays. ${next("Correct the problem first, then run it again from the results. Mail that is already there is not copied twice.")}`
+      : `Nothing was copied in this run. ${next("Correct the problem first, then run it again from the results.")}`];
+    case "Cancelled": return ["cancelled", startedAt
+      ? `The mail that was copied stays. The rest was not copied, so keep the old mailbox. ${next("You can run it again from the results.")}`
+      : "Nothing was copied. To copy this mail, start a new migration."];
+    default: return null;
+  }
 }
 
-function StatTile({ icon, label, value }: { icon: React.ReactNode; label: string; value: React.ReactNode }) {
-  return (
-    <div className="flex items-center gap-2.5 rounded-[var(--radius)] border border-border bg-surface px-3 py-2.5">
-      <span className="text-fg-subtle">{icon}</span>
-      <span className="min-w-0">
-        <span className="block text-xs text-fg-muted">{label}</span>
-        <span className="mono block truncate text-sm text-fg">{value}</span>
-      </span>
-    </div>
-  );
+export function headingOf(job: Migration) {
+  const isRepair = job.mode === "reconcile";
+  const what = isRepair ? "Check and repair" : "Copy";
+  if (job.cancelling) return `${what} is being cancelled`;
+  if (job.status === "Paused") return `${what} paused`;
+  const end = endOf(job);
+  if (end) return `${what} ${end[0]}`;
+  return isLive(job) ? `${isRepair ? "Checking and repairing" : "Copying"} your mail` : job.status;
+}
+
+/** What a person who wants to leave has to know. */
+function noteOf({ status, mode, cancelling }: Migration, isPausing: boolean, isLost: boolean) {
+  if (cancelling) return "You can close this page. The run stops by itself.";
+  if (isPausing) return "You can close this page.";
+  if (status === "Paused") return "Nothing more is copied until you press Resume. You can close this page.";
+  if (isLost) return "You can close this page. Closing it does not stop the run.";
+  return `You can close this page. ${mode === "reconcile" ? "The check" : "Copying"} continues without it.`;
 }
 
 export function StepRun() {
-  const { migration } = useOutletContext<{ migration: MigrationDto }>();
-  const isReconcile = (migration.mode ?? "migrate") === "reconcile";
-  const { progress: streamProgress, connectionState, status } = useMigrationStream(migration.id);
-  const [dense, setDense] = useState(false);
-  const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const { migration, setMigration } = useWizard();
+  const { job, mailboxes: read, link, act, busy, error, forget } = useRun(migration);
+  const mailboxes = useMemo(() => (job.dataDeletedAt ? read.map(bare) : read), [read, job.dataDeletedAt]);
+  const { status, mode, isBatch, progress, cancelling, connections: { from, to } } = job;
+  const [isAsking, setIsAsking] = useState(false);
+  // Not read from the status: an event can change it before the answer is there.
+  const [pressed, setPressed] = useState("");
+  const title = useRef<HTMLHeadingElement>(null);
+  const keepFocus = useKeepFocus(title);
 
-  // Progress lives only in the live SignalR stream, so a page refresh used to reset the view to
-  // 0% until the NEXT event arrived (a long wait on big reconciles). Cache the last progress +
-  // activity per migration in sessionStorage — counts and folder names only, never message
-  // content — and rehydrate on mount so the view survives reloads.
-  const storageKey = `em-run:${migration.id}`;
-  const cached = useMemo(() => {
-    try {
-      return JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as
-        { progress: MigrationProgressDto; activity: string[] } | null;
-    } catch {
-      return null;
-    }
-  }, [storageKey]);
-  const progress = streamProgress ?? cached?.progress ?? null;
+  // The steps above are those of the other mode when a new run has it.
+  useEffect(() => { if (mode !== migration.mode) setMigration(job); }, [mode, migration.mode, job, setMigration]);
 
-  // Accumulate a small rolling window of throughput samples to draw a sparkline.
-  const [samples, setSamples] = useState<{ t: number; rate: number }[]>([]);
-  const tick = useRef(0);
-  useEffect(() => {
-    const rate = progress?.msgPerMin;
-    if (typeof rate !== "number") return;
-    setSamples((s) => [...s, { t: tick.current++, rate }].slice(-30));
-  }, [progress?.msgPerMin, progress?.migrated]);
+  const isRunning = isLive(job);
+  const hasControls = isRunning && !cancelling;
+  if (isAsking && !hasControls) setIsAsking(false);
+  // What was asked and refused in a run goes with it.
+  const run = isRunning && job.startedAt;
+  const [lastRun, setLastRun] = useState(run);
+  if (run !== lastRun) {
+    setLastRun(run);
+    setIsAsking(false);
+    forget();
+  }
+  const isLost = link === "reconnecting";
+  const goesOn = status === "Running" && !cancelling;
 
-  // Reconcile activity feed: one line per folder advance (keyed on the current folder changing).
-  // Seeded from the cache so the rehydrated head folder isn't re-appended.
-  const [activity, setActivity] = useState<string[]>(() => cached?.activity ?? []);
-  const lastFolder = useRef<string | null>(cached?.activity?.[0] ?? null);
-  useEffect(() => {
-    const f = progress?.currentFolder;
-    if (!isReconcile || !f || f === lastFolder.current) return;
-    lastFolder.current = f;
-    setActivity((a) => [f, ...a].slice(0, 50));
-  }, [isReconcile, progress?.currentFolder]);
+  const open = mailboxes.filter((box) => box.status === "Pending" || box.status === "Running");
+  const failed = mailboxes.filter((box) => box.status === "Failed");
+  const withFailed = mailboxes.filter((box) => box.status === "Partial" && box.failed);
+  // Then the total is that of the plan, and does not grow when a mailbox is counted.
+  const hasEstimate = isRunning && mode === "migrate" && !!progress && progress.total > mailboxes.reduce((sum, box) => sum + box.total, 0);
+  const uncounted = isRunning && progress?.total && !hasEstimate ? open.filter((box) => box.total === 0).length : 0;
+  // Not only while it runs: a mailbox that failed or was cancelled before its count is in no percentage.
+  const isPart = isBatch && status !== "Completed" && !!progress?.total && !hasEstimate && mailboxes.some((box) => box.total === 0 && box.status !== "Completed");
+  const finished = `${mailboxes.filter((box) => box.status === "Completed").length.toLocaleString()} of ${count(mailboxes.length, "mailbox")} finished`;
 
-  // Persist on every live event (best-effort: a full/blocked storage only loses refresh-survival).
-  useEffect(() => {
-    if (!streamProgress) return;
-    try {
-      sessionStorage.setItem(storageKey, JSON.stringify({ progress: streamProgress, activity }));
-    } catch {
-      // ignore — live view still works without the cache
-    }
-  }, [streamProgress, activity, storageKey]);
+  const heading = headingOf(job);
+  const end = endOf(job);
+  const wasLate = status === "Cancelled" && mailboxes.length > 0 && mailboxes.every((box) => box.status === "Completed");
+  const far = howFar(job);
+  useTitle(`${statusText(job)}: ${nameOf(job)}`);
 
-  const pct = !progress
-    ? 0
-    : typeof progress.percent === "number"
-      ? Math.round(progress.percent)
-      : progress.total > 0
-        ? Math.round((progress.migrated / progress.total) * 100)
-        : 0;
-  // Throttling is a dedicated flag, not a JobStatus value (see MigrationProgressDto).
-  const throttled = progress?.throttled === true;
-  // After the run no further events arrive, so a reloaded page must learn "done" from the cached
-  // last event or the REST migration status — the live stream alone would leave it looking active.
-  const effStatus = status ?? progress?.status ?? migration.status ?? null;
-  const isPaused = effStatus === "Paused";
-  const isTerminal =
-    effStatus === "Completed" || effStatus === "Partial" || effStatus === "Failed" || effStatus === "Cancelled";
+  if (stepFor(job) !== "run" && !end) return <Navigate to={`/migrations/${job.id}/${stepFor(job)}`} replace />;
 
-  const migrated = progress?.migrated ?? 0;
-  const total = progress?.total ?? 0;
-  const rate = progress?.msgPerMin ?? 0;
-  const remaining = Math.max(0, total - migrated);
-  const showEta = !isTerminal && !isPaused && rate > 0 && remaining > 0;
-  const eta = showEta ? formatEta((remaining / rate) * 60) : null;
+  const spoken = far?.percent == null || !isRunning ? "" : isPart ? ` ${finished}.` : ` ${Math.floor(far.percent / 10) * 10} percent.`;
+  const waitsUntil = isBatch ? null : mailboxes[0]?.throttledUntil;
+  const slow = (time: string | null) => (
+    <p className="flex items-start gap-2 text-sm">
+      <RotateCcw size={16} aria-hidden className="mt-0.5 shrink-0 text-throttled" />
+      The mail server asked us to slow down{isBatch ? " for some mailboxes" : ""}. {time ? `The program tries again at ${time}` : `${mode === "reconcile" ? "The work" : "Copying"} continues by itself`}. You do not need to do anything.
+    </p>
+  );
+  const repairs = repaired(job);
+  const rate = progress?.msgPerMin.toLocaleString();
+  const numbers = progress && [
+    ["Copied", progress.migrated],
+    ["Already there", progress.skipped],
+    ["Failed messages", progress.failed],
+    ...(isRunning && !isLost ? [["Messages a minute", goesOn && !progress.msgPerMin && job.startedAt
+      // Not 0: it looks like a standstill beside the first messages.
+      ? <Waiting key={job.startedAt} until={new Date(Date.parse(job.startedAt) + 60_000).toISOString()}>{(time) => (time ? "Measuring…" : rate)}</Waiting>
+      : rate]] : []),
+  ] as [string, ReactNode][];
 
-  // Shared pause/resume/cancel controls (only while the run is live).
-  const controls = !isTerminal ? (
-    <div className="flex gap-2">
-      {isPaused ? (
-        <Button type="button" variant="outline" onClick={() => void resume(migration.id)}>
-          <Play size={16} aria-hidden /> Resume
-        </Button>
-      ) : (
-        <Button type="button" variant="outline" onClick={() => void pause(migration.id)}>
-          <Pause size={16} aria-hidden /> Pause
-        </Button>
-      )}
-      <Button
-        type="button"
-        variant={confirmingCancel ? "destructive" : "outline"}
-        onClick={() => { if (confirmingCancel) void cancel(migration.id); else setConfirmingCancel(true); }}
-      >
-        <X size={16} aria-hidden /> {confirmingCancel ? "Click again to confirm cancel" : "Cancel"}
-      </Button>
-    </div>
-  ) : null;
-
-  if (isReconcile) {
-    const rc = progress?.reconcile ?? null;
-    const folderPct = rc && rc.folderTotal > 0 ? Math.round((rc.foldersDone / rc.folderTotal) * 100) : 0;
-    return (
-      <div className="space-y-5">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <h2 className="text-[length:var(--fs-h1)] font-semibold">Reconciling</h2>
-            {migration.from && migration.to ? (
-              <div className="mt-1 text-sm text-fg-muted"><ProviderRoute from={migration.from} to={migration.to} /></div>
-            ) : null}
-          </div>
-          {connectionState === "reconnecting" ? (
-            <span role="status" className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-throttled" aria-hidden /> Reconnecting…
-            </span>
-          ) : null}
+  return (
+    <div className="space-y-5" {...keepFocus}>
+      <Announcer link={link} text={cancelling ? CANCELLING : `${heading}.${spoken}`} />
+      <div>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <h2 ref={title} tabIndex={-1} className="text-[length:var(--fs-h1)] font-semibold">{heading}</h2>
+          <StatusChip status={status} mode={mode} cancelling={cancelling} />
         </div>
+        <div className="mt-1 text-sm text-fg-muted [overflow-wrap:anywhere]">
+          <ProviderRoute from={job.from} to={job.to} />
+          <p>{isBatch || !from || !to ? count(job.mailboxCount, "mailbox") : `${from.settings.accountEmail} to ${to.settings.accountEmail}`}</p>
+        </div>
+      </div>
 
-        {isTerminal ? (
-          <div className="flex items-start gap-2.5 rounded-[var(--radius)] border border-border bg-surface-raised px-4 py-3 text-sm">
-            {effStatus === "Completed" ? (
-              <CheckCheck size={16} aria-hidden className="mt-0.5 text-success" />
-            ) : (
-              <AlertTriangle size={16} aria-hidden className="mt-0.5 text-warning" />
-            )}
-            <div className="space-y-1">
-              <p className="font-medium text-fg">
-                {effStatus === "Completed"
-                  ? "Reconcile complete — the destination matches the source."
-                  : `Reconcile finished — ${effStatus}. Some messages need attention.`}
-              </p>
-              <Link to={`/migrations/${migration.id}/results`} className="text-accent hover:underline">
-                View results
-              </Link>
+      <ReconnectingIndicator state={link} />
+      {cancelling ? <p className="text-sm">{CANCELLING}</p> : null}
+      {end ? (
+        <div className="space-y-3">
+          {status === "Failed" ? <Reason failed={failed} /> : null}
+          <p className="text-sm">{wasLate ? `Every mailbox had ended when the cancel arrived.${job.dataDeletedAt ? "" : " The results show whether everything is there."}` : end[1]}</p>
+          {stepFor(job) === "results" || status === "Cancelled" ? <Link to={`/migrations/${job.id}/results`} className={buttonVariants()}>See the results</Link> : null}
+        </div>
+      ) : null}
+
+      {progress && far ? (
+        <div className="flex flex-col gap-3 rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm">
+          <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-1">
+            {far.percent === null ? <span className="text-[length:var(--fs-h2)] font-semibold">{far.text}</span>
+              : isPart ? <span className="text-[length:var(--fs-h2)] font-semibold">{finished}</span>
+              : <span className="mono text-[length:var(--fs-display)] font-semibold leading-none">{far.percent}%</span>}
+            <span className="text-sm text-fg-muted">{isPart ? far.share : isLost ? null : timeLeft(job)}</span>
+          </div>
+          {far.percent === null ? null : <ProgressBar {...far} percent={far.percent} />}
+          <div className="flex flex-wrap justify-between gap-x-3 text-sm text-fg-muted empty:hidden">
+            {far.percent === null ? null : <span>{far.text}</span>}
+            {progress.reconcile && (far.percent !== null || status === "Partial") ? <span>{doneOf(progress).toLocaleString()} of {count(progress.total, "message")}</span> : null}
+          </div>
+          {uncounted ? (
+            <p className="text-sm">
+              {uncounted.toLocaleString()} of {count(mailboxes.length, "mailbox")} {uncounted === 1 ? "is" : "are"} not counted yet. The total grows when their copy starts.
+            </p>
+          ) : null}
+          {isRunning && isBatch && failed.length ? (
+            <p className="flex items-start gap-2 text-sm">
+              <AlertTriangle size={16} aria-hidden className="mt-0.5 shrink-0 text-warning" />
+              <span>
+                {failed.length === 1 ? <>1 mailbox failed: <RowLink id={failed[0].id}>{failed[0].source}</RowLink>.</>
+                  : <><RowLink id={failed[0].id}>{count(failed.length, "mailbox")}</RowLink> failed.</>}
+                {goesOn && open.length ? " The other mailboxes go on." : ""} You can correct {failed.length === 1 ? "it" : "them"} when this run has ended.
+              </span>
+            </p>
+          ) : null}
+          {isRunning && isBatch && withFailed.length ? (
+            <p className="flex items-start gap-2 text-sm">
+              <AlertTriangle size={16} aria-hidden className="mt-0.5 shrink-0 text-warning" />
+              <span>
+                {withFailed.length === 1 ? <>1 mailbox has messages that failed: <RowLink id={withFailed[0].id}>{withFailed[0].source}</RowLink>.</>
+                  : <><RowLink id={withFailed[0].id}>{count(withFailed.length, "mailbox")}</RowLink> have messages that failed.</>}
+              </span>
+            </p>
+          ) : null}
+          {goesOn && progress.throttled ? (waitsUntil ? <Waiting key={waitsUntil} until={waitsUntil}>{slow}</Waiting> : slow(null)) : null}
+        </div>
+      ) : null}
+
+      {numbers ? (
+        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fit,minmax(8rem,1fr))]">
+          {numbers.map(([label, value]) => (
+            <div key={label} className="flex flex-col justify-between rounded-[var(--radius)] border border-border bg-surface px-3 py-2.5">
+              <dt className="text-xs text-fg-muted">{label}</dt>
+              <dd className="mono text-sm">{typeof value === "number" ? value.toLocaleString() : value}</dd>
             </div>
-          </div>
-        ) : null}
+          ))}
+        </dl>
+      ) : null}
+      {repairs ? <p className="text-sm">{repairs}</p> : null}
 
-        {rc || !isTerminal ? (
-          <div className="rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm">
-            {rc ? (
-              <>
-                <div className="flex items-end justify-between">
-                  <span className="text-sm font-medium text-fg">
-                    Folder {rc.foldersDone.toLocaleString()} of ~{rc.folderTotal.toLocaleString()}
-                  </span>
-                  <span className="mono text-sm text-fg-muted">{folderPct}%</span>
-                </div>
-                <div className="mt-3">
-                  <ProgressBar value={folderPct} label="Reconcile progress" />
-                </div>
-              </>
-            ) : (
-              <div role="status" className="flex items-center gap-2.5 text-sm text-fg-muted">
-                <Loader2 size={15} aria-hidden className="animate-spin" />
-                Scanning folders — live counts appear as each folder completes…
-              </div>
-            )}
-          </div>
-        ) : null}
+      {isRunning ? (
+        // The rest of a double click lands on a text and would take the focus from the button that got it.
+        <div className="space-y-2" onMouseDown={(event) => { if (event.detail > 1) event.preventDefault(); }}>
+          {hasControls ? <Controls isPaused={status === "Paused"} {...{ act, busy, pressed, setPressed, isAsking, setIsAsking }} /> : null}
+          {isAsking ? null : <p className="text-sm text-fg-muted max-sm:min-h-10">{noteOf(job, busy && pressed === "Pausing…", isLost)}</p>}
+        </div>
+      ) : null}
 
-        {rc ? (
-          <div className="grid gap-[var(--grid-gap)] sm:grid-cols-2 lg:grid-cols-4">
-            <StatTile icon={<Copy size={16} aria-hidden />} label="Copied" value={rc.copied.toLocaleString()} />
-            <StatTile icon={<Paperclip size={16} aria-hidden />} label="Attachments backfilled" value={rc.backfilled.toLocaleString()} />
-            <StatTile icon={<CheckCheck size={16} aria-hidden />} label="Already complete (skipped)" value={rc.skipped.toLocaleString()} />
-            <StatTile icon={<Gauge size={16} aria-hidden />} label="Throughput" value={`${rate} msg/min`} />
-          </div>
-        ) : null}
+      {error && isRunning && (hasControls || error.status) ? <ErrorAlert {...errorAlertProps(error)} /> : null}
 
-        {activity.length ? (
-          <div className="rounded-[var(--radius)] border border-border bg-surface-raised p-3">
-            <div className="mb-2 text-xs text-fg-muted">Activity</div>
-            {/* Fixed-height scroll region so a long run never pushes the controls off-screen. */}
-            <ul className="max-h-48 space-y-1 overflow-y-auto pr-1 text-sm">
-              {activity.map((f, i) => (
-                <li key={`${f}-${i}`} className="flex items-center gap-2 text-fg-muted">
-                  <Folder size={13} aria-hidden className="text-fg-subtle" />
-                  <span className="mono truncate text-fg">{f}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
+      {mailboxes.length ? <MailboxTable job={job} mailboxes={mailboxes} /> : (
+        <p className="text-sm text-fg-muted">The mailboxes are not here yet. This page goes on asking.</p>
+      )}
 
-        {controls}
+      {/* Below the buttons, which would move away under the mouse. */}
+      {isRunning ? <RateChart progress={progress} isLost={isLost} /> : null}
+    </div>
+  );
+}
 
-        <p className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
-          <ShieldCheck size={14} aria-hidden /> Non-destructive · never duplicates · safe to close — runs in the background.
-        </p>
+/** Why a run has failed. The server has a reason for each mailbox, and none for the run. */
+function Reason({ failed }: { failed: MailboxProgress[] }) {
+  const reasons = failed.flatMap((box) => box.error ?? []);
+  if (!reasons.length) return null;
+  const isSame = reasons.every(({ code }) => code === reasons[0].code) || reasons.every(({ diagnosis }) => diagnosis === reasons[0].diagnosis);
+  if (isSame) return <ExplainedAlert error={reasons[0]} />;
+  return (
+    <ErrorAlert message={<>The mailboxes failed for different reasons. <RowLink id={failed[0].id}>The table</RowLink> shows the reason for each.</>} />
+  );
+}
+
+function Controls({ isPaused, act, busy, pressed, setPressed, isAsking, setIsAsking }: {
+  isPaused: boolean;
+  act: ReturnType<typeof useRun>["act"];
+  busy: boolean;
+  pressed: string;
+  setPressed: (pressed: string) => void;
+  isAsking: boolean;
+  setIsAsking: (isAsking: boolean) => void;
+}) {
+  const button = (press: () => void) => ({
+    type: "button" as const,
+    "aria-disabled": busy,
+    // A held Enter clicks again and again.
+    onKeyDown: (event: React.KeyboardEvent) => { if (event.repeat && event.key === "Enter") event.preventDefault(); },
+    onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (event.detail > 1 || busy) return; // the rest of a double click would press what took the place of the button
+      event.currentTarget.focus(); // Safari gives a clicked button none, so the next one would not get it either
+      press();
+    },
+  });
+  if (isAsking) {
+    return (
+      <div className="space-y-2" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setIsAsking(false); }}>
+        {/* As high as the note that it replaces, so that nothing below moves. */}
+        <p id="cancel-question" className="text-sm max-sm:min-h-10">Cancel this run? Mail already copied stays. The rest is not copied.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button data-heir="cancel" variant="destructive" {...button(() => void act(cancel).then(() => setIsAsking(false)))}>
+            <X aria-hidden /> {busy ? "Cancelling…" : "Yes, cancel"}
+          </Button>
+          <Button id="go-back" data-heir="cancel" aria-describedby="cancel-question" variant="outline" {...button(() => setIsAsking(false))}>Go back</Button>
+        </div>
       </div>
     );
   }
-
   return (
-    <div className="space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h2 className="text-[length:var(--fs-h1)] font-semibold">Migrating</h2>
-          {migration.from && migration.to ? (
-            <div className="mt-1 text-sm text-fg-muted"><ProviderRoute from={migration.from} to={migration.to} /></div>
-          ) : null}
-        </div>
-        {connectionState === "reconnecting" ? (
-          <span role="status" className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-throttled" aria-hidden /> Reconnecting…
-          </span>
-        ) : null}
-      </div>
-
-      <div className="rounded-[var(--radius)] border border-border bg-surface-raised p-[var(--card-pad)] shadow-sm">
-        <div className="flex items-end justify-between">
-          <span className="mono text-[length:var(--fs-display)] font-semibold leading-none">{pct}%</span>
-          <span className="mono text-sm text-fg-muted">{migrated.toLocaleString()} / {total.toLocaleString()}</span>
-        </div>
-        <div className="mt-3">
-          <ProgressBar value={pct} label="Migration progress" />
-        </div>
-        {throttled ? <div className="mt-3"><StatusChip status="throttled" /></div> : null}
-      </div>
-
-      <div className="grid gap-[var(--grid-gap)] sm:grid-cols-3">
-        <StatTile icon={<Gauge size={16} aria-hidden />} label="Throughput" value={`${rate} msg/min`} />
-        <StatTile icon={<Timer size={16} aria-hidden />} label="Remaining" value={eta ?? (isTerminal ? "Done" : "—")} />
-        <StatTile icon={<Folder size={16} aria-hidden />} label="Current folder" value={progress?.currentFolder ?? "—"} />
-      </div>
-
-      {samples.length >= 2 ? (
-        <div className="rounded-[var(--radius)] border border-border bg-surface-raised p-3">
-          <div className="mb-1 text-xs text-fg-muted">Throughput (msg/min)</div>
-          <Suspense fallback={<div className="h-16 w-full" aria-hidden />}>
-            <ThroughputChart samples={samples} />
-          </Suspense>
-        </div>
-      ) : null}
-
-      {!isTerminal ? (
-        <div className="flex gap-2">
-          {isPaused ? (
-            <Button type="button" variant="outline" onClick={() => void resume(migration.id)}>
-              <Play size={16} aria-hidden /> Resume
-            </Button>
-          ) : (
-            <Button type="button" variant="outline" onClick={() => void pause(migration.id)}>
-              <Pause size={16} aria-hidden /> Pause
-            </Button>
-          )}
-          <Button
-            type="button"
-            variant={confirmingCancel ? "destructive" : "outline"}
-            onClick={() => { if (confirmingCancel) void cancel(migration.id); else setConfirmingCancel(true); }}
-          >
-            <X size={16} aria-hidden /> {confirmingCancel ? "Click again to confirm cancel" : "Cancel"}
-          </Button>
-        </div>
-      ) : null}
-
-      {migration.isBatch ? (
-        <button type="button" className="text-sm text-accent hover:underline" aria-pressed={dense} onClick={() => setDense((d) => !d)}>
-          {dense ? "Simple view" : "Detailed view"}
-        </button>
-      ) : null}
-      {migration.isBatch && dense ? (
-        <p className="text-sm text-fg-muted">Per-mailbox detail isn't available yet — showing overall progress.</p>
-      ) : null}
-
-      <p className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
-        <Timer size={14} aria-hidden /> Safe to close — runs in the background.
-      </p>
+    <div className="flex flex-wrap gap-2">
+      <Button
+        variant="outline"
+        {...button(() => {
+          setPressed(isPaused ? "Resuming…" : "Pausing…");
+          void act(isPaused ? resume : pause);
+        })}
+      >
+        {isPaused ? <Play aria-hidden /> : <Pause aria-hidden />} {busy ? pressed : isPaused ? "Resume" : "Pause"}
+      </Button>
+      <Button id="cancel" data-heir="go-back" variant="outline" {...button(() => setIsAsking(true))}><X aria-hidden /> Cancel</Button>
     </div>
   );
+}
+
+/** The last 30 rates. Without its file, as after an update of the server, the page goes on without it. */
+export function RateChart({ progress, isLost }: { progress: Migration["progress"]; isLost: boolean }) {
+  const [samples, setSamples] = useState<{ t: number; rate: number }[]>([]);
+  const [last, setLast] = useState(progress);
+  if (progress !== last) {
+    setLast(progress);
+    if (progress) setSamples((all) => [...all, { t: (all.at(-1)?.t ?? 0) + 1, rate: progress.msgPerMin }].slice(-30));
+  }
+  if (isLost || samples.length < 2 || !samples.some(({ rate }) => rate)) return null;
+  return (
+    <Optional>
+      <figure className="rounded-[var(--radius)] border border-border bg-surface-raised p-3">
+        <figcaption className="mb-1 text-xs text-fg-muted">Messages a minute</figcaption>
+        <Suspense fallback={<div className="h-16" />}><ThroughputChart samples={samples} /></Suspense>
+      </figure>
+    </Optional>
+  );
+}
+
+class Optional extends Component<{ children: ReactNode }, { isBroken: boolean }> {
+  state = { isBroken: false };
+  static getDerivedStateFromError() { return { isBroken: true }; }
+  render() { return this.state.isBroken ? null : this.props.children; }
 }

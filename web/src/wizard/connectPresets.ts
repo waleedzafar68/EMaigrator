@@ -1,8 +1,19 @@
-export const WORKMAIL_REGIONS = ["us-east-1", "us-west-2", "eu-west-1"] as const;
-export type WorkmailRegion = (typeof WORKMAIL_REGIONS)[number];
+import type { AuthMethod, ProviderId } from "../api/types";
 
-export function workmailHost(region: WorkmailRegion): string {
+export const WORKMAIL_REGIONS: [region: string, name: string][] = [
+  ["us-east-1", "US East, N. Virginia (us-east-1)"],
+  ["us-west-2", "US West, Oregon (us-west-2)"],
+  ["eu-west-1", "Europe, Ireland (eu-west-1)"],
+];
+
+export function workmailHost(region: string): string {
   return `imap.mail.${region}.awsapps.com`;
 }
 
-export const imapDefaults = { port: 993, ssl: true } as const;
+export const IMAP_PORT = "993";
+/** The usual port of each encryption. */
+export const PORTS = { implicit: IMAP_PORT, starttls: "143" };
+
+export const AUTH: Record<ProviderId, AuthMethod> = {
+  imap: "ImapBasic", graph: "GraphAppOAuth", gmail: "GmailServiceAccountDwd",
+};

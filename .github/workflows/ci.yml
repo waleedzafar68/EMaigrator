@@ -1,111 +1,243 @@
 name: CI
 
+# No path filter: a job that is required to merge must run for every change.
 on:
   push:
-    branches: [main]
-    # Docs/markdown/asset-only commits can't affect the build or tests — skip the
-    # suite so they don't burn Actions minutes.
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - "LICENSE"
-      - ".gitignore"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/PULL_REQUEST_TEMPLATE.md"
-      - "**/*.png"
-      - "**/*.svg"
-      - "**/*.jpg"
+    branches: [main, rust]
   pull_request:
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - "LICENSE"
-      - ".gitignore"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/PULL_REQUEST_TEMPLATE.md"
-      - "**/*.png"
-      - "**/*.svg"
-      - "**/*.jpg"
 
 permissions:
   contents: read
 
-# One run per ref: a newer push cancels the in-flight run instead of paying for both.
+# A newer push to a pull request cancels the run in flight. Every other run has a group of its own.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  CARGO_BUILD_WARNINGS: deny
+  SQLX_OFFLINE: "true"
+
 jobs:
-  # Fast, hermetic .NET tests — the unit/architecture/WireMock suites that need no Docker.
-  # The Docker-backed suites (EMaigrator.Api.Tests + the four *.IntegrationTests projects) are a
-  # local/self-host gate run with Docker Desktop up; they are intentionally NOT run here because
-  # spinning Testcontainers on the hosted runner without a guard previously hung the job to the 6h cap.
-  dotnet-unit:
-    runs-on: ubuntu-latest
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
         with:
-          dotnet-version: "10.0.x"
-      - name: Restore
-        run: dotnet restore src/EMaigrator.sln
-      - name: Build (whole solution — verifies everything compiles)
-        run: dotnet build src/EMaigrator.sln -c Release --no-restore
-      - name: Unit tests (Docker-free projects) with coverage
-        run: |
-          set -e
-          for proj in \
-            src/EMaigrator.Core.Tests \
-            src/EMaigrator.Infrastructure.Tests \
-            src/EMaigrator.Connectors.Imap.Tests \
-            src/EMaigrator.Connectors.Gmail.Tests \
-            src/EMaigrator.Connectors.Graph.Tests \
-            src/EMaigrator.Workers.Tests \
-            src/EMaigrator.Cli.Tests ; do
-            echo "::group::test $proj"
-            dotnet test "$proj" -c Release --no-build \
-              --collect:"XPlat Code Coverage" --results-directory ./TestResults
-            echo "::endgroup::"
-          done
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --locked
 
-  # Supply-chain gate in its own job so it always runs (previously it was ordered after the test
-  # step and never executed once tests failed).
-  audit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # One machine alone needs more than 30 minutes.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    services:
+      postgres:
+        image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # Docker gives 64 MB of shared memory, and PostgreSQL stops when a statement of the tests needs more.
+        # -h: the server that sets up the database listens on the socket only, and is not ready yet.
+        options: >-
+          --shm-size 1g
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
         with:
-          dotnet-version: "10.0.x"
-      - name: NuGet vulnerability audit (fails on any finding)
-        shell: pwsh
-        run: ./scripts/check-vulnerable.ps1
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --locked --no-fail-fast --partition hash:${{ matrix.part }}/3
+      - run: python3 -m unittest discover -s scripts/live/tests
+      - run: scripts/findings-check.sh
+
+  contract-sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres
+      - run: scripts/contract-sql.sh
+      # The script leaves the schema in the database, which this check compiles the statements against.
+      - run: cargo sqlx prepare --workspace --check
 
   web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
         with:
-          node-version: "24.x"
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
-      # NOTE: `npm run lint` is intentionally not wired here — eslint is not yet a dependency of the web
-      # project (the `lint` script is a stub). Add eslint + a flat config, then re-enable this gate.
+      - run: npm run lint
       - name: Build
         run: npm run build
       - name: Bundle secret-scan (security gate)
         run: npm run scan:bundle
       - name: Unit tests
         run: npm run test -- --run
-      - name: Install Playwright browser
-        run: npx playwright install --with-deps chromium
-      - name: E2E (Playwright vs MSW mock)
-        run: npm run e2e
+      # After the build of the pages, which the program holds.
+      - run: cargo build -p emaigrator --bins --example e2e_server --locked
+      - run: npx playwright install --with-deps chromium
+      # Not the end of the job yet, so that the next step runs without a condition. The last step decides.
+      - name: Browser tests
+        run: if npm run e2e; then echo "E2E=passed" >> "$GITHUB_ENV"; fi
+      - name: Keep the traces of failed tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-traces
+          path: web/test-results/
+          if-no-files-found: ignore
+      - name: All browser tests have passed
+        run: test "$E2E" = passed
+
+  openapi-drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: scripts/openapi.sh
+      - run: git diff --exit-code
+
+  licences:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny
+      - run: cargo deny --all-features --locked check bans licenses sources
+
+  secrets-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --config /repo/.gitleaks.toml --redact --no-banner
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # upgrade.sh begins with the tag v0.1.0.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          load: true
+          tags: emaigrator:dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: shellcheck scripts/*.sh scripts/tests/*.sh
+      # In somebody's clone this file holds the only copy of the master key. No test may touch it.
+      - run: echo untouched > deploy/.env
+      - run: IMAGE=emaigrator:dev sh scripts/tests/image.sh
+      - run: sh scripts/tests/setup.sh
+      - run: sh scripts/tests/release.sh
+      - run: IMAGE=emaigrator:dev sh scripts/tests/compose.sh
+      - run: IMAGE=emaigrator:dev sh scripts/tests/upgrade.sh
+      - run: test "$(cat deploy/.env)" = untouched
+
+  docs-words:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The plan folder is not tracked
+        run: plans=$(git ls-files plans) && test -z "$plans"
+      - run: sh scripts/tests/docs.sh
+      - run: sh scripts/tests/cutover.sh

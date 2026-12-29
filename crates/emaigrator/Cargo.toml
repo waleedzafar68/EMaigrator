@@ -1,0 +1,59 @@
+[package]
+name = "emaigrator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["key-vault"]
+key-vault = ["emaigrator-engine/key-vault"]
+
+[dependencies]
+axum.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }
+config = { version = "0.15.27", default-features = false, features = ["toml"] }
+emaigrator-connectors.workspace = true
+emaigrator-core.workspace = true
+emaigrator-engine.workspace = true
+emaigrator-server.workspace = true
+hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["server-graceful", "service", "tokio"] }
+log = { version = "0.4.35", features = ["release_max_level_info"] }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "internal-logs", "reqwest-blocking-client", "reqwest-rustls", "trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["internal-logs", "trace"] }
+reqwest.workspace = true
+rpassword = "7.5.5"
+secrecy = "0.10.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx.workspace = true
+thiserror = "2.0.24"
+time = { version = "0.3.55", features = ["parsing"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "json", "registry", "std", "tracing-log"] }
+url = "2.5.8"
+uuid = "1.30.0"
+
+[dev-dependencies]
+# For the shared test file of the engine, and `wiremock`.
+async-trait = "0.1.92"
+base64 = "0.23.1"
+csv = "1.4.0"
+emaigrator-testkit.workspace = true
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+mail-parser = "1.0.6"
+reqwest = { workspace = true, features = ["cookies", "json"] }
+tokio = { version = "1.55.0", features = ["process", "test-util"] }
+uuid = { version = "1.30.0", features = ["v7"] }
+zeroize = "1.9.2"
+wiremock = "0.6.5"

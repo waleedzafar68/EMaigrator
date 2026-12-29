@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare cancel(uuid)\n-- $1 job, after lock_job. 0 rows: 409. Then cancel_idle, then finish_job. A leased mailbox ends itself.\nupdate jobs set desired_state = 'cancel', version = version + 1,\n    status = case when status in ('PreFlight','AwaitingApproval') then 'Cancelled' else status end,\n    finished_at = case when status in ('PreFlight','AwaitingApproval') then now() end\nwhere id = $1 and status in ('PreFlight','AwaitingApproval','Running','Paused') returning status, run_no\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "ddb059da9ed63aae3219b1c59c34e261a55988c085e66d9a12c9346f568da058"
+}

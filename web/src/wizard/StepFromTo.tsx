@@ -1,88 +1,42 @@
 import { useState } from "react";
-import { useNavigate, useOutletContext } from "react-router-dom";
-import { ArrowRight, Check } from "lucide-react";
-import type { ProviderId } from "../api/types";
+import { useNavigate } from "react-router-dom";
+import { setEndpoints } from "../api/migrations";
+import type { ProviderCapability, ProviderId } from "../api/types";
+import { type Choice, Choices, Form } from "../components/Field";
 import { providerName } from "../components/ProviderRoute";
-import { Button } from "../components/ui/button";
-import { useDraft } from "./useDraft";
+import { useWizard } from "./useWizard";
+import { wayOut } from "./wayOut";
 
-const PROVIDERS: { id: ProviderId; name: string }[] = [
-  { id: "imap", name: "WorkMail" },
-  { id: "graph", name: "Microsoft 365" },
-  { id: "gmail", name: "Google" },
-];
-
-function Picker({ side, value, onChange }: { side: "From" | "To"; value: ProviderId | null; onChange: (p: ProviderId) => void }) {
-  return (
-    <fieldset className="space-y-2">
-      <legend className="text-sm font-medium text-fg-muted">{side}</legend>
-      <div role="radiogroup" className="grid grid-cols-3 gap-2">
-        {PROVIDERS.map((p) => {
-          const selected = value === p.id;
-          return (
-            <button
-              key={p.id}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              aria-label={`${side} ${p.name}`}
-              onClick={() => onChange(p.id)}
-              className={`relative rounded-[var(--radius)] border p-3 text-center text-sm transition-colors ${
-                selected
-                  ? "border-accent bg-accent-subtle text-fg ring-1 ring-accent"
-                  : "border-border hover:border-border-strong hover:bg-surface-2"
-              }`}
-            >
-              {selected ? (
-                <span className="absolute top-1.5 right-1.5 text-accent">
-                  <Check size={14} aria-hidden />
-                </span>
-              ) : null}
-              {p.name}
-            </button>
-          );
-        })}
-      </div>
-    </fieldset>
-  );
-}
+const choices = (providers: ProviderCapability[]) => providers.map(({ id }) => ({ value: id, title: providerName(id) }));
+const only = (all: Choice<ProviderId>[]) => (all.length === 1 ? all[0].value : null);
 
 export function StepFromTo() {
-  const { migration } = useOutletContext<{ migration: { id: string } }>();
-  const { saveEndpoints } = useDraft(migration.id);
+  const { migration, setMigration, providers } = useWizard();
   const navigate = useNavigate();
-  const [from, setFrom] = useState<ProviderId | null>(null);
-  const [to, setTo] = useState<ProviderId | null>(null);
-
-  async function onContinue() {
-    if (!from || !to) return;
-    await saveEndpoints(from, to);
-    navigate(`/migrations/${migration.id}/connect/from`);
-  }
-
+  const sources = choices(providers.filter((p) => p.canBeSource));
+  const destinations = choices(providers.filter((p) => p.canBeDestination));
+  const [from, setFrom] = useState(migration.from ?? only(sources));
+  const [to, setTo] = useState(migration.to ?? only(destinations));
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-[length:var(--fs-h1)] font-semibold">Where are we moving mail?</h2>
-        <p className="mt-1 text-sm text-fg-muted">Pick the source you're moving from and the destination you're moving to.</p>
-      </div>
-      <div className="grid gap-6 md:grid-cols-2">
-        <Picker side="From" value={from} onChange={setFrom} />
-        <Picker side="To" value={to} onChange={setTo} />
-      </div>
-      {from && to ? (
-        <div className="flex items-center gap-2 rounded-[var(--radius)] border border-accent-line bg-accent-subtle px-4 py-3 text-sm">
-          <span className="font-medium">{providerName(from)}</span>
-          <ArrowRight size={15} aria-hidden className="text-accent" />
-          <span className="font-medium">{providerName(to)}</span>
-          <span className="ml-1 text-fg-muted">
-            — moving mail from {providerName(from)} to {providerName(to)}.
-          </span>
-        </div>
-      ) : null}
-      <Button type="button" disabled={!from || !to} onClick={() => void onContinue()}>
-        Continue
-      </Button>
+      <h2 className="text-[length:var(--fs-h1)] font-semibold">Copy mail from where to where?</h2>
+      <Form
+        submit="Continue"
+        waiting="Saving…"
+        button={{ className: "w-auto", disabled: !from || !to }}
+        work={() => setEndpoints(migration.id, { from: from!, to: to! })}
+        done={(job) => {
+          setMigration(job);
+          navigate(`/migrations/${job.id}/connect/from`);
+        }}
+        wayOut={(error) => wayOut(error, migration)}
+      >
+        <Choices name="from" label="From" choices={sources} value={from} onChange={setFrom} />
+        <Choices name="to" label="To" choices={destinations} value={to} onChange={setTo} />
+        <p className="text-sm text-fg-muted">
+          {from && to ? `Mail is copied from ${providerName(from)} to ${providerName(to)}. It also stays in the old mailbox.` : "Choose both sides to continue."}
+        </p>
+      </Form>
     </div>
   );
 }

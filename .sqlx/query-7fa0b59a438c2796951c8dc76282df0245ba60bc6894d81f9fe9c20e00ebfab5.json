@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare address_failure(text)\ninsert into auth_attempts as a (key, failures) values ($1, 1)\non conflict (key) do update set\n  failures     = case when a.window_start <= now() - interval '1 minute' then 1 else a.failures + 1 end,\n  window_start = case when a.window_start <= now() - interval '1 minute' then now() else a.window_start end\nreturning failures, window_start + interval '1 minute' - now() as retry_after\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "auth_attempts",
+            "name": "failures"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "retry_after",
+        "type_info": "Interval",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "7fa0b59a438c2796951c8dc76282df0245ba60bc6894d81f9fe9c20e00ebfab5"
+}

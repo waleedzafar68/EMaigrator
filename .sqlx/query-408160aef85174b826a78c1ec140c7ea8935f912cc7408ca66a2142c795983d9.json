@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare forget_verify(uuid, int)\n-- $1 mailbox, $2 run. Numbers of another run, and those older than one hour. One row for each folder that lost its own.\nupdate folders set source_count = null, dest_found = null, dest_missing = null, verified_run = null, verified_at = null\nwhere mailbox_id = $1 and verified_run is not null and (verified_run = $2 and verified_at > now() - interval '1 hour') is not true\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "408160aef85174b826a78c1ec140c7ea8935f912cc7408ca66a2142c795983d9"
+}

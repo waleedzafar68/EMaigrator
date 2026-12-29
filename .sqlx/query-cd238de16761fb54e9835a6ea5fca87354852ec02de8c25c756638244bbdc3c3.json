@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare forget_mailbox(uuid)\n-- The step before the scope, which has to be saved again\nwith m as (delete from mailboxes where job_id = $1)\nupdate jobs set wizard_step = 2 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd238de16761fb54e9835a6ea5fca87354852ec02de8c25c756638244bbdc3c3"
+}

@@ -1,0 +1,327 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare jobs_page(uuid, text, text, uuid, bigint)\n-- Every column but the plan: it holds the folder names of whole mailboxes, and no list shows it\nselect id, tenant_id, created_by, status, mode, desired_state, run_no, from_provider, to_provider, is_batch, wizard_step, include_folders,\n       exclude_folders, since, before, store_subjects, keep_secrets_until, preflight_no, null::jsonb as plan, error_code, version,\n       created_at, started_at, finished_at, paused_at, data_deleted_at\nfrom jobs j\nwhere ($1::uuid is null or j.tenant_id = $1) and ($2::text is null or j.status = $2)\n  and ($3::text is null or exists (select 1 from mailboxes m where m.job_id = j.id\n       and (position(lower($3) in lower(m.source_account)) > 0 or position(lower($3) in lower(m.dest_account)) > 0)))\n  and ($4::uuid is null or j.id < $4)\norder by j.id desc limit $5\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "created_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "desired_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "desired_state"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "run_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "run_no"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "from_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "from_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "to_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "to_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "is_batch",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "is_batch"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "wizard_step",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "wizard_step"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "include_folders",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "include_folders"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "exclude_folders",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "exclude_folders"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "since"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "before",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "store_subjects",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "store_subjects"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "keep_secrets_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "keep_secrets_until"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "preflight_no",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "preflight_no"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "plan",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "paused_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "paused_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "data_deleted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "data_deleted_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      null,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "b178d17c6d5e6e6444d5a60f378e98d9270a6fe173030f75be18c009aac73e06"
+}

@@ -1,0 +1,26 @@
+# A test that spins or waits for ever ends the run after 5 minutes.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# PostgreSQL allows 100 connections, and nextest starts one process for each processor core.
+[test-groups]
+database = { max-threads = 8 }
+
+[[profile.default.overrides]]
+filter = "package(emaigrator-engine) | package(emaigrator-testkit) | package(emaigrator)"
+test-group = "database"
+
+# Some tests of these two hold 17 to 31 connections, most others about 6: eight at once came to 99 of the 100.
+[[profile.default.overrides]]
+filter = "package(emaigrator-engine) & (binary(relay) | binary(verify))"
+threads-required = 2
+
+# Thousands of random mailboxes. On a machine with four cores one of these can take longer than 5 minutes.
+[[profile.default.overrides]]
+filter = "package(emaigrator-engine) & (binary(reconcile) | binary(sources))"
+slow-timeout = { period = "60s", terminate-after = 12 }
+
+# A person starts it, with `--run-ignored only`. Real servers need longer than 5 minutes.
+[[profile.default.overrides]]
+filter = "package(emaigrator) & binary(live)"
+slow-timeout = "10m"

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare delete_data(uuid)\n-- $1 job, after lock_job. \"Delete my data\", and the ledger retention. Counts and the job row stay.\nwith j as (update jobs set data_deleted_at = now(), plan = null, include_folders = '[]', exclude_folders = '[]', version = version + 1\n           where id = $1 and status in ('Completed','Partial','Failed','Cancelled') and data_deleted_at is null returning id),\n     f as (delete from folders where mailbox_id in (select m.id from mailboxes m join j on m.job_id = j.id)),\n     n as (update mailboxes set current_folder = null where job_id in (select id from j) and current_folder is not null),\n     x as (delete from folder_fixes where mailbox_id in (select m.id from mailboxes m join j on m.job_id = j.id))\ndelete from credentials where job_id in (select id from j)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "914ef3c985ebec79368114bc2d7f3f4b4649bc575842a5834aedc5953f032b27"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare note_draft(bigint, text, text)\n-- $1 ledger id, $2 destination id, $3 what is worth knowing once the message has arrived (or null)\nupdate ledger set dest_id = $2, error_code = $3, updated_at = now() where id = $1 and status = 'Writing'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "84a95a7eaa2292f4334c320ceb315226981297d83449aeafd62f517f59e07348"
+}

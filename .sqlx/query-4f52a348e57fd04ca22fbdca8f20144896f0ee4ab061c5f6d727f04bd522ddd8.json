@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare folder_listed(bigint, int)\nupdate folders set enumerated_run = $2, backfilled = 0 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4f52a348e57fd04ca22fbdca8f20144896f0ee4ab061c5f6d727f04bd522ddd8"
+}

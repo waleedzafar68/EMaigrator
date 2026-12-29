@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare set_providers(uuid, text, text)\nupdate jobs set from_provider = $2, to_provider = $3 where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9a808a754ff363dbb53d6fef09aa1f158efdbe4bc99afdde965ac408532bc43d"
+}

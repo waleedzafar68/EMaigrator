@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare begin_write(bigint)\n-- $1 ledger id. attempts > 1 means a repeat: the destination must look before it writes, and it takes `dest_id` for our draft.\n-- In a row that was never written `dest_id` is the copy of another tool, so it is forgotten here. It is written for the folder where the message is now. 0 rows: already done.\nupdate ledger set status = 'Writing', attempts = attempts + 1, dest_id = case when attempts > 0 then dest_id end, copied_to = moved_to, updated_at = now()\nwhere id = $1 and status in ('Pending','Writing')\nreturning attempts, dest_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "dest_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "dest_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "ef060d8a1cbf230f9cb74ae250d1888b7a8fddf9ec429b88cd2dd3fa7d531a69"
+}

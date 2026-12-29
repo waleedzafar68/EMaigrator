@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare raise_step(uuid, int)\nupdate jobs set wizard_step = greatest(wizard_step, $2) where id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cea07fc7b25ba36fa3f140aef3a0607faac5596862751f5123b1c741d6f14391"
+}

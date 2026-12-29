@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare key_ids(uuid)\n-- $1 job, or null for all. How the envelopes begin (version, length of the key id, key id), and how many passwords each beginning has.\nselect substring(sealed for 2 + get_byte(sealed, 1)) as \"head!\", count(*) as \"passwords!\"\nfrom credentials where octet_length(sealed) > 2 and ($1::uuid is null or job_id = $1) group by 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "head!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "passwords!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "d55be923c0ee804c0eb113d3b692726a9b3322a5dd022b7f498ea586ee676408"
+}

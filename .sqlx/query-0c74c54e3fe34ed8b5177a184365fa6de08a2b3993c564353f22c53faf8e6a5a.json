@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare old_codes\n-- Codes that were used or ran out more than a day ago. Waits for no row, as old_sessions.\ndelete from one_time_codes where code_hash in (\n  select code_hash from one_time_codes\n  where least(used_at, expires_at) < now() - interval '1 day' for update skip locked)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "0c74c54e3fe34ed8b5177a184365fa6de08a2b3993c564353f22c53faf8e6a5a"
+}

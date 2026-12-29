@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare start_mailbox(uuid)\nupdate mailboxes set status = 'Running', started_at = coalesce(started_at, now()) where id = $1 and status in ('Pending','Running')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7a3d4c1a61783363c585d83ee3a71b16ba0262b053b9edd0a572bac03e45b6d7"
+}

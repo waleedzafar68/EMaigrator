@@ -1,0 +1,120 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare results_folders(uuid)\n-- The counts as in `counts`. Only the folders of mailboxes that this run has started: the numbers of the others are 0. The numbers of the check only when they are of this run.\n-- A message that moved at the source counts for the folder where it is now.\n-- In the order of a tree: a folder comes before its subfolders.\nselect f.mailbox_id, f.source_path, f.dest_path, f.error_code, count(l.id)::int as \"total!\",\n       (count(l.id) filter (where l.status = 'Migrated' and l.run_no = j.run_no))::int as \"migrated!\",\n       (count(l.id) filter (where l.status = 'Skipped' or (l.status = 'Migrated' and l.run_no < j.run_no)))::int as \"skipped!\",\n       (count(l.id) filter (where l.status = 'Failed'))::int as \"failed!\",\n       (count(l.id) filter (where l.status = 'Failed' and l.error_code in ('engine:same-message-id', 'engine:attachments-differ', 'engine:attachment-unreadable')))::int as \"to_compare!\",\n       case when f.verified_run = j.run_no then f.source_count end as source_count,\n       case when f.verified_run = j.run_no then f.dest_found end as dest_found,\n       case when f.verified_run = j.run_no then f.dest_missing end as dest_missing\nfrom jobs j join mailboxes m on m.job_id = j.id join folders f on f.mailbox_id = m.id\nleft join ledger l on l.mailbox_id = m.id and coalesce(l.moved_to, l.folder_id) = f.id and l.error_code is distinct from 'engine:source-gone'\nwhere j.id = $1 and m.started_at is not null group by j.id, m.id, f.id\norder by m.position, array(select jsonb_array_elements_text(f.source_path))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "mailbox_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "source_path"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "dest_path",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "dest_path"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "folders",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "total!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "migrated!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "skipped!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "failed!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "to_compare!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "source_count",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "dest_found",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "dest_missing",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "34894514f94055c6808c1a61077017080127339a67697d38b2f87400c0a95243"
+}

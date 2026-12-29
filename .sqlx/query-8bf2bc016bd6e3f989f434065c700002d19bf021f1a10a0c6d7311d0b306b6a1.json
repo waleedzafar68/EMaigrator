@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "delete from one_time_codes where kind = 'invite' and tenant_id = $1 and email = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8bf2bc016bd6e3f989f434065c700002d19bf021f1a10a0c6d7311d0b306b6a1"
+}

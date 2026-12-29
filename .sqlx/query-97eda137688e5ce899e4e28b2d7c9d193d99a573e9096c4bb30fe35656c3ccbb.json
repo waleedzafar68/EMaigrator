@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- prepare old_ledgers(int)\nselect id from jobs where finished_at < now() - make_interval(days => $1) and data_deleted_at is null\n  and status in ('Completed','Partial','Failed','Cancelled')\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "97eda137688e5ce899e4e28b2d7c9d193d99a573e9096c4bb30fe35656c3ccbb"
+}
