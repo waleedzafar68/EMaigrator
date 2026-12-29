@@ -23,7 +23,7 @@ This repository is the free program, licensed under [Apache-2.0](LICENSE).
   facts about it: folder, date, size, Message-ID and the result. It keeps the subject only if you want the log to show it.
 - **It goes on after a stop.** Each copy has a mark. A second run finds the mark and copies only what is missing. The
   rare case in which a message can arrive twice is in the [known limits](docs/KNOWN-ISSUES.md).
-- **It checks first.** Before a copy it lists the folders and messages that Microsoft 365 would refuse, and proposes a
+- **It checks first.** Before a copy it lists the folders and messages that Microsoft 365 can refuse, and proposes a
   fix for each. On the web page the copy starts only after you approve that plan.
 - **It counts at the end.** The results compare the folders of both mailboxes and list every message that was not copied.
 - **It repairs.** "Check and repair" compares a mailbox that already has mail with the old one, and copies what is

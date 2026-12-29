@@ -47,7 +47,8 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
    messages up to 35 MB, unless its administrator has raised that, to 150 MB at most. Signed or encrypted messages over
    about 3 MB are not copied either: they would have to be sent in parts, and that breaks the signature. The same limit of
    about 3 MB holds for the text of a message without its attachments, and for a message whose structure is damaged. The
-   results name each message that was not copied, so you can save it as a file.
+   check before the copy does not find signed or encrypted messages over about 3 MB. The results name each message that was
+   not copied, so you can save it as a file.
 5. **Folders that other people share with you**, or that belong to a group. They are not copied, and neither is the
    folder that holds them, for example `user`. When some of them have mail, the check before the copy says so and names
    the first three. If you need this mail, copy it in the old mailbox into a folder of your own, and start the check

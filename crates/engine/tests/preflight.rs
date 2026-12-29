@@ -347,6 +347,11 @@ async fn f5_every_message_size_is_checked_before_the_run() {
     };
     assert_eq!(count(IssueType::MessageTooLarge), [Some(1)]);
     assert_eq!(count(IssueType::MessageLarge), [Some(2)]);
+    let mut issues = plan.issues.iter();
+    let large = issues.find(|issue| issue.issue_type == IssueType::MessageLarge);
+    let large = large.unwrap();
+    let text = "Messages over 35 MB: 2. Microsoft 365 can refuse them.";
+    assert!(large.description.starts_with(text), "{}", large.description);
     // What the fake cannot supply is named.
     assert_eq!(count(IssueType::MissingCapability).len(), 2);
 }

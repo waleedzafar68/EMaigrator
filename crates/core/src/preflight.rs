@@ -362,7 +362,7 @@ fn all_folder_issues(limits: &Limits, folders: &[ScannedFolder]) -> Vec<Issue> {
         }
         if scanned.large > 0 {
             let text = format!(
-                "Large messages: {}. They are copied in parts.",
+                "Messages over 35 MB: {}. Microsoft 365 can refuse them. 35 MB is the usual limit of an organization, and its administrator can raise it to 150 MB at most. Raise it before you start, or save these messages as files.",
                 scanned.large
             );
             issues.push(Issue {
