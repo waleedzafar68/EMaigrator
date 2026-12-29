@@ -506,6 +506,25 @@ async fn a_source_folder_that_vanishes_during_the_check_is_not_called_complete()
     assert_eq!(fakes.sql(numbers).await, "0 9 0");
 }
 
+/// As the built-in calendar: the name is taken, and by no mail folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_named_like_the_calendar_stops_no_mailbox() {
+    let fakes = fakes().await;
+    lead_mailbox(&fakes);
+    fakes.imap.add_folder(OLD, "Calendar", "");
+    fakes
+        .imap
+        .append(OLD, "Calendar", "", DATE, &lead_message(21));
+    fakes.graph.add_search_folder(NEW, "Calendar", &[]);
+    cli(&fakes, &["run"], &[]).exits(0);
+    assert_eq!(fakes.graph.folder(NEW, &["Calendar_"]).len(), 1);
+    // A new migration finds the copy there.
+    cli(&fakes, &["run"], &[]).exits(0);
+    assert_eq!(fakes.graph.folder(NEW, &["Calendar_"]).len(), 1);
+    let sums = "select string_agg(concat_ws(' ', status, migrated, skipped), ', ' order by id) from mailboxes";
+    assert_eq!(fakes.sql(sums).await, "Completed 21 0, Completed 0 21");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_body_reaches_the_database() {
     let fakes = fakes().await;
