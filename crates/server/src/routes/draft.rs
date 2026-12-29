@@ -386,7 +386,7 @@ impl ScopeBody {
                     row,
                     source: pair.source_mailbox,
                     dest: pair.dest_mailbox,
-                    secret: pair.source_secret,
+                    secret: Some(pair.source_secret.unwrap_or_default()),
                 });
                 (scope, Ok(pairs.collect()), Code::ValidationFailed)
             }

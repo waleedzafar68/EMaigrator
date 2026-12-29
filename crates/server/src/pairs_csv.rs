@@ -17,6 +17,7 @@ pub struct RawPair {
     pub row: u64,
     pub source: String,
     pub dest: String,
+    /// `None`: the file has no column for it.
     pub secret: Option<SecretString>,
 }
 
@@ -59,11 +60,13 @@ pub fn read_csv(bytes: &[u8]) -> Result<Vec<RawPair>, Vec<String>> {
         Some((rows, separator, [source, dest], password, open, is_unclear))
     });
     let Some((mut rows, separator, [source, dest], password, open, is_unclear)) = found else {
-        return refused("CSV header must contain 'source_mailbox' and 'destination_mailbox'.");
+        return refused(
+            "CSV header must contain 'source_mailbox' and 'destination_mailbox'. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.",
+        );
     };
     if is_unclear {
         return refused(
-            "CSV header must name the column of the passwords 'source_password', and only once.",
+            "CSV header must name the column of the passwords 'source_password', and only once. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.",
         );
     }
     let text = |row| format!("Row {row} opens a quote that does not end in the same line.");
@@ -194,6 +197,7 @@ impl Rows {
 }
 
 /// For each row the first of: blank, invalid, duplicate, another destination, no password. Up to 100 texts, in the order of the rows.
+/// A file without the column of the passwords is named once, not for each row.
 /// `with_secret`: the source accounts that need no new password. `None`: no pair needs one.
 /// `only_dest`: the account of a destination whose password opens no other mailbox. Several old mailboxes may go into it.
 pub fn check(
@@ -203,6 +207,7 @@ pub fn check(
 ) -> Result<Vec<Pair>, Vec<String>> {
     let (mut good, mut errors) = (Vec::with_capacity(pairs.len()), Vec::new());
     let mut seen = HashSet::new();
+    let mut lacks_column = false;
     let known = with_secret.map(|accounts| {
         let accounts = accounts.iter().map(|one| one.as_str().to_ascii_lowercase());
         accounts.collect::<HashSet<_>>()
@@ -224,8 +229,8 @@ pub fn check(
                     )
                 }
                 (Ok(from), Ok(to)) if first => {
-                    let secret = pair.secret;
-                    let source_secret = secret.filter(|text| !text.expose_secret().is_empty());
+                    let has_column = pair.secret.is_some();
+                    let source_secret = pair.secret.filter(|text| !text.expose_secret().is_empty());
                     if source_secret.is_some() || has_secret {
                         good.push(Pair {
                             source: from,
@@ -234,7 +239,14 @@ pub fn check(
                         });
                         continue;
                     }
-                    format!("No password for '{source}' at row {row}.")
+                    if has_column {
+                        format!("No password for '{source}' at row {row}.")
+                    } else if lacks_column {
+                        continue;
+                    } else {
+                        lacks_column = true;
+                        "The file has no column source_password. Add it with the password of each old mailbox.".to_owned()
+                    }
                 }
                 (Ok(_), Ok(_)) => format!("Row {row}: the source mailbox {source} is there twice."),
                 _ => format!("Row {row}: a mailbox address is not valid."),
@@ -289,7 +301,9 @@ mod tests {
         );
         refused(
             "a@old.com,a@new.com\n",
-            &["CSV header must contain 'source_mailbox' and 'destination_mailbox'."],
+            &[
+                "CSV header must contain 'source_mailbox' and 'destination_mailbox'. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.",
+            ],
         );
         refused(
             format!("{H}\na@old.com,\n"),
@@ -473,8 +487,12 @@ mod tests {
     /// Else the passwords of a whole file would be left out without a word.
     #[test]
     fn a_password_column_with_another_name_is_refused() {
-        let text =
-            "CSV header must name the column of the passwords 'source_password', and only once.";
+        let text = "CSV header must name the column of the passwords 'source_password', and only once. Each column name must stand in a cell of its own, and the names and the rows must use the same separator.";
+        // The template of the page, after a spreadsheet program that separates with `;`.
+        refused(
+            format!("{H},source_password;;\na@o.c;a@n.c;hunter2\n"),
+            &[text],
+        );
         for names in [
             "password",
             " Source PassWord ",
@@ -592,6 +610,16 @@ mod tests {
         );
         let rows: Vec<_> = (0..200).map(|n| format!("{n}@o.c,a@n.c")).collect();
         let many = rows.join("\n");
-        assert_eq!(asked(&format!("{H}\n{many}")).unwrap_err().len(), 100);
+        let file = format!("{H},source_password\n{many}");
+        assert_eq!(asked(&file).unwrap_err().len(), 100);
+        // The one thing to correct, once. Every other mistake is still named.
+        let expected = [
+            "The file has no column source_password. Add it with the password of each old mailbox.",
+            "Row 203: a mailbox address is not valid.",
+        ];
+        assert_eq!(
+            asked(&format!("{H}\nown@o.c,a@n.c\n{many}\nbad,b@n.c")).unwrap_err(),
+            expected
+        );
     }
 }

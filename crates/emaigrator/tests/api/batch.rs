@@ -151,10 +151,15 @@ async fn g63_a_missing_password_is_refused_and_never_borrowed() {
         format!("{},{}", old("b"), new("b")),
     );
     let text = "No password for 'b@old.example.com' at row 3.";
-    for file in [
-        format!("source_mailbox,destination_mailbox\n{a}\n{b}\n"),
-        format!("{HEAD}{a},\n{b},\n"),
-        format!("{HEAD}{a},pw-a\n{b}\n"),
+    let no_column =
+        "The file has no column source_password. Add it with the password of each old mailbox.";
+    for (file, text) in [
+        (
+            format!("source_mailbox,destination_mailbox\n{a}\n{b}\n"),
+            no_column,
+        ),
+        (format!("{HEAD}{a},\n{b},\n"), text),
+        (format!("{HEAD}{a},pw-a\n{b}\n"), text),
     ] {
         let refused = upload(&desk, &[("file", &file)]).await;
         let refused = refused.names(400, "INVALID_CSV", &["pairs"]);
