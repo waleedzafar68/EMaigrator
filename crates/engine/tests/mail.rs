@@ -716,7 +716,14 @@ async fn g56_a_silent_mail_server_takes_no_place_of_a_mailbox() {
     let engine = engine(&db, &fake, Some(post.clone()), 1, Timing::default());
     let run = tokio::spawn(engine.run(stop));
     until("a mail on its way", async || post.count() == 1).await;
-    let job = approved(&db, &[A]).await;
+    // Not `approved`: it takes the scan itself, and the engine can be faster.
+    let job = ready(&db, &[A]).await;
+    db.store.start_preflight(db.me, job).await.unwrap();
+    until("the end of the scan", async || {
+        db.store.job(db.me, job).await.unwrap().status == JobStatus::AwaitingApproval
+    })
+    .await;
+    db.store.approve(db.me, job, 1, vec![]).await.unwrap();
     assert_eq!(finished(&db, job).await, JobStatus::Completed);
     assert_eq!(post.count(), 1);
     run.abort();

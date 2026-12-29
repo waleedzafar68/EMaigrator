@@ -151,9 +151,10 @@ fn g95_the_test_job_runs_every_crate_with_a_database() {
     for word in ["image: postgres:", "TEST_DATABASE_URL: postgres://"] {
         assert!(test.contains(word), "job test lacks {word}");
     }
-    // The whole line: a filter after it would leave suites out.
+    // The whole line: a filter after it would leave suites out. So would a part that no machine runs.
+    let all = "cargo nextest run --workspace --locked --no-fail-fast --partition hash:${{ matrix.part }}/3";
     assert!(
-        runs(&test, "cargo nextest run --workspace --locked"),
+        runs(&test, all) && test.contains("        part: [1, 2, 3]\n"),
         "job test does not run the whole workspace"
     );
     assert!(!workflow("ci.yml").contains("paths-ignore"));

@@ -43,6 +43,11 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # One machine alone needs more than 30 minutes.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     services:
       postgres:
         image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
@@ -50,8 +55,10 @@ jobs:
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
+        # Docker gives 64 MB of shared memory, and PostgreSQL stops when a statement of the tests needs more.
         # -h: the server that sets up the database listens on the socket only, and is not ready yet.
         options: >-
+          --shm-size 1g
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 5s
           --health-timeout 5s
@@ -67,7 +74,7 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --workspace --locked --no-fail-fast
+      - run: cargo nextest run --workspace --locked --no-fail-fast --partition hash:${{ matrix.part }}/3
       - run: python3 -m unittest discover -s scripts/live/tests
       - run: scripts/findings-check.sh
 
@@ -216,19 +223,12 @@ jobs:
       - run: shellcheck scripts/*.sh scripts/tests/*.sh
       # In somebody's clone this file holds the only copy of the master key. No test may touch it.
       - run: echo untouched > deploy/.env
-      # Each of these runs even when one before it failed, so that one run shows all that is wrong.
       - run: IMAGE=emaigrator:dev sh scripts/tests/image.sh
-        if: ${{ !cancelled() }}
       - run: sh scripts/tests/setup.sh
-        if: ${{ !cancelled() }}
       - run: sh scripts/tests/release.sh
-        if: ${{ !cancelled() }}
       - run: IMAGE=emaigrator:dev sh scripts/tests/compose.sh
-        if: ${{ !cancelled() }}
       - run: IMAGE=emaigrator:dev sh scripts/tests/upgrade.sh
-        if: ${{ !cancelled() }}
       - run: test "$(cat deploy/.env)" = untouched
-        if: ${{ !cancelled() }}
 
   docs-words:
     runs-on: ubuntu-24.04
