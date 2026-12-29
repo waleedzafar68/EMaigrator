@@ -2349,7 +2349,8 @@ async fn a_refused_folder_makes_the_mailbox_partial() {
     assert_eq!(mailbox.error_code, Some(refused));
 }
 
-/// The code is the first that fits. New mail at the source alone leaves the mailbox Completed.
+/// The code is the first that fits. New mail at the source alone leaves the mailbox Completed. It goes before a refused
+/// folder, which has its own error on its row.
 #[tokio::test]
 async fn the_check_decides_how_a_mailbox_ends() {
     use MailboxStatus::{Completed, Partial};
@@ -2389,12 +2390,13 @@ async fn the_check_decides_how_a_mailbox_ends() {
             Partial,
             Some(unknown),
         ),
-        ([true, true, true, true, true, true], Partial, Some(refused)),
+        ([true, true, true, true, true, true], Partial, Some(lost)),
         (
-            [true, false, false, false, true, false],
+            [true, true, true, true, false, true],
             Partial,
             Some(refused),
         ),
+        ([true, false, false, false, true, false], Partial, Some(new)),
         ([false, false, false, false, true, true], Partial, Some(new)),
         ([false, false, false, false, false, true], Partial, None),
     ] {

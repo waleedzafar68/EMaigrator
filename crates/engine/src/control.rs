@@ -625,6 +625,8 @@ pub async fn end_mailbox(store: &Store, lease: &Leased, end: End<'_>) -> R<Ended
             } else {
                 checked.source_changed.then_some("engine:source-changed")
             };
+            // Its folder row names it too. The mailbox alone can say that new mail came.
+            let refused = refused.filter(|_| !checked.source_changed);
             (None, Some((status, refused.or(found.map(ErrorCode::new)))))
         }
         (_, End::Done | End::GiveBack | End::Retry { .. }) => (None, Some((M::Cancelled, None))),

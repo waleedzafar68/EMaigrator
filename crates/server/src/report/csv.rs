@@ -408,6 +408,17 @@ mod tests {
     }
 
     #[test]
+    fn new_mail_is_named_beside_a_refused_folder() {
+        let mut job = run(JobStatus::Partial, None, vec![refused("Shared")]);
+        job.mailboxes[0].error_code = Some(ErrorCode::new("engine:source-changed"));
+        let (head, _) = parts(&job);
+        let result = "Result,Not complete: 1 folder could not be read at the source.";
+        assert!(head.iter().any(|line| line == result), "{head:?}");
+        let changed = "Some of its mail may not be in the new mailbox yet.";
+        assert!(head.iter().any(|line| line.contains(changed)), "{head:?}");
+    }
+
+    #[test]
     fn a_total_is_empty_when_a_number_of_it_is() {
         let numbers = |matched| {
             let mut job = partial();
