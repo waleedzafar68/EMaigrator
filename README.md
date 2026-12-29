@@ -33,6 +33,8 @@ This repository is the free program, licensed under [Apache-2.0](LICENSE).
 
 You need [Docker](https://docs.docker.com/get-started/get-docker/) with Compose 2.24 or later, and git.
 
+**You have v0.1.0 on this computer?** Do not run these commands. Go to [From v0.1.0](docs/UPGRADING.md#from-v010).
+
 **On Windows**, use this in place of the third command: `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1`
 
 ```sh
@@ -67,7 +69,7 @@ Then connect the mailboxes. For Microsoft 365 you register an app of your own fi
 
 **To stop it:** `docker compose -f deploy/docker-compose.yml down`. The data stays.
 
-**To back up, to get a new version, or if you come from v0.1.0:** [Upgrading](docs/UPGRADING.md).
+**To back up or to get a new version:** [Upgrading](docs/UPGRADING.md).
 
 ## https and other computers
 

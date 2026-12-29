@@ -22,15 +22,16 @@ other. On Windows use Git Bash or WSL: PowerShell before 7.4 damages a backup fi
 
 ```sh
 docker compose -f deploy/docker-compose.yml exec -T postgres pg_dump -U emaigrator -Fc emaigrator > emaigrator.part &&
-  docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f /dev/null < emaigrator.part &&
-  { [ ! -s emaigrator.dump ] || mv emaigrator.dump "emaigrator-$(date +%Y%m%d-%H%M%S).dump"; } &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f - < emaigrator.part > /dev/null &&
+  { [ ! -s emaigrator.dump ] || { old="emaigrator-$(date +%Y%m%d-%H%M%S).dump" && [ ! -e "$old" ] && mv emaigrator.dump "$old"; }; } &&
   mv emaigrator.part emaigrator.dump
 ```
 
 No error means that the backup is whole. An earlier backup stays: its name gets the date on which it was replaced.
 
-Copy two files to another disk or computer: `emaigrator.dump` and `deploy/.env`. The backup is of no use for stored
-passwords without the `SECRET_MASTER_KEY` in `deploy/.env`: nobody can open them then.
+Copy two files away from this computer, to two different places: `emaigrator.dump` and `deploy/.env`. Whoever has both can
+open the stored passwords. The backup is of no use for stored passwords without the `SECRET_MASTER_KEY` in `deploy/.env`:
+nobody can open them then.
 
 Keep both files where only you can read them. The backup holds the accounts of EMaigrator, the addresses and folder names
 of your migrations, the subjects if you chose to keep them, and encrypted passwords of mailboxes. It holds no mail,
@@ -44,8 +45,11 @@ Make a backup first. Then get the new version:
 git fetch --tags
 ```
 
-Check out its tag, for example `git checkout v0.2.1`. In `deploy/.env`, change `EMAIGRATOR_VERSION` to the same number,
-for example `EMAIGRATOR_VERSION=0.2.1`. Then start it:
+1. Check out its tag, for example `git checkout v0.2.1`.
+2. In `deploy/.env`, change `EMAIGRATOR_VERSION` to the same number, for example `EMAIGRATOR_VERSION=0.2.1`.
+
+**Do both before the next block.** Without step 2 it runs the old version, and the last command still answers ok. Then
+start it:
 
 ```sh
 docker compose -f deploy/docker-compose.yml pull &&
@@ -62,7 +66,9 @@ It does not start? `docker compose -f deploy/docker-compose.yml logs emaigrator`
 ## Go back
 
 The database only changes forward. An old version therefore needs the backup that you made with it. If you made another
-backup since then, use the file with the date in its name in place of `emaigrator.dump`.
+backup since then, `emaigrator.dump` is the newer one and does not fit. Use the file with a date in its name, and write
+that name in place of `emaigrator.dump` in both blocks below, twice in the second one. The date says when the file was
+replaced, not when it was made. Of several, take the first date after the upgrade.
 
 What you did after the backup is gone from the program: accounts, migrations, results. Mail that was copied since then
 stays in the new mailboxes. The next run finds it there and does not copy it again.
@@ -70,7 +76,7 @@ stays in the new mailboxes. The next run finds it there and does not copy it aga
 First check that the whole backup can be read. This prints nothing when it is good:
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f /dev/null < emaigrator.dump
+docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f - < emaigrator.dump > /dev/null
 ```
 
 Go on only if both are true:
@@ -81,13 +87,17 @@ Go on only if both are true:
 **The next commands delete the database of today:**
 
 ```sh
-docker compose -f deploy/docker-compose.yml stop emaigrator &&
+docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f - < emaigrator.dump > /dev/null &&
+  docker compose -f deploy/docker-compose.yml stop emaigrator &&
   docker compose -f deploy/docker-compose.yml exec -T postgres dropdb -U emaigrator --if-exists --force emaigrator &&
   docker compose -f deploy/docker-compose.yml exec -T postgres createdb -U emaigrator emaigrator &&
   docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -U emaigrator -d emaigrator --exit-on-error < emaigrator.dump
 ```
 
-Check out the tag of the old version, and put its number into `EMAIGRATOR_VERSION` in `deploy/.env`. Then:
+1. Check out the tag of the old version.
+2. Put its number into `EMAIGRATOR_VERSION` in `deploy/.env`.
+
+**Do both before the next block.** Otherwise the newer version starts and changes the restored database again. Then:
 
 ```sh
 docker compose -f deploy/docker-compose.yml up -d --wait
@@ -111,21 +121,31 @@ changed `POSTGRES_USER` or `POSTGRES_DB`, put your names in place of `emaigrator
 
 ```sh
 [ ! -s emaigrator-v0.1.0.dump ] &&
+  [ ! -f scripts/setup.sh ] &&
   docker compose -f deploy/docker-compose.yml exec -T postgres pg_dump -U emaigrator -Fc emaigrator > emaigrator-v0.1.0.part &&
-  docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f /dev/null < emaigrator-v0.1.0.part &&
+  docker compose -f deploy/docker-compose.yml exec -T postgres pg_restore -f - < emaigrator-v0.1.0.part > /dev/null &&
   mv emaigrator-v0.1.0.part emaigrator-v0.1.0.dump
 ```
 
 The file `emaigrator-v0.1.0.dump` appears only when the backup is whole, and this never replaces one that is there. For a
 newer backup, give the old file another name first. Copy the file to another disk or computer.
 
+The block does nothing, and says nothing, in two cases: `emaigrator-v0.1.0.dump` is there already, or you have checked out
+0.2.0 already. In the second case first do the step "Containers of v0.1.0 still run" at the end of this section.
+
 Then stop the old version. This stops nothing as long as there is no backup:
 
 ```sh
 [ -s emaigrator-v0.1.0.dump ] &&
   docker compose -f deploy/docker-compose.yml down &&
-  { [ ! -f deploy/.env ] || grep -q '^EMAIGRATOR_VERSION=' deploy/.env || mv deploy/.env deploy/.env.v0.1.0; }
+  { [ ! -f deploy/.env ] || grep -q '^[^#]*EMAIGRATOR_VERSION' deploy/.env || { [ ! -e deploy/.env.v0.1.0 ] && mv deploy/.env deploy/.env.v0.1.0; }; }
 ```
+
+It worked when Docker lists the old containers as removed, and an old `deploy/.env` is now `deploy/.env.v0.1.0`. If it
+prints nothing, look for `emaigrator-v0.1.0.dump`: when it is missing or empty, make the backup first. The blocks of this
+page never replace a settings file that is there. Are the containers gone, but `deploy/.env` still has its old name and no
+line `EMAIGRATOR_VERSION`? Then the name `deploy/.env.v0.1.0` is taken: give that file another name, keep it, and paste the
+block again.
 
 Then get the new version. `setup.sh` writes a new `deploy/.env`. If you used 0.2.0 here before, its old file comes back:
 
@@ -133,19 +153,24 @@ Then get the new version. `setup.sh` writes a new `deploy/.env`. If you used 0.2
 git fetch --tags &&
   git checkout v0.2.0 &&
   { [ -f deploy/.env ] || [ ! -f deploy/.env.v0.2.0 ] || mv deploy/.env.v0.2.0 deploy/.env; } &&
-  { grep -qs '^EMAIGRATOR_VERSION=' deploy/.env || sh scripts/setup.sh; }
+  { grep -qs '^[^#]*EMAIGRATOR_VERSION' deploy/.env || sh scripts/setup.sh; }
 ```
 
 Git refuses the checkout when you changed a file of the repository: `git stash` puts your change aside. Then paste the
 block again.
 
-Did you change `WEB_PORT`? Copy that line from `deploy/.env.v0.1.0` into the new `deploy/.env` now. Leave the old passwords,
-keys and `WEB_ORIGIN` there: `WEB_ORIGIN` means something else now. Copy `COMPOSE_PROJECT_NAME` now or never, because
-another name is another, empty installation. Then start it:
+Before you start it, look into `deploy/.env.v0.1.0`. If there is no such file, go on to the next block.
+
+- **`COMPOSE_PROJECT_NAME`:** if the line is there, copy it into the new `deploy/.env` now. Later is too late, because
+  another name is another, empty installation.
+- **`WEB_PORT`:** if you changed it, copy that line too.
+- **Leave there:** the old passwords, the keys and `WEB_ORIGIN`. `WEB_ORIGIN` means something else now.
+
+Then start it:
 
 ```sh
 git checkout v0.2.0 &&
-  grep -q '^EMAIGRATOR_VERSION=' deploy/.env &&
+  grep -q '^[^#]*EMAIGRATOR_VERSION' deploy/.env &&
   docker compose -f deploy/docker-compose.yml up -d --wait
 ```
 
@@ -183,8 +208,8 @@ Your migrations of 0.2.0 stay in its own volume.
 ```sh
 git checkout v0.1.0 &&
   docker compose -f deploy/docker-compose.yml down --remove-orphans &&
-  { ! grep -qs '^EMAIGRATOR_VERSION=' deploy/.env || mv deploy/.env deploy/.env.v0.2.0; } &&
-  { [ ! -f deploy/.env.v0.1.0 ] || mv deploy/.env.v0.1.0 deploy/.env; } &&
+  { ! grep -qs '^[^#]*EMAIGRATOR_VERSION' deploy/.env || { [ ! -e deploy/.env.v0.2.0 ] && mv deploy/.env deploy/.env.v0.2.0; }; } &&
+  { [ ! -f deploy/.env.v0.1.0 ] || { [ ! -e deploy/.env ] && mv deploy/.env.v0.1.0 deploy/.env; }; } &&
   docker compose -f deploy/docker-compose.yml up -d
 ```
 
@@ -195,8 +220,8 @@ To return to 0.2.0 later:
 
 ```sh
 docker compose -f deploy/docker-compose.yml down &&
-  { [ ! -f deploy/.env ] || grep -q '^EMAIGRATOR_VERSION=' deploy/.env || mv deploy/.env deploy/.env.v0.1.0; } &&
-  { [ ! -f deploy/.env.v0.2.0 ] || mv deploy/.env.v0.2.0 deploy/.env; } &&
+  { [ ! -f deploy/.env ] || grep -q '^[^#]*EMAIGRATOR_VERSION' deploy/.env || { [ ! -e deploy/.env.v0.1.0 ] && mv deploy/.env deploy/.env.v0.1.0; }; } &&
+  { [ ! -f deploy/.env.v0.2.0 ] || { [ ! -e deploy/.env ] && mv deploy/.env.v0.2.0 deploy/.env; }; } &&
   git checkout v0.2.0 &&
   docker compose -f deploy/docker-compose.yml up -d --wait
 ```
