@@ -9,6 +9,7 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
 |---|---|
 | A message is there twice | 9, 11, 12, 17 |
 | A message or a folder is missing | 4, 5, 16, 17, 22, 23 |
+| The mail of a folder is not in the folder of that name | 5 |
 | Mail of other people was copied too | 5 |
 | A message that you deleted is back | 14 |
 | The count at the end does not fit | 13, 15 |
@@ -53,6 +54,10 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
    again. When a server says only after a first run that a folder is shared, later runs leave it out, and the results
    name it. Some servers cannot say which folders are shared. Then these are copied too. To leave them out, write their
    names into the field "Exclude folders".
+
+   **A folder can get another name.** The new mailbox can use the name of a folder for something else, for example
+   `Calendar`, or it can hide its own folder of that name. Then the mail goes into a folder with `_` at the end of its
+   name, here `Calendar_`. The results show the name without it.
 
 ## What nobody has measured yet
 
@@ -132,7 +137,7 @@ For people who work on the code. When you lift a limit, take its point out here.
 | 1, 2 | `providers_offer_only_the_lead_path`, `g84_only_the_operator_can_open_more` |
 | 3 | `graph_new_4_flag_and_categories_arrive` |
 | 4 | `destination_limits` in `crates/core/src/limits.rs`, `LARGEST_IMPORT` in `crates/connectors/src/graph/write.rs`, `bytes_and_shapes` |
-| 5 | `folders_of_others_are_named_in_the_plan_and_stay_where_they_are`, `a_copied_folder_that_is_shared_now_is_left_out_by_name` |
+| 5 | `folders_of_others_are_named_in_the_plan_and_stay_where_they_are`, `a_copied_folder_that_is_shared_now_is_left_out_by_name`, `a_search_folder_is_not_a_folder`, `a_hidden_folder_never_takes_the_mail_of_one_that_people_see` |
 | 6, 7, 8 | The open rows of `docs/live-facts.md`: 00.3, M1 and M2 |
 | 9 | `possible_duplicate` in `crates/engine/src/metrics.rs` |
 | 10 | `lost_draft` in `crates/connectors/src/graph/write.rs`, `a_users_own_draft_is_never_deleted` |

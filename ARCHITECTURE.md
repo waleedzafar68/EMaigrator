@@ -116,7 +116,8 @@ The class of an error decides, never its text:
 
 One failure stays as small as it is: a message does not stop its folder, a folder that the old mailbox refuses does not stop
 its mailbox, and a mailbox does not stop the others. One exception: a folder that the new mailbox refuses to make ends the
-mailbox, and the results name the folder.
+mailbox, and the results name the folder. When only the name is taken, by something that is no mail folder, the program goes
+on with a folder that has `_` at the end of its name.
 
 Only the runner tries again. The http clients do not, except for one new token after a refused one. A long listing goes on
 by itself after a short failure, because it would otherwise begin anew.

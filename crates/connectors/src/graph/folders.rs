@@ -243,12 +243,15 @@ impl GraphMailbox {
         }
         // Locked until the end, so that two calls never make one folder twice.
         let mut kept = self.tree.lock().await;
-        let done = self.ensure_in(self.loaded(&mut kept).await?, path).await;
+        let done = self
+            .ensure_in(self.loaded(&mut kept).await?, path, false)
+            .await;
         match done {
             // Somebody changed the folders since the tree was read.
             Err(error) if is_lost(&error) || is_clash(&error) => {
                 *kept = None;
-                self.ensure_in(self.loaded(&mut kept).await?, path).await
+                self.ensure_in(self.loaded(&mut kept).await?, path, true)
+                    .await
             }
             done => done,
         }
@@ -372,14 +375,27 @@ impl GraphMailbox {
         done
     }
 
-    async fn ensure_in(&self, tree: &mut Tree, path: &FolderPath) -> Result<Folder, MailError> {
+    /// `is_fresh`: the tree was just read, so a name that is taken but in no list belongs to something that is no place
+    /// for mail, such as the calendar. Then the mail goes beside it.
+    async fn ensure_in(
+        &self,
+        tree: &mut Tree,
+        path: &FolderPath,
+        is_fresh: bool,
+    ) -> Result<Folder, MailError> {
         let (mut at, length) = tree.start(path);
-        for name in &path.segments()[length..] {
-            let mut name = name.clone();
+        for wanted in &path.segments()[length..] {
+            let (parent, mut name) = (at, wanted.clone());
             at = loop {
                 let child = match tree.child(at, &name) {
                     Some(child) => child,
-                    None => self.create(tree, at, &name).await?,
+                    None => match self.create(tree, at, &name).await {
+                        Err(error) if is_fresh && is_clash(&error) && name == *wanted => {
+                            name.push('_');
+                            continue;
+                        }
+                        made => made?,
+                    },
                 };
                 // Outlook does not show it, so nobody would find the mail.
                 if !tree.nodes[child].folder.hidden {
@@ -387,6 +403,8 @@ impl GraphMailbox {
                 }
                 name.push('_');
             };
+            // Else each folder below it would ask for the taken name again.
+            tree.by_name.entry((parent, lower(wanted))).or_insert(at);
         }
         Ok(tree.nodes[at].folder.clone())
     }

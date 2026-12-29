@@ -401,12 +401,50 @@ async fn a_search_folder_is_not_a_folder() {
     let folders = mailbox.list_folders().await.unwrap();
     assert!(folders.iter().all(|f| f.path.name() != "Unread"));
     assert_eq!(folders.len(), 6);
-    // Its name is taken, and mail cannot go into it.
+    // Its name is taken, and mail cannot go into it. So the mail gets a folder beside it, once.
+    for mailbox in [mailbox, client.open()] {
+        for (asked, given) in [
+            (["unread", "Sub"], ["unread_", "Sub"]),
+            (["Unread", "More"], ["unread_", "More"]),
+        ] {
+            assert_eq!(ensure(&mailbox, &asked).await.path, path(&given));
+        }
+    }
+    // Three are new. Each mailbox asked twice for the taken name, and then knew.
+    assert_eq!(posts(&fake), 7);
+    let folders = client.open().list_folders().await.unwrap();
+    assert_eq!(folders.len(), 9);
+
+    // That name is taken too.
+    fake.add_search_folder(USER, "Flagged", &[]);
+    fake.add_search_folder(USER, "Flagged_", &[]);
     assert_error(
-        mailbox.ensure_folder(&path(&["unread"])).await,
+        client.open().ensure_folder(&path(&["Flagged"])).await,
         "graph:409:ErrorFolderExists",
         ErrorClass::Rejected,
     );
+}
+
+/// The user gives a folder the name that is asked for next. The program still knows it under its old one.
+#[tokio::test]
+async fn a_folder_that_got_the_name_meanwhile_is_found() {
+    let name = Mutex::new("Old");
+    let server = scripted(move |ask| {
+        let mut name = name.lock().unwrap();
+        if is_top_list(ask) {
+            let item = json!({"id": "theirs", "displayName": *name, "childFolderCount": 0});
+            return Some((200, json!({"value": [item]})));
+        }
+        if ask.body["displayName"].as_str()? != "New" {
+            return Some((201, json!({"id": "second", "displayName": "New_"})));
+        }
+        *name = "New";
+        Some((409, json!({"error": {"code": "ErrorFolderExists"}})))
+    })
+    .await;
+    let mailbox = server.client().open();
+    mailbox.list_folders().await.unwrap();
+    assert_eq!(id(&mailbox, &["New"]).await, "theirs");
 }
 
 #[tokio::test]
@@ -881,14 +919,11 @@ async fn a_name_the_server_holds_for_equal_is_found() {
     ensure(&mailbox, &["Other"]).await;
     assert_eq!(id(&mailbox, &["σας"]).await, top);
 
-    // Two of them fit, so neither is taken.
+    // Two of them fit, so neither is taken, and the mail gets a folder of its own.
     let server = keeping(&[composed, decomposed], form).await;
     let mailbox = server.client().open();
-    assert_error(
-        mailbox.ensure_folder(&path(&["Caf\u{e9} "])).await,
-        "graph:409:ErrorFolderExists",
-        ErrorClass::Rejected,
-    );
+    let own = id(&mailbox, &["Caf\u{e9} "]).await;
+    assert_eq!(own, "id-Caf\u{e9} _");
     // Before the server says that a name is taken, only the plain comparison counts.
     assert_eq!(id(&mailbox, &[composed]).await, format!("id-{composed}"));
     let other = id(&mailbox, &[decomposed]).await;
