@@ -226,6 +226,10 @@ docker compose -f deploy/docker-compose.yml down &&
   docker compose -f deploy/docker-compose.yml up -d --wait
 ```
 
+Nothing starts after one of these two blocks, and no message says why? Then a name is taken. If `deploy/.env` has a line
+`EMAIGRATOR_VERSION`, give `deploy/.env.v0.2.0` another name, else `deploy/.env.v0.1.0`. Keep that file, and paste the block
+again.
+
 ### What is different
 
 - **The web page answers only on the computer that it runs on.** v0.1.0 also answered other computers. For
