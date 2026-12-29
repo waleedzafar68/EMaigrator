@@ -406,7 +406,7 @@ async fn a_refusal_with_a_cut_body_keeps_its_status() {
 
 /// Reads a request in pieces of 256 KB, one each 50 ms, and notes how much came. Stops after `most` bytes. Answers
 /// when it has the whole body, unless it is to be silent.
-async fn slow_reader(most: usize, is_silent: bool) -> (String, Arc<AtomicUsize>) {
+fn slow_reader(most: usize, is_silent: bool) -> (String, Arc<AtomicUsize>) {
     let socket = TcpSocket::new_v4().unwrap();
     // Linux would take many megabytes in advance.
     socket.set_recv_buffer_size(256 * 1024).unwrap();
@@ -440,7 +440,7 @@ async fn an_upload_on_a_slow_line_ends_only_when_it_stands_still() {
     const LIMIT: Duration = Duration::from_secs(3);
     let body = 24 * 1024 * 1024;
     let upload = async |most: usize, is_silent, expected| {
-        let (base, read) = slow_reader(most, is_silent).await;
+        let (base, read) = slow_reader(most, is_silent);
         let http = client(&base, LIMIT);
         let mut post = request(Method::POST, &format!("{base}/"));
         // For a small request. It does not count here.
