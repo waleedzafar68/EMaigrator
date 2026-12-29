@@ -114,7 +114,14 @@ command, then do the steps of this section.
 0.2.0 is a new program with a new database. It takes nothing over: no accounts, no migrations, no stored passwords, no
 results. The old database stays on your computer as it is, so you can go back.
 
-Until you upgrade, stop v0.1.0, or let no other computer reach its ports. It gets no security fixes.
+**Until you upgrade, stop v0.1.0, or let no other computer reach its ports.** It gets no security fixes, and it opens its
+web page, its database and its other services to every computer that can reach yours. A firewall such as ufw on the same
+computer does not close the ports that Docker opens. Read today, not after the upgrade, whether you have to change passwords:
+[What to do with the old mailboxes and passwords](#what-to-do-with-the-old-mailboxes-and-passwords).
+
+The backup below needs the old database. If you stopped v0.1.0, first start only that one:
+`docker compose -f deploy/docker-compose.yml up -d --wait postgres`. This opens the port of the
+database again, so make the backup at once.
 
 0.2.0 needs Docker Compose 2.24 or later. `docker compose version` shows yours. Update it before you stop the old version.
 
@@ -192,6 +199,13 @@ Then begin again with the backup at the top of this section.
 
 ### What to do with the old mailboxes and passwords
 
+- **Did v0.1.0 run with a default key or password?** Look into its settings file: `deploy/.env`, or after the upgrade
+  `deploy/.env.v0.1.0`. The answer is yes when there was no such file, or when `SECRET_MASTER_KEY`, `JWT_SIGNING_KEY` or
+  `POSTGRES_PASSWORD` is missing in it or still begins with `change-me`. If the answer is yes and other computers could reach
+  v0.1.0, somebody may have read or changed your migrations and used the stored passwords. Without a firewall in front of
+  your computer, every computer in its network could reach it. Then change the passwords of the mailboxes. For the
+  Microsoft 365 app, make a new client secret and delete the old one under Certificates & secrets: the old one works until
+  you delete it or it expires.
 - **A mailbox that v0.1.0 copied in part: choose "Check and repair" on the web page as the first step**, not a new copy. A
   new copy would bring that mail a second time, because v0.1.0 left no mark on its copies. "Check and repair" (Reconcile)
   also compares the Message-ID of each mail. The command line cannot start this: its `reconcile` needs a migration that
@@ -199,11 +213,6 @@ Then begin again with the backup at the top of this section.
 - **v0.1.0 never deleted stored passwords.** When you no longer need it, delete its three volumes:
   `docker volume rm emaigrator_pgdata emaigrator_rabbitdata emaigrator_redisdata`. Delete `emaigrator-v0.1.0.dump` and
   `deploy/.env.v0.1.0` too. With a `COMPOSE_PROJECT_NAME` of your own, the names of the volumes begin with that.
-- **Did v0.1.0 run with a default key or password?** That is so when it had no `deploy/.env`, or when
-  `SECRET_MASTER_KEY`, `JWT_SIGNING_KEY` or `POSTGRES_PASSWORD` was missing there or still began with `change-me`. If other
-  computers could reach it, somebody may have read or changed your migrations and used the stored passwords. Then change
-  the passwords of the mailboxes. For the Microsoft 365 app, make a new client secret and delete the old one under
-  Certificates & secrets: the old one works until you delete it or it expires.
 
 ### Back to v0.1.0
 
