@@ -21,7 +21,8 @@ mailbox is copied, step by step. [FRONTEND-DESIGN.md](FRONTEND-DESIGN.md) owns t
 
 ## What it does
 
-EMaigrator copies a mailbox from one provider to another: folders, messages, read state, flags, categories and dates.
+EMaigrator copies a mailbox from one provider to another: folders, messages, read state, flags, dates
+and categories (when the old mailbox gives them; an IMAP server does not).
 Three promises hold everywhere:
 
 1. **The old mailbox is only read.** Nothing is deleted, moved or marked there.
@@ -137,6 +138,7 @@ PostgreSQL is the only place with data. The tables are in `crates/engine/migrati
 | Passwords and client secrets, encrypted | Until the run ends, or until a day that the user chooses, 14 days at most. In a migration that nobody goes on with: 30 days |
 | Subjects, only when the user wants them in the log | 30 days (`retention.log_days`) |
 | Ledger: folders, dates, sizes, Message-IDs, results | 90 days after the run (`retention.ledger_days`), or until the user deletes it |
+| Mailbox addresses, server names and totals of a migration | Stay, also after Delete my data |
 | Accounts and sessions | A session ends after 60 minutes without use, and after 12 hours in any case |
 
 There is no filter that searches subjects for names. It would miss some. A switch that is off keeps its promise.
@@ -166,7 +168,8 @@ an invite link from an admin, see [People](docs/PEOPLE.md). Sign-in has limits f
 
 **The network.** The compose file opens the web page on this computer only. A public address (`public_url`) with `http` and
 any other host name is refused, unless `allow_insecure_http` is on. A mail server that a user names must have a public address, unless
-the administrator allows it in `imap.allowed_private_hosts`.
+the administrator allows it in `imap.allowed_private_hosts`. The answer to a refused name shows whether that name exists
+in the inner network.
 
 ## The web page and the command line
 

@@ -1,6 +1,9 @@
 # People
 
-Everyone with an account can see and run all migrations. Admins can also invite and remove people. The first account is an admin.
+Everyone with an account can see, change, run, cancel and delete all migrations, also those with a stored password. So they
+can copy those mailboxes to another place. Invite only people whom you trust with that mail.
+
+Admins can also invite and remove people. The first account is an admin.
 
 ## Invite a person
 

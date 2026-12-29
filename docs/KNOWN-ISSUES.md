@@ -41,8 +41,8 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
    that takes only a sign-in in the browser (OAuth) cannot be read. A mail server in your own network is refused until you
    name it in `deploy/.env`, for example `EMAIGRATOR_IMAP__ALLOWED_PRIVATE_HOSTS=mail.example.internal`. Use its name,
    because a private IP address is always refused. A port other than 993 or 143 needs `EMAIGRATOR_IMAP__ALLOWED_PORTS`.
-3. **The Answered mark**, which shows that you replied to a message, is not copied to Microsoft 365. Read state, flag and
-   categories are.
+3. **The Answered mark**, which shows that you replied to a message, is not copied to Microsoft 365. Read state and flag
+   are. Keywords and colour labels of the old mail server are not copied.
 4. **Very large messages, and signed or encrypted messages over about 3 MB.** An organization in Microsoft 365 takes
    messages up to 35 MB, unless its administrator has raised that, to 150 MB at most. Signed or encrypted messages over
    about 3 MB are not copied either: they would have to be sent in parts, and that breaks the signature. The same limit of
@@ -54,7 +54,8 @@ What EMaigrator 0.2.0 does not do, or not always well, and what you can do about
    the first three. If you need this mail, copy it in the old mailbox into a folder of your own, and start the check
    again. When a server says only after a first run that a folder is shared, later runs leave it out, and the results
    name it. Some servers cannot say which folders are shared. Then these are copied too. To leave them out, write their
-   names into the field "Exclude folders".
+   names into the field "Exclude folders". This works only before the first run. Later, start a new migration for the same
+   mailboxes and exclude the folder there. Mail that has arrived is found and not copied again.
 
    **A folder can get another name.** The new mailbox can use the name of a folder for something else, for example
    `Calendar`, or it can hide its own folder of that name. Then the mail goes into a folder with `_` at the end of its
@@ -67,7 +68,8 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
 
 6. **Amazon WorkMail.** EMaigrator was not tested with it.
 7. **The date.** EMaigrator tells Microsoft 365 when a message was received. Whether Outlook shows this date everywhere was
-   not checked with 0.2.0.
+   not checked with 0.2.0. A message for which the old server gives no readable date gets the date in its header, and
+   without one the time of the copy.
 8. **The draft mark.** In a test of 0.1.0 on 2026-06-09, Microsoft 365 kept every copied message marked as a draft, and we
    know no supported way to take that mark away. 0.2.0 imports in the same way. Open a few copied messages in your test
    mailbox and see how Outlook shows them.
@@ -76,16 +78,21 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
 
 9. **A crash and a message without a Message-ID.** If the program is killed while it writes such a message, the message can
    arrive twice. Most mail has a Message-ID.
-10. **A half message in Drafts.** If the program is killed at the wrong moment, one incomplete message can stay in the
-    Drafts folder of the new mailbox. The complete one is in its folder. You can delete the one in Drafts.
+10. **A half message in Drafts.** If the program is killed at the wrong moment, or if Microsoft 365 refuses its last step
+    again and again, one incomplete message can stay in the Drafts folder of the new mailbox. The
+    complete one is in its folder, or the next run copies it. You can delete the one in Drafts.
 11. **Two migrations at the same time into one mailbox** under two different addresses of it: do not run them. EMaigrator
     tells mailboxes apart by address, so both would write at once, and a message could arrive twice. One after the other
     is safe.
 12. **Mail that you sort in the old mailbox between two runs** is copied again, into its new folder. The first copy stays.
     The same happens to all mail of a folder that you rename there. So sort your mail in the new mailbox, after the last
-    run.
+    run. The same can happen to a whole folder when the old mail server numbers it anew and reports other sizes, for
+    example after the provider has moved the mailbox.
 13. **Mail that you move in the old mailbox while a run ends** can be missed by the count at the end. Leave the old mailbox
     alone until the results are there.
+
+    **A new message that shows late:** the check at the end lists the new mailbox once. If Microsoft 365 shows a new message
+    late, the results call it missing. Wait some minutes and use Run again before you use Check and repair.
 14. **Mail that you deleted in the new mailbox** is copied again by a new migration or by "Check and repair".
 15. **Two old mailboxes into one new mailbox:** a message that both hold in the same folder arrives once. The results of the
     second one count it as already there.
@@ -98,6 +105,9 @@ mailbox, and look at the result in Outlook. [live-facts.md](live-facts.md) lists
 17. **"Check and repair" of copies that another program made** goes by Message-ID, date and files. When two messages look too
     much alike, it changes nothing and asks you to compare them. In rare cases it takes one for the other, and then a
     message is missing or there twice.
+
+**When the old mail server is damaged:** the program copies what the old server gives. When a damaged server gives only a
+part of a message, the program does not notice.
 
 ## Large migrations
 
