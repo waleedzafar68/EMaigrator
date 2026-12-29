@@ -115,6 +115,7 @@ Move it away only'
     says 'Move it away only for a new, empty installation, and keep it. In this folder, give the new one another COMPOSE_PROJECT_NAME in deploy/.env.'
     says_not https
     says_not 'older version'
+    says_not 'is from v0.1.0'
     run 1 "$kind" "$clone" "$(option)" mail.example.com
     says 'For https, add these lines to it:
 COMPOSE_PROFILES=https
@@ -144,7 +145,11 @@ Move it away only'
     printf '%s\n' POSTGRES_PASSWORD=change-me '# EMAIGRATOR_VERSION=' >"$clone/deploy/.env"
     before=$(cksum "$clone/deploy/.env")
     run 1 "$kind" "$clone"
-    says 'deploy/.env is from an older version. Move it away, keep it, and run this again.'
+    # The page about upgrades names the file for setup.sh. On Windows it sends its readers to Git Bash.
+    case $kind in
+      sh) says 'deploy/.env is from v0.1.0. Rename it to deploy/.env.v0.1.0 (if that name is taken, use another), keep it, and run this again.' ;;
+      ps1) says 'deploy/.env is from an older version. Move it away, keep it, and run this again.' ;;
+    esac
     says_not 'already exists'
     [ "$(cksum "$clone/deploy/.env")" = "$before" ] || { echo "$kind: the old file has changed"; return 1; }
 

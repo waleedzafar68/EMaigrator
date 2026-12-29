@@ -21,7 +21,7 @@ refuse() {
   grep -qE '^[^#A-Za-z0-9_]*(export[[:space:]]+)?EMAIGRATOR_VERSION[[:space:]]*[=:]' deploy/.env 2>/dev/null || version_line=$?
   # 1: no such line. 2: this user cannot read the file, so nobody knows.
   if [ "$version_line" -eq 1 ] && [ ! -d deploy/.env ]; then
-    echo "deploy/.env is from an older version. Move it away, keep it, and run this again." >&2
+    echo "deploy/.env is from v0.1.0. Rename it to deploy/.env.v0.1.0 (if that name is taken, use another), keep it, and run this again." >&2
     exit 1
   fi
   no_value=
