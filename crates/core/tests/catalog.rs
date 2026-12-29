@@ -259,6 +259,19 @@ fn the_advice_is_true_wherever_the_code_comes_from() {
     // A part of the limit is that of this program, which nobody can raise.
     let large = text("imap:too-big");
     assert!(!large.contains("raise"), "{large}");
+    // The consent opens every mailbox, also to an app that is limited to some.
+    for code in ["graph:write-check-failed", "graph:403"] {
+        let text = text(code);
+        for part in [
+            "click Grant admin consent",
+            "do not click it",
+            "Application Mail.ReadWrite for",
+        ] {
+            assert!(text.contains(part), "{code}: {text}");
+        }
+    }
+    let blocked = rule("imap:host-blocked").unwrap().diagnosis;
+    assert!(blocked.contains("address or port"), "{blocked}");
 }
 
 #[test]
