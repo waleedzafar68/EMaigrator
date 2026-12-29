@@ -145,11 +145,7 @@ Move it away only'
     printf '%s\n' POSTGRES_PASSWORD=change-me '# EMAIGRATOR_VERSION=' >"$clone/deploy/.env"
     before=$(cksum "$clone/deploy/.env")
     run 1 "$kind" "$clone"
-    # The page about upgrades names the file for setup.sh. On Windows it sends its readers to Git Bash.
-    case $kind in
-      sh) says 'deploy/.env is from v0.1.0. Rename it to deploy/.env.v0.1.0 (if that name is taken, use another), keep it, and run this again.' ;;
-      ps1) says 'deploy/.env is from an older version. Move it away, keep it, and run this again.' ;;
-    esac
+    says 'deploy/.env is from v0.1.0. Rename it to deploy/.env.v0.1.0 (if that name is taken, use another), keep it, and run this again.'
     says_not 'already exists'
     [ "$(cksum "$clone/deploy/.env")" = "$before" ] || { echo "$kind: the old file has changed"; return 1; }
 

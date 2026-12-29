@@ -59,7 +59,7 @@ try {
             try { $old = -not (Select-String -LiteralPath $path -Pattern $line -CaseSensitive -Quiet) } catch { }
         }
         if ($old) {
-            Stop-Setup 1 'deploy/.env is from an older version. Move it away, keep it, and run this again.'
+            Stop-Setup 1 'deploy/.env is from v0.1.0. Rename it to deploy/.env.v0.1.0 (if that name is taken, use another), keep it, and run this again.'
         }
         $noValue = @()
         if (Test-Path -LiteralPath $path -PathType Leaf) {
