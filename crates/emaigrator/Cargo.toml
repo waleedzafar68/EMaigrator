@@ -29,7 +29,7 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["tra
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "internal-logs", "reqwest-blocking-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["internal-logs", "trace"] }
 reqwest.workspace = true
-rpassword = "7.5.5"
+rpassword = "8.0.0"
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
