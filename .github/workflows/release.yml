@@ -73,7 +73,7 @@ jobs:
           grep -qx branch_policy <<< "$rules" || { echo "the environment release is not limited to the tags v*"; exit 1; }
           [ -f docs/UPGRADING.md ] || { echo "docs/UPGRADING.md is missing, and CHANGELOG.md links to it"; exit 1; }
       - run: rustup toolchain install && rustup component add rust-src
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny@0.22.3,cargo-about@0.9.3,cargo-cyclonedx@0.5.10
       - run: cargo deny --all-features --locked check
@@ -217,7 +217,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cosign@3.1.7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
